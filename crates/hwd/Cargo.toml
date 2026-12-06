@@ -1,0 +1,18 @@
+[package]
+name = "aituner-hwd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Hardware daemon for AI Tuner"
+
+[features]
+default = ["sim"]
+sim = ["dep:aituner-hw-sim"]
+
+[dependencies]
+aituner-schema = { path = "../schema" }
+aituner-hw-api = { path = "../hw-api" }
+aituner-hw-sim = { path = "../hw-sim", optional = true }
+
+[dev-dependencies]
+aituner-hw-sim = { path = "../hw-sim" }

@@ -21,6 +21,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aituner-hwd"
+version = "0.1.0"
+dependencies = [
+ "aituner-hw-api",
+ "aituner-hw-sim",
+ "aituner-schema",
+]
+
+[[package]]
 name = "aituner-schema"
 version = "0.1.0"
 dependencies = [
