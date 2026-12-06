@@ -3,6 +3,24 @@
 version = 4
 
 [[package]]
+name = "aituner-hw-api"
+version = "0.1.0"
+dependencies = [
+ "aituner-schema",
+ "thiserror",
+]
+
+[[package]]
+name = "aituner-hw-sim"
+version = "0.1.0"
+dependencies = [
+ "aituner-hw-api",
+ "aituner-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aituner-schema"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,10 @@
+[package]
+name = "aituner-hw-api"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Hardware module contract for AI Tuner"
+
+[dependencies]
+aituner-schema = { path = "../schema" }
+thiserror.workspace = true

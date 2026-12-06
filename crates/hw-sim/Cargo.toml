@@ -1,0 +1,14 @@
+[package]
+name = "aituner-hw-sim"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Simulated hardware module for AI Tuner"
+
+[dependencies]
+aituner-hw-api = { path = "../hw-api" }
+aituner-schema = { path = "../schema" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
