@@ -1,0 +1,17 @@
+# Rust derleme çıktısı
+/target/
+**/target/
+
+# Tauri / Node
+node_modules/
+dist/
+
+# Editör ve sistem dosyaları
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Yerel ayar ve gizli anahtarlar
+.env
+*.local.*
