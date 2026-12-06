@@ -15,3 +15,9 @@ dist/
 # Yerel ayar ve gizli anahtarlar
 .env
 *.local.*
+
+# Özel çalışma belgeleri: beyin fırtınası, kararlar, tasarım, planlar, araştırma ve ölçüm notları.
+# Bu bilgisayarda kalır, depoya girmez.
+/PROJE_NOTLARI.md
+/docs/
+/.superpowers/
