@@ -1,0 +1,60 @@
+//! Errors returned over the hwd socket.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::KnobId;
+
+/// Why a requested knob value was refused. Values are never clamped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Rejection {
+    /// Value lies outside the knob's effective safe range.
+    OutOfSafeRange { min: i32, max: i32 },
+    /// Value is above factory and the current goal is not `push_limits`.
+    GoalForbidsAboveFactory { factory: i32 },
+    /// Value is not a multiple of the knob step.
+    NotStepMultiple { step: i32 },
+    /// Change from the current value exceeds the per-change limit.
+    DeltaTooLarge { max: i32 },
+    /// Value leaves less than the required margin from a known failure point.
+    MarginTooSmall {
+        failed_at: i32,
+        min_margin_steps: u32,
+    },
+}
+
+/// Error answer to a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ApiError {
+    #[error("unknown knob {knob}")]
+    UnknownKnob { knob: KnobId },
+    #[error("knob {knob} appears more than once in the change")]
+    DuplicateKnob { knob: KnobId },
+    #[error("knob {knob} rejected: {rejection:?}")]
+    KnobRejected { knob: KnobId, rejection: Rejection },
+    #[error("no goal has been set")]
+    NoGoal,
+    #[error("tuning is stopped")]
+    Stopped,
+    #[error("daemon is in monitor-only mode")]
+    MonitorOnly,
+    #[error("boot loop guard is tripped")]
+    GuardTripped,
+    #[error("boot loop guard is not tripped")]
+    GuardNotTripped,
+    #[error("change list is empty")]
+    EmptyChange,
+    #[error("no candidate is active")]
+    NoCandidate,
+    #[error("knob {knob} read back {read} after writing {wrote}")]
+    ReadbackMismatch { knob: KnobId, wrote: i32, read: i32 },
+    #[error("hardware error: {message}")]
+    Hardware { message: String },
+    #[error("malformed request: {message}")]
+    Malformed { message: String },
+    #[error("protocol version mismatch, expected {expected}")]
+    VersionMismatch { expected: u32 },
+    #[error("request line longer than {max_bytes} bytes")]
+    LineTooLong { max_bytes: usize },
+}

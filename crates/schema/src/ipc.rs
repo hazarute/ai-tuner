@@ -1,0 +1,331 @@
+//! Request and response messages exchanged over the hwd socket.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ApiError;
+use crate::event::Event;
+use crate::goal::Goal;
+use crate::knob::{KnobChange, KnobState};
+use crate::telemetry::Sample;
+
+/// One request line sent by a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    /// Protocol version, see [`crate::IPC_VERSION`].
+    pub v: u32,
+    /// Client-chosen id echoed in the response.
+    pub id: u64,
+    pub req: Request,
+}
+
+/// Operation requested from hwd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    Hello,
+    GetStatus,
+    ListKnobs,
+    ReadTelemetry,
+    SetGoal { goal: Goal },
+    ApplyCandidate { changes: Vec<KnobChange> },
+    PromoteCandidate,
+    RevertToLkg,
+    MarkCandidateFailed { note: String },
+    FactoryReset,
+    AcknowledgeGuard,
+    Heartbeat,
+    GetEvents { since_seq: u64 },
+}
+
+/// One response line sent by hwd. `id` is `None` when the request could not
+/// be parsed far enough to read its id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub v: u32,
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub result: ResponseBody,
+}
+
+/// Outcome of a request, written as `{"ok":…}` or `{"err":…}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseBody {
+    Ok(Response),
+    Err(ApiError),
+}
+
+/// Successful answer to a request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Hello {
+        version: u32,
+        daemon_version: String,
+    },
+    Status(Status),
+    Knobs {
+        knobs: Vec<KnobState>,
+    },
+    Telemetry {
+        samples: Vec<Sample>,
+    },
+    Events {
+        events: Vec<Event>,
+    },
+    Done,
+}
+
+/// Daemon state reported by `get_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub goal: Option<Goal>,
+    pub monitor_only: bool,
+    pub guard_tripped: bool,
+    pub stopped: bool,
+    pub candidate_active: bool,
+    pub hardware_id: String,
+    pub last_event_seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::error::{ApiError, Rejection};
+    use crate::event::{Event, EventKind, RevertReason};
+    use crate::goal::Goal;
+    use crate::knob::KnobChange;
+
+    #[test]
+    fn request_wire() {
+        let e: RequestEnvelope = serde_json::from_str(
+            r#"{"v":1,"id":7,"req":{"type":"apply_candidate","changes":[{"knob":"cpu.co.core3","value":-20}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.id, 7);
+        assert!(
+            matches!(e.req, Request::ApplyCandidate { ref changes } if changes[0].value == -20)
+        );
+    }
+
+    #[test]
+    fn error_wire() {
+        let r = ResponseEnvelope {
+            v: 1,
+            id: Some(7),
+            result: ResponseBody::Err(ApiError::KnobRejected {
+                knob: "cpu.co.core3".parse().unwrap(),
+                rejection: Rejection::DeltaTooLarge { max: 5 },
+            }),
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"v":1,"id":7,"err":{"code":"knob_rejected","knob":"cpu.co.core3","rejection":{"reason":"delta_too_large","max":5}}}"#
+        );
+    }
+
+    #[test]
+    fn ok_wire() {
+        let r = ResponseEnvelope {
+            v: 1,
+            id: Some(1),
+            result: ResponseBody::Ok(Response::Done),
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"v":1,"id":1,"ok":{"type":"done"}}"#
+        );
+    }
+
+    #[test]
+    fn event_wire_and_consult() {
+        let ev = Event {
+            seq: 3,
+            at_unix_ms: 0,
+            kind: EventKind::CandidateReverted {
+                reason: RevertReason::Thermal,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"seq":3,"at_unix_ms":0,"type":"candidate_reverted","reason":"thermal"}"#
+        );
+        assert!(!EventKind::HeartbeatLost.is_mandatory_consult());
+        assert!(EventKind::BootLoopGuardTripped.is_mandatory_consult());
+    }
+
+    fn round_trip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).unwrap();
+        let back: T =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("cannot parse back {json}: {e}"));
+        assert_eq!(&back, value, "round trip changed {json}");
+    }
+
+    fn all_requests() -> Vec<Request> {
+        vec![
+            Request::Hello,
+            Request::GetStatus,
+            Request::ListKnobs,
+            Request::ReadTelemetry,
+            Request::SetGoal {
+                goal: Goal::PushLimits,
+            },
+            Request::ApplyCandidate {
+                changes: vec![KnobChange {
+                    knob: "cpu.co.core3".parse().unwrap(),
+                    value: -20,
+                }],
+            },
+            Request::PromoteCandidate,
+            Request::RevertToLkg,
+            Request::MarkCandidateFailed {
+                note: "froze in game".into(),
+            },
+            Request::FactoryReset,
+            Request::AcknowledgeGuard,
+            Request::Heartbeat,
+            Request::GetEvents { since_seq: 42 },
+        ]
+    }
+
+    fn all_event_kinds() -> Vec<EventKind> {
+        let knob: crate::ids::KnobId = "cpu.co.core3".parse().unwrap();
+        let values: BTreeMap<_, _> = [(knob.clone(), -20)].into_iter().collect();
+        vec![
+            EventKind::CandidateApplied {
+                values: values.clone(),
+            },
+            EventKind::CandidatePromoted {
+                values: values.clone(),
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::Requested,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::MarkedFailed,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::Thermal,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::HeartbeatLost,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::ReadbackMismatch,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::HardwareError,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::Shutdown,
+            },
+            EventKind::CandidateCrashed { values },
+            EventKind::CandidateDiscardedOnShutdown,
+            EventKind::ReadbackMismatch {
+                knob: knob.clone(),
+                wrote: -20,
+                read: -15,
+            },
+            EventKind::RevertFailed {
+                message: "write failed".into(),
+            },
+            EventKind::ThermalTrip {
+                metric: "cpu.tctl".parse().unwrap(),
+                value_c: 96.5,
+                limit_c: 95.0,
+            },
+            EventKind::HeartbeatLost,
+            EventKind::FactoryReset,
+            EventKind::GoalChanged {
+                from: None,
+                to: Goal::CoolQuiet,
+            },
+            EventKind::GoalChanged {
+                from: Some(Goal::PushLimits),
+                to: Goal::CoolPerformance,
+            },
+            EventKind::LimitsSnappedToFactory {
+                knobs: vec![knob.clone()],
+            },
+            EventKind::BootLoopGuardTripped,
+            EventKind::GuardAcknowledged,
+            EventKind::HardwareChanged {
+                expected: "a".into(),
+                found: "b".into(),
+            },
+            EventKind::StateCorrupt {
+                file: "lkg.json".into(),
+            },
+            EventKind::ChangeRejected {
+                error: ApiError::KnobRejected {
+                    knob,
+                    rejection: Rejection::MarginTooSmall {
+                        failed_at: -30,
+                        min_margin_steps: 3,
+                    },
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn every_type_round_trips() {
+        for (i, req) in all_requests().into_iter().enumerate() {
+            round_trip(&RequestEnvelope {
+                v: crate::IPC_VERSION,
+                id: i as u64,
+                req,
+            });
+        }
+        for (i, kind) in all_event_kinds().into_iter().enumerate() {
+            round_trip(&kind);
+            round_trip(&Event {
+                seq: i as u64,
+                at_unix_ms: 1_700_000_000_000,
+                kind,
+            });
+        }
+        let bodies = [
+            ResponseBody::Ok(Response::Hello {
+                version: crate::IPC_VERSION,
+                daemon_version: "0.1.0".into(),
+            }),
+            ResponseBody::Ok(Response::Status(Status {
+                goal: Some(Goal::CoolQuiet),
+                monitor_only: false,
+                guard_tripped: true,
+                stopped: false,
+                candidate_active: true,
+                hardware_id: "hw".into(),
+                last_event_seq: u64::MAX,
+            })),
+            ResponseBody::Ok(Response::Knobs { knobs: vec![] }),
+            ResponseBody::Ok(Response::Telemetry {
+                samples: vec![crate::telemetry::Sample {
+                    metric: "cpu.tctl".parse().unwrap(),
+                    value: 61.25,
+                }],
+            }),
+            ResponseBody::Ok(Response::Events {
+                events: vec![Event {
+                    seq: 9,
+                    at_unix_ms: 5,
+                    kind: EventKind::HeartbeatLost,
+                }],
+            }),
+            ResponseBody::Ok(Response::Done),
+            ResponseBody::Err(ApiError::NoGoal),
+            ResponseBody::Err(ApiError::LineTooLong { max_bytes: 65536 }),
+        ];
+        for id in [Some(1), None] {
+            for result in bodies.iter().cloned() {
+                round_trip(&ResponseEnvelope { v: 1, id, result });
+            }
+        }
+    }
+}

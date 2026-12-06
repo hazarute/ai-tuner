@@ -7,6 +7,7 @@ description = "Shared data types for AI Tuner"
 
 [dependencies]
 serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
