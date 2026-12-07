@@ -558,6 +558,21 @@ impl Hwd {
         Ok(next)
     }
 
+    /// At boot under a goal other than `push_limits` (or none): brings raised
+    /// limits back to factory as [`Hwd::set_goal`] does and records which
+    /// knobs moved. Fails only if the lowered LKG cannot be saved; a
+    /// hardware failure is already handled and recorded by then.
+    pub(crate) fn snap_raised_limits_at_boot(&mut self) -> Result<(), ApiError> {
+        let snap = self.snap_raised_limits()?;
+        if !snap.knobs.is_empty() {
+            self.log(EventKind::LimitsSnappedToFactory { knobs: snap.knobs });
+        }
+        if let Err(e) = snap.hardware {
+            eprintln!("hwd: bringing raised limits back to factory at boot: {e}");
+        }
+        Ok(())
+    }
+
     /// Brings knobs that may exceed factory only under `push_limits` back to
     /// factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought

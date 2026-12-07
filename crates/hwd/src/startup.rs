@@ -46,11 +46,15 @@ impl Hwd {
     /// 2. Loads the factory values, reading them from the hardware only on
     ///    first start. A damaged file or different hardware means
     ///    monitor-only.
-    /// 3. Loads LKG, goal, guard state and failure points.
+    /// 3. Loads LKG, goal, guard state and failure points. Factory and LKG
+    ///    cover exactly the knobs the modules expose now: LKG is factory
+    ///    with the saved LKG values of those knobs on top.
     /// 4. Notes whether the previous run ended without a clean shutdown.
     /// 5. Records a crashed candidate as failed, counts quick crashes of a
     ///    new LKG and trips the boot-loop guard after two of them.
-    /// 6. Clears the shutdown and stability markers for this run.
+    /// 6. Clears the shutdown and stability markers for this run. Unless
+    ///    the goal is `push_limits`, brings raised limits in LKG back to
+    ///    factory and saves it.
     /// 7. Unless monitor-only, writes LKG (factory if the guard is tripped)
     ///    to every knob and verifies it, falling back to factory.
     /// 8. Starts the heartbeat clock at `now`.
@@ -67,7 +71,13 @@ impl Hwd {
         let mut h = Hwd::assemble(modules, store, cfg.clone(), now)?;
         let first_start = h.load_factory()?;
 
-        h.lkg = h.load(store::LKG).unwrap_or_else(|| h.factory.clone());
+        let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
+        h.lkg = h.factory.clone();
+        h.lkg.extend(
+            saved_lkg
+                .into_iter()
+                .filter(|(id, _)| h.knobs.contains_key(id)),
+        );
         h.goal = h.load::<Goal>(store::GOAL);
         let guard = h.load::<GuardFile>(store::GUARD).unwrap_or_default();
         h.failures = h.load(store::FAILURES).unwrap_or_default();
@@ -77,6 +87,11 @@ impl Hwd {
 
         h.store.remove(store::CLEAN)?;
         h.store.remove(store::LKG_STABLE)?;
+
+        if h.goal != Some(Goal::PushLimits) && !h.factory_unknown() {
+            h.snap_raised_limits_at_boot()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
 
         if !h.monitor_only() {
             h.apply_boot_values(now);
@@ -168,6 +183,9 @@ impl Hwd {
                     self.store.write_json(store::FACTORY, &saved)?;
                     self.on_hardware.extend(added);
                 }
+                // Entries for knobs no longer exposed stay in the file but
+                // are left out here, so no restore touches them.
+                saved.values.retain(|id, _| self.knobs.contains_key(id));
                 self.factory = saved.values;
                 Ok(false)
             }
@@ -228,7 +246,7 @@ impl Hwd {
         if had_candidate {
             // The count is left as it was.
         } else if unclean {
-            if self.lkg != self.factory && !self.store.exists(store::LKG_STABLE) {
+            if !self.lkg_is_factory() && !self.store.exists(store::LKG_STABLE) {
                 guard.quick_crash_count += 1;
             } else {
                 guard.quick_crash_count = 0;
@@ -273,12 +291,17 @@ impl Hwd {
         let lkg = self.lkg.clone();
         let failures = self.restore(&lkg);
         if failures.is_empty() {
-            if self.lkg != self.factory {
+            if !self.lkg_is_factory() {
                 self.lkg_applied_at = Some(now);
             }
         } else if let Err(e) = self.fall_back_to_factory(&failures) {
             eprintln!("hwd: applying last-known-good at boot: {e}");
         }
+    }
+
+    /// Whether every LKG value equals its factory value.
+    fn lkg_is_factory(&self) -> bool {
+        differing(&self.lkg, &self.factory).is_empty()
     }
 
     /// Stops writing to hardware for `reason`, keeping an earlier reason.
@@ -293,9 +316,11 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
+    use aituner_hw_api::{HwError, HwModule};
     use aituner_hw_sim::{SimConfig, SimHandle, build};
     use aituner_schema::{
-        ApiError, EventKind, Goal, KnobChange, KnobId, KnobState, Rejection, RevertReason,
+        ApiError, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, Rejection,
+        RevertReason, Sample, ThermalLimit,
     };
     use serde::de::DeserializeOwned;
     use tempfile::TempDir;
@@ -943,6 +968,190 @@ mod tests {
         assert_eq!(factory.values, sim_factory());
         assert_eq!(knob(&h, POWER).factory, 285);
         assert_eq!(sim.value(&k(POWER)), 285);
+    }
+
+    /// A module whose knobs are hidden, as when its driver is not writable.
+    /// Its hardware id stays the same.
+    struct ReadOnly(Box<dyn HwModule>);
+
+    impl HwModule for ReadOnly {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.0.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            Vec::new()
+        }
+        fn read_knob(&mut self, _id: &KnobId) -> Result<i32, HwError> {
+            Err(HwError::NotWritable)
+        }
+        fn write_knob(&mut self, _id: &KnobId, _value: i32) -> Result<(), HwError> {
+            Err(HwError::NotWritable)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.0.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.0.thermal_limits()
+        }
+    }
+
+    /// Default simulator with the GPU module's knobs hidden.
+    fn gpu_read_only() -> (Vec<Box<dyn HwModule>>, SimHandle) {
+        let (mut modules, sim) = build(&SimConfig::default());
+        let gpu = modules.pop().expect("gpu module");
+        modules.push(Box::new(ReadOnly(gpu)));
+        (modules, sim)
+    }
+
+    fn new_events_since_restart(dir: &TempDir) -> u64 {
+        crate::store::EventLog::open(&state(dir))
+            .unwrap()
+            .last_seq()
+    }
+
+    #[test]
+    fn knob_no_longer_exposed_is_left_out_of_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.shutdown();
+        drop(h);
+        let seq = new_events_since_restart(&dir);
+
+        let (modules, sim) = gpu_read_only();
+        let now = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), modules, now).unwrap();
+        let new = new_kinds(&h, seq);
+        assert!(
+            !new.iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. })),
+            "{new:?}"
+        );
+        assert!(!h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(knob(&h, C3).lkg, -5);
+        assert_eq!(h.knobs().len(), 9);
+        assert_eq!(h.lkg_applied_at(), Some(now));
+        assert_eq!(h.apply_candidate(&[ch(C3, -10)], now), Ok(()));
+    }
+
+    #[test]
+    fn lkg_equal_to_factory_by_value_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, _sim) = gpu_read_only();
+        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch(C3, 0)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.shutdown();
+        drop(h);
+        let saved: BTreeMap<KnobId, i32> = file(&dir, store::LKG);
+        assert_eq!(saved.len(), 9);
+        assert!(saved.values().all(|&v| v == 0), "{saved:?}");
+
+        // Now every knob is exposed; LKG holds factory values, by value.
+        let (h, _sim) = boot(&dir);
+        assert_eq!(h.lkg_applied_at(), None);
+        drop(h);
+        let (h, _sim) = boot(&dir);
+        drop(h);
+        let (h, _sim) = boot(&dir);
+        assert!(!h.status().guard_tripped);
+        assert_eq!(file::<GuardFile>(&dir, store::GUARD).quick_crash_count, 0);
+    }
+
+    #[test]
+    fn boot_overwrites_value_left_on_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(POWER, 270)], Instant::now())
+            .unwrap();
+        drop(h);
+        // An LKG file that does not mention the GPU knob.
+        let partial = BTreeMap::from([(k(C3), -5)]);
+        state(&dir).write_json(store::LKG, &partial).unwrap();
+
+        // Only the daemon restarted: the GPU still holds the candidate.
+        let (mut modules, sim) = build(&SimConfig::default());
+        modules[1].write_knob(&k(POWER), 270).unwrap();
+        assert_eq!(sim.value(&k(POWER)), 270);
+        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        assert!(
+            kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::CandidateCrashed { .. }))
+        );
+        assert_eq!(sim.value(&k(POWER)), 285);
+        let p = knob(&h, POWER);
+        assert_eq!((p.lkg, p.current), (285, 285));
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(knob(&h, C3).lkg, -5);
+    }
+
+    /// LKG with the GPU power limit raised to 300 under `push_limits`,
+    /// followed by a clean shutdown.
+    fn raised_lkg_then_clean_shutdown(dir: &TempDir) {
+        let (mut h, _sim) = boot(dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.shutdown();
+    }
+
+    fn assert_raised_lkg_snapped(dir: &TempDir) {
+        let (h, sim) = boot(dir);
+        assert_eq!(h.status().goal, None);
+        assert_eq!(sim.value(&k(POWER)), 285);
+        let p = knob(&h, POWER);
+        assert_eq!((p.lkg, p.current, p.effective_max), (285, 285, 285));
+        assert_eq!(
+            file::<BTreeMap<KnobId, i32>>(dir, store::LKG)[&k(POWER)],
+            285
+        );
+        assert!(kinds(&h).contains(&EventKind::LimitsSnappedToFactory {
+            knobs: vec![k(POWER)]
+        }));
+        assert!(!h.status().monitor_only);
+    }
+
+    #[test]
+    fn corrupt_goal_snaps_raised_lkg_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        raised_lkg_then_clean_shutdown(&dir);
+        fs::write(state(&dir).path(store::GOAL), "{").unwrap();
+        assert_raised_lkg_snapped(&dir);
+    }
+
+    #[test]
+    fn missing_goal_snaps_raised_lkg_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        raised_lkg_then_clean_shutdown(&dir);
+        fs::remove_file(state(&dir).path(store::GOAL)).unwrap();
+        assert_raised_lkg_snapped(&dir);
+    }
+
+    #[test]
+    fn push_limits_goal_keeps_raised_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        raised_lkg_then_clean_shutdown(&dir);
+        let (h, sim) = boot(&dir);
+        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+        assert_eq!(sim.value(&k(POWER)), 300);
+        assert_eq!(knob(&h, POWER).lkg, 300);
+        assert!(
+            !kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::LimitsSnappedToFactory { .. }))
+        );
     }
 
     #[test]
