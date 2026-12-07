@@ -12,12 +12,12 @@ Erken geliştirme aşamasında. Henüz son kullanıcıya hazır bir şey yok.
 
 Bugün var olanlar:
 
-- Dört Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisi (`aituner-hwd`); servis sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir; hepsi benzetim üzerinde test edilmiştir.
-- Donanım servisi için Linux platform desteği; siz daha fazlasını istemedikçe sistemi yalnızca okur:
-  - Başlangıçta önceki açılışın çekirdek günlüğünü işlemci makine kontrolü ve NVIDIA ekran kartı hataları için tarar; her önceki açılışı en fazla bir kez bildirir. Bu olaylarda ayara devam etmeden önce danışma her zaman zorunludur.
-  - Bilgisayar uykuya girmeden önce test edilen ayar bilinen son güvenli ayara geri alınır. Bilgisayar uyurken hiçbir değişiklik kabul edilmez; uyanınca ayarlar yeniden yazılıp doğrulanır (yalnız izleme kipinde sadece gözlenir).
-  - Boşta algılama kaynakları: masaüstü oturumunun boşta durumu ve test sırasında bilgisayarı uyanık tutan bir kilit.
-  - Varsayılan olarak kapalı bir donanım bekçisi (watchdog) anahtarı. Yalnızca `aituner-hwctl watchdog on` ya da `off` ile istenince değişir ve `/etc` altındaki hiçbir dosyayı düzenlemez, sürücüyü kaldırmaz, bekçinin geri dönüşsüz (nowayout) ayarını değiştirmez.
+- Yedi Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`), donanım servisi (`aituner-hwd`; sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir, hepsi benzetim üzerinde test edilmiştir), işletim sistemi sözleşmesi (`aituner-platform`) ile Linux uygulaması (`aituner-platform-linux`) ve doğrulamalı işlemci yükleri (`aituner-stress`).
+- Donanım servisi için Linux platform desteği. Sistemi çoğunlukla yalnızca okur; tek istisnalar geçici bir uyku kilidi ve aşağıda anlatılan isteğe bağlı bekçi anahtarıdır:
+  - Başlangıçta önceki açılışın çekirdek günlüğünü işlemci makine kontrolü ve NVIDIA ekran kartı hataları için tarar; her önceki açılışı en fazla bir kez bildirir. Bu olaylar danışma gerektiren olay olarak işaretlenir; bunu değerlendiren bir ayar döngüsü henüz yoktur.
+  - Servis çalıştığı sürece uykuyu kısa süre geciktiren geçici bir uyku kilidi tutar. Bilgisayar uykuya girmeden önce test edilen ayar bilinen son güvenli ayara geri alınır. Bilgisayar uyurken hiçbir değişiklik kabul edilmez; uyanınca ayarlar yeniden yazılıp doğrulanır (yalnız izleme kipinde sadece gözlenir).
+  - Varsayılan olarak kapalı bir donanım bekçisi (watchdog) anahtarı. Yalnızca `aituner-hwctl watchdog on` ya da `off` ile istenince değişir ve `/etc` altındaki hiçbir dosyayı düzenlemez, sürücüyü kaldırmaz, bekçinin geri dönüşsüz (nowayout) ayarını değiştirmez. Anahtar açıkken servis her başlangıçta bekçiyi yeniden kurar.
+- Yaklaşan yapay zekâ katmanı için yapı taşları, donanım servisi bunları henüz kullanmaz: masaüstü oturumunun boşta durumundan boşta algılama ve test sırasında bilgisayarı uyanık tutan bir kilit.
 - Doğrulamalı işlemci yükleri (`aituner-stress`): hafif, ağır, tüm çekirdek ve dönüşümlü yük/dinlenme desenleri; her biri seçilen işlemci çekirdeklerine sabitlenir. Her turun sonucu önceden hesaplanmış bir referansla karşılaştırılır, yanlış sonuç uyuşmazlık olarak sayılır.
 - Üç program: donanım servisi `aituner-hwd`, küçük bir komut satırı istemcisi `aituner-hwctl` ve yük aracı `aituner-stress`. Servis ve istemci yerleşik benzetim donanımıyla çalışır.
 - Henüz gerçek donanıma hiçbir ayar yazılmaz.
@@ -133,16 +133,16 @@ cargo run -p aituner-stress -- single-core-light --seconds 5 --cpu 0
 cargo run -p aituner-stress -- all-core-heavy --seconds 5
 ```
 
-Bir sonuç yanlışsa çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
+Bir sonuç yanlışsa ya da yük seçilen işlemci çekirdeklerine sabitlenemezse çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
 
-Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzetime gider. Gerçek sistemde yapabildiği tek değişiklik, yukarıda anlatılan isteğe bağlı bekçi anahtarıdır.
+Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzetime gider. Gerçek sistemde yaptığı tek değişiklikler, çalışırken tuttuğu geçici uyku kilidi ve isteğe bağlı bekçi anahtarını açtıysanız bekçiyi kurmaktır (anahtarı çevirdiğinizde ve her servis başlangıcında).
 
 ## Yol haritası
 
 | Aşama | Durum |
 |---|---|
 | Temel ve donanım servisi | Sürüyor |
-| Linux platform desteği ve yük testleri | Planlandı |
+| Linux platform desteği ve yük testleri | Tamamlandı |
 | Yapay zekâ katmanı ve beyin | Planlandı |
 | Ryzen modülü | Planlandı |
 | NVIDIA modülü | Planlandı |

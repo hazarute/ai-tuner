@@ -12,12 +12,12 @@ Early development. Nothing here is ready for end users yet.
 
 What exists today:
 
-- Four Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator.
-- Linux platform support for the hardware service, which only reads the system unless you ask for more:
-  - At start-up it scans the previous boot's kernel log for CPU machine-check and NVIDIA GPU errors and reports each previous boot at most once. These events always require a consultation before tuning continues.
-  - Before the computer sleeps, a setting under test is taken back to the last known good one. No change is accepted while the computer sleeps, and after waking the settings are written and verified again (or only observed, in monitor-only mode).
-  - Idle detection sources: the desktop session's idle state and a lock that keeps the computer awake during a test.
-  - A hardware watchdog switch, off by default. It only changes when requested with `aituner-hwctl watchdog on` or `off`, and it never edits files under `/etc`, never removes the driver and never changes the watchdog's no-way-out setting.
+- Seven Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator, the operating-system contract (`aituner-platform`) with its Linux implementation (`aituner-platform-linux`), and the verified CPU loads (`aituner-stress`).
+- Linux platform support for the hardware service. It mostly reads the system; the only exceptions are a temporary sleep lock and the optional watchdog switch described below:
+  - At start-up it scans the previous boot's kernel log for CPU machine-check and NVIDIA GPU errors and reports each previous boot at most once. These events are marked as requiring a consultation; there is no tuning loop yet that acts on this.
+  - While the service runs it holds a temporary sleep lock that briefly delays sleep. Before the computer sleeps, a setting under test is taken back to the last known good one. No change is accepted while the computer sleeps, and after waking the settings are written and verified again (or only observed, in monitor-only mode).
+  - A hardware watchdog switch, off by default. It only changes when requested with `aituner-hwctl watchdog on` or `off`, and it never edits files under `/etc`, never removes the driver and never changes the watchdog's no-way-out setting. While the switch is on, the service arms the watchdog again at every start.
+- Building blocks for the upcoming AI layer, not used by the hardware service yet: idle detection from the desktop session's idle state, and a lock that keeps the computer awake during a test.
 - Verified CPU loads (`aituner-stress`): light, heavy, all-core and alternating load/rest patterns, each pinned to chosen CPUs. Every iteration's result is compared with a precomputed reference, so a wrong result is counted as a mismatch.
 - Three programs: the hardware service `aituner-hwd`, a small command-line client `aituner-hwctl`, and the load tool `aituner-stress`. The service and client run against the built-in simulator.
 - No tuning setting is written to real hardware yet.
@@ -133,16 +133,16 @@ cargo run -p aituner-stress -- single-core-light --seconds 5 --cpu 0
 cargo run -p aituner-stress -- all-core-heavy --seconds 5
 ```
 
-The exit code is 1 if a result was wrong and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
+The exit code is 1 if a result was wrong or the load could not be pinned to the chosen CPUs, and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
 
-This version never writes tuning settings to real hardware: tuning settings only go to the simulator. The only change it can make to the real system is the optional watchdog switch described above.
+This version never writes tuning settings to real hardware: tuning settings only go to the simulator. The only changes it makes to the real system are the temporary sleep lock it holds while running and, if you turned the optional watchdog switch on, arming the watchdog (when you flip the switch and again at every service start).
 
 ## Roadmap
 
 | Stage | Status |
 |---|---|
 | Foundation and hardware service | In progress |
-| Linux platform support and stress tests | Planned |
+| Linux platform support and stress tests | Done |
 | AI layer and brain | Planned |
 | Ryzen module | Planned |
 | NVIDIA module | Planned |
