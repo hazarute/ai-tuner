@@ -1,0 +1,15 @@
+[package]
+name = "aituner-stress"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Self-verifying CPU stress workloads for AI Tuner"
+
+[dependencies]
+core_affinity = "0.8"
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
