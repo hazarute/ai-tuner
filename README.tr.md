@@ -4,7 +4,7 @@
 
 Linux için dil modeli yönetimli, kendi kendine öğrenen işlemci ve ekran kartı undervolt ve hız ayarlayıcısı.
 
-AI Tuner, işlemciniz ve ekran kartınız için kararlı undervolt ve hız ayarlarını elle deneme-yanılma yapmadan bulmayı amaçlar. Siz bir hedef seçersiniz; seçtiğiniz dil modeli sıradaki ayarın hangisi olacağına, ne kadar değişeceğine ve ne zaman durulacağına karar verir. Ayrı ve yetkili bir servis her değişikliği küçük ve sınırlı adımlarla uygular, her değeri sabit güvenlik sınırlarına karşı denetler ve kararlılıktan şüphe edildiğinde bilinen son güvenli ayarlara döner.
+AI Tuner, işlemciniz ve ekran kartınız için kararlı undervolt ve hız ayarlarını elle deneme-yanılma yapmadan bulmayı amaçlar. Siz bir hedef seçeceksiniz, seçtiğiniz dil modeli de sıradaki ayarın hangisi olacağına, ne kadar değişeceğine ve ne zaman durulacağına karar verecek; sistem bu şekilde tasarlanıyor. Ayrı ve yetkili bir servisin her değişikliği küçük ve sınırlı adımlarla uygulaması, her değeri sabit güvenlik sınırlarına karşı denetlemesi ve kararlılıktan şüphe edildiğinde bilinen son güvenli ayarlara dönmesi planlanıyor.
 
 ## Proje durumu
 
@@ -48,7 +48,7 @@ Planlanan güvenlik katmanları:
 
 Undervolt ve hız ayarı genellikle elle yapılır: bir değer değiştirilir, yük testi çalıştırılır, beklenir ve tekrarlanır. Her çip farklı davrandığı için bir bilgisayarda çalışan değerler başka bir bilgisayara aktarılamaz. Süreç sabır ister ve kararsızlık çoğu zaman ağır yük testlerinde değil, hafif yükte ya da boştayken ortaya çıkar.
 
-AI Tuner bu deneme-yanılma döngüsünü bir dil modeline devreder; donanım erişimini ise sabit sınırları olan ayrı bir servisin arkasında tutar. Ayar sürecinin hızlı olması amaçlanmaz; saatler ya da günler sürebilir.
+AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım erişimini ise sabit sınırları olan ayrı bir servisin arkasında tutmak üzere tasarlanıyor. Ayar sürecinin hızlı olması amaçlanmaz; saatler ya da günler sürebilir.
 
 ## Özellikler
 
@@ -66,8 +66,8 @@ AI Tuner bu deneme-yanılma döngüsünü bir dil modeline devreder; donanım er
 
 AI Tuner'ın üç süreçten oluşması planlanıyor:
 
-- **Donanım servisi** (`aituner-hwd`): ağ erişimi olmayan, root yetkisiyle çalışan bir sistem servisi; donanım ayarlarını okur ve yazar, bütün güvenlik sınırlarını uygular.
-- **Beyin** (`aituner-brain`): ölçümleri toplayan, yük testlerini çalıştıran ve dil modeliyle konuşan bir kullanıcı servisi.
+- **Donanım servisi** (`aituner-hwd`): ağ erişimi olmayan, root yetkisiyle çalışacak bir sistem servisi; donanım ayarlarını okuyup yazacak ve bütün güvenlik sınırlarını uygulayacak.
+- **Beyin** (`aituner-brain`): ölçümleri toplayacak, yük testlerini çalıştıracak ve dil modeliyle konuşacak bir kullanıcı servisi.
 - **Panel** (`aituner-panel`): hedef seçmek, ilerlemeyi izlemek ve fabrika ayarlarına dönmek için görev çubuğu simgeli bir masaüstü uygulaması.
 
 ## Desteklenen donanım
@@ -119,7 +119,7 @@ Proje erken aşamada. Hata bildirmek ya da bir tartışma başlatmak için lütf
 - [zensmu](https://github.com/brauliobo/zensmu) (MIT): Ryzen güvenlik önlemlerine, çökme korumasına ve yazma doğrulamasına yön veriyor.
 - [ryzen_smu](https://github.com/amkillam/ryzen_smu) (GPL-2.0): planlanan Ryzen modülü onu ayrıca kurulan bir çekirdek modülü olarak kullanacak.
 - [ZenStates-Core](https://github.com/irusanov/ZenStates-Core) (GPL-3.0): planlanan Ryzen modülü ondan yalnızca SMU komut numaralarını, birlikte çalışabilirlik bilgisi olarak kullanacak; kod alınmaz.
-- [CoreCycler](https://github.com/sp00n/CoreCycler): çekirdek başına kararlılık testi yaklaşımı, planlanan işlemci testlerine yön veriyor.
+- [CoreCycler](https://github.com/sp00n/CoreCycler) (CC BY-NC-SA 4.0): çekirdek başına kararlılık testi yaklaşımı, planlanan işlemci testlerine yön veriyor; kod alınmaz.
 
 ## Lisans
 

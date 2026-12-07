@@ -4,7 +4,7 @@ English | [Türkçe](README.tr.md)
 
 LLM-guided, self-learning CPU and GPU undervolt and clock tuner for Linux.
 
-AI Tuner aims to find stable undervolt and clock settings for your CPU and GPU without manual trial and error. You pick a goal; a language model you choose decides which setting to try next, how far to move it and when to stop. A separate privileged service applies each change in small, bounded steps, checks every value against fixed safety limits, and falls back to the last known good settings when stability is in doubt.
+AI Tuner aims to find stable undervolt and clock settings for your CPU and GPU without manual trial and error. It is designed so that you pick a goal and a language model you choose decides which setting to try next, how far to move it and when to stop. A separate privileged service will apply each change in small, bounded steps, check every value against fixed safety limits, and fall back to the last known good settings when stability is in doubt.
 
 ## Project status
 
@@ -48,7 +48,7 @@ Planned safety layers:
 
 Undervolting and clock tuning are usually done by hand: change a value, run a stress test, wait, and repeat. Every chip behaves differently, so values that work on one computer do not carry over to another. The process takes patience, and instability often appears under light or idle load rather than under heavy stress tests.
 
-AI Tuner hands this trial-and-error loop to a language model while keeping hardware access behind a separate service with fixed limits. The tuning is not meant to be fast; it may run for hours or days.
+AI Tuner is designed to hand this trial-and-error loop to a language model while keeping hardware access behind a separate service with fixed limits. The tuning is not meant to be fast; it may run for hours or days.
 
 ## Features
 
@@ -66,8 +66,8 @@ AI Tuner hands this trial-and-error loop to a language model while keeping hardw
 
 AI Tuner is planned as three processes:
 
-- **Hardware service** (`aituner-hwd`): a root system service with no network access that reads and writes hardware settings and enforces all safety limits.
-- **Brain** (`aituner-brain`): a user service that collects measurements, runs stress tests and talks to the language model.
+- **Hardware service** (`aituner-hwd`): a root system service with no network access that will read and write hardware settings and enforce all safety limits.
+- **Brain** (`aituner-brain`): a user service that will collect measurements, run stress tests and talk to the language model.
 - **Panel** (`aituner-panel`): a desktop app with a tray icon for choosing goals, following progress and returning to factory settings.
 
 ## Supported hardware
@@ -119,7 +119,7 @@ The project is at an early stage. To report a bug or start a discussion, please 
 - [zensmu](https://github.com/brauliobo/zensmu) (MIT): informs the Ryzen safety measures, crash guard and write verification.
 - [ryzen_smu](https://github.com/amkillam/ryzen_smu) (GPL-2.0): the planned Ryzen module will rely on it as a separately installed kernel module.
 - [ZenStates-Core](https://github.com/irusanov/ZenStates-Core) (GPL-3.0): the planned Ryzen module will use only its SMU command numbers, as interoperability facts; no code is taken.
-- [CoreCycler](https://github.com/sp00n/CoreCycler): its per-core stability testing approach informs the planned CPU tests.
+- [CoreCycler](https://github.com/sp00n/CoreCycler) (CC BY-NC-SA 4.0): its per-core stability testing approach informs the planned CPU tests; no code is taken.
 
 ## License
 
