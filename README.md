@@ -135,7 +135,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 The exit code is 1 if a result was wrong or the load could not be pinned to the chosen CPUs, and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
 
-This version never writes tuning settings to real hardware: tuning settings only go to the simulator. The only changes it makes to the real system are the temporary sleep lock it holds while running and, if you turned the optional watchdog switch on, arming the watchdog (when you flip the switch and again at every service start).
+This version never writes tuning settings to real hardware: tuning settings only go to the simulator. The only changes it makes to the real system are the temporary sleep lock it holds while running and, if you turned the optional watchdog switch on, arming the watchdog (when you flip the switch and again at every service start). Turning the switch off sets systemd's runtime watchdog to 0, which also stops a runtime watchdog you configured in systemd yourself; if the watchdog is running with "no way out" set, nothing is changed and a reboot is needed instead.
 
 ## Roadmap
 

@@ -135,7 +135,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 Bir sonuç yanlışsa ya da yük seçilen işlemci çekirdeklerine sabitlenemezse çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
 
-Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzetime gider. Gerçek sistemde yaptığı tek değişiklikler, çalışırken tuttuğu geçici uyku kilidi ve isteğe bağlı bekçi anahtarını açtıysanız bekçiyi kurmaktır (anahtarı çevirdiğinizde ve her servis başlangıcında).
+Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzetime gider. Gerçek sistemde yaptığı tek değişiklikler, çalışırken tuttuğu geçici uyku kilidi ve isteğe bağlı bekçi anahtarını açtıysanız bekçiyi kurmaktır (anahtarı çevirdiğinizde ve her servis başlangıcında). Anahtarı kapatmak systemd'nin çalışma zamanı bekçisini 0'a çeker; systemd'de kendiniz kurduğunuz bir çalışma zamanı bekçisi varsa o da durur. Bekçi "durdurulamaz" ayarıyla çalışıyorsa hiçbir şey değiştirilmez, bunun yerine yeniden başlatma gerekir.
 
 ## Yol haritası
 
