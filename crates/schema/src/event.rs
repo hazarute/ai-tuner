@@ -19,6 +19,7 @@ pub enum RevertReason {
     ReadbackMismatch,
     HardwareError,
     Shutdown,
+    Sleep,
 }
 
 /// What happened. Contains `f64`, so only `PartialEq`.
@@ -72,6 +73,32 @@ pub enum EventKind {
     ChangeRejected {
         error: ApiError,
     },
+    /// The previous boot's kernel log held machine-check or GPU driver errors.
+    /// `samples` carries at most five example lines.
+    KernelErrorsInPreviousBoot {
+        mce: u32,
+        nvidia_xid: u32,
+        samples: Vec<String>,
+    },
+}
+
+/// Kind of hardware error found in a kernel log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KernelErrorKind {
+    /// CPU machine check.
+    Mce,
+    /// NVIDIA driver Xid report; `xid` is the number when it could be read.
+    NvidiaXid { xid: Option<u32> },
+}
+
+/// One hardware error line found in a kernel log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelError {
+    #[serde(flatten)]
+    pub kind: KernelErrorKind,
+    pub at_unix_ms: u64,
+    pub line: String,
 }
 
 impl EventKind {
@@ -87,6 +114,7 @@ impl EventKind {
                 | EventKind::GoalChanged { .. }
                 | EventKind::BootLoopGuardTripped
                 | EventKind::HardwareChanged { .. }
+                | EventKind::KernelErrorsInPreviousBoot { .. }
         )
     }
 }

@@ -37,6 +37,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aituner-platform"
+version = "0.1.0"
+dependencies = [
+ "aituner-schema",
+ "thiserror",
+]
+
+[[package]]
 name = "aituner-schema"
 version = "0.1.0"
 dependencies = [

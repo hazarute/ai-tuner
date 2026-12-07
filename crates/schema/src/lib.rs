@@ -9,10 +9,12 @@ pub mod knob;
 pub mod telemetry;
 
 pub use error::{ApiError, Rejection};
-pub use event::{Event, EventKind, RevertReason};
+pub use event::{Event, EventKind, KernelError, KernelErrorKind, RevertReason};
 pub use goal::{Goal, TestMode};
 pub use ids::{IdError, KnobId, MetricId};
-pub use ipc::{Request, RequestEnvelope, Response, ResponseBody, ResponseEnvelope, Status};
+pub use ipc::{
+    Request, RequestEnvelope, Response, ResponseBody, ResponseEnvelope, Status, WatchdogStatus,
+};
 pub use knob::{Direction, KnobChange, KnobSpec, KnobState, Unit};
 pub use telemetry::{Sample, ThermalLimit};
 

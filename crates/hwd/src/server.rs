@@ -82,6 +82,11 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
         Request::GetEvents { since_seq } => Response::Events {
             events: hwd.events_since(since_seq),
         },
+        Request::GetWatchdog | Request::SetWatchdog { .. } => {
+            return Err(ApiError::Platform {
+                message: "watchdog control is not available".into(),
+            });
+        }
     })
 }
 

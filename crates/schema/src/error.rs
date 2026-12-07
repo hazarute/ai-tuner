@@ -57,4 +57,8 @@ pub enum ApiError {
     VersionMismatch { expected: u32 },
     #[error("request line longer than {max_bytes} bytes")]
     LineTooLong { max_bytes: usize },
+    #[error("platform error: {message}")]
+    Platform { message: String },
+    #[error("the computer is asleep")]
+    Sleeping,
 }

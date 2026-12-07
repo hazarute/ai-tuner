@@ -35,6 +35,8 @@ pub enum Request {
     AcknowledgeGuard,
     Heartbeat,
     GetEvents { since_seq: u64 },
+    GetWatchdog,
+    SetWatchdog { enabled: bool },
 }
 
 /// One response line sent by hwd. `id` is `None` when the request could not
@@ -73,7 +75,20 @@ pub enum Response {
     Events {
         events: Vec<Event>,
     },
+    Watchdog(WatchdogStatus),
     Done,
+}
+
+/// State of the hardware watchdog timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogStatus {
+    pub available: bool,
+    /// Kernel module name, for example `sp5100_tco`.
+    pub driver: Option<String>,
+    pub running_now: bool,
+    pub enabled: bool,
+    pub nowayout: bool,
+    pub change_needs_reboot: bool,
 }
 
 /// Daemon state reported by `get_status`.
@@ -166,6 +181,64 @@ mod tests {
         assert_eq!(&back, value, "round trip changed {json}");
     }
 
+    fn sample_watchdog() -> WatchdogStatus {
+        WatchdogStatus {
+            available: true,
+            driver: Some("sp5100_tco".into()),
+            running_now: false,
+            enabled: false,
+            nowayout: false,
+            change_needs_reboot: false,
+        }
+    }
+
+    #[test]
+    fn watchdog_and_sleep_wire() {
+        use crate::event::{KernelError, KernelErrorKind};
+        let ev = EventKind::KernelErrorsInPreviousBoot {
+            mce: 1,
+            nvidia_xid: 0,
+            samples: vec!["x".into()],
+        };
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"type":"kernel_errors_in_previous_boot","mce":1,"nvidia_xid":0,"samples":["x"]}"#
+        );
+        assert!(ev.is_mandatory_consult());
+        assert_eq!(
+            serde_json::to_string(&Request::SetWatchdog { enabled: true }).unwrap(),
+            r#"{"type":"set_watchdog","enabled":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::Watchdog(sample_watchdog())).unwrap(),
+            r#"{"type":"watchdog","available":true,"driver":"sp5100_tco","running_now":false,"enabled":false,"nowayout":false,"change_needs_reboot":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RevertReason::Sleep).unwrap(),
+            r#""sleep""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ApiError::Sleeping).unwrap(),
+            r#"{"code":"sleeping"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&KernelErrorKind::NvidiaXid { xid: Some(79) }).unwrap(),
+            r#"{"kind":"nvidia_xid","xid":79}"#
+        );
+        for kind in [
+            KernelErrorKind::Mce,
+            KernelErrorKind::NvidiaXid { xid: None },
+            KernelErrorKind::NvidiaXid { xid: Some(79) },
+        ] {
+            round_trip(&kind);
+            round_trip(&KernelError {
+                kind,
+                at_unix_ms: 5,
+                line: "l".into(),
+            });
+        }
+    }
+
     fn all_requests() -> Vec<Request> {
         vec![
             Request::Hello,
@@ -190,6 +263,8 @@ mod tests {
             Request::AcknowledgeGuard,
             Request::Heartbeat,
             Request::GetEvents { since_seq: 42 },
+            Request::GetWatchdog,
+            Request::SetWatchdog { enabled: true },
         ]
     }
 
@@ -223,6 +298,14 @@ mod tests {
             },
             EventKind::CandidateReverted {
                 reason: RevertReason::Shutdown,
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::Sleep,
+            },
+            EventKind::KernelErrorsInPreviousBoot {
+                mce: 1,
+                nvidia_xid: 0,
+                samples: vec!["x".into()],
             },
             EventKind::CandidateCrashed { values },
             EventKind::CandidateDiscardedOnShutdown,
@@ -318,8 +401,13 @@ mod tests {
                     kind: EventKind::HeartbeatLost,
                 }],
             }),
+            ResponseBody::Ok(Response::Watchdog(sample_watchdog())),
             ResponseBody::Ok(Response::Done),
             ResponseBody::Err(ApiError::NoGoal),
+            ResponseBody::Err(ApiError::Sleeping),
+            ResponseBody::Err(ApiError::Platform {
+                message: "m".into(),
+            }),
             ResponseBody::Err(ApiError::LineTooLong { max_bytes: 65536 }),
         ];
         for id in [Some(1), None] {

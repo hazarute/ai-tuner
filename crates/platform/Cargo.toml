@@ -1,0 +1,11 @@
+[package]
+name = "aituner-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Operating-system independent platform contract for AI Tuner"
+
+[dependencies]
+aituner-schema = { path = "../schema" }
+thiserror.workspace = true
