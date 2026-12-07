@@ -26,7 +26,7 @@ use aituner_schema::{
 
 use crate::config::HwdConfig;
 use crate::guard;
-use crate::store::{self, EventLog, Store};
+use crate::store::{self, CandidateFile, EventLog, Store};
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
@@ -434,9 +434,7 @@ impl Hwd {
 
         // The marker must be on disk before the hardware changes, so a crash
         // in between is seen at the next boot.
-        self.store
-            .write_json(store::CANDIDATE, &next)
-            .map_err(|e| save_error(store::CANDIDATE, e))?;
+        self.save_candidate_marker(&next)?;
         let changed = differing(&next, &self.on_hardware);
         let applied = differing(&next, &self.lkg);
         self.candidate = Some(next);
@@ -553,13 +551,13 @@ impl Hwd {
     /// failure points are kept. Every knob is tried even if an earlier one
     /// fails.
     ///
-    /// The disk changes first: the candidate marker is rebased on factory
-    /// values, then `lkg.json` and the stop marker are saved before the
-    /// hardware is touched, so a crash part-way boots to factory values
-    /// with tuning stopped and blames only the candidate's own changes. The
-    /// candidate marker is removed last, since until the hardware is
-    /// written a candidate may still be on it. Every error is reported, in
-    /// that order.
+    /// The disk changes first: `lkg.json` and the stop marker are saved
+    /// before the hardware is touched, so a crash part-way boots to factory
+    /// values with tuning stopped. The candidate marker is removed last,
+    /// since until the hardware is written a candidate may still be on it;
+    /// it records the LKG the candidate was built on, so a crash anywhere
+    /// in between blames only the candidate's own changes. Every error is
+    /// reported, in that order.
     ///
     /// In monitor-only mode nothing is done and `MonitorOnly` is returned,
     /// unless that mode was entered because a revert failed: then factory
@@ -572,7 +570,6 @@ impl Hwd {
             return Err(ApiError::MonitorOnly);
         }
         let factory = self.factory.clone();
-        let rebased = self.rebase_candidate_marker(&factory);
         let saved = self
             .store
             .write_json(store::LKG, &factory)
@@ -600,22 +597,19 @@ impl Hwd {
             });
             Err(ApiError::Hardware { message })
         };
-        both(both(both(both(rebased, saved), marked), written), removed)
+        both(both(both(saved, marked), written), removed)
     }
 
-    /// Before `new_lkg` replaces LKG on disk while a candidate is active:
-    /// saves the candidate marker as `new_lkg` with only the candidate's own
-    /// changes (where it differs from the current LKG) on top. A crash
-    /// before the marker is removed then blames only those changes, not the
-    /// values the candidate took over from the LKG being replaced. Must run
-    /// while `self.lkg` still holds that LKG. Memory is not changed; if the
-    /// marker cannot be saved, the previous one stays as it was.
-    fn rebase_candidate_marker(&self, new_lkg: &Values) -> Result<(), ApiError> {
-        let Some(candidate) = &self.candidate else {
-            return Ok(());
+    /// Saves the candidate marker: the candidate's full `values` and the
+    /// LKG they are built on. At boot, the values that differ from that LKG
+    /// are the candidate's own changes, whatever `lkg.json` holds by then.
+    /// Whoever changes LKG while a candidate is active saves the marker
+    /// again.
+    fn save_candidate_marker(&self, values: &Values) -> Result<(), ApiError> {
+        let marker = CandidateFile {
+            base: self.lkg.clone(),
+            values: values.clone(),
         };
-        let mut marker = new_lkg.clone();
-        marker.extend(differing(candidate, &self.lkg));
         self.store
             .write_json(store::CANDIDATE, &marker)
             .map_err(|e| save_error(store::CANDIDATE, e))
@@ -702,8 +696,11 @@ impl Hwd {
     /// Brings knobs that may exceed factory only under `push_limits` back to
     /// factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought
-    /// back too. Fails only if the lowered values cannot be saved; a
-    /// hardware failure is carried in the result.
+    /// back too. The candidate marker is saved again after `lkg.json`, with
+    /// the lowered LKG as its base; either file alone is consistent for
+    /// boot, since the marker carries its own base. Fails only if the
+    /// lowered values cannot be saved; a hardware failure is carried in the
+    /// result.
     fn snap_raised_limits(&mut self) -> Result<Snap, ApiError> {
         let limited = self.push_only_factory();
         let mut target = Values::new();
@@ -731,9 +728,9 @@ impl Hwd {
         self.lkg = lkg;
         if let Some(mut candidate) = self.candidate.clone() {
             candidate.extend(target.clone());
-            self.store
-                .write_json(store::CANDIDATE, &candidate)
-                .map_err(|e| save_error(store::CANDIDATE, e))?;
+            // Saved on top of the lowered LKG: the lowered knobs then equal
+            // their base, so they are no one's own change.
+            self.save_candidate_marker(&candidate)?;
             self.candidate = Some(candidate);
         }
         let hardware = if self.monitor_only() {
@@ -895,17 +892,11 @@ impl Hwd {
                 "restoring last-known-good failed: {}; factory values applied",
                 describe(to_lkg)
             );
-            // An active candidate is dropped only after this returns, so its
-            // marker is rebased before factory values are saved as LKG.
-            let rebased = self.rebase_candidate_marker(&factory);
             self.lkg = factory;
             self.clear_lkg_window();
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
-            if let Err(e) = rebased {
-                message.push_str(&format!("; {}", error_text(&e)));
-            }
             if let Err(e) = self.store.write_json(store::LKG, &self.lkg) {
                 message.push_str(&format!("; cannot save {}: {e}", store::LKG));
             }
@@ -1041,11 +1032,16 @@ mod tests {
         }
     }
 
-    fn file_candidate(dir: &TempDir) -> BTreeMap<KnobId, i32> {
+    fn file_marker(dir: &TempDir) -> CandidateFile {
         match state_store(dir).read_json(store::CANDIDATE) {
             ReadOutcome::Ok(v) => v,
             other => panic!("candidate.pending not readable: {other:?}"),
         }
+    }
+
+    /// The candidate values saved in the marker.
+    fn file_candidate(dir: &TempDir) -> BTreeMap<KnobId, i32> {
+        file_marker(dir).values
     }
 
     fn file_failures(dir: &TempDir) -> BTreeMap<KnobId, Vec<i32>> {
@@ -1087,6 +1083,10 @@ mod tests {
         assert_eq!(marker.len(), 11);
         assert_eq!(marker[&k(C3)], -5);
         assert_eq!(marker[&k(POWER)], 285);
+        // It also records the LKG the candidate was built on.
+        let base = file_marker(&dir).base;
+        assert_eq!(base.len(), 11);
+        assert_eq!(base[&k(C3)], 0);
 
         assert_eq!(h.last_heartbeat(), now);
         assert_eq!(
@@ -1171,6 +1171,24 @@ mod tests {
                 values: BTreeMap::from([(k(C3), -5), (k("cpu.co.core4"), -3)])
             }
         );
+    }
+
+    #[test]
+    fn marker_base_is_the_lkg_the_candidate_was_built_on() {
+        let (mut h, _sim, dir) = ready();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch("cpu.co.core4", -3)], now).unwrap();
+        // A second apply keeps the same base and adds to the values.
+        h.apply_candidate(&[ch("cpu.co.core5", -2)], now).unwrap();
+        let marker = file_marker(&dir);
+        assert_eq!(marker.base, file_lkg(&dir));
+        assert_eq!(marker.base[&k(C3)], -5);
+        assert_eq!(marker.base[&k("cpu.co.core4")], 0);
+        assert_eq!(marker.values[&k(C3)], -5);
+        assert_eq!(marker.values[&k("cpu.co.core4")], -3);
+        assert_eq!(marker.values[&k("cpu.co.core5")], -2);
     }
 
     #[test]
@@ -1392,6 +1410,10 @@ mod tests {
         assert!(h.status().candidate_active);
         assert_eq!(file_candidate(&dir)[&k(POWER)], 285);
         assert_eq!(file_candidate(&dir)[&k(BOOST)], 0);
+        // The marker's base is the lowered LKG, so no lowered value counts as
+        // the candidate's own change.
+        assert_eq!(file_marker(&dir).base, file_lkg(&dir));
+        assert_eq!(file_marker(&dir).base[&k(BOOST)], 0);
         assert_eq!(knob(&h, POWER).current, 285);
         assert_eq!(knob(&h, POWER).effective_max, 285);
         let new: Vec<_> = h.events_since(seq).into_iter().map(|e| e.kind).collect();

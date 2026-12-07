@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
-use crate::store::{self, FactoryFile, GuardFile, ReadOutcome, Store};
+use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, ReadOutcome, Store};
 
 /// Why hwd could not start.
 #[derive(Debug, thiserror::Error)]
@@ -74,10 +74,11 @@ impl Hwd {
         let (first_start, saved_factory) = h.load_factory()?;
 
         let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
-        // A crashed candidate holds every knob exposed when it was applied,
-        // so it is compared with the saved LKG over all of those knobs.
-        let mut crashed_base = saved_factory;
-        crashed_base.extend(saved_lkg.clone());
+        // A marker in the earlier format holds every knob exposed when it was
+        // applied, so it is compared with the saved LKG over all of those
+        // knobs.
+        let mut plain_base = saved_factory.clone();
+        plain_base.extend(saved_lkg.clone());
         h.lkg = h.factory.clone();
         h.lkg.extend(
             saved_lkg
@@ -92,7 +93,7 @@ impl Hwd {
         h.stopped = h.store.try_exists(store::STOPPED).unwrap_or(true);
 
         let unclean = !first_start && !h.store.exists(store::CLEAN);
-        h.check_boot(unclean, guard, &crashed_base)?;
+        h.check_boot(unclean, guard, &saved_factory, &plain_base)?;
 
         h.store.remove(store::CLEAN)?;
         h.store.remove(store::LKG_STABLE)?;
@@ -245,13 +246,17 @@ impl Hwd {
     /// cannot be blamed on its settings: no crash is counted and the guard
     /// is not tripped (a trip saved earlier stays on disk).
     ///
-    /// `crashed_base` is the saved LKG over every knob the saved files know;
-    /// only candidate values that differ from it count as failures.
+    /// The candidate marker says which values the candidate itself changed
+    /// (see [`CandidateMarker::failure_points`]), so what is blamed does not
+    /// depend on when `lkg.json` was last saved. `saved_factory` is every
+    /// value of the factory file; `plain_base` is the saved LKG over every
+    /// knob the saved files know, used for a marker without a base.
     fn check_boot(
         &mut self,
         unclean: bool,
         mut guard: GuardFile,
-        crashed_base: &Values,
+        saved_factory: &Values,
+        plain_base: &Values,
     ) -> io::Result<()> {
         // A marker that cannot be checked is not taken as absent: that would
         // hide a crashed candidate and blame the crash on LKG.
@@ -259,9 +264,11 @@ impl Hwd {
         if had_candidate {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
-            let candidate: Values = self.load(store::CANDIDATE).unwrap_or_default();
+            let marker: Option<CandidateMarker> = self.load(store::CANDIDATE);
             if unclean {
-                let values = differing(&candidate, crashed_base);
+                let values = marker
+                    .map(|m| m.failure_points(saved_factory, plain_base))
+                    .unwrap_or_default();
                 self.add_failures(values.clone());
                 self.store.write_json(store::FAILURES, &self.failures)?;
                 self.log(EventKind::CandidateCrashed { values });
@@ -356,7 +363,7 @@ mod tests {
     use super::StartError;
     use crate::config::HwdConfig;
     use crate::core::{Hwd, WriteFailure};
-    use crate::store::{self, FactoryFile, GuardFile, ReadOutcome, Store};
+    use crate::store::{self, CandidateFile, FactoryFile, GuardFile, ReadOutcome, Store};
 
     const C3: &str = "cpu.co.core3";
     const C4: &str = "cpu.co.core4";
@@ -667,6 +674,82 @@ mod tests {
         assert!(!exists(&dir, store::CANDIDATE));
         assert_eq!(sim.value(&k(C3)), -5);
         assert_eq!(file::<GuardFile>(&dir, store::GUARD).quick_crash_count, 0);
+    }
+
+    /// Crashes with the saved LKG at core 3 `-5` and leaves `marker` as the
+    /// candidate marker, then starts again.
+    fn boot_after_crash_with_marker(marker: &impl serde::Serialize) -> (TempDir, Hwd) {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+        state(&dir).write_json(store::CANDIDATE, marker).unwrap();
+        let (h, _sim) = boot(&dir);
+        (dir, h)
+    }
+
+    fn failures_of(dir: &TempDir) -> BTreeMap<KnobId, Vec<i32>> {
+        file(dir, store::FAILURES)
+    }
+
+    #[test]
+    fn marker_in_the_earlier_format_is_compared_with_saved_lkg() {
+        // Only the full set of values: core 3 equals the saved LKG, core 4
+        // does not.
+        let mut candidate = sim_factory();
+        candidate.insert(k(C3), -5);
+        candidate.insert(k(C4), -7);
+        let (dir, h) = boot_after_crash_with_marker(&candidate);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C4), vec![-7])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C4), -7)])
+            }]
+        );
+        assert!(!exists(&dir, store::CANDIDATE));
+    }
+
+    #[test]
+    fn marker_base_decides_what_is_blamed_not_saved_lkg() {
+        // The marker was built on LKG with core 3 at `-5`, but lkg.json was
+        // saved as factory afterwards. Core 3 is still inherited, not blamed.
+        let mut base = sim_factory();
+        base.insert(k(C3), -5);
+        let mut values = base.clone();
+        values.insert(k(C4), -7);
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+        state(&dir).write_json(store::LKG, &sim_factory()).unwrap();
+        state(&dir)
+            .write_json(store::CANDIDATE, &CandidateFile { base, values })
+            .unwrap();
+
+        let (h, _sim) = boot(&dir);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C4), vec![-7])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C4), -7)])
+            }]
+        );
+    }
+
+    #[test]
+    fn knob_missing_from_marker_base_is_blamed_only_off_factory() {
+        // Cores 5 and 6 are not in the base: core 5 holds its factory value,
+        // core 6 does not.
+        let values = sim_factory();
+        let mut base = values.clone();
+        base.remove(&k("cpu.co.core5"));
+        base.remove(&k("cpu.co.core6"));
+        let mut values = values;
+        values.insert(k("cpu.co.core6"), -3);
+        let (dir, _h) = boot_after_crash_with_marker(&CandidateFile { base, values });
+        assert_eq!(
+            failures_of(&dir),
+            BTreeMap::from([(k("cpu.co.core6"), vec![-3])])
+        );
     }
 
     #[test]

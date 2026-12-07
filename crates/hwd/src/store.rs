@@ -21,7 +21,8 @@ pub const FACTORY: &str = "factory.json";
 pub const LKG: &str = "lkg.json";
 /// Currently selected goal.
 pub const GOAL: &str = "goal.json";
-/// Full set of candidate values; present while a candidate is on hardware.
+/// Candidate values and the LKG they were built on, as `CandidateFile`;
+/// present while a candidate is on hardware.
 pub const CANDIDATE: &str = "candidate.pending";
 /// Marker written on orderly shutdown.
 pub const CLEAN: &str = "clean_shutdown";
@@ -45,6 +46,58 @@ const EVENTS_IN_MEMORY: usize = 10_000;
 pub struct FactoryFile {
     pub hardware_id: String,
     pub values: BTreeMap<KnobId, i32>,
+}
+
+/// Contents of `CANDIDATE`: the full set of candidate values and the LKG the
+/// candidate was built on when the marker was written. Whatever differs
+/// between the two is the candidate's own change; that does not depend on
+/// when `lkg.json` was saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateFile {
+    pub base: BTreeMap<KnobId, i32>,
+    pub values: BTreeMap<KnobId, i32>,
+}
+
+/// A candidate marker as read from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum CandidateMarker {
+    /// The current format.
+    Based(CandidateFile),
+    /// The earlier format: only the full set of candidate values, with no
+    /// record of the LKG it was built on.
+    Plain(BTreeMap<KnobId, i32>),
+}
+
+impl CandidateMarker {
+    /// The candidate values that count as failure points after a crash.
+    ///
+    /// With a recorded base these are the values that differ from it; a
+    /// knob the base does not hold counts only if it differs from its value
+    /// in `factory` (every value of the factory file). Without one they are
+    /// the values that differ from `saved_lkg`, the saved LKG over every
+    /// knob the saved files know.
+    pub fn failure_points(
+        &self,
+        factory: &BTreeMap<KnobId, i32>,
+        saved_lkg: &BTreeMap<KnobId, i32>,
+    ) -> BTreeMap<KnobId, i32> {
+        let (values, base) = match self {
+            CandidateMarker::Based(file) => (&file.values, Some(&file.base)),
+            CandidateMarker::Plain(values) => (values, None),
+        };
+        values
+            .iter()
+            .filter(|&(id, value)| {
+                let expected = match base {
+                    Some(base) => base.get(id).or_else(|| factory.get(id)),
+                    None => saved_lkg.get(id),
+                };
+                expected != Some(value)
+            })
+            .map(|(id, value)| (id.clone(), *value))
+            .collect()
+    }
 }
 
 /// Contents of `GUARD`.
@@ -100,6 +153,37 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     sync_dir(path.parent().unwrap_or(Path::new("")))
 }
 
+/// Test hook that stands in for the daemon dying between two steps. Every
+/// change of a state file and every hardware write of a test module counts
+/// as one step; once armed with `n`, the step after the first `n` panics
+/// before it does anything. Per thread, so tests do not disturb each other.
+#[cfg(test)]
+pub(crate) mod crash {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Lets the next `steps` steps run and panics at the one after.
+    pub(crate) fn arm(steps: usize) {
+        STEPS_LEFT.set(Some(steps));
+    }
+
+    /// Stops counting; returns how many steps were still allowed, if armed.
+    pub(crate) fn disarm() -> Option<usize> {
+        STEPS_LEFT.take()
+    }
+
+    /// One step is about to happen.
+    pub(crate) fn step() {
+        if let Some(left) = STEPS_LEFT.get() {
+            assert!(left > 0, "simulated crash");
+            STEPS_LEFT.set(Some(left - 1));
+        }
+    }
+}
+
 /// The state directory.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -135,6 +219,8 @@ impl Store {
 
     /// Serializes `v` and replaces the file atomically.
     pub fn write_json<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
+        #[cfg(test)]
+        crash::step();
         let bytes = serde_json::to_vec_pretty(v)?;
         atomic_write(&self.path(name), &bytes)
     }
@@ -153,11 +239,15 @@ impl Store {
 
     /// Creates an empty marker file atomically.
     pub fn touch(&self, name: &str) -> io::Result<()> {
+        #[cfg(test)]
+        crash::step();
         atomic_write(&self.path(name), b"")
     }
 
     /// Deletes the file durably. An absent file is not an error.
     pub fn remove(&self, name: &str) -> io::Result<()> {
+        #[cfg(test)]
+        crash::step();
         match fs::remove_file(self.path(name)) {
             Ok(()) => sync_dir(&self.dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -303,6 +393,36 @@ mod tests {
         EventKind::CandidateReverted {
             reason: RevertReason::Requested,
         }
+    }
+
+    #[test]
+    fn candidate_marker_reads_both_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let file = CandidateFile {
+            base: values(-5),
+            values: values(-7),
+        };
+        store.write_json(CANDIDATE, &file).unwrap();
+        assert_eq!(
+            store.read_json(CANDIDATE),
+            ReadOutcome::Ok(CandidateMarker::Based(file))
+        );
+
+        // The earlier format, a plain map; also an empty one.
+        store.write_json(CANDIDATE, &values(-7)).unwrap();
+        assert_eq!(
+            store.read_json(CANDIDATE),
+            ReadOutcome::Ok(CandidateMarker::Plain(values(-7)))
+        );
+        store
+            .write_json(CANDIDATE, &BTreeMap::<KnobId, i32>::new())
+            .unwrap();
+        assert_eq!(
+            store.read_json(CANDIDATE),
+            ReadOutcome::Ok(CandidateMarker::Plain(BTreeMap::new()))
+        );
     }
 
     #[test]

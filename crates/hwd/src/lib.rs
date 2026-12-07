@@ -8,3 +8,6 @@ pub mod server;
 pub mod startup;
 pub mod store;
 pub mod watchdog;
+
+#[cfg(test)]
+mod crash_tests;
