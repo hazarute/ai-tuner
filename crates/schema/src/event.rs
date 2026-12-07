@@ -76,7 +76,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Whether this event requires consulting the planner before tuning
-    /// continues (spec §6.3).
+    /// continues, regardless of what the current plan schedules.
     pub fn is_mandatory_consult(&self) -> bool {
         matches!(
             self,
