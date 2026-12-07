@@ -101,7 +101,7 @@ mod tests {
     use super::*;
     use aituner_schema::{KnobId, Unit};
 
-    /// Curve Optimizer, as in the Task 3 simulator table.
+    /// Curve Optimizer, as in the simulator's factory table.
     fn co() -> KnobSpec {
         KnobSpec {
             id: KnobId::try_from("cpu.co.core0").unwrap(),
@@ -119,7 +119,7 @@ mod tests {
         }
     }
 
-    /// CPU boost override, as in the Task 3 simulator table.
+    /// CPU boost override, as in the simulator's factory table.
     fn boost() -> KnobSpec {
         KnobSpec {
             id: KnobId::try_from("cpu.boost_override_mhz").unwrap(),
@@ -137,7 +137,7 @@ mod tests {
         }
     }
 
-    /// GPU power limit, as in the Task 3 simulator table (factory 285 W).
+    /// GPU power limit, as in the simulator's factory table (factory 285 W).
     fn power() -> KnobSpec {
         KnobSpec {
             id: KnobId::try_from("gpu.power_limit_w").unwrap(),
