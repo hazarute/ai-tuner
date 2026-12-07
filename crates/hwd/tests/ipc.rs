@@ -3,13 +3,15 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use aituner_hw_api::{HwError, HwModule};
 use aituner_hw_sim::{SimConfig, SimHandle, build};
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::server::{Shared, bind, handle, run_watchdog, serve};
-use aituner_schema::{Goal, KnobId, Request, Response};
+use aituner_schema::{Goal, KnobId, KnobSpec, Request, Response, Sample, ThermalLimit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -497,4 +499,82 @@ async fn client_eof_mid_session_does_not_stop_server() {
     assert_eq!(c.ok(json!({"type": "hello"})).await["type"], "hello");
     // The shared core is still usable.
     assert!(!f.hwd.lock().await.status().stopped);
+}
+
+/// Delegates to a simulated module, but panics in `telemetry` once armed.
+struct PanicOnTelemetry {
+    inner: Box<dyn HwModule>,
+    armed: Arc<AtomicBool>,
+}
+
+impl HwModule for PanicOnTelemetry {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn hardware_id(&self) -> String {
+        self.inner.hardware_id()
+    }
+    fn writable(&self) -> bool {
+        self.inner.writable()
+    }
+    fn knobs(&self) -> Vec<KnobSpec> {
+        self.inner.knobs()
+    }
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        self.inner.read_knob(id)
+    }
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        self.inner.write_knob(id, value)
+    }
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        // Before delegating, so the simulator's own state is never left
+        // mid-call.
+        assert!(!self.armed.load(Ordering::SeqCst), "telemetry panic");
+        self.inner.telemetry()
+    }
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        self.inner.thermal_limits()
+    }
+}
+
+#[tokio::test]
+async fn panicking_request_affects_only_its_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir, 65536);
+    let armed = Arc::new(AtomicBool::new(false));
+    let (modules, _sim) = build(&SimConfig::default());
+    let modules: Vec<Box<dyn HwModule>> = modules
+        .into_iter()
+        .map(|inner| {
+            Box::new(PanicOnTelemetry {
+                inner,
+                armed: armed.clone(),
+            }) as Box<dyn HwModule>
+        })
+        .collect();
+    let hwd: Shared = Arc::new(tokio::sync::Mutex::new(
+        Hwd::start(&cfg, modules, Instant::now()).unwrap(),
+    ));
+    let listener = bind(&cfg.socket_path, 0o660).unwrap();
+    tokio::spawn(serve(listener, hwd.clone(), 65536));
+
+    let mut other = Client::connect(&cfg.socket_path).await;
+    assert_eq!(other.ok(json!({"type": "hello"})).await["type"], "hello");
+
+    armed.store(true, Ordering::SeqCst);
+    let mut victim = Client::connect(&cfg.socket_path).await;
+    victim
+        .send_raw(b"{\"v\":1,\"id\":1,\"req\":{\"type\":\"read_telemetry\"}}\n")
+        .await;
+    assert!(victim.read_line().await.is_none(), "panicked task answered");
+    armed.store(false, Ordering::SeqCst);
+
+    let status = other.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["type"], "status");
+    let mut fresh = Client::connect(&cfg.socket_path).await;
+    assert_eq!(
+        fresh.ok(json!({"type": "read_telemetry"})).await["type"],
+        "telemetry"
+    );
+    assert!(!hwd.lock().await.status().stopped);
 }
