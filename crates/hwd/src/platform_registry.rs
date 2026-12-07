@@ -38,23 +38,30 @@ pub async fn platform_for(
 ) -> Platform {
     match sel {
         PlatformSelect::None => Platform::none(),
-        PlatformSelect::Auto => auto(),
+        PlatformSelect::Auto => auto().await,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn auto() -> Platform {
-    use aituner_platform_linux::{JournalKernelLog, RealRunner};
+async fn auto() -> Platform {
+    use aituner_platform_linux::{JournalKernelLog, LogindSleepEvents, RealRunner};
 
+    let sleep: Option<Box<dyn SleepEvents>> = match LogindSleepEvents::connect().await {
+        Ok(events) => Some(Box::new(events)),
+        Err(e) => {
+            eprintln!("hwd: no sleep notifications, running without sleep protection: {e}");
+            None
+        }
+    };
     Platform {
         kernel_log: Box::new(JournalKernelLog::new(RealRunner)),
-        sleep: None,
+        sleep,
         watchdog: None,
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn auto() -> Platform {
+async fn auto() -> Platform {
     Platform::none()
 }
 

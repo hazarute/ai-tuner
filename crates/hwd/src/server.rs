@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aituner_platform::{SleepEvent, SleepEvents};
 use aituner_schema::{
     ApiError, IPC_VERSION, Request, RequestEnvelope, Response, ResponseBody, ResponseEnvelope,
     RevertReason,
@@ -166,6 +167,32 @@ pub async fn run_watchdog(hwd: Shared, poll: Duration) {
     }
 }
 
+/// Follows the sleep notifications of the platform until they end.
+///
+/// Before the computer sleeps the candidate is taken back and candidates are
+/// refused; the platform is told only after the core is unlocked again. After
+/// waking, the core puts its values on the hardware again. When the
+/// notifications end, candidates are accepted again and the function returns;
+/// the daemon keeps running without sleep protection.
+///
+/// `next` is awaited directly and never raced against anything: a dropped
+/// call can lose the wake-up. Stop the loop by aborting its whole task.
+pub async fn run_sleep_guard(hwd: Shared, mut events: Box<dyn SleepEvents>) {
+    while let Some(event) = events.next().await {
+        match event {
+            SleepEvent::GoingToSleep => {
+                hwd.lock().await.prepare_for_sleep();
+                events.ready_for_sleep();
+            }
+            SleepEvent::Resumed => {
+                hwd.lock().await.resume_after_sleep(Instant::now());
+            }
+        }
+    }
+    eprintln!("hwd: sleep notifications ended; running without sleep protection");
+    hwd.lock().await.clear_sleeping();
+}
+
 /// Serves one client until it closes the connection or sends a line longer
 /// than `max_line_bytes`. A final line without a newline is still answered.
 async fn connection(stream: UnixStream, hwd: Shared, max_line_bytes: usize) -> io::Result<()> {
@@ -281,4 +308,182 @@ async fn drain<R: AsyncRead + Unpin>(reader: &mut R) {
         while matches!(reader.read(&mut scratch).await, Ok(n) if n > 0) {}
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::future::{Future, ready};
+    use std::pin::Pin;
+
+    use aituner_hw_sim::{SimConfig, SimHandle, build};
+    use aituner_schema::{Goal, KnobChange, KnobId};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::HwdConfig;
+    use crate::store::Store;
+
+    const C3: &str = "cpu.co.core3";
+    const C4: &str = "cpu.co.core4";
+
+    fn k(s: &str) -> KnobId {
+        s.parse().unwrap()
+    }
+
+    fn change(knob: &str, value: i32) -> KnobChange {
+        KnobChange {
+            knob: k(knob),
+            value,
+        }
+    }
+
+    /// What the core and the hardware looked like at one moment.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        lock_free: bool,
+        sleeping: bool,
+        candidate: bool,
+        core3: i32,
+        core4: i32,
+    }
+
+    /// A scripted event stream that looks at the core whenever it is asked
+    /// for an event or told that sleep may start.
+    struct Script {
+        events: VecDeque<(Option<SleepEvent>, bool)>,
+        hwd: Shared,
+        sim: SimHandle,
+        seen: Arc<std::sync::Mutex<Vec<Seen>>>,
+        ready: Arc<std::sync::Mutex<Vec<Seen>>>,
+    }
+
+    impl Script {
+        fn look(&self) -> Seen {
+            let core3 = self.sim.value(&k(C3));
+            let core4 = self.sim.value(&k(C4));
+            match self.hwd.try_lock() {
+                Ok(h) => Seen {
+                    lock_free: true,
+                    sleeping: h.sleeping,
+                    candidate: h.candidate.is_some(),
+                    core3,
+                    core4,
+                },
+                Err(_) => Seen {
+                    lock_free: false,
+                    sleeping: false,
+                    candidate: false,
+                    core3,
+                    core4,
+                },
+            }
+        }
+    }
+
+    impl SleepEvents for Script {
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<SleepEvent>> + Send + '_>> {
+            let seen = self.look();
+            self.seen.lock().unwrap().push(seen);
+            let (event, hardware_forgets) = self.events.pop_front().unwrap_or((None, false));
+            if hardware_forgets {
+                self.sim.reset_to_factory();
+            }
+            Box::pin(ready(event))
+        }
+
+        fn ready_for_sleep(&mut self) {
+            let seen = self.look();
+            self.ready.lock().unwrap().push(seen);
+        }
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<Seen>>>;
+
+    /// Core with LKG core3 = -5 and an active candidate core4 = -5, and a
+    /// script that delivers `events`. The flag of an event makes the
+    /// hardware lose its settings just before that event is delivered.
+    fn rig(
+        events: Vec<(Option<SleepEvent>, bool)>,
+        dir: &TempDir,
+    ) -> (Shared, Box<dyn SleepEvents>, Log, Log) {
+        let (modules, sim) = build(&SimConfig::default());
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            ..HwdConfig::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        let mut h = Hwd::for_test(modules, store, cfg);
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[change(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[change(C4, -5)], now).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let seen: Log = Arc::default();
+        let ready: Log = Arc::default();
+        let script = Script {
+            events: events.into(),
+            hwd: shared.clone(),
+            sim,
+            seen: seen.clone(),
+            ready: ready.clone(),
+        };
+        (shared, Box::new(script), seen, ready)
+    }
+
+    #[tokio::test]
+    async fn sleep_guard_reverts_before_ready_and_reapplies_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, events, seen, ready) = rig(
+            vec![
+                (Some(SleepEvent::GoingToSleep), false),
+                (Some(SleepEvent::Resumed), true),
+            ],
+            &dir,
+        );
+        run_sleep_guard(shared.clone(), events).await;
+
+        // The platform was told only after the candidate was gone, and with
+        // the core unlocked.
+        assert_eq!(
+            *ready.lock().unwrap(),
+            vec![Seen {
+                lock_free: true,
+                sleeping: true,
+                candidate: false,
+                core3: -5,
+                core4: 0
+            }]
+        );
+        // Third request: after the resume was handled.
+        assert_eq!(
+            seen.lock().unwrap()[2],
+            Seen {
+                lock_free: true,
+                sleeping: false,
+                candidate: false,
+                core3: -5,
+                core4: 0
+            }
+        );
+        assert!(!shared.lock().await.sleeping);
+    }
+
+    #[tokio::test]
+    async fn sleep_guard_clears_sleeping_when_the_stream_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, events, _seen, ready) =
+            rig(vec![(Some(SleepEvent::GoingToSleep), false)], &dir);
+        run_sleep_guard(shared.clone(), events).await;
+        assert_eq!(ready.lock().unwrap().len(), 1);
+        assert!(!shared.lock().await.sleeping);
+        assert_eq!(
+            shared
+                .lock()
+                .await
+                .apply_candidate(&[change(C4, -5)], Instant::now()),
+            Ok(())
+        );
+    }
 }

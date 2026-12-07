@@ -21,6 +21,8 @@ use faults::SplitMix64;
 /// simulated chips hold.
 pub(crate) struct SimState {
     pub(crate) knobs: BTreeMap<KnobId, i32>,
+    /// The values the knobs held when the simulator was built.
+    pub(crate) factory: BTreeMap<KnobId, i32>,
     pub(crate) metrics: BTreeMap<MetricId, f64>,
     pub(crate) ignore_writes: BTreeSet<KnobId>,
     pub(crate) fail_writes: bool,
@@ -61,6 +63,13 @@ impl SimHandle {
     pub fn value(&self, knob: &KnobId) -> i32 {
         let v = lock(&self.0).knobs.get(knob).copied();
         v.unwrap_or_else(|| panic!("simulator has no knob {knob}"))
+    }
+
+    /// Puts every knob back to the value it held when the simulator was
+    /// built, like hardware that lost its settings.
+    pub fn reset_to_factory(&self) {
+        let mut st = lock(&self.0);
+        st.knobs = st.factory.clone();
     }
 
     /// Sets the value a telemetry metric reports.
@@ -120,6 +129,7 @@ pub fn build(cfg: &SimConfig) -> (Vec<Box<dyn HwModule>>, SimHandle) {
         metrics.extend(modules::gpu_metrics());
     }
     let state = Arc::new(Mutex::new(SimState {
+        factory: knobs.clone(),
         knobs,
         metrics,
         ignore_writes: cfg.ignore_writes.iter().cloned().collect(),
@@ -160,6 +170,23 @@ mod tests {
         mods: &mut [Box<dyn aituner_hw_api::HwModule>],
     ) -> &mut Box<dyn aituner_hw_api::HwModule> {
         &mut mods[0]
+    }
+
+    #[test]
+    fn reset_to_factory_restores_every_knob() {
+        let (mut mods, handle) = build(&SimConfig::default());
+        let before: Vec<i32> = [k("cpu.co.core3"), k("gpu.power_limit_w")]
+            .iter()
+            .map(|id| handle.value(id))
+            .collect();
+        mods[0].write_knob(&k("cpu.co.core3"), -7).unwrap();
+        mods[1]
+            .write_knob(&k("gpu.power_limit_w"), before[1] - 10)
+            .unwrap();
+        assert_ne!(handle.value(&k("cpu.co.core3")), before[0]);
+        handle.reset_to_factory();
+        assert_eq!(handle.value(&k("cpu.co.core3")), before[0]);
+        assert_eq!(handle.value(&k("gpu.power_limit_w")), before[1]);
     }
 
     #[test]

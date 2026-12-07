@@ -132,6 +132,44 @@ impl Hwd {
         }
     }
 
+    /// Called when the computer is about to sleep: takes an active candidate
+    /// back to LKG, then refuses candidates until `resume_after_sleep`. A
+    /// failing revert is only logged; the candidate is gone either way.
+    pub fn prepare_for_sleep(&mut self) {
+        if self.candidate.is_some()
+            && let Err(e) = self.revert_to_lkg(RevertReason::Sleep)
+        {
+            eprintln!("hwd: taking the candidate back before sleep failed: {e}");
+        }
+        self.sleeping = true;
+    }
+
+    /// Called when the computer has woken up. The hardware may have lost its
+    /// settings, so, in this order:
+    ///
+    /// 1. A candidate still active is taken back (reason `Sleep`).
+    /// 2. The stability window is cleared and the stability marker removed.
+    /// 3. If hwd is monitor-only, nothing is written.
+    /// 4. Otherwise the boot rule applies: factory while the boot-loop guard
+    ///    is tripped, else LKG, written to every knob and verified; the
+    ///    stability window starts again at `now`.
+    /// 5. Candidates are accepted again.
+    pub fn resume_after_sleep(&mut self, now: Instant) {
+        if self.candidate.is_some()
+            && let Err(e) = self.revert_to_lkg(RevertReason::Sleep)
+        {
+            eprintln!("hwd: taking the candidate back after sleep failed: {e}");
+        }
+        self.clear_lkg_window();
+        if let Err(e) = self.store.remove(store::LKG_STABLE) {
+            eprintln!("hwd: cannot remove {}: {e}", store::LKG_STABLE);
+        }
+        if !self.monitor_only() {
+            self.apply_boot_values(now);
+        }
+        self.sleeping = false;
+    }
+
     /// Clears a tripped boot-loop guard. The LKG that crashed twice is
     /// dropped: LKG becomes factory, which is what the hardware holds since
     /// boot.
@@ -427,7 +465,7 @@ mod tests {
 
     use super::StartError;
     use crate::config::HwdConfig;
-    use crate::core::{Hwd, WriteFailure};
+    use crate::core::{Hwd, MonitorReason, WriteFailure};
     use crate::store::{
         self, CandidateFile, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
     };
@@ -1062,6 +1100,112 @@ mod tests {
         assert_eq!(kinds(&h).last(), Some(&EventKind::GuardAcknowledged));
         assert_eq!(h.acknowledge_guard(), Err(ApiError::GuardNotTripped));
         assert_eq!(h.apply_candidate(&[ch(C3, -5)], Instant::now()), Ok(()));
+    }
+
+    #[test]
+    fn sleep_reverts_candidate_and_resume_reapplies_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+        assert_eq!(sim.value(&k(C4)), -5);
+
+        h.prepare_for_sleep();
+        assert!(h.sleeping);
+        assert!(!h.status().candidate_active);
+        assert_eq!(sim.value(&k(C4)), 0);
+        assert_eq!(
+            kinds(&h).last(),
+            Some(&EventKind::CandidateReverted {
+                reason: RevertReason::Sleep
+            })
+        );
+
+        // The hardware forgot its settings while asleep.
+        sim.reset_to_factory();
+        assert_eq!(sim.value(&k(C3)), 0);
+        h.resume_after_sleep(Instant::now());
+        assert!(!h.sleeping);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(sim.value(&k(C4)), 0);
+    }
+
+    #[test]
+    fn apply_while_sleeping_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        h.prepare_for_sleep();
+        assert_eq!(
+            h.apply_candidate(&[ch(C4, -5)], Instant::now()),
+            Err(ApiError::Sleeping)
+        );
+        assert_eq!(sim.value(&k(C4)), 0);
+
+        h.resume_after_sleep(Instant::now());
+        assert_eq!(h.apply_candidate(&[ch(C4, -5)], Instant::now()), Ok(()));
+        assert_eq!(sim.value(&k(C4)), -5);
+    }
+
+    #[test]
+    fn resume_drops_leftover_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+        // No going-to-sleep event was seen, so `sleeping` was never set.
+        assert!(!h.sleeping);
+        h.resume_after_sleep(Instant::now());
+        assert!(!h.status().candidate_active);
+        assert_eq!(sim.value(&k(C4)), 0);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(
+            kinds(&h).last(),
+            Some(&EventKind::CandidateReverted {
+                reason: RevertReason::Sleep
+            })
+        );
+        assert!(!exists(&dir, store::CANDIDATE));
+    }
+
+    #[test]
+    fn resume_restarts_lkg_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        state(&dir).touch(store::LKG_STABLE).unwrap();
+        assert!(exists(&dir, store::LKG_STABLE));
+        let t = Instant::now() + Duration::from_secs(60);
+        h.prepare_for_sleep();
+        h.resume_after_sleep(t);
+        assert!(!exists(&dir, store::LKG_STABLE));
+        assert_eq!(h.lkg_applied_at(), Some(t));
+    }
+
+    #[test]
+    fn resume_with_tripped_guard_writes_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        h.guard_tripped = true;
+        h.prepare_for_sleep();
+        h.resume_after_sleep(Instant::now());
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(h.lkg_applied_at(), None);
+        // LKG is kept until the guard is acknowledged.
+        assert_eq!(knob(&h, C3).lkg, -5);
+        assert!(!h.sleeping);
+    }
+
+    #[test]
+    fn resume_in_monitor_only_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        state(&dir).touch(store::LKG_STABLE).unwrap();
+        h.monitor = Some(MonitorReason::RevertFailed);
+        h.prepare_for_sleep();
+        assert!(h.sleeping);
+        sim.reset_to_factory();
+        h.resume_after_sleep(Instant::now());
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(!exists(&dir, store::LKG_STABLE));
+        assert!(!h.sleeping);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! configured hardware, then serves clients and runs the watchdog until
 //! SIGTERM or SIGINT. On a signal it shuts the core down, removes the socket
 //! and exits 0. If the server or the watchdog stops on its own, it does the
-//! same and exits 1.
+//! same and exits 1. If the sleep notifications stop, it only logs that.
 
 use std::convert::Infallible;
 use std::io;
@@ -17,7 +17,7 @@ use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::platform_registry::platform_for;
 use aituner_hwd::registry;
-use aituner_hwd::server::{Shared, bind, run_watchdog, serve};
+use aituner_hwd::server::{Shared, bind, run_sleep_guard, run_watchdog, serve};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinError;
@@ -80,6 +80,13 @@ async fn run(args: Args) -> Result<Infallible, String> {
         Duration::from_secs(cfg.thermal_poll_s),
     ));
 
+    // Started only now: `Hwd::start` has finished its blocking work. Unlike
+    // the tasks above, its end does not stop the daemon, which then runs
+    // without sleep protection.
+    let sleep_guard = platform
+        .sleep
+        .map(|events| tokio::spawn(run_sleep_guard(shared.clone(), events)));
+
     let failure = tokio::select! {
         _ = term.recv() => None,
         _ = int.recv() => None,
@@ -93,6 +100,9 @@ async fn run(args: Args) -> Result<Infallible, String> {
     // the process exits.
     server.abort();
     watchdog.abort();
+    if let Some(sleep_guard) = &sleep_guard {
+        sleep_guard.abort();
+    }
     let mut core = shared.lock().await;
     core.shutdown();
     remove_socket(&cfg.socket_path);

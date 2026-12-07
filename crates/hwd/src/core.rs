@@ -190,6 +190,9 @@ pub struct Hwd {
     /// Set when a revert has just put a non-factory LKG back on the
     /// hardware; the next `tick` starts the stability window at its time.
     pub(crate) lkg_restart_pending: bool,
+    /// Set from the moment the computer goes to sleep until hwd has
+    /// re-applied its values after waking; candidates are refused meanwhile.
+    pub(crate) sleeping: bool,
 }
 
 impl Hwd {
@@ -257,6 +260,7 @@ impl Hwd {
             last_heartbeat: now,
             lkg_applied_at: None,
             lkg_restart_pending: false,
+            sleeping: false,
         })
     }
 
@@ -285,6 +289,13 @@ impl Hwd {
             values.insert(id.clone(), value);
         }
         Ok(values)
+    }
+
+    /// Accepts candidates again without touching the hardware. Used when the
+    /// sleep notifications stop for good, so a missed wake-up cannot leave
+    /// every candidate refused until restart.
+    pub fn clear_sleeping(&mut self) {
+        self.sleeping = false;
     }
 
     /// Whether hwd is in monitor-only mode.
@@ -407,6 +418,9 @@ impl Hwd {
     ) -> Result<(), ApiError> {
         if self.monitor_only() {
             return Err(ApiError::MonitorOnly);
+        }
+        if self.sleeping {
+            return Err(ApiError::Sleeping);
         }
         if self.guard_tripped {
             return Err(ApiError::GuardTripped);
