@@ -1,0 +1,500 @@
+//! The hwd socket server, driven over a real Unix socket in a temp dir.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aituner_hw_sim::{SimConfig, SimHandle, build};
+use aituner_hwd::config::HwdConfig;
+use aituner_hwd::core::Hwd;
+use aituner_hwd::server::{Shared, bind, handle, run_watchdog, serve};
+use aituner_schema::{Goal, KnobId, Request, Response};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::time::timeout;
+
+const C3: &str = "cpu.co.core3";
+/// Upper bound for any single wait, so a broken server fails instead of hanging.
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Fixture {
+    _dir: TempDir,
+    path: PathBuf,
+    hwd: Shared,
+    sim: SimHandle,
+}
+
+fn config(dir: &TempDir, max_line_bytes: usize) -> HwdConfig {
+    HwdConfig {
+        socket_path: dir.path().join("hwd.sock"),
+        state_dir: dir.path().join("state"),
+        max_line_bytes,
+        ..HwdConfig::default()
+    }
+}
+
+fn start_hwd(cfg: &HwdConfig) -> (Shared, SimHandle) {
+    let (modules, sim) = build(&SimConfig::default());
+    let hwd = Hwd::start(cfg, modules, Instant::now()).expect("hwd starts");
+    (Arc::new(tokio::sync::Mutex::new(hwd)), sim)
+}
+
+async fn serve_with(max_line_bytes: usize) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir, max_line_bytes);
+    let (hwd, sim) = start_hwd(&cfg);
+    let listener = bind(&cfg.socket_path, 0o660).expect("socket binds");
+    tokio::spawn(serve(listener, hwd.clone(), max_line_bytes));
+    Fixture {
+        path: cfg.socket_path.clone(),
+        _dir: dir,
+        hwd,
+        sim,
+    }
+}
+
+async fn serve_default() -> Fixture {
+    serve_with(65536).await
+}
+
+struct Client {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(path: &Path) -> Client {
+        let stream = timeout(WAIT, UnixStream::connect(path))
+            .await
+            .expect("connect in time")
+            .expect("connects");
+        let (r, w) = stream.into_split();
+        Client {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 1,
+        }
+    }
+
+    async fn send_raw(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).await.expect("write");
+    }
+
+    /// Reads one response line; `None` at end of stream.
+    async fn read_line(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let n = timeout(WAIT, self.reader.read_line(&mut line))
+            .await
+            .expect("response in time")
+            .expect("read");
+        if n == 0 {
+            return None;
+        }
+        assert!(
+            line.ends_with('\n'),
+            "response not newline-terminated: {line}"
+        );
+        Some(serde_json::from_str(&line).expect("response is JSON"))
+    }
+
+    async fn raw(&mut self, line: &str) -> Value {
+        self.send_raw(format!("{line}\n").as_bytes()).await;
+        self.read_line().await.expect("a response")
+    }
+
+    /// Sends `req` in a v1 envelope and returns the response, checking the
+    /// id is echoed.
+    async fn call(&mut self, req: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let resp = self
+            .raw(&json!({"v": 1, "id": id, "req": req}).to_string())
+            .await;
+        assert_eq!(resp["v"], 1, "{resp}");
+        assert_eq!(resp["id"], id, "{resp}");
+        resp
+    }
+
+    /// Like `call`, but the request must succeed; returns the `ok` body.
+    async fn ok(&mut self, req: Value) -> Value {
+        let resp = self.call(req.clone()).await;
+        assert!(resp.get("err").is_none(), "{req} failed: {resp}");
+        resp["ok"].clone()
+    }
+}
+
+fn apply(knob: &str, value: Value) -> Value {
+    json!({"type": "apply_candidate", "changes": [{"knob": knob, "value": value}]})
+}
+
+fn set_goal(goal: &str) -> Value {
+    json!({"type": "set_goal", "goal": goal})
+}
+
+fn knob_current(knobs: &Value, id: &str) -> i64 {
+    knobs["knobs"]
+        .as_array()
+        .expect("knob list")
+        .iter()
+        .find(|k| k["spec"]["id"] == id)
+        .unwrap_or_else(|| panic!("no knob {id} in {knobs}"))["current"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hello_and_status() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    let hello = c.ok(json!({"type": "hello"})).await;
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["version"], 1);
+    assert_eq!(hello["daemon_version"], env!("CARGO_PKG_VERSION"));
+
+    let status = c.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["type"], "status");
+    assert_eq!(status["hardware_id"], "sim-cpu:8c+sim-gpu");
+}
+
+#[tokio::test]
+async fn apply_flow_over_socket() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    assert_eq!(c.ok(set_goal("cool_performance")).await["type"], "done");
+    assert_eq!(c.ok(apply(C3, json!(-5))).await["type"], "done");
+
+    let knobs = c.ok(json!({"type": "list_knobs"})).await;
+    assert_eq!(knobs["type"], "knobs");
+    assert_eq!(knob_current(&knobs, C3), -5);
+
+    let status = c.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["candidate_active"], true);
+
+    assert_eq!(c.ok(json!({"type": "heartbeat"})).await["type"], "done");
+    assert_eq!(
+        c.ok(json!({"type": "promote_candidate"})).await["type"],
+        "done"
+    );
+    let events = c.ok(json!({"type": "get_events", "since_seq": 0})).await;
+    assert_eq!(events["type"], "events");
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"candidate_applied"), "{kinds:?}");
+    assert!(kinds.contains(&"candidate_promoted"), "{kinds:?}");
+}
+
+#[tokio::test]
+async fn rejection_has_reason() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    c.ok(set_goal("cool_performance")).await;
+    let resp = c.call(apply(C3, json!(-41))).await;
+    assert_eq!(resp["err"]["code"], "knob_rejected", "{resp}");
+    assert_eq!(resp["err"]["knob"], C3, "{resp}");
+    assert_eq!(
+        resp["err"]["rejection"]["reason"], "out_of_safe_range",
+        "{resp}"
+    );
+}
+
+#[tokio::test]
+async fn non_integer_value_is_malformed() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    c.ok(set_goal("cool_performance")).await;
+    let resp = c.call(apply(C3, json!(-20.5))).await;
+    assert_eq!(resp["err"]["code"], "malformed", "{resp}");
+    assert!(resp["err"]["message"].is_string(), "{resp}");
+
+    let status = c.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["type"], "status");
+    assert_eq!(status["candidate_active"], false);
+}
+
+#[tokio::test]
+async fn malformed_line_keeps_connection() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    let resp = c.raw("{bozuk").await;
+    assert_eq!(resp["v"], 1, "{resp}");
+    assert!(resp["id"].is_null(), "{resp}");
+    assert_eq!(resp["err"]["code"], "malformed", "{resp}");
+
+    // Valid JSON that is not an envelope and has no usable id.
+    let resp = c.raw(r#"{"id":"x","req":{"type":"hello"}}"#).await;
+    assert!(resp["id"].is_null(), "{resp}");
+    assert_eq!(resp["err"]["code"], "malformed", "{resp}");
+
+    // A numeric id is echoed even when the request itself is unknown.
+    let resp = c.raw(r#"{"v":1,"id":77,"req":{"type":"no_such"}}"#).await;
+    assert_eq!(resp["id"], 77, "{resp}");
+    assert_eq!(resp["err"]["code"], "malformed", "{resp}");
+
+    let hello = c.ok(json!({"type": "hello"})).await;
+    assert_eq!(hello["type"], "hello");
+}
+
+#[tokio::test]
+async fn version_mismatch() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    let resp = c.raw(r#"{"v":2,"id":5,"req":{"type":"hello"}}"#).await;
+    assert_eq!(resp["id"], 5, "{resp}");
+    assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
+    assert_eq!(resp["err"]["expected"], 1, "{resp}");
+
+    // A later protocol version may carry requests this one does not know.
+    let resp = c
+        .raw(r#"{"v":2,"id":6,"req":{"type":"from_the_future"}}"#)
+        .await;
+    assert_eq!(resp["id"], 6, "{resp}");
+    assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
+
+    assert_eq!(c.ok(json!({"type": "hello"})).await["type"], "hello");
+}
+
+async fn assert_too_long_then_eof(path: &Path, line_len: usize) {
+    let mut c = Client::connect(path).await;
+    let mut line = vec![b'x'; line_len];
+    line.push(b'\n');
+    c.send_raw(&line).await;
+    let resp = c.read_line().await.expect("a response");
+    assert!(resp["id"].is_null(), "{resp}");
+    assert_eq!(resp["err"]["code"], "line_too_long", "{resp}");
+    assert_eq!(resp["err"]["max_bytes"], 1024, "{resp}");
+    assert!(c.read_line().await.is_none(), "connection still open");
+}
+
+#[tokio::test]
+async fn oversized_line_closes_connection() {
+    let f = serve_with(1024).await;
+    assert_too_long_then_eof(&f.path, 2000).await;
+    // Larger than any read buffer, so unread bytes remain on the socket
+    // when the server gives up on the line.
+    assert_too_long_then_eof(&f.path, 100_000).await;
+
+    // Exactly at the limit is still accepted.
+    let mut c = Client::connect(&f.path).await;
+    let base = json!({"v": 1, "id": 1, "req": {"type": "hello"}}).to_string();
+    let padded = format!("{base}{}", " ".repeat(1024 - base.len()));
+    assert_eq!(padded.len(), 1024);
+    let resp = c.raw(&padded).await;
+    assert_eq!(resp["ok"]["type"], "hello", "{resp}");
+
+    // The server keeps serving other clients.
+    let mut c = Client::connect(&f.path).await;
+    assert_eq!(c.ok(json!({"type": "hello"})).await["type"], "hello");
+}
+
+#[tokio::test]
+async fn last_line_without_newline_is_answered() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+    c.send_raw(br#"{"v":1,"id":9,"req":{"type":"hello"}}"#)
+        .await;
+    c.writer.shutdown().await.unwrap();
+    let resp = c.read_line().await.expect("a response");
+    assert_eq!(resp["id"], 9, "{resp}");
+    assert_eq!(resp["ok"]["type"], "hello", "{resp}");
+    assert!(c.read_line().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_clients_concurrently() {
+    let f = serve_default().await;
+    let mut setup = Client::connect(&f.path).await;
+    setup.ok(set_goal("cool_performance")).await;
+
+    let path = f.path.clone();
+    let reader = tokio::spawn(async move {
+        let mut c = Client::connect(&path).await;
+        for _ in 0..50 {
+            let status = c.ok(json!({"type": "get_status"})).await;
+            assert_eq!(status["type"], "status");
+        }
+    });
+    let path = f.path.clone();
+    let writer = tokio::spawn(async move {
+        let mut c = Client::connect(&path).await;
+        for _ in 0..10 {
+            assert_eq!(c.ok(apply(C3, json!(-5))).await["type"], "done");
+            assert_eq!(c.ok(json!({"type": "revert_to_lkg"})).await["type"], "done");
+        }
+    });
+    reader.await.unwrap();
+    writer.await.unwrap();
+
+    let status = setup.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["candidate_active"], false);
+    let c3: KnobId = C3.parse().unwrap();
+    assert_eq!(f.sim.value(&c3), 0);
+}
+
+#[tokio::test]
+async fn factory_reset_without_heartbeat() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+    let c3: KnobId = C3.parse().unwrap();
+
+    c.ok(set_goal("cool_performance")).await;
+    c.ok(apply(C3, json!(-5))).await;
+    c.ok(json!({"type": "promote_candidate"})).await;
+    assert_eq!(f.sim.value(&c3), -5);
+
+    assert_eq!(c.ok(json!({"type": "factory_reset"})).await["type"], "done");
+    assert_eq!(f.sim.value(&c3), 0);
+    let status = c.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["stopped"], true);
+}
+
+#[tokio::test]
+async fn mark_failed_and_guard_errors_pass_through() {
+    let f = serve_default().await;
+    let mut c = Client::connect(&f.path).await;
+
+    let resp = c
+        .call(json!({"type": "mark_candidate_failed", "note": "froze"}))
+        .await;
+    assert_eq!(resp["err"]["code"], "no_candidate", "{resp}");
+    let resp = c.call(json!({"type": "acknowledge_guard"})).await;
+    assert_eq!(resp["err"]["code"], "guard_not_tripped", "{resp}");
+    let resp = c.call(apply(C3, json!(-5))).await;
+    assert_eq!(resp["err"]["code"], "no_goal", "{resp}");
+
+    c.ok(set_goal("cool_performance")).await;
+    c.ok(apply(C3, json!(-5))).await;
+    let done = c
+        .ok(json!({"type": "mark_candidate_failed", "note": "froze"}))
+        .await;
+    assert_eq!(done["type"], "done");
+    let telemetry = c.ok(json!({"type": "read_telemetry"})).await;
+    assert_eq!(telemetry["type"], "telemetry");
+    assert!(!telemetry["samples"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn handle_maps_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (modules, _sim) = build(&SimConfig::default());
+    let mut h = Hwd::start(&config(&dir, 65536), modules, Instant::now()).unwrap();
+
+    assert_eq!(
+        handle(&mut h, Request::Hello),
+        Ok(Response::Hello {
+            version: 1,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+        })
+    );
+    assert_eq!(
+        handle(
+            &mut h,
+            Request::SetGoal {
+                goal: Goal::CoolQuiet
+            }
+        ),
+        Ok(Response::Done)
+    );
+    assert_eq!(h.status().goal, Some(Goal::CoolQuiet));
+    assert_eq!(handle(&mut h, Request::Heartbeat), Ok(Response::Done));
+    assert_eq!(
+        handle(&mut h, Request::RevertToLkg),
+        Err(aituner_schema::ApiError::NoCandidate)
+    );
+}
+
+#[tokio::test]
+async fn watchdog_ticks_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HwdConfig {
+        heartbeat_timeout_s: 0,
+        ..config(&dir, 65536)
+    };
+    let (hwd, _sim) = start_hwd(&cfg);
+    {
+        let mut h = hwd.lock().await;
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(
+            &[aituner_schema::KnobChange {
+                knob: C3.parse().unwrap(),
+                value: -5,
+            }],
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(h.status().candidate_active);
+    }
+    let task = tokio::spawn(run_watchdog(hwd.clone(), Duration::from_millis(10)));
+    timeout(WAIT, async {
+        while hwd.lock().await.status().candidate_active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watchdog took the candidate back");
+    task.abort();
+}
+
+#[tokio::test]
+async fn bind_sets_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run").join("hwd.sock");
+
+    // Parent directory is created.
+    let listener = bind(&path, 0o660).expect("binds");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660);
+    drop(listener);
+
+    // A stale socket left at the path is replaced.
+    assert!(path.exists());
+    let listener = bind(&path, 0o600).expect("binds over stale socket");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let _client = UnixStream::connect(&path).await.expect("accepts");
+    drop(listener);
+}
+
+#[tokio::test]
+async fn bind_refuses_non_socket() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let file = dir.path().join("file.sock");
+    std::fs::write(&file, b"keep me").unwrap();
+    assert!(bind(&file, 0o660).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+
+    let sub = dir.path().join("dir.sock");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("inner"), b"x").unwrap();
+    assert!(bind(&sub, 0o660).is_err());
+    assert!(sub.join("inner").exists());
+}
+
+#[tokio::test]
+async fn client_eof_mid_session_does_not_stop_server() {
+    let f = serve_default().await;
+    {
+        let mut c = Client::connect(&f.path).await;
+        c.send_raw(b"{\"v\":1,").await;
+        // Dropped with half a request on the wire.
+    }
+    let mut c = Client::connect(&f.path).await;
+    assert_eq!(c.ok(json!({"type": "hello"})).await["type"], "hello");
+    // The shared core is still usable.
+    assert!(!f.hwd.lock().await.status().stopped);
+}

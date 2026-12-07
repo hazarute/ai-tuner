@@ -3,6 +3,7 @@
 pub mod config;
 pub mod core;
 pub mod guard;
+pub mod server;
 pub mod startup;
 pub mod store;
 pub mod watchdog;
