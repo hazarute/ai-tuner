@@ -12,7 +12,7 @@ use aituner_schema::{ApiError, EventKind, Goal, KnobId, RevertReason};
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
-use crate::core::{Hwd, MonitorReason, SetupError, Values, describe, differing, save_error};
+use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, save_error};
 use crate::store::{self, FactoryFile, GuardFile, ReadOutcome, Store};
 
 /// Why hwd could not start.
@@ -44,11 +44,12 @@ impl Hwd {
     ///
     /// 1. Builds the hardware id; monitor-only if no knob is writable.
     /// 2. Loads the factory values, reading them from the hardware only on
-    ///    first start. A damaged file or different hardware means
-    ///    monitor-only.
-    /// 3. Loads LKG, goal, guard state and failure points. Factory and LKG
-    ///    cover exactly the knobs the modules expose now: LKG is factory
-    ///    with the saved LKG values of those knobs on top.
+    ///    first start; they are saved only if some knob is writable. A
+    ///    damaged file or different hardware means monitor-only.
+    /// 3. Loads LKG, goal, guard state, failure points and whether tuning
+    ///    was stopped by a factory reset. Factory and LKG cover exactly the
+    ///    knobs the modules expose now: LKG is factory with the saved LKG
+    ///    values of those knobs on top.
     /// 4. Notes whether the previous run ended without a clean shutdown.
     /// 5. Records a crashed candidate as failed, counts quick crashes of a
     ///    new LKG and trips the boot-loop guard after two of them.
@@ -60,8 +61,9 @@ impl Hwd {
     /// 8. Starts the heartbeat clock at `now`.
     ///
     /// Fails only if the state directory cannot be used, a knob is exposed
-    /// twice, or the factory values cannot be read on first start; nothing
-    /// is written to hardware in those cases.
+    /// twice, the factory values cannot be read on first start, or it cannot
+    /// be told whether a candidate was on the hardware; nothing is written
+    /// to hardware in those cases.
     pub fn start(
         cfg: &HwdConfig,
         modules: Vec<Box<dyn HwModule>>,
@@ -85,6 +87,9 @@ impl Hwd {
         h.goal = h.load::<Goal>(store::GOAL);
         let guard = h.load::<GuardFile>(store::GUARD).unwrap_or_default();
         h.failures = h.load(store::FAILURES).unwrap_or_default();
+        // If the marker cannot be checked, tuning counts as stopped, so a
+        // stop is never lost; setting a goal lets tuning continue.
+        h.stopped = h.store.try_exists(store::STOPPED).unwrap_or(true);
 
         let unclean = !first_start && !h.store.exists(store::CLEAN);
         h.check_boot(unclean, guard, &crashed_base)?;
@@ -142,19 +147,14 @@ impl Hwd {
     /// Loads the factory values (step 2). Returns whether this is the first
     /// start, when they are read from the hardware and saved, and every
     /// value the file holds, including knobs not exposed now. Never
-    /// replaces a saved file, even a damaged one.
+    /// replaces a saved file, even a damaged one, except one that names no
+    /// hardware and holds no value: that file says nothing and counts as
+    /// missing.
     fn load_factory(&mut self) -> Result<(bool, Values), StartError> {
         match self.store.read_json::<FactoryFile>(store::FACTORY) {
-            ReadOutcome::Missing => {
-                let values = self.read_hardware()?;
-                let file = FactoryFile {
-                    hardware_id: self.hardware_id.clone(),
-                    values,
-                };
-                self.store.write_json(store::FACTORY, &file)?;
-                self.on_hardware = file.values.clone();
-                self.factory = file.values.clone();
-                Ok((true, file.values))
+            ReadOutcome::Missing => self.capture_factory(),
+            ReadOutcome::Ok(saved) if saved.hardware_id.is_empty() && saved.values.is_empty() => {
+                self.capture_factory()
             }
             ReadOutcome::Corrupt => {
                 self.enter_monitor_only(MonitorReason::FactoryCorrupt);
@@ -198,6 +198,25 @@ impl Hwd {
         }
     }
 
+    /// First start: reads the factory values from the hardware and saves
+    /// them. With no knob exposed there is nothing to capture, and nothing
+    /// is saved: a file then would name hardware without its knobs (or no
+    /// hardware at all) and stand in the way of the first start that has
+    /// them.
+    fn capture_factory(&mut self) -> Result<(bool, Values), StartError> {
+        let values = self.read_hardware()?;
+        if !self.knobs.is_empty() {
+            let file = FactoryFile {
+                hardware_id: self.hardware_id.clone(),
+                values: values.clone(),
+            };
+            self.store.write_json(store::FACTORY, &file)?;
+        }
+        self.on_hardware = values.clone();
+        self.factory = values.clone();
+        Ok((true, values))
+    }
+
     /// Whether the factory values are unknown (damaged file or other
     /// hardware). hwd writes nothing then.
     fn factory_unknown(&self) -> bool {
@@ -234,7 +253,9 @@ impl Hwd {
         mut guard: GuardFile,
         crashed_base: &Values,
     ) -> io::Result<()> {
-        let had_candidate = self.store.exists(store::CANDIDATE);
+        // A marker that cannot be checked is not taken as absent: that would
+        // hide a crashed candidate and blame the crash on LKG.
+        let had_candidate = self.store.try_exists(store::CANDIDATE)?;
         if had_candidate {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
@@ -287,17 +308,8 @@ impl Hwd {
     ///   if factory fails too, hwd stops writing.
     fn apply_boot_values(&mut self, now: Instant) {
         if self.guard_tripped {
-            let factory = self.factory.clone();
-            let failures = self.restore(&factory);
-            if !failures.is_empty() {
-                self.log_mismatches(&failures);
-                self.monitor = Some(MonitorReason::RevertFailed);
-                let message = format!(
-                    "restoring factory values at boot failed: {}",
-                    describe(&failures)
-                );
-                eprintln!("hwd: {message}");
-                self.log(EventKind::RevertFailed { message });
+            if let Err(e) = self.restore_factory_while_tripped("restoring factory values at boot") {
+                eprintln!("hwd: {e}");
             }
             return;
         }
@@ -328,7 +340,7 @@ impl Hwd {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -783,8 +795,10 @@ mod tests {
             found: SIM_ID.into(),
         }));
         assert_eq!(sim.value(&k(C3)), 0);
-        // The saved factory map belongs to other hardware: never written.
-        assert_eq!(h.factory_reset(), Ok(()));
+        // The saved factory map belongs to other hardware: never written,
+        // and the reset says so instead of reporting it done.
+        assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
+        assert!(!h.status().stopped);
         assert_eq!(sim.value(&k(C3)), 0);
         assert!(!exists(&dir, store::LKG));
         assert_eq!(file::<FactoryFile>(&dir, store::FACTORY), saved);
@@ -822,7 +836,7 @@ mod tests {
         assert!(h.status().monitor_only);
         assert!(kinds(&h).contains(&corrupt(store::FACTORY)));
         assert_eq!(sim.value(&k(C3)), 0);
-        assert_eq!(h.factory_reset(), Ok(()));
+        assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
         assert_eq!(sim.value(&k(C3)), 0);
         // The damaged file is left for inspection, not replaced.
         assert_eq!(fs::read(state(&dir).path(store::FACTORY)).unwrap(), b"{");
@@ -963,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn knobs_missing_from_factory_are_added() {
+    fn start_without_writable_knob_saves_no_factory() {
         let dir = tempfile::tempdir().unwrap();
         let read_only = SimConfig {
             writable: false,
@@ -973,9 +987,64 @@ mod tests {
         assert!(h.status().monitor_only);
         h.shutdown();
         drop(h);
-        let first: FactoryFile = file(&dir, store::FACTORY);
-        assert_eq!(first.hardware_id, SIM_ID);
-        assert!(first.values.is_empty());
+        assert!(!exists(&dir, store::FACTORY));
+
+        let (h, _sim) = boot(&dir);
+        assert!(!h.status().monitor_only);
+        let factory: FactoryFile = file(&dir, store::FACTORY);
+        assert_eq!(factory.hardware_id, SIM_ID);
+        assert_eq!(factory.values, sim_factory());
+    }
+
+    #[test]
+    fn start_without_hardware_does_not_block_later_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        // What `hardware = "auto"` gives today: no module at all.
+        let mut h = Hwd::start(&cfg(&dir), Vec::new(), Instant::now()).unwrap();
+        assert!(h.status().monitor_only);
+        assert_eq!(h.status().hardware_id, "");
+        h.shutdown();
+        drop(h);
+
+        let (h, sim) = boot(&dir);
+        assert!(!h.status().monitor_only);
+        assert!(
+            !kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::HardwareChanged { .. }))
+        );
+        let factory: FactoryFile = file(&dir, store::FACTORY);
+        assert_eq!(factory.hardware_id, SIM_ID);
+        assert_eq!(factory.values, sim_factory());
+        assert_eq!(knob(&h, POWER).factory, 285);
+        assert_eq!(sim.value(&k(POWER)), 285);
+    }
+
+    #[test]
+    fn empty_factory_file_without_hardware_id_counts_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = FactoryFile {
+            hardware_id: String::new(),
+            values: BTreeMap::new(),
+        };
+        state(&dir).write_json(store::FACTORY, &empty).unwrap();
+
+        let (h, _sim) = boot(&dir);
+        assert!(!h.status().monitor_only);
+        let factory: FactoryFile = file(&dir, store::FACTORY);
+        assert_eq!(factory.hardware_id, SIM_ID);
+        assert_eq!(factory.values, sim_factory());
+    }
+
+    #[test]
+    fn knobs_missing_from_factory_are_added() {
+        let dir = tempfile::tempdir().unwrap();
+        // A factory file saved while this hardware exposed no knob.
+        let first = FactoryFile {
+            hardware_id: SIM_ID.into(),
+            values: BTreeMap::new(),
+        };
+        state(&dir).write_json(store::FACTORY, &first).unwrap();
 
         let (h, sim) = boot(&dir);
         assert!(!h.status().monitor_only);
@@ -1262,6 +1331,180 @@ mod tests {
         assert!(kinds(&h).contains(&EventKind::LimitsSnappedToFactory {
             knobs: vec![k(POWER)]
         }));
+    }
+
+    #[test]
+    fn tripped_guard_goal_switch_never_restores_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.shutdown();
+        drop(h);
+        // A crash-looping LKG with a raised limit under `push_limits`, and a
+        // tripped guard.
+        let mut lkg = sim_factory();
+        lkg.insert(k(C3), -20);
+        lkg.insert(k(POWER), 300);
+        state(&dir).write_json(store::LKG, &lkg).unwrap();
+        let tripped = GuardFile {
+            quick_crash_count: 2,
+            tripped: true,
+        };
+        state(&dir).write_json(store::GUARD, &tripped).unwrap();
+
+        let (modules, sim) = build(&SimConfig::default());
+        let writes = WriteLog::default();
+        let fail_power = Arc::new(AtomicU32::new(0));
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(Recording {
+                    inner,
+                    writes: writes.clone(),
+                    fail_power: fail_power.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        assert!(h.status().guard_tripped);
+        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+        writes.lock().unwrap().clear();
+
+        // Leaving push_limits lowers the power limit; that write fails once,
+        // which sends hwd through its recovery.
+        fail_power.store(1, Ordering::SeqCst);
+        let result = h.set_goal(Goal::CoolQuiet);
+        assert!(
+            matches!(result, Err(ApiError::Hardware { .. })),
+            "{result:?}"
+        );
+
+        let factory = sim_factory();
+        let writes = writes.lock().unwrap().clone();
+        assert!(!writes.is_empty());
+        for (id, value) in &writes {
+            assert_eq!(*value, factory[id], "{id} written {value}: {writes:?}");
+        }
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(sim.value(&k(POWER)), 285);
+        assert!(h.status().guard_tripped);
+        assert!(!h.status().monitor_only);
+        assert!(!h.lkg_restart_pending);
+        assert_eq!(h.lkg_applied_at(), None);
+        // LKG is still kept for the user to acknowledge.
+        assert_eq!(knob(&h, C3).lkg, -20);
+    }
+
+    #[test]
+    fn stopped_survives_restart_until_goal_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.factory_reset().unwrap();
+        h.shutdown();
+        drop(h);
+
+        let (mut h, sim) = boot(&dir);
+        assert!(h.status().stopped);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+            Err(ApiError::Stopped)
+        );
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        assert!(!h.status().stopped);
+        h.shutdown();
+        drop(h);
+
+        let (mut h, _sim) = boot(&dir);
+        assert!(!h.status().stopped);
+        assert_eq!(h.apply_candidate(&[ch(C3, -5)], Instant::now()), Ok(()));
+    }
+
+    /// Wraps a module and panics on any write once armed, standing in for
+    /// the daemon dying in the middle of an operation.
+    struct DiesOnWrite {
+        inner: Box<dyn HwModule>,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl HwModule for DiesOnWrite {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            assert!(!self.armed.load(Ordering::SeqCst), "simulated crash");
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    #[test]
+    fn crash_during_factory_reset_boots_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, _sim) = build(&SimConfig::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(DiesOnWrite {
+                    inner,
+                    armed: armed.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+
+        // The daemon dies at the first hardware write of the reset.
+        armed.store(true, Ordering::SeqCst);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.factory_reset()));
+        assert!(died.is_err());
+        drop(h);
+
+        let (h, sim) = boot(&dir);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(knob(&h, C3).lkg, 0);
+        assert!(h.status().stopped);
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], 0);
+    }
+
+    #[test]
+    fn unreadable_candidate_marker_fails_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+        // A link to itself cannot be checked: looking it up fails with a
+        // loop error rather than "not found".
+        let marker = state(&dir).path(store::CANDIDATE);
+        std::os::unix::fs::symlink(&marker, &marker).unwrap();
+
+        let (modules, sim) = build(&SimConfig::default());
+        let Err(err) = Hwd::start(&cfg(&dir), modules, Instant::now()) else {
+            panic!("start went on without knowing whether a candidate was active");
+        };
+        assert!(matches!(err, StartError::Io(_)), "{err:?}");
+        // Nothing was written: LKG (-5) did not reach the hardware.
+        assert_eq!(sim.value(&k(C3)), 0);
     }
 
     #[test]

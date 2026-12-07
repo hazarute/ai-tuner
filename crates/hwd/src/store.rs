@@ -27,6 +27,9 @@ pub const CANDIDATE: &str = "candidate.pending";
 pub const CLEAN: &str = "clean_shutdown";
 /// Marker that the last-known-good values have proven stable.
 pub const LKG_STABLE: &str = "lkg_stable";
+/// Marker that tuning is stopped after a factory reset, until a goal is
+/// set again.
+pub const STOPPED: &str = "stopped";
 /// Boot-loop guard state: `GuardFile`.
 pub const GUARD: &str = "guard.json";
 /// Values that failed per knob: `BTreeMap<KnobId, Vec<i32>>`.
@@ -139,6 +142,13 @@ impl Store {
     /// Whether the file exists.
     pub fn exists(&self, name: &str) -> bool {
         self.path(name).exists()
+    }
+
+    /// Whether the file exists. Unlike [`Store::exists`], a lookup that
+    /// fails for a reason other than the file being absent (no permission,
+    /// a link loop) is an error, not `false`.
+    pub fn try_exists(&self, name: &str) -> io::Result<bool> {
+        self.path(name).try_exists()
     }
 
     /// Creates an empty marker file atomically.

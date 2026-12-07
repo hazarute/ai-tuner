@@ -10,6 +10,8 @@
 //! written, and every write is read back where the knob allows it. When a
 //! candidate cannot be kept, the hardware is taken back to LKG, then to
 //! factory, and if even that fails hwd stops writing (monitor-only mode).
+//! While the boot-loop guard is tripped, factory values are the only ones
+//! hwd writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -100,6 +102,28 @@ pub(crate) fn save_error(file: &str, e: io::Error) -> ApiError {
     }
 }
 
+/// The text of an error, without the "hardware error" prefix that
+/// [`ApiError::Hardware`] adds when displayed.
+fn error_text(e: &ApiError) -> String {
+    match e {
+        ApiError::Hardware { message } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Combines the results of two steps that both ran. A single failure is
+/// returned unchanged; when both failed, one hardware error carries the
+/// text of each, so the second is not lost.
+fn both(first: Result<(), ApiError>, second: Result<(), ApiError>) -> Result<(), ApiError> {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(a), Err(b)) => Err(ApiError::Hardware {
+            message: format!("{}; {}", error_text(&a), error_text(&b)),
+        }),
+    }
+}
+
 /// Every failure of a restore, as one line.
 pub(crate) fn describe(failures: &[WriteFailure]) -> String {
     failures
@@ -185,8 +209,9 @@ impl Hwd {
 
     /// Setup shared by every constructor: maps each knob to its module
     /// (refusing a knob exposed twice), builds the hardware id from the
-    /// sorted module ids and opens the event log. Factory, LKG and
-    /// on-hardware values start empty; the caller fills them. Goes
+    /// sorted module ids and opens the event log. A module that reports
+    /// itself not writable contributes no knob, whatever it lists. Factory,
+    /// LKG and on-hardware values start empty; the caller fills them. Goes
     /// monitor-only when no module exposes a writable knob.
     pub(crate) fn assemble(
         modules: Vec<Box<dyn HwModule>>,
@@ -196,6 +221,9 @@ impl Hwd {
     ) -> Result<Hwd, SetupError> {
         let mut knobs = BTreeMap::new();
         for (index, module) in modules.iter().enumerate() {
+            if !module.writable() {
+                continue;
+            }
             for spec in module.knobs() {
                 if knobs.contains_key(&spec.id) {
                     return Err(SetupError::DuplicateKnob(spec.id));
@@ -336,7 +364,8 @@ impl Hwd {
     /// candidate. The lowered values are saved before the goal, so no raised
     /// value is left on disk under the new goal. If the hardware does not
     /// take the lowered values, the goal is still saved and the hardware
-    /// error is returned afterwards.
+    /// error is returned afterwards. Tuning stays stopped if the stop
+    /// marker cannot be removed; that error is returned too.
     pub fn set_goal(&mut self, goal: Goal) -> Result<(), ApiError> {
         let snap = if goal == Goal::PushLimits {
             Snap::default()
@@ -347,12 +376,25 @@ impl Hwd {
             .write_json(store::GOAL, &goal)
             .map_err(|e| save_error(store::GOAL, e))?;
         let from = self.goal.replace(goal);
-        self.stopped = false;
+        let resumed = self.resume();
         self.log(EventKind::GoalChanged { from, to: goal });
         if !snap.knobs.is_empty() {
             self.log(EventKind::LimitsSnappedToFactory { knobs: snap.knobs });
         }
-        snap.hardware
+        both(snap.hardware, resumed)
+    }
+
+    /// Lets tuning continue after a stop: removes the stop marker, then
+    /// clears the flag. If the marker cannot be removed, the flag stays set
+    /// so that memory matches what the next start will load.
+    fn resume(&mut self) -> Result<(), ApiError> {
+        self.store
+            .remove(store::STOPPED)
+            .map_err(|e| ApiError::Hardware {
+                message: format!("cannot remove {}: {e}", store::STOPPED),
+            })?;
+        self.stopped = false;
+        Ok(())
     }
 
     /// Puts a candidate on the hardware: the current candidate (or LKG)
@@ -463,9 +505,10 @@ impl Hwd {
         self.lkg_restart_pending = false;
     }
 
-    /// Takes the candidate off the hardware and goes back to LKG. Returns an
-    /// error when LKG could not be restored, also when factory values were
-    /// put on the hardware instead.
+    /// Takes the candidate off the hardware and goes back to LKG, or to
+    /// factory while the boot-loop guard is tripped. Returns an error when
+    /// LKG could not be restored, also when factory values were put on the
+    /// hardware instead.
     pub fn revert_to_lkg(&mut self, reason: RevertReason) -> Result<(), ApiError> {
         if self.candidate.is_none() {
             return Err(ApiError::NoCandidate);
@@ -478,7 +521,8 @@ impl Hwd {
     /// Records every candidate value that differs from LKG as a failure
     /// point, then goes back to LKG. The note is not stored; the caller
     /// keeps its own history. If `failures.json` cannot be saved, the revert
-    /// still happens and the save error is returned afterwards.
+    /// still happens and the save error is returned afterwards, together
+    /// with any revert error.
     pub fn mark_candidate_failed(&mut self, _note: String) -> Result<(), ApiError> {
         let Some(candidate) = &self.candidate else {
             return Err(ApiError::NoCandidate);
@@ -489,8 +533,8 @@ impl Hwd {
             .store
             .write_json(store::FAILURES, &self.failures)
             .map_err(|e| save_error(store::FAILURES, e));
-        self.revert_to_lkg(RevertReason::MarkedFailed)?;
-        saved
+        let reverted = self.revert_to_lkg(RevertReason::MarkedFailed);
+        both(reverted, saved)
     }
 
     /// Adds each value to the failure points of its knob, skipping values
@@ -504,42 +548,56 @@ impl Hwd {
         }
     }
 
-    /// Puts factory values on the hardware, makes them the LKG, drops the
-    /// candidate and stops tuning until a goal is set again. Known failure
-    /// points are kept. Every knob is tried even if an earlier one fails.
+    /// Makes factory values the LKG, stops tuning until a goal is set again,
+    /// puts factory values on the hardware and drops the candidate. Known
+    /// failure points are kept. Every knob is tried even if an earlier one
+    /// fails.
     ///
-    /// In monitor-only mode nothing is written, unless that mode was entered
-    /// because a revert failed: then factory values are still attempted, and
-    /// monitor-only mode stays on either way.
+    /// The disk changes first: `lkg.json` and the stop marker are saved
+    /// before the hardware is touched, so a crash part-way boots to factory
+    /// values with tuning stopped. The candidate marker is removed last,
+    /// since until the hardware is written a candidate may still be on it.
+    /// Every error is reported, in that order.
+    ///
+    /// In monitor-only mode nothing is done and `MonitorOnly` is returned,
+    /// unless that mode was entered because a revert failed: then factory
+    /// values are still attempted, and monitor-only mode stays on either way.
     pub fn factory_reset(&mut self) -> Result<(), ApiError> {
         if self
             .monitor
             .is_some_and(|r| r != MonitorReason::RevertFailed)
         {
-            return Ok(());
+            return Err(ApiError::MonitorOnly);
         }
         let factory = self.factory.clone();
-        let failures = self.restore(&factory);
         let saved = self
             .store
             .write_json(store::LKG, &factory)
             .map_err(|e| save_error(store::LKG, e));
-        self.lkg = factory;
+        self.lkg = factory.clone();
         self.clear_lkg_window();
-        let removed = self.drop_candidate();
+        let marked = self
+            .store
+            .touch(store::STOPPED)
+            .map_err(|e| save_error(store::STOPPED, e));
         self.stopped = true;
 
-        if !failures.is_empty() {
+        let failures = self.restore(&factory);
+        let removed = self.drop_candidate();
+
+        let written = if failures.is_empty() {
+            self.log(EventKind::FactoryReset);
+            Ok(())
+        } else {
             self.log_mismatches(&failures);
             self.monitor = Some(MonitorReason::RevertFailed);
             let message = format!("restoring factory values failed: {}", describe(&failures));
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
-            return Err(ApiError::Hardware { message });
-        }
-        self.log(EventKind::FactoryReset);
-        saved.and(removed)
+            Err(ApiError::Hardware { message })
+        };
+        both(both(both(saved, marked), written), removed)
     }
 
     /// Checks `changes` against `base` without touching anything and returns
@@ -729,7 +787,8 @@ impl Hwd {
     }
 
     /// After a candidate write did not take effect: records a mismatch,
-    /// takes the hardware back to LKG and, if a candidate was active,
+    /// takes the hardware back to LKG (factory while the boot-loop guard is
+    /// tripped) and, if a candidate was active,
     /// records why it was dropped. Returns the error for the caller; if the
     /// restore also had problems, they are added to the message.
     fn recover(&mut self, failure: WriteFailure) -> ApiError {
@@ -752,26 +811,57 @@ impl Hwd {
     /// Writes LKG to every knob. If any knob fails, writes factory to every
     /// knob. The candidate is dropped in every case.
     ///
+    /// - Boot-loop guard tripped: LKG is the setting that kept crashing, so
+    ///   it is never written; see [`Hwd::restore_factory_while_tripped`].
     /// - LKG restored: `Ok`. If LKG differs from factory, its stability
     ///   window restarts at the next `tick`.
     /// - Factory restored instead: LKG becomes factory (on disk too), since
     ///   that is what the hardware now holds, and `RevertFailed` records it.
     /// - Factory failed too: hwd stops writing to hardware (monitor-only),
     ///   LKG no longer counts as applied, and `RevertFailed` records it.
+    ///
+    /// If the candidate marker cannot be removed either, both errors are
+    /// returned.
     fn fall_back(&mut self) -> Result<(), ApiError> {
-        let lkg = self.lkg.clone();
-        let to_lkg = self.restore(&lkg);
-        let restored = if to_lkg.is_empty() {
-            // LKG is on the hardware again; core has no clock here, so the
-            // next tick starts its stability window.
-            self.clear_lkg_window();
-            self.lkg_restart_pending = !self.lkg_is_factory();
-            Ok(())
+        let restored = if self.guard_tripped {
+            self.restore_factory_while_tripped("restoring factory values")
         } else {
-            self.fall_back_to_factory(&to_lkg)
+            let lkg = self.lkg.clone();
+            let to_lkg = self.restore(&lkg);
+            if to_lkg.is_empty() {
+                // LKG is on the hardware again; core has no clock here, so
+                // the next tick starts its stability window.
+                self.clear_lkg_window();
+                self.lkg_restart_pending = !self.lkg_is_factory();
+                Ok(())
+            } else {
+                self.fall_back_to_factory(&to_lkg)
+            }
         };
         let removed = self.drop_candidate();
-        restored.and(removed)
+        both(restored, removed)
+    }
+
+    /// Writes factory values to every knob while the boot-loop guard is
+    /// tripped, the only values hwd writes then. LKG is left as it is, on
+    /// disk too, until the guard is acknowledged, and never counts as
+    /// applied. If any knob fails, hwd stops writing to hardware
+    /// (monitor-only) and `RevertFailed` records it, the message starting
+    /// with `what`.
+    pub(crate) fn restore_factory_while_tripped(&mut self, what: &str) -> Result<(), ApiError> {
+        let factory = self.factory.clone();
+        let failures = self.restore(&factory);
+        self.clear_lkg_window();
+        if failures.is_empty() {
+            return Ok(());
+        }
+        self.log_mismatches(&failures);
+        self.monitor = Some(MonitorReason::RevertFailed);
+        let message = format!("{what} failed: {}", describe(&failures));
+        self.log(EventKind::RevertFailed {
+            message: message.clone(),
+        });
+        Err(ApiError::Hardware { message })
     }
 
     /// Second step of [`Hwd::fall_back`], after restoring LKG failed.
@@ -1231,6 +1321,7 @@ mod tests {
         assert_eq!(knob(&h, C3).lkg, 0);
         assert_eq!(file_lkg(&dir)[&k(C3)], 0);
         assert!(!candidate_marker(&dir));
+        assert!(state_dir(&dir).join(store::STOPPED).exists());
         let st = h.status();
         assert!(st.stopped);
         assert!(!st.candidate_active);
@@ -1348,10 +1439,134 @@ mod tests {
             h.apply_candidate(&[ch(C3, -5)], Instant::now()),
             Err(ApiError::MonitorOnly)
         );
-        assert_eq!(h.factory_reset(), Ok(()));
+        // Nothing can be reset, so the reset is refused rather than reported
+        // as done.
+        assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
+        assert!(!h.status().stopped);
         assert!(!state_dir(&dir).join(store::LKG).exists());
+        assert!(!state_dir(&dir).join(store::STOPPED).exists());
         assert!(h.events_since(0).is_empty());
         assert!(!h.telemetry().is_empty());
+    }
+
+    /// Wraps a module and reports it as not writable while still listing
+    /// its knobs.
+    struct NotWritable(Box<dyn HwModule>);
+
+    impl HwModule for NotWritable {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.0.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.0.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.0.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            self.0.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.0.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.0.thermal_limits()
+        }
+    }
+
+    #[test]
+    fn module_that_is_not_writable_contributes_no_knobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, sim) = build(&SimConfig::default());
+        assert!(!modules[0].knobs().is_empty());
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|m| Box::new(NotWritable(m)) as Box<dyn HwModule>)
+            .collect();
+        let cfg = test_cfg(&dir);
+        let store = Store::open(&cfg.state_dir).unwrap();
+        let mut h = Hwd::for_test(modules, store, cfg);
+        assert!(h.status().monitor_only);
+        assert!(h.knobs().is_empty());
+        assert_eq!(h.status().hardware_id, "sim-cpu:8c+sim-gpu");
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+            Err(ApiError::MonitorOnly)
+        );
+        assert_eq!(sim.value(&k(C3)), 0);
+    }
+
+    #[test]
+    fn factory_reset_marks_stopped_on_disk_until_goal() {
+        let (mut h, _sim, dir) = ready();
+        h.factory_reset().unwrap();
+        assert!(state_dir(&dir).join(store::STOPPED).exists());
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        assert!(!h.status().stopped);
+        assert!(!state_dir(&dir).join(store::STOPPED).exists());
+    }
+
+    #[test]
+    fn stopped_kept_when_its_marker_cannot_be_removed() {
+        let (mut h, _sim, dir) = ready();
+        h.factory_reset().unwrap();
+        // A non-empty directory in place of the marker cannot be removed.
+        let marker = state_dir(&dir).join(store::STOPPED);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("x"), "").unwrap();
+        let message = hardware_message(h.set_goal(Goal::CoolQuiet));
+        assert!(message.contains(store::STOPPED), "{message}");
+        assert_eq!(h.status().goal, Some(Goal::CoolQuiet));
+        assert!(h.status().stopped);
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+            Err(ApiError::Stopped)
+        );
+    }
+
+    #[test]
+    fn factory_reset_reports_save_and_hardware_errors_together() {
+        let (mut h, sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        fs::create_dir(state_dir(&dir).join("lkg.json.tmp")).unwrap();
+        sim.set_fail_writes(true);
+        let message = hardware_message(h.factory_reset());
+        assert!(message.contains(store::LKG), "{message}");
+        assert!(message.contains(C3), "{message}");
+        assert!(h.status().stopped);
+    }
+
+    #[test]
+    fn mark_failed_reports_save_and_revert_errors_together() {
+        let (mut h, sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        fs::create_dir(state_dir(&dir).join("failures.json.tmp")).unwrap();
+        sim.set_fail_writes(true);
+        let message = hardware_message(h.mark_candidate_failed("x".into()));
+        assert!(message.contains(store::FAILURES), "{message}");
+        assert!(message.contains("restoring"), "{message}");
+    }
+
+    #[test]
+    fn revert_reports_restore_and_marker_errors_together() {
+        let (mut h, sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        let marker = state_dir(&dir).join(store::CANDIDATE);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("x"), "").unwrap();
+        sim.set_fail_writes(true);
+        let message = hardware_message(h.revert_to_lkg(RevertReason::Requested));
+        assert!(message.contains("restoring"), "{message}");
+        assert!(message.contains(store::CANDIDATE), "{message}");
     }
 
     #[test]
