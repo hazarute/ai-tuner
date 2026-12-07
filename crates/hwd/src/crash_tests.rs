@@ -126,6 +126,9 @@ struct Scenario {
     /// Failure points that must be recorded whenever the candidate marker
     /// is still on disk at the crash.
     required: Failures,
+    /// States of the state directory at the crash in which nothing may be
+    /// blamed, whatever `allowed` says.
+    blameless: fn(&TempDir) -> bool,
     /// Number of steps of `op`.
     steps: usize,
 }
@@ -150,9 +153,10 @@ impl Scenario {
             let died = catch_unwind(AssertUnwindSafe(|| (self.op)(&mut h))).is_err();
             let left = crash::disarm().expect("armed");
             let marker = state(&dir).exists(store::CANDIDATE);
+            let blameless = (self.blameless)(&dir);
             drop(h);
 
-            self.check_boot(&dir, marker, stop_before);
+            self.check_boot(&dir, marker, blameless, stop_before);
             if !died {
                 (self.done)(&dir);
                 assert_eq!(
@@ -168,12 +172,16 @@ impl Scenario {
     }
 
     /// Restarts hwd on the state the crash left and checks what it blamed.
-    fn check_boot(&self, dir: &TempDir, marker: bool, stop_before: usize) {
+    fn check_boot(&self, dir: &TempDir, marker: bool, blameless: bool, stop_before: usize) {
         let (modules, _sim) = build(&SimConfig::default());
         let h = Hwd::start(&cfg(dir), modules, Instant::now()).expect("hwd restarts");
         let at = format!("crash before step {stop_before}");
 
         let failures = read_failures(dir);
+        assert!(
+            !blameless || failures.is_empty(),
+            "{at}: nothing should be blamed here; failures {failures:?}"
+        );
         for (knob, values) in &failures {
             let own = self.allowed.get(knob).map(Vec::as_slice).unwrap_or(&[]);
             for value in values {
@@ -250,6 +258,7 @@ fn factory_reset_blames_only_own_changes_at_every_step() {
         done: |dir| assert_eq!(file_lkg(dir)[&k(C3)], 0),
         allowed: core4_failed_at_minus5(),
         required: core4_failed_at_minus5(),
+        blameless: |_| false,
         steps: 14,
     }
     .run();
@@ -269,7 +278,27 @@ fn fall_back_to_factory_blames_only_own_changes_at_every_step() {
         done: |dir| assert_eq!(file_lkg(dir)[&k(C3)], 0),
         allowed: core4_failed_at_minus5(),
         required: core4_failed_at_minus5(),
+        blameless: |_| false,
         steps: 24,
+    }
+    .run();
+}
+
+#[test]
+fn promote_blames_nothing_at_every_step() {
+    // Once the candidate is LKG, what it changed is no longer its own: a
+    // crash between saving LKG and removing the marker must not record the
+    // values that boot applies as LKG.
+    Scenario {
+        setup: lkg_core3_candidate_core4,
+        op: |h| {
+            let _ = h.promote_candidate(Instant::now());
+        },
+        done: |dir| assert_eq!(file_lkg(dir)[&k(C4)], -5),
+        allowed: core4_failed_at_minus5(),
+        required: Failures::new(),
+        blameless: |dir| file_lkg(dir)[&k(C4)] == -5,
+        steps: 4,
     }
     .run();
 }
@@ -292,6 +321,7 @@ fn goal_switch_blames_only_own_changes_at_every_step() {
         done: |dir| assert_eq!(file_lkg(dir)[&k(POWER)], 285),
         allowed: core4_failed_at_minus5(),
         required: core4_failed_at_minus5(),
+        blameless: |_| false,
         steps: 5,
     }
     .run();
@@ -314,6 +344,7 @@ fn goal_switch_lowering_a_raised_candidate_value_blames_no_inherited_value() {
         done: |dir| assert_eq!(file_lkg(dir)[&k(POWER)], 285),
         allowed: Failures::from([(k(C4), vec![-5]), (k(POWER), vec![300])]),
         required: core4_failed_at_minus5(),
+        blameless: |_| false,
         steps: 5,
     }
     .run();

@@ -434,7 +434,7 @@ impl Hwd {
 
         // The marker must be on disk before the hardware changes, so a crash
         // in between is seen at the next boot.
-        self.save_candidate_marker(&next)?;
+        self.save_candidate_marker(&self.lkg, &next)?;
         let changed = differing(&next, &self.on_hardware);
         let applied = differing(&next, &self.lkg);
         self.candidate = Some(next);
@@ -454,8 +454,12 @@ impl Hwd {
     /// the time the new LKG took effect, unless it equals factory. The
     /// stability marker is removed before the new LKG is saved, so the old
     /// LKG's marker never sits next to the new LKG; if it cannot be removed,
-    /// nothing is promoted. If the candidate marker cannot be removed
-    /// afterwards, the promote still holds and that error is returned.
+    /// nothing is promoted. The candidate marker is saved with the candidate
+    /// as its own base before the new LKG is saved, so a crash before the
+    /// marker is removed blames nothing for values that boot applies as LKG;
+    /// if that fails, nothing is promoted either. If the candidate marker
+    /// cannot be removed afterwards, the promote still holds and that error
+    /// is returned.
     pub fn promote_candidate(&mut self, now: Instant) -> Result<(), ApiError> {
         let Some(candidate) = self.candidate.clone() else {
             return Err(ApiError::NoCandidate);
@@ -483,6 +487,7 @@ impl Hwd {
             .map_err(|e| ApiError::Hardware {
                 message: format!("cannot remove {}: {e}", store::LKG_STABLE),
             })?;
+        self.save_candidate_marker(&candidate, &candidate)?;
         self.store
             .write_json(store::LKG, &candidate)
             .map_err(|e| save_error(store::LKG, e))?;
@@ -601,13 +606,13 @@ impl Hwd {
     }
 
     /// Saves the candidate marker: the candidate's full `values` and the
-    /// LKG they are built on. At boot, the values that differ from that LKG
-    /// are the candidate's own changes, whatever `lkg.json` holds by then.
-    /// Whoever changes LKG while a candidate is active saves the marker
-    /// again.
-    fn save_candidate_marker(&self, values: &Values) -> Result<(), ApiError> {
+    /// LKG `base` they are built on. At boot, the values that differ from
+    /// `base` are the candidate's own changes, whatever `lkg.json` holds by
+    /// then. Whoever changes LKG while a candidate stays active saves the
+    /// marker again, before or after `lkg.json`, as suits it.
+    fn save_candidate_marker(&self, base: &Values, values: &Values) -> Result<(), ApiError> {
         let marker = CandidateFile {
-            base: self.lkg.clone(),
+            base: base.clone(),
             values: values.clone(),
         };
         self.store
@@ -730,7 +735,7 @@ impl Hwd {
             candidate.extend(target.clone());
             // Saved on top of the lowered LKG: the lowered knobs then equal
             // their base, so they are no one's own change.
-            self.save_candidate_marker(&candidate)?;
+            self.save_candidate_marker(&self.lkg, &candidate)?;
             self.candidate = Some(candidate);
         }
         let hardware = if self.monitor_only() {
