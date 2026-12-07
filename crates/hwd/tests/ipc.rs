@@ -578,3 +578,25 @@ async fn panicking_request_affects_only_its_connection() {
     );
     assert!(!hwd.lock().await.status().stopped);
 }
+
+#[tokio::test]
+async fn bind_refuses_live_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hwd.sock");
+    let first = bind(&path, 0o660).expect("first bind");
+
+    let err = bind(&path, 0o660).expect_err("second bind over a live socket");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+    assert!(err.to_string().contains("already listening"), "{err}");
+
+    // The first listener still owns the path and accepts.
+    let (_client, accepted) = tokio::join!(UnixStream::connect(&path), first.accept());
+    accepted.expect("first listener accepts");
+
+    // Once it is gone, the stale socket is replaced.
+    drop(first);
+    let again = bind(&path, 0o660).expect("binds over stale socket");
+    let (client, accepted) = tokio::join!(UnixStream::connect(&path), again.accept());
+    client.expect("connects");
+    accepted.expect("accepts");
+}

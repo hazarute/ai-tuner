@@ -87,8 +87,9 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
 
 /// Creates the socket at `path` with permission bits `mode`. A missing
 /// parent directory is created and a socket file left behind by an earlier
-/// run is removed. Anything else already at `path` is left alone and the
-/// call fails. Must run inside a tokio runtime.
+/// run (one that refuses connections) is removed. A socket another instance
+/// is listening on fails with `AddrInUse`; anything else already at `path`
+/// fails too. In both cases the file is left alone. Must run inside a tokio runtime.
 pub fn bind(path: &Path, mode: u32) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -96,7 +97,25 @@ pub fn bind(path: &Path, mode: u32) -> io::Result<UnixListener> {
         std::fs::create_dir_all(parent)?;
     }
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            // Only a socket nobody listens on is left over; a live one
+            // belongs to another running instance.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "another aituner-hwd is already listening on {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
