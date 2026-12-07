@@ -85,7 +85,7 @@ Planned for the first release:
 
 There are no packages or releases yet. You can build the current code from source.
 
-Requirements: a Rust toolchain that supports the 2024 edition (Rust 1.85 or newer).
+Requirements: Rust 1.88 or newer. The project uses the 2024 edition of the language.
 
 ```sh
 git clone https://github.com/hazarute/ai-tuner

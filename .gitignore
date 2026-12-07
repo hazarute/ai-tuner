@@ -16,8 +16,7 @@ dist/
 .env
 *.local.*
 
-# Özel çalışma belgeleri: beyin fırtınası, kararlar, tasarım, planlar, araştırma ve ölçüm notları.
-# Bu bilgisayarda kalır, depoya girmez.
+# Local working files (not part of the project)
 /PROJE_NOTLARI.md
 /docs/
 /.superpowers/

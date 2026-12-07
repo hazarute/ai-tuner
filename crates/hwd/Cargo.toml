@@ -2,6 +2,7 @@
 name = "aituner-hwd"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Hardware daemon for AI Tuner"
 default-run = "aituner-hwd"

@@ -85,7 +85,7 @@ AI Tuner'ın üç süreçten oluşması planlanıyor:
 
 Henüz paket ya da sürüm yok. Mevcut kodu kaynaktan derleyebilirsiniz.
 
-Gereksinim: 2024 sürümünü (edition) destekleyen bir Rust araç zinciri (Rust 1.85 ya da daha yenisi).
+Gereksinim: Rust 1.88 ya da daha yenisi. Proje, Rust'ın 2024 dil sürümünü (edition 2024) kullanır.
 
 ```sh
 git clone https://github.com/hazarute/ai-tuner

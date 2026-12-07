@@ -1,7 +1,7 @@
 //! Simulated CPU and GPU modules.
 //!
-//! The knob values below are placeholders; Plan 4 and Plan 5 set the real
-//! ones.
+//! The knob values below are placeholders; the Ryzen and NVIDIA modules
+//! will set the real ones.
 
 use std::sync::{Arc, Mutex};
 
