@@ -86,6 +86,33 @@ fn save_error(file: &str, e: io::Error) -> ApiError {
     }
 }
 
+/// Every failure of a restore, as one line.
+fn describe(failures: &[WriteFailure]) -> String {
+    failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Outcome of bringing raised limits back to factory.
+struct Snap {
+    /// Knobs that were brought back, in order.
+    knobs: Vec<KnobId>,
+    /// Whether the hardware took the factory values.
+    hardware: Result<(), ApiError>,
+}
+
+impl Default for Snap {
+    /// Nothing was brought back.
+    fn default() -> Self {
+        Snap {
+            knobs: Vec::new(),
+            hardware: Ok(()),
+        }
+    }
+}
+
 /// Entries of `values` that differ from `base`.
 fn differing(values: &Values, base: &Values) -> Values {
     values
@@ -115,6 +142,9 @@ pub struct Hwd {
     failures: BTreeMap<KnobId, Vec<i32>>,
     goal: Option<Goal>,
     monitor_only: bool,
+    /// Monitor-only mode was entered because restoring LKG and factory both
+    /// failed. A factory reset still tries to write factory values then.
+    revert_failed: bool,
     guard_tripped: bool,
     stopped: bool,
     last_heartbeat: Instant,
@@ -183,6 +213,7 @@ impl Hwd {
             failures: BTreeMap::new(),
             goal: None,
             monitor_only,
+            revert_failed: false,
             guard_tripped: false,
             stopped: false,
             last_heartbeat: now,
@@ -259,11 +290,13 @@ impl Hwd {
     /// Selects a goal and lets tuning continue after a stop. Leaving
     /// `push_limits` brings every knob that may exceed factory only under
     /// that goal back to factory: on the hardware, in LKG and in the
-    /// candidate. This happens before the goal is saved, so no raised value
-    /// is left on disk under the new goal.
+    /// candidate. The lowered values are saved before the goal, so no raised
+    /// value is left on disk under the new goal. If the hardware does not
+    /// take the lowered values, the goal is still saved and the hardware
+    /// error is returned afterwards.
     pub fn set_goal(&mut self, goal: Goal) -> Result<(), ApiError> {
-        let snapped = if goal == Goal::PushLimits {
-            Vec::new()
+        let snap = if goal == Goal::PushLimits {
+            Snap::default()
         } else {
             self.snap_raised_limits()?
         };
@@ -273,10 +306,10 @@ impl Hwd {
         let from = self.goal.replace(goal);
         self.stopped = false;
         self.log(EventKind::GoalChanged { from, to: goal });
-        if !snapped.is_empty() {
-            self.log(EventKind::LimitsSnappedToFactory { knobs: snapped });
+        if !snap.knobs.is_empty() {
+            self.log(EventKind::LimitsSnappedToFactory { knobs: snap.knobs });
         }
-        Ok(())
+        snap.hardware
     }
 
     /// Puts a candidate on the hardware: the current candidate (or LKG)
@@ -319,7 +352,7 @@ impl Hwd {
         self.store
             .write_json(store::CANDIDATE, &next)
             .map_err(|e| save_error(store::CANDIDATE, e))?;
-        let changed = differing(&next, &base);
+        let changed = differing(&next, &self.on_hardware);
         let applied = differing(&next, &self.lkg);
         self.candidate = Some(next);
         if let Err(failure) = self.write_verified(&changed) {
@@ -359,25 +392,28 @@ impl Hwd {
             .write_json(store::LKG, &candidate)
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = candidate;
-        self.drop_candidate();
+        let removed = self.drop_candidate();
         self.lkg_applied_at = Some(now);
         self.log(EventKind::CandidatePromoted { values: promoted });
-        Ok(())
+        removed
     }
 
-    /// Takes the candidate off the hardware and goes back to LKG.
+    /// Takes the candidate off the hardware and goes back to LKG. Returns an
+    /// error when LKG could not be restored, also when factory values were
+    /// put on the hardware instead.
     pub fn revert_to_lkg(&mut self, reason: RevertReason) -> Result<(), ApiError> {
         if self.candidate.is_none() {
             return Err(ApiError::NoCandidate);
         }
-        self.fall_back();
+        let result = self.fall_back();
         self.log(EventKind::CandidateReverted { reason });
-        Ok(())
+        result
     }
 
     /// Records every candidate value that differs from LKG as a failure
     /// point, then goes back to LKG. The note is not stored; the caller
-    /// keeps its own history.
+    /// keeps its own history. If `failures.json` cannot be saved, the revert
+    /// still happens and the save error is returned afterwards.
     pub fn mark_candidate_failed(&mut self, _note: String) -> Result<(), ApiError> {
         let Some(candidate) = &self.candidate else {
             return Err(ApiError::NoCandidate);
@@ -388,49 +424,54 @@ impl Hwd {
                 list.push(value);
             }
         }
-        if let Err(e) = self.store.write_json(store::FAILURES, &self.failures) {
-            // The failures stay in memory and keep guarding promotion; going
-            // back to LKG matters more than this file.
-            eprintln!("hwd: cannot save {}: {e}", store::FAILURES);
-        }
-        self.revert_to_lkg(RevertReason::MarkedFailed)
+        let saved = self
+            .store
+            .write_json(store::FAILURES, &self.failures)
+            .map_err(|e| save_error(store::FAILURES, e));
+        self.revert_to_lkg(RevertReason::MarkedFailed)?;
+        saved
     }
 
     /// Puts factory values on the hardware, makes them the LKG, drops the
     /// candidate and stops tuning until a goal is set again. Known failure
-    /// points are kept. In monitor-only mode nothing is written.
+    /// points are kept. Every knob is tried even if an earlier one fails.
+    ///
+    /// In monitor-only mode nothing is written, unless that mode was entered
+    /// because a revert failed: then factory values are still attempted, and
+    /// monitor-only mode stays on either way.
     pub fn factory_reset(&mut self) -> Result<(), ApiError> {
-        if self.monitor_only {
+        if self.monitor_only && !self.revert_failed {
             return Ok(());
         }
         let factory = self.factory.clone();
-        let written = self.write_verified(&factory);
-        let saved = self.store.write_json(store::LKG, &factory);
+        let failures = self.restore(&factory);
+        let saved = self
+            .store
+            .write_json(store::LKG, &factory)
+            .map_err(|e| save_error(store::LKG, e));
         self.lkg = factory;
         self.lkg_applied_at = None;
-        self.drop_candidate();
+        let removed = self.drop_candidate();
         self.stopped = true;
 
-        if let Err(failure) = written {
-            if let WriteFailure::Mismatch { knob, wrote, read } = &failure {
-                self.log(EventKind::ReadbackMismatch {
-                    knob: knob.clone(),
-                    wrote: *wrote,
-                    read: *read,
-                });
-            }
+        if !failures.is_empty() {
+            self.log_mismatches(&failures);
             self.monitor_only = true;
+            self.revert_failed = true;
+            let message = format!("restoring factory values failed: {}", describe(&failures));
             self.log(EventKind::RevertFailed {
-                message: format!("restoring factory values failed: {failure}"),
+                message: message.clone(),
             });
-            return Err(failure.into_api());
+            return Err(ApiError::Hardware { message });
         }
         self.log(EventKind::FactoryReset);
-        saved.map_err(|e| save_error(store::LKG, e))
+        saved.and(removed)
     }
 
     /// Checks `changes` against `base` without touching anything and returns
-    /// the resulting full set of values.
+    /// the resulting full set of values. A change is measured from the
+    /// candidate value while a candidate is active, otherwise from the value
+    /// on the hardware.
     fn check_changes(
         &self,
         base: &Values,
@@ -450,7 +491,14 @@ impl Hwd {
             };
             let (_, spec) = self.knobs.get(&change.knob).ok_or_else(unknown)?;
             let factory = *self.factory.get(&change.knob).ok_or_else(unknown)?;
-            let current = base.get(&change.knob).copied().unwrap_or(factory);
+            let from = if self.candidate.is_some() {
+                base.get(&change.knob)
+            } else {
+                self.on_hardware
+                    .get(&change.knob)
+                    .or_else(|| base.get(&change.knob))
+            };
+            let current = from.copied().unwrap_or(factory);
             guard::check_change(spec, factory, current, Some(goal), change.value).map_err(
                 |rejection| ApiError::KnobRejected {
                     knob: change.knob.clone(),
@@ -465,8 +513,9 @@ impl Hwd {
     /// Brings knobs that may exceed factory only under `push_limits` back to
     /// factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought
-    /// back too. Returns the knobs that changed, in order.
-    fn snap_raised_limits(&mut self) -> Result<Vec<KnobId>, ApiError> {
+    /// back too. Fails only if the lowered values cannot be saved; a
+    /// hardware failure is carried in the result.
+    fn snap_raised_limits(&mut self) -> Result<Snap, ApiError> {
         let limited: Vec<(KnobId, i32)> = self
             .knobs
             .iter()
@@ -487,7 +536,7 @@ impl Hwd {
             }
         }
         if target.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Snap::default());
         }
 
         let mut lkg = self.lkg.clone();
@@ -503,12 +552,16 @@ impl Hwd {
                 .map_err(|e| save_error(store::CANDIDATE, e))?;
             self.candidate = Some(candidate);
         }
-        if !self.monitor_only
-            && let Err(failure) = self.write_verified(&target)
-        {
-            return Err(self.recover(failure));
-        }
-        Ok(target.into_keys().collect())
+        let hardware = if self.monitor_only {
+            Ok(())
+        } else {
+            self.write_verified(&target)
+                .map_err(|failure| self.recover(failure))
+        };
+        Ok(Snap {
+            knobs: target.into_keys().collect(),
+            hardware,
+        })
     }
 
     /// Reads a knob from its module; `None` if it cannot be read.
@@ -517,85 +570,158 @@ impl Hwd {
         self.modules[*index].read_knob(id).ok()
     }
 
-    /// Writes `values` in order and reads back every knob that supports it.
-    /// Stops at the first failure.
+    /// Writes `values` in order and stops at the first failure. Used to put
+    /// a candidate on the hardware, where stopping early is enough because
+    /// the failure is followed by a full restore.
     fn write_verified(&mut self, values: &Values) -> Result<(), WriteFailure> {
         for (id, &value) in values {
-            let Some(&(index, ref spec)) = self.knobs.get(id) else {
-                return Err(WriteFailure::Hardware(format!("unknown knob {id}")));
-            };
-            let readback = spec.readback;
-            let module = &mut self.modules[index];
-            module
-                .write_knob(id, value)
-                .map_err(|e| WriteFailure::Hardware(format!("writing {id}: {e}")))?;
-            if !readback {
-                self.on_hardware.insert(id.clone(), value);
-                continue;
-            }
-            let read = module
-                .read_knob(id)
-                .map_err(|e| WriteFailure::Hardware(format!("reading {id}: {e}")))?;
-            self.on_hardware.insert(id.clone(), read);
-            if read != value {
-                return Err(WriteFailure::Mismatch {
-                    knob: id.clone(),
-                    wrote: value,
-                    read,
-                });
-            }
+            self.write_one(id, value)?;
         }
         Ok(())
     }
 
-    /// After a write did not take effect: records a mismatch, takes the
-    /// hardware back to LKG and, if a candidate was active, records why it
-    /// was dropped. Returns the error for the caller.
-    fn recover(&mut self, failure: WriteFailure) -> ApiError {
-        if let WriteFailure::Mismatch { knob, wrote, read } = &failure {
-            self.log(EventKind::ReadbackMismatch {
-                knob: knob.clone(),
-                wrote: *wrote,
-                read: *read,
+    /// Writes every value in `values`, carrying on past failures, so that as
+    /// many knobs as possible end up restored. Returns every failure.
+    fn restore(&mut self, values: &Values) -> Vec<WriteFailure> {
+        values
+            .iter()
+            .filter_map(|(id, &value)| self.write_one(id, value).err())
+            .collect()
+    }
+
+    /// Writes one knob and reads it back if the knob supports that. Keeps
+    /// `on_hardware` up to date with what the hardware reports.
+    fn write_one(&mut self, id: &KnobId, value: i32) -> Result<(), WriteFailure> {
+        let Some((index, spec)) = self.knobs.get(id) else {
+            return Err(WriteFailure::Hardware(format!("unknown knob {id}")));
+        };
+        let (index, readback) = (*index, spec.readback);
+        let module = &mut self.modules[index];
+        if let Err(e) = module.write_knob(id, value) {
+            // The value on the hardware may have changed anyway; take what a
+            // read reports, if the knob can still be read.
+            if let Ok(read) = module.read_knob(id) {
+                self.on_hardware.insert(id.clone(), read);
+            }
+            return Err(WriteFailure::Hardware(format!("writing {id}: {e}")));
+        }
+        if !readback {
+            self.on_hardware.insert(id.clone(), value);
+            return Ok(());
+        }
+        let read = module
+            .read_knob(id)
+            .map_err(|e| WriteFailure::Hardware(format!("reading {id}: {e}")))?;
+        self.on_hardware.insert(id.clone(), read);
+        if read != value {
+            return Err(WriteFailure::Mismatch {
+                knob: id.clone(),
+                wrote: value,
+                read,
             });
         }
+        Ok(())
+    }
+
+    /// After a candidate write did not take effect: records a mismatch,
+    /// takes the hardware back to LKG and, if a candidate was active,
+    /// records why it was dropped. Returns the error for the caller; if the
+    /// restore also had problems, they are added to the message.
+    fn recover(&mut self, failure: WriteFailure) -> ApiError {
+        self.log_mismatches(std::slice::from_ref(&failure));
         let had_candidate = self.candidate.is_some();
-        self.fall_back();
+        let fell_back = self.fall_back();
         if had_candidate {
             self.log(EventKind::CandidateReverted {
                 reason: failure.revert_reason(),
             });
         }
-        failure.into_api()
+        match fell_back {
+            Ok(()) => failure.into_api(),
+            Err(e) => ApiError::Hardware {
+                message: format!("{failure}; {e}"),
+            },
+        }
     }
 
-    /// Writes LKG to every knob; if that fails, factory. If factory fails
-    /// too, hwd stops writing to hardware. The candidate is dropped in every
-    /// case.
-    fn fall_back(&mut self) {
+    /// Writes LKG to every knob. If any knob fails, writes factory to every
+    /// knob. The candidate is dropped in every case.
+    ///
+    /// - LKG restored: `Ok`.
+    /// - Factory restored instead: LKG becomes factory (on disk too), since
+    ///   that is what the hardware now holds, and `RevertFailed` records it.
+    /// - Factory failed too: hwd stops writing to hardware (monitor-only)
+    ///   and `RevertFailed` records it.
+    fn fall_back(&mut self) -> Result<(), ApiError> {
         let lkg = self.lkg.clone();
-        if let Err(to_lkg) = self.write_verified(&lkg) {
-            let factory = self.factory.clone();
-            if let Err(to_factory) = self.write_verified(&factory) {
-                self.monitor_only = true;
-                self.log(EventKind::RevertFailed {
-                    message: format!(
-                        "restoring last-known-good failed ({to_lkg}); restoring factory failed ({to_factory})"
-                    ),
+        let to_lkg = self.restore(&lkg);
+        let restored = if to_lkg.is_empty() {
+            Ok(())
+        } else {
+            self.fall_back_to_factory(&to_lkg)
+        };
+        let removed = self.drop_candidate();
+        restored.and(removed)
+    }
+
+    /// Second step of [`Hwd::fall_back`], after restoring LKG failed.
+    fn fall_back_to_factory(&mut self, to_lkg: &[WriteFailure]) -> Result<(), ApiError> {
+        self.log_mismatches(to_lkg);
+        let factory = self.factory.clone();
+        let to_factory = self.restore(&factory);
+        if to_factory.is_empty() {
+            let mut message = format!(
+                "restoring last-known-good failed: {}; factory values applied",
+                describe(to_lkg)
+            );
+            self.lkg = factory;
+            self.lkg_applied_at = None;
+            self.log(EventKind::RevertFailed {
+                message: message.clone(),
+            });
+            if let Err(e) = self.store.write_json(store::LKG, &self.lkg) {
+                message.push_str(&format!("; cannot save {}: {e}", store::LKG));
+            }
+            return Err(ApiError::Hardware { message });
+        }
+
+        self.log_mismatches(&to_factory);
+        self.monitor_only = true;
+        self.revert_failed = true;
+        let message = format!(
+            "restoring last-known-good failed: {}; restoring factory failed: {}",
+            describe(to_lkg),
+            describe(&to_factory)
+        );
+        self.log(EventKind::RevertFailed {
+            message: message.clone(),
+        });
+        Err(ApiError::Hardware { message })
+    }
+
+    /// Records a `ReadbackMismatch` event for every mismatch in `failures`.
+    fn log_mismatches(&mut self, failures: &[WriteFailure]) {
+        for failure in failures {
+            if let WriteFailure::Mismatch { knob, wrote, read } = failure {
+                self.log(EventKind::ReadbackMismatch {
+                    knob: knob.clone(),
+                    wrote: *wrote,
+                    read: *read,
                 });
             }
         }
-        self.drop_candidate();
     }
 
-    /// Forgets the candidate and deletes its marker.
-    fn drop_candidate(&mut self) {
+    /// Forgets the candidate and deletes its marker. The candidate is
+    /// forgotten even if the marker cannot be deleted; that error is
+    /// returned.
+    fn drop_candidate(&mut self) -> Result<(), ApiError> {
         self.candidate = None;
-        if let Err(e) = self.store.remove(store::CANDIDATE) {
-            // A marker left behind only makes the next boot treat the
-            // candidate as interrupted; the hardware is already safe.
-            eprintln!("hwd: cannot remove {}: {e}", store::CANDIDATE);
-        }
+        self.store
+            .remove(store::CANDIDATE)
+            .map_err(|e| ApiError::Hardware {
+                message: format!("cannot remove {}: {e}", store::CANDIDATE),
+            })
     }
 
     /// Appends an event. A failure to record it never stops the operation.
@@ -609,6 +735,8 @@ impl Hwd {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use aituner_hw_api::{HwError, HwModule};
@@ -1119,7 +1247,11 @@ mod tests {
         let (mut h, sim, dir) = ready();
         h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
         sim.set_fail_writes(true);
-        assert_eq!(h.revert_to_lkg(RevertReason::Requested), Ok(()));
+        let result = h.revert_to_lkg(RevertReason::Requested);
+        assert!(
+            matches!(result, Err(ApiError::Hardware { .. })),
+            "{result:?}"
+        );
         assert!(h.status().monitor_only);
         assert!(!h.status().candidate_active);
         assert!(!candidate_marker(&dir));
@@ -1256,5 +1388,314 @@ mod tests {
         assert_eq!(h.config(), &cfg);
         assert!(h.last_heartbeat() >= before);
         assert_eq!(h.lkg_applied_at(), None);
+    }
+
+    /// How a rigged write to one knob value misbehaves.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fault {
+        /// The write returns an error and changes nothing.
+        Fail,
+        /// The write returns `Ok` and changes nothing.
+        Ignore,
+    }
+
+    /// Faults keyed by knob and written value, shared with [`Rigged`].
+    #[derive(Clone, Default)]
+    struct Faults(Arc<Mutex<Vec<(KnobId, i32, Fault)>>>);
+
+    impl Faults {
+        fn add(&self, knob: &str, value: i32, fault: Fault) {
+            self.0.lock().unwrap().push((k(knob), value, fault));
+        }
+
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+
+        fn find(&self, knob: &KnobId, value: i32) -> Option<Fault> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, v, _)| k == knob && *v == value)
+                .map(|(_, _, f)| *f)
+        }
+    }
+
+    /// Wraps a simulated module so that writing one value to one knob can
+    /// fail or be ignored, which the simulator cannot do per value.
+    struct Rigged {
+        inner: Box<dyn HwModule>,
+        faults: Faults,
+    }
+
+    impl HwModule for Rigged {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            match self.faults.find(id, value) {
+                Some(Fault::Fail) => Err(HwError::Device("rigged write failure".into())),
+                Some(Fault::Ignore) => Ok(()),
+                None => self.inner.write_knob(id, value),
+            }
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    fn rig_faulty(cfg: SimConfig) -> (Hwd, SimHandle, Faults, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, sim) = build(&cfg);
+        let faults = Faults::default();
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(Rigged {
+                    inner,
+                    faults: faults.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let hcfg = test_cfg(&dir);
+        let store = Store::open(&hcfg.state_dir).unwrap();
+        (Hwd::for_test(modules, store, hcfg), sim, faults, dir)
+    }
+
+    fn ready_faulty() -> (Hwd, SimHandle, Faults, TempDir) {
+        let (mut h, sim, faults, dir) = rig_faulty(SimConfig::default());
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        (h, sim, faults, dir)
+    }
+
+    fn new_kinds(h: &Hwd, seq: u64) -> Vec<EventKind> {
+        h.events_since(seq).into_iter().map(|e| e.kind).collect()
+    }
+
+    fn hardware_message(result: Result<(), ApiError>) -> String {
+        match result {
+            Err(ApiError::Hardware { message }) => message,
+            other => panic!("expected a hardware error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_continues_past_failing_knob() {
+        let (mut h, sim, faults, _dir) = rig_faulty(SimConfig::default());
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(C3, -5), ch(POWER, 290)], Instant::now())
+            .unwrap();
+        // Only writing 0 to core0 fails; every other knob must be restored.
+        faults.add("cpu.co.core0", 0, Fault::Fail);
+        hardware_message(h.revert_to_lkg(RevertReason::Thermal));
+        assert!(h.status().monitor_only);
+        assert!(!h.status().candidate_active);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(sim.value(&k(POWER)), 285);
+    }
+
+    #[test]
+    fn factory_reset_continues_past_failing_knob() {
+        let (mut h, sim, faults, _dir) = ready_faulty();
+        h.apply_candidate(&[ch(C3, -5), ch("cpu.co.core4", -5)], Instant::now())
+            .unwrap();
+        faults.add(C3, 0, Fault::Fail);
+        let message = hardware_message(h.factory_reset());
+        assert!(message.contains(C3), "{message}");
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(sim.value(&k("cpu.co.core4")), 0);
+        assert!(h.status().monitor_only);
+        assert!(matches!(last_kind(&h), EventKind::RevertFailed { .. }));
+    }
+
+    #[test]
+    fn factory_reset_after_failed_revert_still_writes() {
+        let (mut h, sim, faults, _dir) = ready_faulty();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        faults.add(C3, 0, Fault::Fail);
+        hardware_message(h.revert_to_lkg(RevertReason::Requested));
+        assert!(h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), -5);
+
+        // While the knob still fails, the reset reports it.
+        hardware_message(h.factory_reset());
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert!(h.status().monitor_only);
+
+        faults.clear();
+        assert_eq!(h.factory_reset(), Ok(()));
+        assert_eq!(sim.value(&k(C3)), 0);
+        let st = h.status();
+        assert!(st.monitor_only && st.stopped);
+        assert_eq!(last_kind(&h), EventKind::FactoryReset);
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+            Err(ApiError::MonitorOnly)
+        );
+    }
+
+    #[test]
+    fn factory_fallback_after_lkg_write_error_resets_lkg() {
+        let (mut h, sim, faults, dir) = ready_faulty();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch("cpu.co.core4", -5)], now).unwrap();
+        faults.add(C3, -5, Fault::Fail);
+
+        let seq = h.status().last_event_seq;
+        let message = hardware_message(h.revert_to_lkg(RevertReason::Requested));
+        assert!(message.contains("factory values applied"), "{message}");
+        let new = new_kinds(&h, seq);
+        assert_eq!(new.len(), 2, "{new:?}");
+        assert!(
+            matches!(&new[0], EventKind::RevertFailed { message } if message.contains("factory values applied")),
+            "{new:?}"
+        );
+        assert_eq!(
+            new[1],
+            EventKind::CandidateReverted {
+                reason: RevertReason::Requested
+            }
+        );
+
+        // Hardware, LKG and lkg.json all hold factory now.
+        assert!(!h.status().monitor_only);
+        assert!(!h.status().candidate_active);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(sim.value(&k("cpu.co.core4")), 0);
+        let s = knob(&h, C3);
+        assert_eq!((s.lkg, s.current), (0, 0));
+        assert_eq!(file_lkg(&dir)[&k(C3)], 0);
+        assert_eq!(h.lkg_applied_at(), None);
+
+        // The next change is measured from what the hardware holds.
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -10)], now),
+            Err(ApiError::KnobRejected {
+                knob: k(C3),
+                rejection: Rejection::DeltaTooLarge { max: 5 },
+            })
+        );
+        // A promoted LKG holds only values that were on the hardware.
+        h.apply_candidate(&[ch("cpu.co.core4", -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        let lkg = file_lkg(&dir);
+        assert_eq!((lkg[&k(C3)], lkg[&k("cpu.co.core4")]), (0, -5));
+    }
+
+    #[test]
+    fn lkg_mismatch_falls_back_to_factory_with_events() {
+        let (mut h, sim, faults, dir) = ready_faulty();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch(C3, -10)], now).unwrap();
+        // Restoring LKG (-5) is silently ignored, so the knob reads -10.
+        faults.add(C3, -5, Fault::Ignore);
+
+        let seq = h.status().last_event_seq;
+        hardware_message(h.revert_to_lkg(RevertReason::Requested));
+        let new = new_kinds(&h, seq);
+        assert_eq!(new.len(), 3, "{new:?}");
+        assert_eq!(
+            new[0],
+            EventKind::ReadbackMismatch {
+                knob: k(C3),
+                wrote: -5,
+                read: -10
+            }
+        );
+        assert!(matches!(new[1], EventKind::RevertFailed { .. }), "{new:?}");
+        assert_eq!(
+            new[2],
+            EventKind::CandidateReverted {
+                reason: RevertReason::Requested
+            }
+        );
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(knob(&h, C3).lkg, 0);
+        assert_eq!(file_lkg(&dir)[&k(C3)], 0);
+        assert!(!h.status().monitor_only);
+    }
+
+    #[test]
+    fn mark_failed_returns_save_error_after_revert() {
+        let (mut h, sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        // A directory where the temporary file must go makes the save fail.
+        fs::create_dir(state_dir(&dir).join("failures.json.tmp")).unwrap();
+        let message = hardware_message(h.mark_candidate_failed("x".into()));
+        assert!(message.contains(store::FAILURES), "{message}");
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert!(!h.status().candidate_active);
+        assert_eq!(
+            last_kind(&h),
+            EventKind::CandidateReverted {
+                reason: RevertReason::MarkedFailed
+            }
+        );
+    }
+
+    #[test]
+    fn revert_returns_marker_removal_error() {
+        let (mut h, sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        // A non-empty directory in place of the marker cannot be removed.
+        let marker = state_dir(&dir).join(store::CANDIDATE);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("x"), "").unwrap();
+        let message = hardware_message(h.revert_to_lkg(RevertReason::Requested));
+        assert!(message.contains(store::CANDIDATE), "{message}");
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert!(!h.status().candidate_active);
+    }
+
+    #[test]
+    fn goal_saved_even_if_snap_fails() {
+        let (mut h, sim, faults, dir) = rig_faulty(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        faults.add(BOOST, 0, Fault::Fail);
+
+        let seq = h.status().last_event_seq;
+        hardware_message(h.set_goal(Goal::CoolQuiet));
+        assert_eq!(h.status().goal, Some(Goal::CoolQuiet));
+        assert_eq!(
+            state_store(&dir).read_json::<Goal>(store::GOAL),
+            ReadOutcome::Ok(Goal::CoolQuiet)
+        );
+        assert_eq!(file_lkg(&dir)[&k(BOOST)], 0);
+        assert_eq!(knob(&h, BOOST).lkg, 0);
+        // The boost value could not be lowered, so hwd stops writing.
+        assert_eq!(sim.value(&k(BOOST)), 50);
+        assert!(h.status().monitor_only);
+        let new = new_kinds(&h, seq);
+        assert!(new.contains(&EventKind::GoalChanged {
+            from: Some(Goal::PushLimits),
+            to: Goal::CoolQuiet
+        }));
+        assert!(new.contains(&EventKind::LimitsSnappedToFactory {
+            knobs: vec![k(BOOST)]
+        }));
     }
 }
