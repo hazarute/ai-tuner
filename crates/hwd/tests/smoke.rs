@@ -327,3 +327,22 @@ fn example_config_selects_the_simulator() {
     assert!(cfg.socket_path.starts_with("/tmp/aituner-sim"));
     assert!(cfg.state_dir.starts_with("/tmp/aituner-sim"));
 }
+
+#[test]
+fn auto_hardware_is_monitor_only() {
+    let sim = Sim::new();
+    let cfg = format!(
+        "socket_path = \"{}\"\nstate_dir = \"{}\"\nhardware = \"auto\"\n",
+        sim.socket().display(),
+        sim.state().display()
+    );
+    std::fs::write(sim.config(), cfg).unwrap();
+    let mut hwd = sim.start();
+    assert_eq!(sim.ok(&["status"])["monitor_only"], true);
+    let (code, out) = sim.hwctl(&["apply", "cpu.co.core3=-5"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("monitor_only"), "{out}");
+    hwd.signal("TERM");
+    assert_eq!(hwd.wait().code(), Some(0), "{}", sim.log_text());
+    assert!(!sim.socket().exists());
+}
