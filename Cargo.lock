@@ -50,6 +50,7 @@ version = "0.1.0"
 dependencies = [
  "aituner-platform",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

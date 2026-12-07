@@ -9,3 +9,6 @@ description = "Linux implementation of the AI Tuner platform contract"
 [dependencies]
 aituner-platform = { path = "../platform" }
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
