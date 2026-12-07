@@ -307,15 +307,16 @@ impl Hwd {
             return;
         }
         if !scan.errors.is_empty() {
-            let count = |mce: bool| {
-                scan.errors
-                    .iter()
-                    .filter(|e| matches!(e.kind, KernelErrorKind::Mce) == mce)
-                    .count() as u32
-            };
+            let (mut mce, mut nvidia_xid) = (0u32, 0u32);
+            for e in &scan.errors {
+                match e.kind {
+                    KernelErrorKind::Mce => mce += 1,
+                    KernelErrorKind::NvidiaXid { .. } => nvidia_xid += 1,
+                }
+            }
             self.log(EventKind::KernelErrorsInPreviousBoot {
-                mce: count(true),
-                nvidia_xid: count(false),
+                mce,
+                nvidia_xid,
                 samples: scan.errors.iter().take(5).map(|e| e.line.clone()).collect(),
             });
         }

@@ -1,10 +1,11 @@
 //! `aituner-hwd`: the hardware daemon process.
 //!
 //! Loads the config, opens the control socket, starts the core on the
-//! configured hardware, then serves clients and runs the watchdog until
-//! SIGTERM or SIGINT. On a signal it shuts the core down, removes the socket
-//! and exits 0. If the server or the watchdog stops on its own, it does the
-//! same and exits 1. If the sleep notifications stop, it only logs that.
+//! configured hardware, then serves clients and runs the thermal watchdog
+//! until SIGTERM or SIGINT. On a signal it shuts the core down, removes the
+//! socket and exits 0. If the server or the thermal watchdog stops on its
+//! own, it does the same and exits 1. If the sleep notifications stop, it
+//! only logs that.
 
 use std::convert::Infallible;
 use std::io;
@@ -104,7 +105,7 @@ async fn run(args: Args) -> Result<Infallible, String> {
         _ = term.recv() => None,
         _ = int.recv() => None,
         r = &mut server => Some(task_ended("server", r.map(|r| r.err()))),
-        r = &mut watchdog => Some(task_ended("watchdog", r.map(|()| None))),
+        r = &mut watchdog => Some(task_ended("thermal watchdog", r.map(|()| None))),
     };
     // No new client is accepted from here on. Requests that queued for the
     // core before the lock below may still run first (the lock is fair), so
