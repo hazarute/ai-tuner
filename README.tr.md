@@ -135,7 +135,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 Bir sonuç yanlışsa çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
 
-Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: kullanabildiği tek donanım benzetimdir.
+Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzetime gider. Gerçek sistemde yapabildiği tek değişiklik, yukarıda anlatılan isteğe bağlı bekçi anahtarıdır.
 
 ## Yol haritası
 

@@ -135,7 +135,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 The exit code is 1 if a result was wrong and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
 
-This version never writes tuning settings to real hardware: the only hardware it can drive is the simulator.
+This version never writes tuning settings to real hardware: tuning settings only go to the simulator. The only change it can make to the real system is the optional watchdog switch described above.
 
 ## Roadmap
 
