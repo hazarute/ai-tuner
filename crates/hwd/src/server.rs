@@ -227,6 +227,16 @@ async fn answer(hwd: &Shared, line: &[u8]) -> ResponseEnvelope {
         Ok(r) => r,
         Err(e) => return envelope(id, Err(malformed(e))),
     };
+    // Checked again on the decoded envelope: it may also arrive in array
+    // form, which the check above does not see.
+    if request.v != IPC_VERSION {
+        return envelope(
+            Some(request.id),
+            Err(ApiError::VersionMismatch {
+                expected: IPC_VERSION,
+            }),
+        );
+    }
     let result = {
         let mut core = hwd.lock().await;
         handle(&mut core, request.req)

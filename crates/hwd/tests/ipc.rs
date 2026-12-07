@@ -267,6 +267,23 @@ async fn version_mismatch() {
     assert_eq!(resp["id"], 6, "{resp}");
     assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
 
+    // The envelope may also arrive in array form `[v, id, req]`; the
+    // version must be checked there too, before anything is executed.
+    let resp = c.raw(r#"[2,7,{"type":"hello"}]"#).await;
+    assert_eq!(resp["id"], 7, "{resp}");
+    assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
+    assert_eq!(resp["err"]["expected"], 1, "{resp}");
+    let resp = c.raw(r#"[2,8,{"type":"factory_reset"}]"#).await;
+    assert_eq!(resp["id"], 8, "{resp}");
+    assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
+    let status = c.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["stopped"], false, "v2 request was executed");
+
+    // A v1 envelope in array form is accepted, like the object form.
+    let resp = c.raw(r#"[1,9,{"type":"hello"}]"#).await;
+    assert_eq!(resp["id"], 9, "{resp}");
+    assert_eq!(resp["ok"]["type"], "hello", "{resp}");
+
     assert_eq!(c.ok(json!({"type": "hello"})).await["type"], "hello");
 }
 
