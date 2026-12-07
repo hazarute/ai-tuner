@@ -12,7 +12,7 @@ use aituner_schema::{ApiError, EventKind, Goal, KnobId, RevertReason};
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
-use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, save_error};
+use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
 use crate::store::{self, FactoryFile, GuardFile, ReadOutcome, Store};
 
 /// Why hwd could not start.
@@ -309,7 +309,7 @@ impl Hwd {
     fn apply_boot_values(&mut self, now: Instant) {
         if self.guard_tripped {
             if let Err(e) = self.restore_factory_while_tripped("restoring factory values at boot") {
-                eprintln!("hwd: {e}");
+                eprintln!("hwd: {}", error_text(&e));
             }
             return;
         }
@@ -355,10 +355,11 @@ mod tests {
 
     use super::StartError;
     use crate::config::HwdConfig;
-    use crate::core::Hwd;
+    use crate::core::{Hwd, WriteFailure};
     use crate::store::{self, FactoryFile, GuardFile, ReadOutcome, Store};
 
     const C3: &str = "cpu.co.core3";
+    const C4: &str = "cpu.co.core4";
     const POWER: &str = "gpu.power_limit_w";
     const SIM_ID: &str = "sim-cpu:8c+sim-gpu";
 
@@ -1455,9 +1456,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crash_during_factory_reset_boots_to_factory() {
-        let dir = tempfile::tempdir().unwrap();
+    /// First start on hardware that panics on writes once the returned flag
+    /// is set, with a goal set and core 3 promoted to `-5` as LKG.
+    fn dying_with_lkg(dir: &TempDir) -> (Hwd, Arc<AtomicBool>) {
         let (modules, _sim) = build(&SimConfig::default());
         let armed = Arc::new(AtomicBool::new(false));
         let modules: Vec<Box<dyn HwModule>> = modules
@@ -1469,17 +1470,38 @@ mod tests {
                 }) as Box<dyn HwModule>
             })
             .collect();
-        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(dir), modules, Instant::now()).unwrap();
         h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
         h.apply_candidate(&[ch(C3, -5)], now).unwrap();
         h.promote_candidate(now).unwrap();
+        (h, armed)
+    }
+
+    /// Lets `h` die at its next hardware write while running `op`.
+    fn die_during(mut h: Hwd, armed: &AtomicBool, op: impl FnOnce(&mut Hwd)) {
+        armed.store(true, Ordering::SeqCst);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut h)));
+        assert!(died.is_err());
+    }
+
+    /// Every `CandidateCrashed` event of `h`.
+    fn crashed_events(h: &Hwd) -> Vec<EventKind> {
+        kinds(h)
+            .into_iter()
+            .filter(|kind| matches!(kind, EventKind::CandidateCrashed { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn crash_during_factory_reset_boots_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, armed) = dying_with_lkg(&dir);
 
         // The daemon dies at the first hardware write of the reset.
-        armed.store(true, Ordering::SeqCst);
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.factory_reset()));
-        assert!(died.is_err());
-        drop(h);
+        die_during(h, &armed, |h| {
+            let _ = h.factory_reset();
+        });
 
         let (h, sim) = boot(&dir);
         assert_eq!(sim.value(&k(C3)), 0);
@@ -1488,6 +1510,56 @@ mod tests {
         assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], 0);
     }
 
+    #[test]
+    fn crash_during_factory_reset_blames_only_candidate_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, armed) = dying_with_lkg(&dir);
+        // The candidate keeps core 3 at its LKG value and changes core 4.
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+
+        // The daemon dies at the first hardware write of the reset, after
+        // factory values were saved as LKG.
+        die_during(h, &armed, |h| {
+            let _ = h.factory_reset();
+        });
+
+        let (h, _sim) = boot(&dir);
+        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        assert_eq!(failures, BTreeMap::from([(k(C4), vec![-5])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C4), -5)])
+            }]
+        );
+    }
+
+    #[test]
+    fn crash_after_lkg_fell_back_to_factory_blames_only_candidate_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+        // Restoring LKG failed, so factory values were put on the hardware
+        // and saved as LKG. The daemon dies before the candidate marker is
+        // removed.
+        let failed = [WriteFailure::Hardware("writing failed".into())];
+        assert!(h.fall_back_to_factory(&failed).is_err());
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], 0);
+        assert!(exists(&dir, store::CANDIDATE));
+        drop(h);
+
+        let (h, _sim) = boot(&dir);
+        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        assert_eq!(failures, BTreeMap::from([(k(C4), vec![-5])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C4), -5)])
+            }]
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unreadable_candidate_marker_fails_start() {
         let dir = tempfile::tempdir().unwrap();

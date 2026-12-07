@@ -104,7 +104,7 @@ pub(crate) fn save_error(file: &str, e: io::Error) -> ApiError {
 
 /// The text of an error, without the "hardware error" prefix that
 /// [`ApiError::Hardware`] adds when displayed.
-fn error_text(e: &ApiError) -> String {
+pub(crate) fn error_text(e: &ApiError) -> String {
     match e {
         ApiError::Hardware { message } => message.clone(),
         other => other.to_string(),
@@ -553,11 +553,13 @@ impl Hwd {
     /// failure points are kept. Every knob is tried even if an earlier one
     /// fails.
     ///
-    /// The disk changes first: `lkg.json` and the stop marker are saved
-    /// before the hardware is touched, so a crash part-way boots to factory
-    /// values with tuning stopped. The candidate marker is removed last,
-    /// since until the hardware is written a candidate may still be on it.
-    /// Every error is reported, in that order.
+    /// The disk changes first: the candidate marker is rebased on factory
+    /// values, then `lkg.json` and the stop marker are saved before the
+    /// hardware is touched, so a crash part-way boots to factory values
+    /// with tuning stopped and blames only the candidate's own changes. The
+    /// candidate marker is removed last, since until the hardware is
+    /// written a candidate may still be on it. Every error is reported, in
+    /// that order.
     ///
     /// In monitor-only mode nothing is done and `MonitorOnly` is returned,
     /// unless that mode was entered because a revert failed: then factory
@@ -570,6 +572,7 @@ impl Hwd {
             return Err(ApiError::MonitorOnly);
         }
         let factory = self.factory.clone();
+        let rebased = self.rebase_candidate_marker(&factory);
         let saved = self
             .store
             .write_json(store::LKG, &factory)
@@ -597,7 +600,25 @@ impl Hwd {
             });
             Err(ApiError::Hardware { message })
         };
-        both(both(both(saved, marked), written), removed)
+        both(both(both(both(rebased, saved), marked), written), removed)
+    }
+
+    /// Before `new_lkg` replaces LKG on disk while a candidate is active:
+    /// saves the candidate marker as `new_lkg` with only the candidate's own
+    /// changes (where it differs from the current LKG) on top. A crash
+    /// before the marker is removed then blames only those changes, not the
+    /// values the candidate took over from the LKG being replaced. Must run
+    /// while `self.lkg` still holds that LKG. Memory is not changed; if the
+    /// marker cannot be saved, the previous one stays as it was.
+    fn rebase_candidate_marker(&self, new_lkg: &Values) -> Result<(), ApiError> {
+        let Some(candidate) = &self.candidate else {
+            return Ok(());
+        };
+        let mut marker = new_lkg.clone();
+        marker.extend(differing(candidate, &self.lkg));
+        self.store
+            .write_json(store::CANDIDATE, &marker)
+            .map_err(|e| save_error(store::CANDIDATE, e))
     }
 
     /// Checks `changes` against `base` without touching anything and returns
@@ -874,11 +895,17 @@ impl Hwd {
                 "restoring last-known-good failed: {}; factory values applied",
                 describe(to_lkg)
             );
+            // An active candidate is dropped only after this returns, so its
+            // marker is rebased before factory values are saved as LKG.
+            let rebased = self.rebase_candidate_marker(&factory);
             self.lkg = factory;
             self.clear_lkg_window();
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
+            if let Err(e) = rebased {
+                message.push_str(&format!("; {}", error_text(&e)));
+            }
             if let Err(e) = self.store.write_json(store::LKG, &self.lkg) {
                 message.push_str(&format!("; cannot save {}: {e}", store::LKG));
             }
