@@ -162,6 +162,10 @@ pub struct EventLog {
     file: File,
     recent: VecDeque<Event>,
     last_seq: u64,
+    /// Set when a write or flush failed partway. The file may then end in a
+    /// half line or hold an event memory does not know about, so further
+    /// pushes are refused until `open` re-reads and repairs the file.
+    poisoned: bool,
 }
 
 impl EventLog {
@@ -199,6 +203,7 @@ impl EventLog {
             file,
             recent,
             last_seq,
+            poisoned: false,
         })
     }
 
@@ -206,7 +211,16 @@ impl EventLog {
     /// An event that would not read back (for example a NaN temperature,
     /// which JSON writes as `null`) is refused with `InvalidInput` and
     /// nothing is written.
+    ///
+    /// If writing or flushing fails, the error is returned and the log is
+    /// poisoned: every later push fails without writing until the log is
+    /// reopened with [`EventLog::open`].
     pub fn push(&mut self, kind: EventKind) -> io::Result<Event> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "event log is unusable after an earlier write failure; reopen it",
+            ));
+        }
         let at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -222,13 +236,19 @@ impl EventLog {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "event does not survive a JSON round trip (non-finite number?)",
+                    "event cannot be read back unchanged from JSON (NaN or infinite number)",
                 ));
             }
         }
         line.push('\n');
-        self.file.write_all(line.as_bytes())?;
-        self.file.sync_data()?;
+        if let Err(e) = self
+            .file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.sync_data())
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
 
         self.last_seq = ev.seq;
         self.recent.push_back(ev.clone());
@@ -467,6 +487,67 @@ mod tests {
         assert_eq!(all.len(), 10_000);
         assert_eq!(all[0].seq, 7);
         assert_eq!(all.last().unwrap().seq, 10_006);
+    }
+
+    fn trip(value_c: f64) -> EventKind {
+        EventKind::ThermalTrip {
+            metric: MetricId::try_from("cpu.temp.tctl").unwrap(),
+            value_c,
+            limit_c: 95.0,
+        }
+    }
+
+    #[test]
+    fn event_with_ordinary_float_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        let ev = log.push(trip(97.38147087027349)).unwrap();
+        drop(log);
+
+        let log = EventLog::open(&store).unwrap();
+        assert_eq!(log.since(0), vec![ev]);
+    }
+
+    #[test]
+    fn event_with_infinite_float_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        let err = log.push(trip(f64::INFINITY)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(log.last_seq(), 0);
+        drop(log);
+        assert_eq!(fs::read(dir.path().join(EVENTS)).unwrap(), b"");
+    }
+
+    #[test]
+    fn failed_write_poisons_log_until_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let path = dir.path().join(EVENTS);
+        let mut log = EventLog::open(&store).unwrap();
+        let first = log.push(reverted()).unwrap();
+        let len_before = fs::metadata(&path).unwrap().len();
+
+        // Swap in a read-only handle so the next write fails.
+        log.file = File::open(&path).unwrap();
+        assert!(log.push(reverted()).is_err());
+
+        // Even with a writable handle back, the log refuses until reopened.
+        log.file = OpenOptions::new().append(true).open(&path).unwrap();
+        let err = log.push(reverted()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::metadata(&path).unwrap().len(), len_before);
+        drop(log);
+
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.since(0), vec![first]);
+        assert_eq!(log.push(reverted()).unwrap().seq, 2);
+        drop(log);
+        let log = EventLog::open(&store).unwrap();
+        let seqs: Vec<u64> = log.since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
     }
 
     #[test]
