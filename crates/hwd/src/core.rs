@@ -230,8 +230,19 @@ impl Hwd {
 
     /// Reads the current value of every knob from the hardware.
     pub(crate) fn read_hardware(&mut self) -> Result<Values, SetupError> {
+        let ids: Vec<KnobId> = self.knobs.keys().cloned().collect();
+        self.read_knobs(&ids)
+    }
+
+    /// Reads the current value of each knob in `ids` from the hardware.
+    pub(crate) fn read_knobs(&mut self, ids: &[KnobId]) -> Result<Values, SetupError> {
         let mut values = Values::new();
-        for (id, (index, _)) in &self.knobs {
+        for id in ids {
+            let unknown = || SetupError::ReadKnob {
+                knob: id.clone(),
+                error: HwError::UnknownKnob(id.clone()),
+            };
+            let (index, _) = self.knobs.get(id).ok_or_else(unknown)?;
             let value =
                 self.modules[*index]
                     .read_knob(id)

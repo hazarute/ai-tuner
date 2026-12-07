@@ -152,11 +152,35 @@ impl Hwd {
                 });
                 Ok(false)
             }
-            ReadOutcome::Ok(saved) => {
+            ReadOutcome::Ok(mut saved) => {
+                // A knob the file does not know (for example from a module
+                // that was not writable at first start) has never been
+                // written by hwd, so what it holds now is its factory value.
+                let missing: Vec<KnobId> = self
+                    .knobs
+                    .keys()
+                    .filter(|id| !saved.values.contains_key(*id))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    let added = self.read_knobs(&missing)?;
+                    saved.values.extend(added.clone());
+                    self.store.write_json(store::FACTORY, &saved)?;
+                    self.on_hardware.extend(added);
+                }
                 self.factory = saved.values;
                 Ok(false)
             }
         }
+    }
+
+    /// Whether the factory values are unknown (damaged file or other
+    /// hardware). hwd writes nothing then.
+    fn factory_unknown(&self) -> bool {
+        matches!(
+            self.monitor,
+            Some(MonitorReason::HardwareChanged | MonitorReason::FactoryCorrupt)
+        )
     }
 
     /// Reads a state file. A missing file gives `None`; a damaged one gives
@@ -173,8 +197,13 @@ impl Hwd {
     }
 
     /// Crash handling and boot-loop guard (step 5). Saves `guard.json`.
+    ///
+    /// While the factory values are unknown hwd writes nothing, so a crash
+    /// cannot be blamed on its settings: no crash is counted and the guard
+    /// is not tripped (a trip saved earlier stays on disk).
     fn check_boot(&mut self, unclean: bool, mut guard: GuardFile) -> io::Result<()> {
-        if self.store.exists(store::CANDIDATE) {
+        let had_candidate = self.store.exists(store::CANDIDATE);
+        if had_candidate {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
             let candidate: Values = self.load(store::CANDIDATE).unwrap_or_default();
@@ -187,6 +216,17 @@ impl Hwd {
                 self.log(EventKind::CandidateDiscardedOnShutdown);
             }
             self.store.remove(store::CANDIDATE)?;
+        }
+
+        if self.factory_unknown() {
+            guard.quick_crash_count = 0;
+            self.store.write_json(store::GUARD, &guard)?;
+            self.guard_tripped = false;
+            return Ok(());
+        }
+
+        if had_candidate {
+            // The count is left as it was.
         } else if unclean {
             if self.lkg != self.factory && !self.store.exists(store::LKG_STABLE) {
                 guard.quick_crash_count += 1;
@@ -834,6 +874,75 @@ mod tests {
         assert_eq!(h.factory_reset(), Ok(()));
         assert_eq!(sim.value(&k(C3)), -3);
         assert!(h.status().monitor_only);
+    }
+
+    /// Boots with a promoted LKG, shuts down cleanly and returns the bytes
+    /// of `lkg.json`.
+    fn lkg_then_clean_shutdown(dir: &TempDir) -> Vec<u8> {
+        let (mut h, _sim) = with_lkg(dir);
+        h.shutdown();
+        drop(h);
+        fs::read(state(dir).path(store::LKG)).unwrap()
+    }
+
+    /// Two restarts without shutdown in a state where hwd writes nothing:
+    /// no crash is counted, the guard never trips and LKG stays as it was.
+    fn assert_no_guard_while_not_writing(dir: &TempDir, lkg_before: &[u8]) {
+        let (h, _sim) = boot(dir);
+        assert!(h.status().monitor_only);
+        drop(h);
+        let (h, _sim) = boot(dir);
+        drop(h);
+        let (mut h, sim) = boot(dir);
+        assert!(h.status().monitor_only);
+        assert!(!h.status().guard_tripped);
+        assert!(!kinds(&h).contains(&EventKind::BootLoopGuardTripped));
+        assert_eq!(file::<GuardFile>(dir, store::GUARD).quick_crash_count, 0);
+        assert_eq!(h.acknowledge_guard(), Err(ApiError::GuardNotTripped));
+        assert_eq!(fs::read(state(dir).path(store::LKG)).unwrap(), lkg_before);
+        assert_eq!(sim.value(&k(C3)), 0);
+    }
+
+    #[test]
+    fn hardware_change_does_not_count_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lkg_before = lkg_then_clean_shutdown(&dir);
+        let mut saved: FactoryFile = file(&dir, store::FACTORY);
+        saved.hardware_id = "other-cpu+other-gpu".into();
+        state(&dir).write_json(store::FACTORY, &saved).unwrap();
+        assert_no_guard_while_not_writing(&dir, &lkg_before);
+    }
+
+    #[test]
+    fn corrupt_factory_does_not_count_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lkg_before = lkg_then_clean_shutdown(&dir);
+        fs::write(state(&dir).path(store::FACTORY), "{").unwrap();
+        assert_no_guard_while_not_writing(&dir, &lkg_before);
+    }
+
+    #[test]
+    fn knobs_missing_from_factory_are_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let read_only = SimConfig {
+            writable: false,
+            ..SimConfig::default()
+        };
+        let (mut h, _sim) = boot_with(&dir, read_only, Instant::now());
+        assert!(h.status().monitor_only);
+        h.shutdown();
+        drop(h);
+        let first: FactoryFile = file(&dir, store::FACTORY);
+        assert_eq!(first.hardware_id, SIM_ID);
+        assert!(first.values.is_empty());
+
+        let (h, sim) = boot(&dir);
+        assert!(!h.status().monitor_only);
+        let factory: FactoryFile = file(&dir, store::FACTORY);
+        assert_eq!(factory.hardware_id, SIM_ID);
+        assert_eq!(factory.values, sim_factory());
+        assert_eq!(knob(&h, POWER).factory, 285);
+        assert_eq!(sim.value(&k(POWER)), 285);
     }
 
     #[test]
