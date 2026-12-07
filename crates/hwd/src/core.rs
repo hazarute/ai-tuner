@@ -404,7 +404,10 @@ impl Hwd {
 
     /// Makes the candidate the new LKG once every changed knob keeps the
     /// required margin from the values that failed before. `now` is kept as
-    /// the time the new LKG took effect.
+    /// the time the new LKG took effect, unless it equals factory, and the
+    /// stability marker is removed so the new LKG must prove itself again.
+    /// If a marker cannot be removed, the promote still holds and the error
+    /// is returned afterwards.
     pub fn promote_candidate(&mut self, now: Instant) -> Result<(), ApiError> {
         let Some(candidate) = self.candidate.clone() else {
             return Err(ApiError::NoCandidate);
@@ -432,9 +435,15 @@ impl Hwd {
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = candidate;
         let removed = self.drop_candidate();
-        self.lkg_applied_at = Some(now);
+        self.lkg_applied_at = (!self.lkg_is_factory()).then_some(now);
+        let unmarked = self
+            .store
+            .remove(store::LKG_STABLE)
+            .map_err(|e| ApiError::Hardware {
+                message: format!("cannot remove {}: {e}", store::LKG_STABLE),
+            });
         self.log(EventKind::CandidatePromoted { values: promoted });
-        removed
+        removed.and(unmarked)
     }
 
     /// Takes the candidate off the hardware and goes back to LKG. Returns an

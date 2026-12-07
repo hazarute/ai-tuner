@@ -5,3 +5,4 @@ pub mod core;
 pub mod guard;
 pub mod startup;
 pub mod store;
+pub mod watchdog;

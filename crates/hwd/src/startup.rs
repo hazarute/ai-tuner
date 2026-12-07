@@ -314,7 +314,7 @@ impl Hwd {
     }
 
     /// Whether every LKG value equals its factory value.
-    fn lkg_is_factory(&self) -> bool {
+    pub(crate) fn lkg_is_factory(&self) -> bool {
         differing(&self.lkg, &self.factory).is_empty()
     }
 
