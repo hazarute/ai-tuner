@@ -269,17 +269,27 @@ fn hwctl_connection_error_exits_1() {
     assert!(!out.stderr.is_empty());
 }
 
-/// Runs the daemon with `config` and expects it to fail at startup.
+/// Runs the daemon with `config` and expects it to fail at startup; returns
+/// its stderr. A daemon that starts anyway is killed after the exit
+/// deadline by the guard, so the test fails instead of hanging.
 fn expect_startup_failure(config: &Path) -> String {
-    let out = Command::new(HWD)
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("stderr.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let child = Command::new(HWD)
         .arg("--config")
         .arg(config)
         .stdin(Stdio::null())
-        .output()
-        .expect("aituner-hwd runs");
-    assert_ne!(out.status.code(), Some(0));
-    assert!(out.status.code().is_some(), "exits, not killed");
-    String::from_utf8(out.stderr).unwrap()
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .expect("aituner-hwd starts");
+    let mut daemon = Daemon { child };
+    let status = daemon.wait();
+    let err = std::fs::read_to_string(&log_path).unwrap();
+    assert!(status.code().is_some(), "exits, not killed: {err}");
+    assert_ne!(status.code(), Some(0), "{err}");
+    err
 }
 
 #[test]

@@ -84,9 +84,11 @@ async fn run(args: Args) -> Result<Infallible, String> {
         r = &mut server => Some(task_ended("server", r.map(|r| r.err()))),
         r = &mut watchdog => Some(task_ended("watchdog", r.map(|()| None))),
     };
-    // No new client is accepted from here on; requests already waiting for
-    // the core stay blocked behind the lock held below until the process
-    // exits.
+    // No new client is accepted from here on. Requests that queued for the
+    // core before the lock below may still run first (the lock is fair), so
+    // a candidate may be applied just before shutdown; shutdown() takes any
+    // active candidate back. Requests that queue after it stay blocked until
+    // the process exits.
     server.abort();
     watchdog.abort();
     let mut core = shared.lock().await;

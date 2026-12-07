@@ -12,7 +12,7 @@ Erken geliştirme aşamasında. Henüz son kullanıcıya hazır bir şey yok.
 
 Bugün var olanlar:
 
-- Dört Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisi (`aituner-hwd`); servis sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir.
+- Dört Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisi (`aituner-hwd`); servis sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir; hepsi benzetim üzerinde test edilmiştir.
 - İki program: donanım servisi `aituner-hwd` ve küçük bir komut satırı istemcisi `aituner-hwctl`. İkisi de yerleşik benzetim donanımıyla çalışır.
 - Henüz hiçbir şey gerçek donanıma dokunmaz.
 
@@ -24,14 +24,14 @@ AMD, Curve Optimizer dahil Precision Boost Overdrive ayarlarını hız aşırtma
 
 Linux'ta bu ayarlar donanım yazılımına (firmware) kaydedilmez; bilgisayar yeniden başlatılınca sıfırlanır.
 
-Planlanan güvenlik katmanları:
+Güvenlik katmanları. Donanım servisinde uygulandılar ve benzetim üzerinde test edildiler; gerçek donanımda kullanılmaları planlanıyor:
 
 - Donanım servisinin uyguladığı, dil modelinin aşamayacağı kesin sınırlar.
 - Bir ayarın tek adımda ne kadar değişebileceğine üst sınır.
 - Her yazılan değerin geri okunarak doğrulanması.
 - Bir eşik aşıldığında test edilen ayarı geri alan sıcaklık bekçisi.
 - Açılışta çökme algılama: çökme sırasında test edilmekte olan ayar başarısız sayılır ve bilinen son güvenli ayarlar geri yüklenir.
-- Tek tıkla fabrika ayarlarına dönüş.
+- Fabrika ayarlarına dönüş (panelde tek tıklık bir düğme olarak planlanıyor).
 
 ## İçindekiler
 

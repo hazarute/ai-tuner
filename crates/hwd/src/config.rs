@@ -26,8 +26,9 @@ pub enum ConfigError {
 }
 
 /// Settings of the hardware daemon. Every field may be left out of the file;
-/// a missing field takes its default value. Unknown keys are rejected, so a
-/// misspelt setting is not silently replaced by its default.
+/// a missing field takes its default value. Unknown top-level keys are
+/// rejected, so a misspelt top-level setting is not silently replaced by its
+/// default. Keys inside `[hardware.sim]` are not checked this way.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HwdConfig {

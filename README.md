@@ -12,7 +12,7 @@ Early development. Nothing here is ready for end users yet.
 
 What exists today:
 
-- Four Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket.
+- Four Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator.
 - Two programs: the hardware service `aituner-hwd` and a small command-line client `aituner-hwctl`. They run against the built-in simulator.
 - Nothing touches real hardware yet.
 
@@ -24,14 +24,14 @@ AMD treats Precision Boost Overdrive adjustments, including Curve Optimizer, as 
 
 On Linux these settings are not stored in firmware; they reset when the computer restarts.
 
-Planned safety layers:
+Safety layers. They are implemented in the hardware service and tested against the simulator; using them on real hardware is planned:
 
 - Hard limits enforced by the hardware service that the language model cannot override.
 - A cap on how much any setting may change in a single step.
 - Every write verified by reading the value back.
 - A temperature guard that reverts a setting under test when a threshold is exceeded.
 - Crash detection at boot: a setting that was under test during a crash is marked as failed and the last known good settings are restored.
-- A one-click return to factory settings.
+- A return to factory settings (a one-click button is planned for the panel).
 
 ## Table of Contents
 
