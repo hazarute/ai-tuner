@@ -104,6 +104,12 @@ mod fake {
             self
         }
 
+        /// Panics when an expected call never happened.
+        pub(crate) fn assert_done(&self) {
+            let left = self.expected.lock().unwrap().len();
+            assert_eq!(left, 0, "{left} expected call(s) never happened");
+        }
+
         /// Calls made so far, in order.
         pub(crate) fn calls(&self) -> Vec<(String, Vec<String>)> {
             self.calls.lock().unwrap().clone()
@@ -172,6 +178,22 @@ mod fake {
             assert!(!flag.load(Ordering::SeqCst));
             runner.run("x", &[]).unwrap();
             assert!(flag.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        #[should_panic(expected = "never happened")]
+        fn fake_runner_assert_done_panics_when_calls_are_left() {
+            FakeRunner::new()
+                .expect(
+                    "x",
+                    &[],
+                    Ok(CommandOutput {
+                        status: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }),
+                )
+                .assert_done();
         }
 
         #[test]
