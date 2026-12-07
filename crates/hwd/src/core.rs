@@ -27,7 +27,21 @@ use crate::guard;
 use crate::store::{self, EventLog, Store};
 
 /// One value per knob.
-type Values = BTreeMap<KnobId, i32>;
+pub(crate) type Values = BTreeMap<KnobId, i32>;
+
+/// Why hwd does not write to hardware (monitor-only mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MonitorReason {
+    /// No module exposes a writable knob.
+    NoWritableKnob,
+    /// The saved factory values belong to other hardware.
+    HardwareChanged,
+    /// The saved factory values could not be read.
+    FactoryCorrupt,
+    /// Restoring LKG and factory both failed. Only in this case does a
+    /// factory reset still try to write factory values.
+    RevertFailed,
+}
 
 /// Why setting up an [`Hwd`] failed.
 #[derive(Debug)]
@@ -42,7 +56,7 @@ pub enum SetupError {
 
 /// Why writing values to the hardware did not take effect.
 #[derive(Debug)]
-enum WriteFailure {
+pub(crate) enum WriteFailure {
     /// The knob reads back a different value than the one written.
     Mismatch { knob: KnobId, wrote: i32, read: i32 },
     /// The module returned an error.
@@ -80,14 +94,14 @@ impl fmt::Display for WriteFailure {
 
 /// A state file could not be saved. The socket protocol has no storage
 /// error, so this is reported as a hardware error naming the file.
-fn save_error(file: &str, e: io::Error) -> ApiError {
+pub(crate) fn save_error(file: &str, e: io::Error) -> ApiError {
     ApiError::Hardware {
         message: format!("cannot save {file}: {e}"),
     }
 }
 
 /// Every failure of a restore, as one line.
-fn describe(failures: &[WriteFailure]) -> String {
+pub(crate) fn describe(failures: &[WriteFailure]) -> String {
     failures
         .iter()
         .map(ToString::to_string)
@@ -114,7 +128,7 @@ impl Default for Snap {
 }
 
 /// Entries of `values` that differ from `base`.
-fn differing(values: &Values, base: &Values) -> Values {
+pub(crate) fn differing(values: &Values, base: &Values) -> Values {
     values
         .iter()
         .filter(|(k, v)| base.get(*k) != Some(*v))
@@ -124,50 +138,55 @@ fn differing(values: &Values, base: &Values) -> Values {
 
 /// The hardware daemon's state and the operations on it.
 pub struct Hwd {
-    cfg: HwdConfig,
-    modules: Vec<Box<dyn HwModule>>,
+    pub(crate) cfg: HwdConfig,
+    pub(crate) modules: Vec<Box<dyn HwModule>>,
     /// Each knob with the index of the module that owns it.
-    knobs: BTreeMap<KnobId, (usize, KnobSpec)>,
-    hardware_id: String,
-    store: Store,
-    events: EventLog,
-    factory: Values,
-    lkg: Values,
+    pub(crate) knobs: BTreeMap<KnobId, (usize, KnobSpec)>,
+    pub(crate) hardware_id: String,
+    pub(crate) store: Store,
+    pub(crate) events: EventLog,
+    pub(crate) factory: Values,
+    pub(crate) lkg: Values,
     /// Full set of candidate values (LKG with the tested changes on top).
-    candidate: Option<Values>,
+    pub(crate) candidate: Option<Values>,
     /// Values believed to be on the hardware: updated after every write
     /// that succeeded, from the read-back value where there is one.
-    on_hardware: Values,
+    pub(crate) on_hardware: Values,
     /// Values that failed per knob, mirrored in `failures.json`.
-    failures: BTreeMap<KnobId, Vec<i32>>,
-    goal: Option<Goal>,
-    monitor_only: bool,
-    /// Monitor-only mode was entered because restoring LKG and factory both
-    /// failed. A factory reset still tries to write factory values then.
-    revert_failed: bool,
-    guard_tripped: bool,
-    stopped: bool,
-    last_heartbeat: Instant,
+    pub(crate) failures: BTreeMap<KnobId, Vec<i32>>,
+    pub(crate) goal: Option<Goal>,
+    /// Set while hwd does not write to hardware, with the reason.
+    pub(crate) monitor: Option<MonitorReason>,
+    pub(crate) guard_tripped: bool,
+    pub(crate) stopped: bool,
+    pub(crate) last_heartbeat: Instant,
     /// When the current LKG was put on the hardware, if it differs from
     /// factory; used to decide when it counts as stable.
-    lkg_applied_at: Option<Instant>,
+    pub(crate) lkg_applied_at: Option<Instant>,
 }
 
 impl Hwd {
     /// Builds an `Hwd` straight from modules: reads factory values from the
     /// hardware, sets LKG to them and runs none of the boot-time checks.
+    /// Writes no state file.
     #[cfg(test)]
     pub(crate) fn for_test(modules: Vec<Box<dyn HwModule>>, store: Store, cfg: HwdConfig) -> Hwd {
-        Self::assemble(modules, store, cfg, Instant::now()).expect("test hardware sets up")
+        let mut h =
+            Self::assemble(modules, store, cfg, Instant::now()).expect("test hardware sets up");
+        let factory = h.read_hardware().expect("test hardware reads");
+        h.lkg = factory.clone();
+        h.on_hardware = factory.clone();
+        h.factory = factory;
+        h
     }
 
     /// Setup shared by every constructor: maps each knob to its module
     /// (refusing a knob exposed twice), builds the hardware id from the
-    /// sorted module ids, reads the factory values and opens the event log.
-    /// Goes monitor-only when no module exposes a writable knob.
-    #[cfg(test)]
-    fn assemble(
-        mut modules: Vec<Box<dyn HwModule>>,
+    /// sorted module ids and opens the event log. Factory, LKG and
+    /// on-hardware values start empty; the caller fills them. Goes
+    /// monitor-only when no module exposes a writable knob.
+    pub(crate) fn assemble(
+        modules: Vec<Box<dyn HwModule>>,
         store: Store,
         cfg: HwdConfig,
         now: Instant,
@@ -185,18 +204,7 @@ impl Hwd {
         let mut ids: Vec<String> = modules.iter().map(|m| m.hardware_id()).collect();
         ids.sort();
         let hardware_id = ids.join("+");
-        let monitor_only = knobs.is_empty();
-
-        let mut factory = Values::new();
-        for (id, (index, _)) in &knobs {
-            let value = modules[*index]
-                .read_knob(id)
-                .map_err(|error| SetupError::ReadKnob {
-                    knob: id.clone(),
-                    error,
-                })?;
-            factory.insert(id.clone(), value);
-        }
+        let monitor = knobs.is_empty().then_some(MonitorReason::NoWritableKnob);
 
         let events = EventLog::open(&store).map_err(SetupError::Io)?;
         Ok(Hwd {
@@ -206,19 +214,39 @@ impl Hwd {
             hardware_id,
             store,
             events,
-            lkg: factory.clone(),
-            on_hardware: factory.clone(),
-            factory,
+            factory: Values::new(),
+            lkg: Values::new(),
+            on_hardware: Values::new(),
             candidate: None,
             failures: BTreeMap::new(),
             goal: None,
-            monitor_only,
-            revert_failed: false,
+            monitor,
             guard_tripped: false,
             stopped: false,
             last_heartbeat: now,
             lkg_applied_at: None,
         })
+    }
+
+    /// Reads the current value of every knob from the hardware.
+    pub(crate) fn read_hardware(&mut self) -> Result<Values, SetupError> {
+        let mut values = Values::new();
+        for (id, (index, _)) in &self.knobs {
+            let value =
+                self.modules[*index]
+                    .read_knob(id)
+                    .map_err(|error| SetupError::ReadKnob {
+                        knob: id.clone(),
+                        error,
+                    })?;
+            values.insert(id.clone(), value);
+        }
+        Ok(values)
+    }
+
+    /// Whether hwd is in monitor-only mode.
+    pub(crate) fn monitor_only(&self) -> bool {
+        self.monitor.is_some()
     }
 
     /// Configuration the daemon runs with.
@@ -240,7 +268,7 @@ impl Hwd {
     pub fn status(&self) -> Status {
         Status {
             goal: self.goal,
-            monitor_only: self.monitor_only,
+            monitor_only: self.monitor_only(),
             guard_tripped: self.guard_tripped,
             stopped: self.stopped,
             candidate_active: self.candidate.is_some(),
@@ -320,7 +348,7 @@ impl Hwd {
         changes: &[KnobChange],
         now: Instant,
     ) -> Result<(), ApiError> {
-        if self.monitor_only {
+        if self.monitor_only() {
             return Err(ApiError::MonitorOnly);
         }
         if self.guard_tripped {
@@ -418,18 +446,25 @@ impl Hwd {
         let Some(candidate) = &self.candidate else {
             return Err(ApiError::NoCandidate);
         };
-        for (id, value) in differing(candidate, &self.lkg) {
-            let list = self.failures.entry(id).or_default();
-            if !list.contains(&value) {
-                list.push(value);
-            }
-        }
+        let failed = differing(candidate, &self.lkg);
+        self.add_failures(failed);
         let saved = self
             .store
             .write_json(store::FAILURES, &self.failures)
             .map_err(|e| save_error(store::FAILURES, e));
         self.revert_to_lkg(RevertReason::MarkedFailed)?;
         saved
+    }
+
+    /// Adds each value to the failure points of its knob, skipping values
+    /// already known. Only memory changes; the caller saves the file.
+    pub(crate) fn add_failures(&mut self, values: Values) {
+        for (id, value) in values {
+            let list = self.failures.entry(id).or_default();
+            if !list.contains(&value) {
+                list.push(value);
+            }
+        }
     }
 
     /// Puts factory values on the hardware, makes them the LKG, drops the
@@ -440,7 +475,10 @@ impl Hwd {
     /// because a revert failed: then factory values are still attempted, and
     /// monitor-only mode stays on either way.
     pub fn factory_reset(&mut self) -> Result<(), ApiError> {
-        if self.monitor_only && !self.revert_failed {
+        if self
+            .monitor
+            .is_some_and(|r| r != MonitorReason::RevertFailed)
+        {
             return Ok(());
         }
         let factory = self.factory.clone();
@@ -456,8 +494,7 @@ impl Hwd {
 
         if !failures.is_empty() {
             self.log_mismatches(&failures);
-            self.monitor_only = true;
-            self.revert_failed = true;
+            self.monitor = Some(MonitorReason::RevertFailed);
             let message = format!("restoring factory values failed: {}", describe(&failures));
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
@@ -530,7 +567,7 @@ impl Hwd {
                     .is_some_and(|&v| v > factory)
             };
             let on_hardware_above =
-                !self.monitor_only && self.read(&id).is_none_or(|v| v > factory);
+                !self.monitor_only() && self.read(&id).is_none_or(|v| v > factory);
             if above(Some(&self.lkg)) || above(self.candidate.as_ref()) || on_hardware_above {
                 target.insert(id, factory);
             }
@@ -552,7 +589,7 @@ impl Hwd {
                 .map_err(|e| save_error(store::CANDIDATE, e))?;
             self.candidate = Some(candidate);
         }
-        let hardware = if self.monitor_only {
+        let hardware = if self.monitor_only() {
             Ok(())
         } else {
             self.write_verified(&target)
@@ -582,7 +619,7 @@ impl Hwd {
 
     /// Writes every value in `values`, carrying on past failures, so that as
     /// many knobs as possible end up restored. Returns every failure.
-    fn restore(&mut self, values: &Values) -> Vec<WriteFailure> {
+    pub(crate) fn restore(&mut self, values: &Values) -> Vec<WriteFailure> {
         values
             .iter()
             .filter_map(|(id, &value)| self.write_one(id, value).err())
@@ -665,7 +702,7 @@ impl Hwd {
     }
 
     /// Second step of [`Hwd::fall_back`], after restoring LKG failed.
-    fn fall_back_to_factory(&mut self, to_lkg: &[WriteFailure]) -> Result<(), ApiError> {
+    pub(crate) fn fall_back_to_factory(&mut self, to_lkg: &[WriteFailure]) -> Result<(), ApiError> {
         self.log_mismatches(to_lkg);
         let factory = self.factory.clone();
         let to_factory = self.restore(&factory);
@@ -686,8 +723,7 @@ impl Hwd {
         }
 
         self.log_mismatches(&to_factory);
-        self.monitor_only = true;
-        self.revert_failed = true;
+        self.monitor = Some(MonitorReason::RevertFailed);
         let message = format!(
             "restoring last-known-good failed: {}; restoring factory failed: {}",
             describe(to_lkg),
@@ -700,7 +736,7 @@ impl Hwd {
     }
 
     /// Records a `ReadbackMismatch` event for every mismatch in `failures`.
-    fn log_mismatches(&mut self, failures: &[WriteFailure]) {
+    pub(crate) fn log_mismatches(&mut self, failures: &[WriteFailure]) {
         for failure in failures {
             if let WriteFailure::Mismatch { knob, wrote, read } = failure {
                 self.log(EventKind::ReadbackMismatch {
@@ -725,7 +761,7 @@ impl Hwd {
     }
 
     /// Appends an event. A failure to record it never stops the operation.
-    fn log(&mut self, kind: EventKind) {
+    pub(crate) fn log(&mut self, kind: EventKind) {
         if let Err(e) = self.events.push(kind) {
             eprintln!("hwd: cannot record event: {e}");
         }
