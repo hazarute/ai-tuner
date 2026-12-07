@@ -12,13 +12,15 @@ Erken geliştirme aşamasında. Henüz son kullanıcıya hazır bir şey yok.
 
 Bugün var olanlar:
 
-- Dört Rust kütüphane paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisinin ilk parçası (`aituner-hwd`); bu parça şu an yalnızca sınır denetimi mantığını içerir.
-- Henüz çalıştırılabilir bir program yok.
-- Hiçbir şey gerçek donanıma dokunmaz. Her şey benzetim üzerinde çalışır.
+- Dört Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisi (`aituner-hwd`); servis sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir.
+- İki program: donanım servisi `aituner-hwd` ve küçük bir komut satırı istemcisi `aituner-hwctl`. İkisi de yerleşik benzetim donanımıyla çalışır.
+- Henüz hiçbir şey gerçek donanıma dokunmaz.
 
 ## Güvenlik uyarısı
 
 Undervolt yapmak ve hız ya da güç sınırlarını değiştirmek sistemi kararsız hâle getirebilir: uygulamalar kapanabilir, sistem donabilir ya da yeniden başlayabilir, kaydedilmemiş işler kaybolabilir. Bu yazılım hiçbir garanti vermez (bkz. [Lisans](#lisans)). Kullanım sorumluluğu size aittir.
+
+AMD, Curve Optimizer dahil Precision Boost Overdrive ayarlarını hız aşırtma (overclock) sayar; bu, işlemcinizin garantisini etkileyebilir. Kullanmadan önce donanım üreticinizin garanti koşullarına bakın.
 
 Linux'ta bu ayarlar donanım yazılımına (firmware) kaydedilmez; bilgisayar yeniden başlatılınca sıfırlanır.
 
@@ -53,6 +55,7 @@ AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım 
 ## Özellikler
 
 - **Üç hedef:** *Serin ve sessiz*, *Serin ama performanslı*, *Sınırları zorla*. — Planlandı
+- **Resmî olarak izin verilen her ayar:** yapay zekânın, üreticinin resmî olarak izin verdiği her ayarla çalışması amaçlanır: güç sınırları, hız sınırları, voltaj/frekans eğrisi kaydırmaları ve fan denetimi. Her hedef ayarları fabrika değerlerinin altına indirebilir; fabrika değerlerinin üstüne yalnızca *Sınırları zorla* çıkabilir, o da yalnızca resmî olarak izin verilen aralıklar içinde. — Planlandı
 - **İki test zamanı:** normal kullanım sırasında ya da yalnızca bilgisayar boştayken. — Planlandı
 - **Dil modelinin verdiği kararlar:** model kendi takip planını sabit bir JSON biçiminde yazar ve günceller; ürettiği her sayı donanıma ulaşmadan önce denetlenir. — Planlandı
 - **Kendi modelinizi kullanın:** kendi API anahtarınızla OpenRouter ya da Groq üzerinden bağlanın. — Planlandı
@@ -91,11 +94,31 @@ cargo build
 cargo test
 ```
 
-Derleme şu an yalnızca kütüphane üretir.
+Derleme `target/debug/` altında iki program üretir: `aituner-hwd` ve `aituner-hwctl`. Bunları benzetimle çalıştırmak için [Kullanım](#kullanım) bölümüne bakın.
 
 ## Kullanım
 
-Henüz son kullanıcıya yönelik bir kullanım yok. Benzetim donanımıyla çalıştırma talimatları, çalıştırılabilir bir program olduğunda eklenecek.
+Henüz son kullanıcıya yönelik bir kullanım yok. Geliştiriciler donanım servisini yerleşik benzetim donanımıyla çalıştırabilir.
+
+### Benzetimle çalıştırma
+
+Donanım servisini örnek yapılandırmayla başlatın. Soket ve durum dosyaları `/tmp/aituner-sim` altına yazılır, bu yüzden root yetkisi gerekmez:
+
+```sh
+cargo run -p aituner-hwd -- --config examples/hwd-sim.toml
+```
+
+Başka bir terminalde `aituner-hwctl` ile istek gönderin. Bir ayar uygulamadan önce hedef seçin:
+
+```sh
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock status
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock goal cool_performance
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock apply cpu.co.core3=-5
+```
+
+Her komut yanıtı tek satırlık JSON olarak yazar; servis isteği reddederse çıkış kodu 1 olur. `--help` bütün komutları listeler. Servisi Ctrl+C ile durdurun. Fabrika değerlerinden yeniden başlamak için `/tmp/aituner-sim` dizinini silin.
+
+Bu sürüm gerçek donanıma hiçbir zaman yazmaz: kullanabildiği tek donanım benzetimdir.
 
 ## Yol haritası
 

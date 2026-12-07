@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Hardware daemon for AI Tuner"
+default-run = "aituner-hwd"
 
 [features]
 default = ["sim"]
@@ -13,12 +14,13 @@ sim = ["dep:aituner-hw-sim"]
 aituner-schema = { path = "../schema" }
 aituner-hw-api = { path = "../hw-api" }
 aituner-hw-sim = { path = "../hw-sim", optional = true }
+clap = { version = "4.6.10", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+toml.workspace = true
 
 [dev-dependencies]
 aituner-hw-sim = { path = "../hw-sim" }
 tempfile.workspace = true
-toml.workspace = true

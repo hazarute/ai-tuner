@@ -12,13 +12,15 @@ Early development. Nothing here is ready for end users yet.
 
 What exists today:
 
-- Four Rust library crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the first part of the hardware service (`aituner-hwd`), which currently contains only the limit-checking logic.
-- No runnable programs yet.
-- Nothing touches real hardware. Everything runs against the simulator.
+- Four Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket.
+- Two programs: the hardware service `aituner-hwd` and a small command-line client `aituner-hwctl`. They run against the built-in simulator.
+- Nothing touches real hardware yet.
 
 ## Safety notice
 
 Undervolting and changing clock or power limits can make a system unstable: applications may crash, the system may freeze or reboot, and unsaved work may be lost. This software comes with no warranty (see [License](#license)). Use it at your own risk.
+
+AMD treats Precision Boost Overdrive adjustments, including Curve Optimizer, as overclocking, which may affect your processor's warranty. Check your hardware manufacturer's warranty terms before use.
 
 On Linux these settings are not stored in firmware; they reset when the computer restarts.
 
@@ -53,6 +55,7 @@ AI Tuner is designed to hand this trial-and-error loop to a language model while
 ## Features
 
 - **Three goals:** *Cool and quiet*, *Cool but performant*, *Push the limits*. — Planned
+- **Every official adjustment:** the AI is meant to work with every adjustment the manufacturer officially allows: power limits, clock limits, voltage/frequency curve offsets and fan control. Every goal may lower settings below factory values; only *Push the limits* may raise them above factory, and only within the officially allowed ranges. — Planned
 - **Two test schedules:** during normal use, or only while the computer is idle. — Planned
 - **LLM-driven decisions:** the model writes and updates its own monitoring plan in a fixed JSON format; every number it produces is checked before reaching hardware. — Planned
 - **Bring your own model:** connect through OpenRouter or Groq with your own API key. — Planned
@@ -91,11 +94,31 @@ cargo build
 cargo test
 ```
 
-The build currently produces libraries only.
+The build produces two programs, `aituner-hwd` and `aituner-hwctl`, in `target/debug/`. See [Usage](#usage) to run them against the simulator.
 
 ## Usage
 
-There is no end-user usage yet. Instructions for running against the simulated hardware will be added once a runnable program exists.
+There is no end-user usage yet. Developers can run the hardware service against the built-in simulator.
+
+### Running with the simulator
+
+Start the hardware service with the example configuration. Its socket and state go to `/tmp/aituner-sim`, so no root rights are needed:
+
+```sh
+cargo run -p aituner-hwd -- --config examples/hwd-sim.toml
+```
+
+In another terminal, send requests with `aituner-hwctl`. Set a goal before applying a setting:
+
+```sh
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock status
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock goal cool_performance
+cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.sock apply cpu.co.core3=-5
+```
+
+Each command prints the answer as one line of JSON and exits with code 1 if the service refuses the request. `--help` lists every command. Stop the service with Ctrl+C. Delete `/tmp/aituner-sim` to start again from factory values.
+
+This version never writes to real hardware: the only hardware it can drive is the simulator.
 
 ## Roadmap
 

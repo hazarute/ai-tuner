@@ -1,0 +1,13 @@
+# aituner-hwd running against the built-in simulator. Nothing is written to
+# real hardware. Socket and state live in a temporary directory, so no root
+# rights are needed.
+#
+#   cargo run -p aituner-hwd -- --config examples/hwd-sim.toml
+#
+# Delete /tmp/aituner-sim to start again from factory values.
+
+socket_path = "/tmp/aituner-sim/hwd.sock"
+state_dir = "/tmp/aituner-sim/state"
+
+# Simulated 8-core CPU and a GPU, with default settings.
+[hardware.sim]
