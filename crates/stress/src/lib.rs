@@ -29,6 +29,21 @@ enum Fault {
     Every,
 }
 
+impl Fault {
+    fn corrupts(self, index: u64) -> bool {
+        match self {
+            Fault::None => {
+                let _ = index;
+                false
+            }
+            #[cfg(test)]
+            Fault::At(at) => at == index,
+            #[cfg(test)]
+            Fault::Every => true,
+        }
+    }
+}
+
 /// What one worker found: the first few details and the true total.
 #[derive(Default)]
 struct Findings {
@@ -66,14 +81,8 @@ impl Ctx<'_> {
     }
 
     fn iterate(&self, cpu: u32, load: Load, out: &mut Findings) {
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let corrupt = match self.fault {
-            Fault::None => false,
-            #[cfg(test)]
-            Fault::At(at) => at == n,
-            #[cfg(test)]
-            Fault::Every => true,
-        };
+        let index = self.counter.fetch_add(1, Ordering::Relaxed);
+        let corrupt = self.fault.corrupts(index);
         let bad = match load {
             Load::Light => self.workloads.light_iteration(corrupt),
             Load::Heavy => self.workloads.heavy_iteration(corrupt),
