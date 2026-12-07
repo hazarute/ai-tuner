@@ -103,8 +103,9 @@ impl<R: CommandRunner> LinuxWatchdog<R> {
         Self::read_flag(&self.device_dir().join("nowayout"), "0", "1")
     }
 
-    /// Status without taking the lock. A file that cannot be read counts as
-    /// "not running" / "nowayout off"; callers that need to tell the
+    /// Status without taking the lock. A file that cannot be read, or whose
+    /// content is not recognised, counts as "not running" / "nowayout off";
+    /// callers that need to tell the
     /// difference read the files themselves.
     fn status_unlocked(&self) -> WatchdogStatus {
         let available = self.available();
@@ -150,6 +151,12 @@ impl<R: CommandRunner> LinuxWatchdog<R> {
 
     /// Loads the module and arms systemd's watchdog.
     fn start(&self) -> Result<(), PlatformError> {
+        if self.timeout_us == 0 {
+            // A zero would switch the watchdog off instead of arming it.
+            return Err(PlatformError::Io(
+                "watchdog timeout must not be zero".to_string(),
+            ));
+        }
         self.run_checked("modprobe", &[DRIVER])?;
         self.set_property(self.timeout_us)
     }
@@ -175,9 +182,17 @@ impl<R: CommandRunner> LinuxWatchdog<R> {
     }
 
     fn enable(&self) -> Result<WatchdogStatus, PlatformError> {
+        let was_enabled = self.saved_enabled();
         self.start()?;
         if let Err(e) = self.write_state() {
-            let _ = self.remove_state();
+            // The state file is written through a rename, so a failed write
+            // leaves any earlier choice in place; nothing is deleted here.
+            if was_enabled {
+                // A watchdog that was already requested keeps running.
+                return Err(PlatformError::Io(format!(
+                    "cannot save watchdog state: {e}"
+                )));
+            }
             // The property is already set. With nowayout on (or unknown, as
             // the module was just loaded and the file should exist) a zero
             // would reboot the computer, so it stays.
@@ -207,7 +222,7 @@ impl<R: CommandRunner> LinuxWatchdog<R> {
             (Ok(true), Ok(true)) | (Err(_), _) | (_, Err(_)) => needs_reboot = true,
             _ => {
                 self.set_property(0)?;
-                if self.read_running().unwrap_or(false) {
+                if !matches!(self.read_running(), Ok(false)) {
                     needs_reboot = true;
                 }
             }
@@ -433,6 +448,55 @@ mod tests {
         assert!(wd.set_enabled(true).is_err());
         assert_eq!(wd.runner.calls().len(), 2);
         wd.runner.assert_done();
+    }
+
+    #[test]
+    fn failed_re_enable_keeps_saved_choice_and_running_watchdog() {
+        let fx = Fixture::new();
+        fx.with_device("active\n", "0\n");
+        fx.with_saved();
+        // A directory in the way of the temporary file makes the write fail.
+        fs::create_dir(fx.dir.path().join("state/watchdog.json.tmp")).unwrap();
+        let runner = FakeRunner::new()
+            .expect("modprobe", &[DRIVER], ok())
+            .expect("busctl", &busctl_args("30000000"), ok());
+        let wd = fx.watchdog(runner);
+        let err = wd.set_enabled(true).unwrap_err();
+        assert!(matches!(err, PlatformError::Io(_)));
+        assert_eq!(
+            wd.runner.calls(),
+            vec![modprobe_call(), busctl_call("30000000")]
+        );
+        assert!(fx.state_file().exists());
+        assert!(wd.saved_enabled());
+        wd.runner.assert_done();
+    }
+
+    #[test]
+    fn disable_with_garbage_state_after_zero_needs_reboot() {
+        let fx = Fixture::new();
+        fx.with_device("active\n", "0\n");
+        fx.with_saved();
+        let state = fx.device().join("state");
+        let runner = FakeRunner::new().expect_with("busctl", &busctl_args("0"), ok(), move || {
+            fs::write(&state, "garbage\n").unwrap();
+        });
+        let wd = fx.watchdog(runner);
+        let status = wd.set_enabled(false).unwrap();
+        assert!(status.change_needs_reboot);
+        wd.runner.assert_done();
+    }
+
+    #[test]
+    fn zero_timeout_is_rejected_without_commands() {
+        let fx = Fixture::new();
+        fx.with_device("inactive\n", "0\n");
+        fs::create_dir_all(fx.root()).unwrap();
+        let wd = LinuxWatchdog::new(fx.root(), fx.state_file(), 0, FakeRunner::new());
+        assert!(matches!(wd.set_enabled(true), Err(PlatformError::Io(_))));
+        fx.with_saved();
+        assert!(matches!(wd.apply_at_start(), Err(PlatformError::Io(_))));
+        assert!(wd.runner.calls().is_empty());
     }
 
     #[test]

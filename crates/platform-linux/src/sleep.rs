@@ -386,11 +386,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the real system bus"]
     async fn real_logind_delay_inhibitor() {
-        assert!(!listed_locks().contains("take back a candidate setting"));
+        // Another running service may hold its own lock with the same text,
+        // so only the change in the count is checked.
+        let count = || {
+            listed_locks()
+                .lines()
+                .filter(|l| l.contains("take back a candidate setting"))
+                .count()
+        };
+        let before = count();
         let mut events = LogindSleepEvents::connect().await.unwrap();
-        assert!(listed_locks().contains("take back a candidate setting"));
+        assert_eq!(count(), before + 1);
         events.ready_for_sleep();
-        assert!(!listed_locks().contains("take back a candidate setting"));
+        assert_eq!(count(), before);
     }
 
     #[tokio::test]
