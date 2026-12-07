@@ -1083,7 +1083,6 @@ mod tests {
         }
     }
 
-    /// The candidate values saved in the marker.
     /// The marker names the stable direction of every knob it holds values
     /// for, as the exposed knobs state it.
     fn assert_marker_dirs(h: &Hwd, dir: &TempDir) {
@@ -1098,6 +1097,7 @@ mod tests {
         }
     }
 
+    /// The candidate values saved in the marker.
     fn file_candidate(dir: &TempDir) -> BTreeMap<KnobId, i32> {
         file_marker(dir).values
     }

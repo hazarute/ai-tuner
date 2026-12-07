@@ -21,8 +21,8 @@ pub const FACTORY: &str = "factory.json";
 pub const LKG: &str = "lkg.json";
 /// Currently selected goal.
 pub const GOAL: &str = "goal.json";
-/// Candidate values and the LKG they were built on, as `CandidateFile`;
-/// present while a candidate is on hardware.
+/// Candidate values, the LKG they were built on and each knob's stable
+/// direction, as `CandidateFile`; present while a candidate is on hardware.
 pub const CANDIDATE: &str = "candidate.pending";
 /// Marker written on orderly shutdown.
 pub const CLEAN: &str = "clean_shutdown";
@@ -66,7 +66,8 @@ pub struct CandidateFile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum CandidateMarker {
-    /// The current format.
+    /// The based format, in two on-disk shapes: with the per-knob stable
+    /// directions (`dirs`) and without them.
     Based(CandidateFile),
     /// The earlier format: only the full set of candidate values, with no
     /// record of the LKG it was built on.
@@ -412,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_marker_reads_both_formats() {
+    fn candidate_marker_reads_all_formats() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
 
