@@ -13,6 +13,28 @@ use std::time::{Duration, Instant};
 use workloads::Workloads;
 
 const SLEEP_SLICE: Duration = Duration::from_millis(50);
+/// Longest run a single call may take; longer requests are capped.
+const MAX_DURATION: Duration = Duration::from_secs(86_400);
+/// Most mismatch details kept per CPU (the total is still counted).
+const MAX_DETAILS_PER_CPU: usize = 10;
+
+/// Which iterations get their result corrupted (tests only ever use the
+/// non-`None` variants).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    #[cfg(test)]
+    At(u64),
+    #[cfg(test)]
+    Every,
+}
+
+/// What one worker found: the first few details and the true total.
+#[derive(Default)]
+struct Findings {
+    kept: Vec<Mismatch>,
+    count: u64,
+}
 
 #[derive(Clone, Copy)]
 enum Load {
@@ -35,7 +57,7 @@ struct Ctx<'a> {
     deadline: Instant,
     /// Global iteration counter, shared by all workers.
     counter: &'a AtomicU64,
-    fault_at: Option<u64>,
+    fault: Fault,
 }
 
 impl Ctx<'_> {
@@ -43,19 +65,28 @@ impl Ctx<'_> {
         self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 
-    fn iterate(&self, cpu: u32, load: Load, out: &mut Vec<Mismatch>) {
+    fn iterate(&self, cpu: u32, load: Load, out: &mut Findings) {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let corrupt = self.fault_at == Some(n);
+        let corrupt = match self.fault {
+            Fault::None => false,
+            #[cfg(test)]
+            Fault::At(at) => at == n,
+            #[cfg(test)]
+            Fault::Every => true,
+        };
         let bad = match load {
             Load::Light => self.workloads.light_iteration(corrupt),
             Load::Heavy => self.workloads.heavy_iteration(corrupt),
         };
         if let Some(detail) = bad {
-            out.push(Mismatch {
-                cpu,
-                workload: load.name().to_string(),
-                detail,
-            });
+            out.count += 1;
+            if out.kept.len() < MAX_DETAILS_PER_CPU {
+                out.kept.push(Mismatch {
+                    cpu,
+                    workload: load.name().to_string(),
+                    detail,
+                });
+            }
         }
     }
 
@@ -104,7 +135,7 @@ fn worker(
     ctx: &Ctx<'_>,
     core: core_affinity::CoreId,
     pattern: &Pattern,
-) -> Result<Vec<Mismatch>, StressError> {
+) -> Result<Findings, StressError> {
     if !core_affinity::set_for_current(core) {
         return Err(StressError::Affinity(format!(
             "could not pin thread to cpu {}",
@@ -112,7 +143,7 @@ fn worker(
         )));
     }
     let cpu = core.id as u32;
-    let mut out = Vec::new();
+    let mut out = Findings::default();
     match pattern {
         Pattern::SingleCoreLight { .. } => {
             while !ctx.stopped() {
@@ -148,7 +179,7 @@ fn run_inner(
     pattern: &Pattern,
     duration: Duration,
     cancel: &AtomicBool,
-    fault_at: Option<u64>,
+    fault: Fault,
 ) -> Result<StressReport, StressError> {
     if duration.is_zero() {
         return Err(StressError::ZeroDuration);
@@ -161,19 +192,23 @@ fn run_inner(
     let workloads = Workloads::new();
     let counter = AtomicU64::new(0);
     let start = Instant::now();
+    let deadline = start
+        .checked_add(duration.min(MAX_DURATION))
+        .unwrap_or(start);
     let ctx = Ctx {
         workloads: &workloads,
         cancel,
-        deadline: start + duration,
+        deadline,
         counter: &counter,
-        fault_at,
+        fault,
     };
 
     let mut mismatches = Vec::new();
+    let mut mismatch_count = 0u64;
     if matches!(pattern, Pattern::Idle) {
         ctx.sleep_until(ctx.deadline);
     } else {
-        let results: Vec<Result<Vec<Mismatch>, StressError>> = std::thread::scope(|s| {
+        let results: Vec<Result<Findings, StressError>> = std::thread::scope(|s| {
             let handles: Vec<_> = cores
                 .iter()
                 .map(|&core| {
@@ -187,7 +222,9 @@ fn run_inner(
                 .collect()
         });
         for r in results {
-            mismatches.extend(r?);
+            let found = r?;
+            mismatch_count += found.count;
+            mismatches.extend(found.kept);
         }
     }
 
@@ -195,6 +232,7 @@ fn run_inner(
         pattern: pattern.clone(),
         ran_ms: start.elapsed().as_millis() as u64,
         iterations: counter.load(Ordering::Relaxed),
+        mismatch_count,
         mismatches,
     })
 }
@@ -205,7 +243,7 @@ pub fn run(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, None)
+    run_inner(pattern, duration, cancel, Fault::None)
 }
 
 /// Like [`run`], but corrupts the computed result of exactly iteration
@@ -217,7 +255,17 @@ pub(crate) fn run_with_fault(
     cancel: &AtomicBool,
     fault_at_iteration: u64,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Some(fault_at_iteration))
+    run_inner(pattern, duration, cancel, Fault::At(fault_at_iteration))
+}
+
+/// Like [`run_with_fault`], but corrupts every iteration.
+#[cfg(test)]
+pub(crate) fn run_with_fault_every_iteration(
+    pattern: &Pattern,
+    duration: Duration,
+    cancel: &AtomicBool,
+) -> Result<StressReport, StressError> {
+    run_inner(pattern, duration, cancel, Fault::Every)
 }
 
 #[cfg(test)]
@@ -268,12 +316,32 @@ mod tests {
     fn injected_fault_is_reported() {
         let cancel = AtomicBool::new(false);
         let r = run_with_fault(&Pattern::SingleCoreLight { cpu: 0 }, MS(200), &cancel, 3).unwrap();
+        assert_eq!(r.mismatch_count, 1);
         assert_eq!(r.mismatches.len(), 1);
         assert_eq!(r.mismatches[0].workload, "light");
         assert_eq!(r.mismatches[0].cpu, 0);
         let r = run_with_fault(&Pattern::SingleCoreHeavy { cpu: 0 }, MS(200), &cancel, 2).unwrap();
         assert_eq!(r.mismatches.len(), 1);
+        assert_eq!(r.mismatch_count, 1);
         assert_eq!(r.mismatches[0].workload, "heavy");
+    }
+
+    #[test]
+    fn mismatch_details_are_bounded_but_count_is_true() {
+        let cancel = AtomicBool::new(false);
+        let r =
+            run_with_fault_every_iteration(&Pattern::SingleCoreLight { cpu: 0 }, MS(300), &cancel)
+                .unwrap();
+        assert!(r.mismatch_count > 10, "count {}", r.mismatch_count);
+        assert!(r.mismatches.len() <= 10);
+        assert_eq!(r.mismatch_count, r.iterations);
+    }
+
+    #[test]
+    fn huge_duration_does_not_panic() {
+        let cancel = AtomicBool::new(true);
+        let r = run(&Pattern::Idle, Duration::MAX, &cancel).unwrap();
+        assert_eq!(r.iterations, 0);
     }
 
     #[test]
@@ -375,6 +443,7 @@ mod tests {
             },
             ran_ms: 5,
             iterations: 7,
+            mismatch_count: 1,
             mismatches: vec![Mismatch {
                 cpu: 2,
                 workload: "light".into(),

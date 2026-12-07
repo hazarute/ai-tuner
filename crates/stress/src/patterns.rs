@@ -34,6 +34,8 @@ pub struct StressReport {
     pub pattern: Pattern,
     pub ran_ms: u64,
     pub iterations: u64,
+    /// True total of failed verifications; `mismatches` keeps only the first few per CPU.
+    pub mismatch_count: u64,
     pub mismatches: Vec<Mismatch>,
 }
 
