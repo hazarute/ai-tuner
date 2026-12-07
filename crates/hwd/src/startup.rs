@@ -8,12 +8,12 @@ use std::io;
 use std::time::Instant;
 
 use aituner_hw_api::HwModule;
-use aituner_schema::{ApiError, EventKind, Goal, KnobId, RevertReason};
+use aituner_schema::{ApiError, Direction, EventKind, Goal, KnobId, RevertReason};
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
-use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, ReadOutcome, Store};
+use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, OwnChange, ReadOutcome, Store};
 
 /// Why hwd could not start.
 #[derive(Debug, thiserror::Error)]
@@ -247,8 +247,10 @@ impl Hwd {
     /// is not tripped (a trip saved earlier stays on disk).
     ///
     /// The candidate marker says which values the candidate itself changed
-    /// (see [`CandidateMarker::failure_points`]), so what is blamed does not
-    /// depend on when `lkg.json` was last saved. `saved_factory` is every
+    /// (see [`CandidateMarker::own_changes`]), so what is blamed does not
+    /// depend on when `lkg.json` was last saved. Of those, only the values
+    /// that moved a knob away from its stable direction become failure
+    /// points (see [`Hwd::moved_away_from_stable`]). `saved_factory` is every
     /// value of the factory file; `plain_base` is the saved LKG over every
     /// knob the saved files know, used for a marker without a base.
     fn check_boot(
@@ -266,10 +268,22 @@ impl Hwd {
             // that, with unknown values.
             let marker: Option<CandidateMarker> = self.load(store::CANDIDATE);
             if unclean {
-                let values = marker
-                    .map(|m| m.failure_points(saved_factory, plain_base))
+                let changes = marker
+                    .map(|m| m.own_changes(saved_factory, plain_base))
                     .unwrap_or_default();
-                self.add_failures(values.clone());
+                // The event lists everything the candidate changed; only
+                // values that moved away from stability become failure
+                // points.
+                let values: Values = changes
+                    .iter()
+                    .map(|(id, c)| (id.clone(), c.value))
+                    .collect();
+                let failed: Values = changes
+                    .iter()
+                    .filter(|&(id, c)| self.moved_away_from_stable(id, c))
+                    .map(|(id, c)| (id.clone(), c.value))
+                    .collect();
+                self.add_failures(failed);
                 self.store.write_json(store::FAILURES, &self.failures)?;
                 self.log(EventKind::CandidateCrashed { values });
             } else {
@@ -305,6 +319,22 @@ impl Hwd {
         self.store.write_json(store::GUARD, &guard)?;
         self.guard_tripped = guard.tripped;
         Ok(())
+    }
+
+    /// Whether `change` moved the knob away from its stable direction, the
+    /// only kind of move that can be blamed for a crash. A move toward
+    /// stability cannot plausibly have caused one, and blaming it would
+    /// forbid ever going back (a failure at CO 0 would rule out every
+    /// undervolt). A change that cannot be judged, because its earlier
+    /// value or the knob is unknown, counts as away.
+    fn moved_away_from_stable(&self, id: &KnobId, change: &OwnChange) -> bool {
+        let (Some(from), Some((_, spec))) = (change.from, self.knobs.get(id)) else {
+            return true;
+        };
+        match spec.stable_direction {
+            Direction::Increase => change.value < from,
+            Direction::Decrease => change.value > from,
+        }
     }
 
     /// Writes the boot values to every knob and verifies them (step 7).
@@ -745,10 +775,93 @@ mod tests {
         base.remove(&k("cpu.co.core6"));
         let mut values = values;
         values.insert(k("cpu.co.core6"), -3);
-        let (dir, _h) = boot_after_crash_with_marker(&CandidateFile { base, values });
+        // Core 7 moved up from its factory value, toward stability.
+        values.insert(k("cpu.co.core7"), 2);
+        let (dir, h) = boot_after_crash_with_marker(&CandidateFile { base, values });
         assert_eq!(
             failures_of(&dir),
             BTreeMap::from([(k("cpu.co.core6"), vec![-3])])
+        );
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k("cpu.co.core6"), -3), (k("cpu.co.core7"), 2)])
+            }]
+        );
+    }
+
+    #[test]
+    fn plain_marker_blames_only_moves_away_from_stable() {
+        // Earlier format: core 3 goes up from the saved LKG (-5 to 0),
+        // core 4 down.
+        let mut candidate = sim_factory();
+        candidate.insert(k(C3), 0);
+        candidate.insert(k(C4), -5);
+        let (dir, h) = boot_after_crash_with_marker(&candidate);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C4), vec![-5])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C3), 0), (k(C4), -5)])
+            }]
+        );
+    }
+
+    #[test]
+    fn candidate_moving_a_knob_toward_stable_is_not_a_failure_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        // Core 3 goes back up from LKG's -5 to factory, core 4 down to -5.
+        h.apply_candidate(&[ch(C3, 0), ch(C4, -5)], Instant::now())
+            .unwrap();
+        drop(h);
+
+        let (h, _sim) = boot(&dir);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C4), vec![-5])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C3), 0), (k(C4), -5)])
+            }]
+        );
+    }
+
+    /// First start under `push_limits` with the power limit promoted to 295
+    /// (factory is 285), then `candidate` applied and a crash.
+    fn crash_with_power_candidate(power: i32) -> (TempDir, Hwd) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch(POWER, power)], now).unwrap();
+        drop(h);
+        let (h, _sim) = boot_with(&dir, SimConfig::default(), Instant::now());
+        (dir, h)
+    }
+
+    #[test]
+    fn raising_a_power_limit_is_a_failure_point() {
+        let (dir, h) = crash_with_power_candidate(300);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(POWER), vec![300])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(POWER), 300)])
+            }]
+        );
+    }
+
+    #[test]
+    fn lowering_a_power_limit_is_not_a_failure_point() {
+        let (dir, h) = crash_with_power_candidate(290);
+        assert!(!exists(&dir, store::FAILURES) || failures_of(&dir).is_empty());
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(POWER), 290)])
+            }]
         );
     }
 

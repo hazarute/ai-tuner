@@ -70,34 +70,43 @@ pub enum CandidateMarker {
 }
 
 impl CandidateMarker {
-    /// The candidate values that count as failure points after a crash.
+    /// The candidate's own changes: every value that differs from what the
+    /// candidate was built on, with that earlier value, if one is known.
     ///
-    /// With a recorded base these are the values that differ from it; a
-    /// knob the base does not hold counts only if it differs from its value
-    /// in `factory` (every value of the factory file). Without one they are
-    /// the values that differ from `saved_lkg`, the saved LKG over every
-    /// knob the saved files know.
-    pub fn failure_points(
+    /// With a recorded base that is the base's value; a knob the base does
+    /// not hold is compared with its value in `factory` (every value of the
+    /// factory file). Without a base it is the value in `saved_lkg`, the
+    /// saved LKG over every knob the saved files know.
+    pub fn own_changes(
         &self,
         factory: &BTreeMap<KnobId, i32>,
         saved_lkg: &BTreeMap<KnobId, i32>,
-    ) -> BTreeMap<KnobId, i32> {
+    ) -> BTreeMap<KnobId, OwnChange> {
         let (values, base) = match self {
             CandidateMarker::Based(file) => (&file.values, Some(&file.base)),
             CandidateMarker::Plain(values) => (values, None),
         };
         values
             .iter()
-            .filter(|&(id, value)| {
-                let expected = match base {
+            .filter_map(|(id, &value)| {
+                let from = match base {
                     Some(base) => base.get(id).or_else(|| factory.get(id)),
                     None => saved_lkg.get(id),
-                };
-                expected != Some(value)
+                }
+                .copied();
+                (from != Some(value)).then(|| (id.clone(), OwnChange { value, from }))
             })
-            .map(|(id, value)| (id.clone(), *value))
             .collect()
     }
+}
+
+/// One value a candidate changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnChange {
+    /// The candidate's value.
+    pub value: i32,
+    /// The value it was changed from, if known.
+    pub from: Option<i32>,
 }
 
 /// Contents of `GUARD`.
