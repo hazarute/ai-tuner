@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_hw_sim::{SimConfig, build};
+use aituner_platform::NoKernelLog;
 use aituner_schema::{
     EventKind, Goal, KnobChange, KnobId, KnobSpec, RevertReason, Sample, ThermalLimit,
 };
@@ -109,7 +110,7 @@ fn start(dir: &TempDir, faults: &Faults) -> Hwd {
             }) as Box<dyn HwModule>
         })
         .collect();
-    Hwd::start(&cfg(dir), modules, Instant::now()).expect("hwd starts")
+    Hwd::start(&cfg(dir), modules, &NoKernelLog, Instant::now()).expect("hwd starts")
 }
 
 /// One operation to be stopped at every step.
@@ -174,7 +175,7 @@ impl Scenario {
     /// Restarts hwd on the state the crash left and checks what it blamed.
     fn check_boot(&self, dir: &TempDir, marker: bool, blameless: bool, stop_before: usize) {
         let (modules, _sim) = build(&SimConfig::default());
-        let h = Hwd::start(&cfg(dir), modules, Instant::now()).expect("hwd restarts");
+        let h = Hwd::start(&cfg(dir), modules, &NoKernelLog, Instant::now()).expect("hwd restarts");
         let at = format!("crash before step {stop_before}");
 
         let failures = read_failures(dir);

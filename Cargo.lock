@@ -26,6 +26,8 @@ version = "0.1.0"
 dependencies = [
  "aituner-hw-api",
  "aituner-hw-sim",
+ "aituner-platform",
+ "aituner-platform-linux",
  "aituner-schema",
  "clap",
  "serde",

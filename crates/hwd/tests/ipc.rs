@@ -11,6 +11,7 @@ use aituner_hw_sim::{SimConfig, SimHandle, build};
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::server::{Shared, bind, handle, run_watchdog, serve};
+use aituner_platform::NoKernelLog;
 use aituner_schema::{Goal, KnobId, KnobSpec, Request, Response, Sample, ThermalLimit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -41,7 +42,7 @@ fn config(dir: &TempDir, max_line_bytes: usize) -> HwdConfig {
 
 fn start_hwd(cfg: &HwdConfig) -> (Shared, SimHandle) {
     let (modules, sim) = build(&SimConfig::default());
-    let hwd = Hwd::start(cfg, modules, Instant::now()).expect("hwd starts");
+    let hwd = Hwd::start(cfg, modules, &NoKernelLog, Instant::now()).expect("hwd starts");
     (Arc::new(tokio::sync::Mutex::new(hwd)), sim)
 }
 
@@ -410,7 +411,7 @@ async fn mark_failed_and_guard_errors_pass_through() {
 fn handle_maps_requests() {
     let dir = tempfile::tempdir().unwrap();
     let (modules, _sim) = build(&SimConfig::default());
-    let mut h = Hwd::start(&config(&dir, 65536), modules, Instant::now()).unwrap();
+    let mut h = Hwd::start(&config(&dir, 65536), modules, &NoKernelLog, Instant::now()).unwrap();
 
     assert_eq!(
         handle(&mut h, Request::Hello),
@@ -570,7 +571,7 @@ async fn panicking_request_affects_only_its_connection() {
         })
         .collect();
     let hwd: Shared = Arc::new(tokio::sync::Mutex::new(
-        Hwd::start(&cfg, modules, Instant::now()).unwrap(),
+        Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap(),
     ));
     let listener = bind(&cfg.socket_path, 0o660).unwrap();
     tokio::spawn(serve(listener, hwd.clone(), 65536));

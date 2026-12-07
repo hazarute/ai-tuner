@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
+use aituner_hwd::platform_registry::platform_for;
 use aituner_hwd::registry;
 use aituner_hwd::server::{Shared, bind, run_watchdog, serve};
 use clap::Parser;
@@ -56,7 +57,8 @@ async fn run(args: Args) -> Result<Infallible, String> {
         .map_err(|e| format!("cannot open socket {}: {e}", cfg.socket_path.display()))?;
 
     let (modules, _sim) = registry::modules_for(&cfg.hardware);
-    let hwd = match Hwd::start(&cfg, modules, Instant::now()) {
+    let platform = platform_for(cfg.platform, &cfg.state_dir, cfg.watchdog_timeout_s).await;
+    let hwd = match Hwd::start(&cfg, modules, &*platform.kernel_log, Instant::now()) {
         Ok(hwd) => hwd,
         Err(e) => {
             remove_socket(&cfg.socket_path);

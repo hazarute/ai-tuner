@@ -32,7 +32,7 @@ impl Sim {
             dir: tempfile::tempdir().unwrap(),
         };
         let cfg = format!(
-            "socket_path = \"{}\"\nstate_dir = \"{}\"\n\n[hardware.sim]\n",
+            "platform = \"none\"\nsocket_path = \"{}\"\nstate_dir = \"{}\"\n\n[hardware.sim]\n",
             sim.socket().display(),
             sim.state().display()
         );

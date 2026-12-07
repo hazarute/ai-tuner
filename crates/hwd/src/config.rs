@@ -49,6 +49,10 @@ pub struct HwdConfig {
     pub max_line_bytes: usize,
     /// Which hardware modules to load.
     pub hardware: HardwareSelect,
+    /// Which operating-system integration to use.
+    pub platform: PlatformSelect,
+    /// Seconds the hardware watchdog waits before it resets a hung computer.
+    pub watchdog_timeout_s: u64,
 }
 
 impl Default for HwdConfig {
@@ -62,6 +66,8 @@ impl Default for HwdConfig {
             boot_loop_window_s: 600,
             max_line_bytes: 65536,
             hardware: HardwareSelect::Auto,
+            platform: PlatformSelect::Auto,
+            watchdog_timeout_s: 30,
         }
     }
 }
@@ -104,6 +110,7 @@ impl HwdConfig {
             ("thermal_poll_s", self.thermal_poll_s == 0),
             ("boot_loop_window_s", self.boot_loop_window_s == 0),
             ("max_line_bytes", self.max_line_bytes == 0),
+            ("watchdog_timeout_s", self.watchdog_timeout_s == 0),
         ];
         match zero.into_iter().find(|(_, is_zero)| *is_zero) {
             Some((field, _)) => Err(ConfigError::Zero { field }),
@@ -133,6 +140,17 @@ pub enum HardwareSelect {
     Sim(SimConfig),
 }
 
+/// Platform selection: `platform = "auto"` or `platform = "none"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformSelect {
+    /// Use the integration of the operating system hwd runs on.
+    #[default]
+    Auto,
+    /// Use no operating-system integration: nothing is run or read.
+    None,
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -150,6 +168,29 @@ mod tests {
         assert_eq!(c.boot_loop_window_s, 600);
         assert_eq!(c.max_line_bytes, 65536);
         assert_eq!(c.hardware, HardwareSelect::Auto);
+    }
+
+    #[test]
+    fn config_platform_parses() {
+        let c: HwdConfig = toml::from_str("platform = \"none\"\nwatchdog_timeout_s = 12").unwrap();
+        assert_eq!(c.platform, PlatformSelect::None);
+        assert_eq!(c.watchdog_timeout_s, 12);
+        let c: HwdConfig = toml::from_str("platform = \"auto\"").unwrap();
+        assert_eq!(c.platform, PlatformSelect::Auto);
+        let d = HwdConfig::default();
+        assert_eq!(d.platform, PlatformSelect::Auto);
+        assert_eq!(d.watchdog_timeout_s, 30);
+        assert!(toml::from_str::<HwdConfig>("platform = \"windows\"").is_err());
+    }
+
+    #[test]
+    fn config_rejects_zero_watchdog_timeout() {
+        assert!(matches!(
+            HwdConfig::parse("watchdog_timeout_s = 0"),
+            Err(ConfigError::Zero {
+                field: "watchdog_timeout_s"
+            })
+        ));
     }
 
     #[test]

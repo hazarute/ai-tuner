@@ -35,6 +35,9 @@ pub const STOPPED: &str = "stopped";
 pub const GUARD: &str = "guard.json";
 /// Values that failed per knob: `BTreeMap<KnobId, Vec<i32>>`.
 pub const FAILURES: &str = "failures.json";
+/// Boot id of the last previous boot whose kernel log was scanned:
+/// `KernelScanFile`.
+pub const KERNEL_SCAN: &str = "kernel_scan.json";
 /// Append-only event log, one JSON object per line.
 pub const EVENTS: &str = "events.jsonl";
 
@@ -46,6 +49,12 @@ const EVENTS_IN_MEMORY: usize = 10_000;
 pub struct FactoryFile {
     pub hardware_id: String,
     pub values: BTreeMap<KnobId, i32>,
+}
+
+/// Contents of `KERNEL_SCAN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelScanFile {
+    pub boot_id: String,
 }
 
 /// Contents of `CANDIDATE`: the full set of candidate values and the LKG the

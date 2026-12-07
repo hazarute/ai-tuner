@@ -8,12 +8,15 @@ use std::io;
 use std::time::Instant;
 
 use aituner_hw_api::HwModule;
-use aituner_schema::{ApiError, EventKind, Goal, KnobId, RevertReason};
+use aituner_platform::KernelLog;
+use aituner_schema::{ApiError, EventKind, Goal, KernelErrorKind, KnobId, RevertReason};
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
-use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, ReadOutcome, Store};
+use crate::store::{
+    self, CandidateMarker, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
+};
 
 /// Why hwd could not start.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +56,9 @@ impl Hwd {
     /// 4. Notes whether the previous run ended without a clean shutdown.
     /// 5. Records a crashed candidate as failed, counts quick crashes of a
     ///    new LKG and trips the boot-loop guard after two of them.
+    ///    Then scans the previous boot's kernel log through `kernel_log`
+    ///    and records its machine-check and GPU driver errors once per
+    ///    previous boot. A failing scan is only logged.
     /// 6. Clears the shutdown and stability markers for this run. Unless
     ///    the goal is `push_limits`, brings raised limits in LKG back to
     ///    factory and saves it.
@@ -67,6 +73,7 @@ impl Hwd {
     pub fn start(
         cfg: &HwdConfig,
         modules: Vec<Box<dyn HwModule>>,
+        kernel_log: &dyn KernelLog,
         now: Instant,
     ) -> Result<Hwd, StartError> {
         let store = Store::open(&cfg.state_dir)?;
@@ -94,6 +101,7 @@ impl Hwd {
 
         let unclean = !first_start && !h.store.exists(store::CLEAN);
         h.check_boot(unclean, guard, &saved_factory, &plain_base)?;
+        h.record_previous_boot_errors(kernel_log);
 
         h.store.remove(store::CLEAN)?;
         h.store.remove(store::LKG_STABLE)?;
@@ -240,6 +248,47 @@ impl Hwd {
         }
     }
 
+    /// Scans the previous boot's kernel log and reports its errors, once per
+    /// previous boot. The event is appended before the boot id is saved, so
+    /// a failure in between reports the boot once more rather than never.
+    /// Nothing here stops the start.
+    fn record_previous_boot_errors(&mut self, kernel_log: &dyn KernelLog) {
+        let scan = match kernel_log.scan_previous_boot() {
+            Ok(Some(scan)) => scan,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("hwd: cannot scan the previous boot's kernel log: {e}");
+                return;
+            }
+        };
+        let seen = match self.store.read_json::<KernelScanFile>(store::KERNEL_SCAN) {
+            ReadOutcome::Ok(file) => Some(file.boot_id),
+            ReadOutcome::Missing | ReadOutcome::Corrupt => None,
+        };
+        if seen.as_deref() == Some(scan.boot_id.as_str()) {
+            return;
+        }
+        if !scan.errors.is_empty() {
+            let count = |mce: bool| {
+                scan.errors
+                    .iter()
+                    .filter(|e| matches!(e.kind, KernelErrorKind::Mce) == mce)
+                    .count() as u32
+            };
+            self.log(EventKind::KernelErrorsInPreviousBoot {
+                mce: count(true),
+                nvidia_xid: count(false),
+                samples: scan.errors.iter().take(5).map(|e| e.line.clone()).collect(),
+            });
+        }
+        let file = KernelScanFile {
+            boot_id: scan.boot_id,
+        };
+        if let Err(e) = self.store.write_json(store::KERNEL_SCAN, &file) {
+            eprintln!("hwd: cannot write {}: {e}", store::KERNEL_SCAN);
+        }
+    }
+
     /// Crash handling and boot-loop guard (step 5). Saves `guard.json`.
     ///
     /// While the factory values are unknown hwd writes nothing, so a crash
@@ -367,17 +416,21 @@ mod tests {
 
     use aituner_hw_api::{HwError, HwModule};
     use aituner_hw_sim::{SimConfig, SimHandle, build};
+    use aituner_platform::{BootScan, KernelLog, NoKernelLog, PlatformError};
     use aituner_schema::{
         ApiError, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, Rejection,
         RevertReason, Sample, ThermalLimit,
     };
+    use aituner_schema::{KernelError, KernelErrorKind};
     use serde::de::DeserializeOwned;
     use tempfile::TempDir;
 
     use super::StartError;
     use crate::config::HwdConfig;
     use crate::core::{Hwd, WriteFailure};
-    use crate::store::{self, CandidateFile, FactoryFile, GuardFile, ReadOutcome, Store};
+    use crate::store::{
+        self, CandidateFile, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
+    };
 
     const C3: &str = "cpu.co.core3";
     const C4: &str = "cpu.co.core4";
@@ -411,7 +464,7 @@ mod tests {
     /// factory values like a rebooted machine.
     fn boot_with(dir: &TempDir, sim: SimConfig, now: Instant) -> (Hwd, SimHandle) {
         let (modules, handle) = build(&sim);
-        let h = Hwd::start(&cfg(dir), modules, now).expect("hwd starts");
+        let h = Hwd::start(&cfg(dir), modules, &NoKernelLog, now).expect("hwd starts");
         (h, handle)
     }
 
@@ -1213,7 +1266,7 @@ mod tests {
 
         let (modules, sim) = build(&SimConfig::default());
         sim.set_fail_writes(true);
-        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         assert!(h.status().monitor_only);
         assert!(
             kinds(&h)
@@ -1300,7 +1353,7 @@ mod tests {
     fn start_without_hardware_does_not_block_later_hardware() {
         let dir = tempfile::tempdir().unwrap();
         // What `hardware = "auto"` gives today: no module at all.
-        let mut h = Hwd::start(&cfg(&dir), Vec::new(), Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(&dir), Vec::new(), &NoKernelLog, Instant::now()).unwrap();
         assert!(h.status().monitor_only);
         assert_eq!(h.status().hardware_id, "");
         h.shutdown();
@@ -1410,7 +1463,7 @@ mod tests {
 
         let (modules, sim) = gpu_read_only();
         let now = Instant::now();
-        let mut h = Hwd::start(&cfg(&dir), modules, now).unwrap();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, now).unwrap();
         let new = new_kinds(&h, seq);
         assert!(
             !new.iter()
@@ -1429,7 +1482,7 @@ mod tests {
     fn lkg_equal_to_factory_by_value_is_not_counted() {
         let dir = tempfile::tempdir().unwrap();
         let (modules, _sim) = gpu_read_only();
-        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
         h.apply_candidate(&[ch(C3, -5)], now).unwrap();
@@ -1468,7 +1521,7 @@ mod tests {
         let (mut modules, sim) = build(&SimConfig::default());
         modules[1].write_knob(&k(POWER), 270).unwrap();
         assert_eq!(sim.value(&k(POWER)), 270);
-        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         assert!(
             kinds(&h)
                 .iter()
@@ -1615,7 +1668,7 @@ mod tests {
                 }) as Box<dyn HwModule>
             })
             .collect();
-        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
 
         let factory = sim_factory();
         let writes = writes.lock().unwrap().clone();
@@ -1665,7 +1718,7 @@ mod tests {
                 }) as Box<dyn HwModule>
             })
             .collect();
-        let mut h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         assert!(h.status().guard_tripped);
         assert_eq!(h.status().goal, Some(Goal::PushLimits));
         writes.lock().unwrap().clear();
@@ -1769,7 +1822,7 @@ mod tests {
                 }) as Box<dyn HwModule>
             })
             .collect();
-        let mut h = Hwd::start(&cfg(dir), modules, Instant::now()).unwrap();
+        let mut h = Hwd::start(&cfg(dir), modules, &NoKernelLog, Instant::now()).unwrap();
         h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
         h.apply_candidate(&[ch(C3, -5)], now).unwrap();
@@ -1870,7 +1923,7 @@ mod tests {
         std::os::unix::fs::symlink(&marker, &marker).unwrap();
 
         let (modules, sim) = build(&SimConfig::default());
-        let Err(err) = Hwd::start(&cfg(&dir), modules, Instant::now()) else {
+        let Err(err) = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()) else {
             panic!("start went on without knowing whether a candidate was active");
         };
         assert!(matches!(err, StartError::Io(_)), "{err:?}");
@@ -1886,7 +1939,7 @@ mod tests {
         drop(h);
 
         let (modules, _sim) = gpu_read_only();
-        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
         assert_eq!(failures, BTreeMap::from([(k(C3), vec![-10])]));
         assert!(kinds(&h).contains(&EventKind::CandidateCrashed {
@@ -1903,12 +1956,159 @@ mod tests {
             ..SimConfig::default()
         });
         modules.extend(more);
-        let Err(err) = Hwd::start(&cfg(&dir), modules, Instant::now()) else {
+        let Err(err) = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()) else {
             panic!("a knob exposed twice was accepted");
         };
         assert!(
             matches!(err, StartError::DuplicateKnob(ref id) if id.as_str() == "cpu.co.core0"),
             "{err:?}"
         );
+    }
+
+    /// Kernel log that returns a fixed scan result.
+    struct FakeKernelLog(Result<Option<BootScan>, PlatformError>);
+
+    impl KernelLog for FakeKernelLog {
+        fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
+            self.0.clone()
+        }
+    }
+
+    fn kernel_error(kind: KernelErrorKind, line: &str) -> KernelError {
+        KernelError {
+            kind,
+            at_unix_ms: 1,
+            line: line.into(),
+        }
+    }
+
+    fn scan(boot_id: &str, errors: Vec<KernelError>) -> FakeKernelLog {
+        FakeKernelLog(Ok(Some(BootScan {
+            boot_id: boot_id.into(),
+            errors,
+        })))
+    }
+
+    fn start_with_log(dir: &TempDir, log: &dyn KernelLog) -> Hwd {
+        let (modules, _sim) = build(&SimConfig::default());
+        Hwd::start(&cfg(dir), modules, log, Instant::now()).expect("hwd starts")
+    }
+
+    fn kernel_events(h: &Hwd) -> Vec<EventKind> {
+        h.events_since(0)
+            .into_iter()
+            .map(|e| e.kind)
+            .filter(|k| matches!(k, EventKind::KernelErrorsInPreviousBoot { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn previous_boot_errors_logged_as_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut errors = vec![kernel_error(KernelErrorKind::Mce, "mce line")];
+        for n in 0..2 {
+            errors.push(kernel_error(
+                KernelErrorKind::NvidiaXid { xid: Some(79) },
+                &format!("xid line {n}"),
+            ));
+        }
+        for n in 0..6 {
+            errors.push(kernel_error(KernelErrorKind::Mce, &format!("more {n}")));
+        }
+        let h = start_with_log(&dir, &scan("boot-a", errors));
+        let events = kernel_events(&h);
+        let [
+            EventKind::KernelErrorsInPreviousBoot {
+                mce,
+                nvidia_xid,
+                samples,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected one event: {events:?}");
+        };
+        assert_eq!((*mce, *nvidia_xid), (7, 2));
+        assert_eq!(
+            samples,
+            &["mce line", "xid line 0", "xid line 1", "more 0", "more 1"]
+        );
+        assert!(events[0].is_mandatory_consult());
+        let saved: KernelScanFile = match state(&dir).read_json(store::KERNEL_SCAN) {
+            ReadOutcome::Ok(f) => f,
+            _ => panic!("kernel_scan.json is missing"),
+        };
+        assert_eq!(saved.boot_id, "boot-a");
+    }
+
+    #[test]
+    fn counts_mce_and_xid_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let errors = vec![
+            kernel_error(KernelErrorKind::Mce, "m"),
+            kernel_error(KernelErrorKind::NvidiaXid { xid: None }, "x1"),
+            kernel_error(KernelErrorKind::NvidiaXid { xid: Some(13) }, "x2"),
+        ];
+        let h = start_with_log(&dir, &scan("boot-a", errors));
+        assert!(matches!(
+            kernel_events(&h).as_slice(),
+            [EventKind::KernelErrorsInPreviousBoot {
+                mce: 1,
+                nvidia_xid: 2,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn same_previous_boot_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = scan("boot-a", vec![kernel_error(KernelErrorKind::Mce, "m")]);
+        drop(start_with_log(&dir, &log));
+        let h = start_with_log(&dir, &log);
+        assert_eq!(kernel_events(&h).len(), 1);
+    }
+
+    #[test]
+    fn new_previous_boot_is_reported_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let errors = vec![kernel_error(KernelErrorKind::Mce, "m")];
+        drop(start_with_log(&dir, &scan("boot-a", errors.clone())));
+        let h = start_with_log(&dir, &scan("boot-b", errors));
+        assert_eq!(kernel_events(&h).len(), 2);
+    }
+
+    #[test]
+    fn clean_previous_boot_only_saves_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start_with_log(&dir, &scan("boot-a", Vec::new()));
+        assert!(kernel_events(&h).is_empty());
+        assert!(state(&dir).exists(store::KERNEL_SCAN));
+    }
+
+    #[test]
+    fn unreadable_scan_file_reports_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = scan("boot-a", vec![kernel_error(KernelErrorKind::Mce, "m")]);
+        drop(start_with_log(&dir, &log));
+        fs::write(state(&dir).path(store::KERNEL_SCAN), "{not json").unwrap();
+        let h = start_with_log(&dir, &log);
+        assert_eq!(kernel_events(&h).len(), 2);
+    }
+
+    #[test]
+    fn scan_failure_does_not_stop_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FakeKernelLog(Err(PlatformError::Io("journal unreadable".into())));
+        let h = start_with_log(&dir, &log);
+        assert!(kernel_events(&h).is_empty());
+        assert!(!state(&dir).exists(store::KERNEL_SCAN));
+    }
+
+    #[test]
+    fn no_previous_boot_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start_with_log(&dir, &NoKernelLog);
+        assert!(kernel_events(&h).is_empty());
+        assert!(!state(&dir).exists(store::KERNEL_SCAN));
     }
 }

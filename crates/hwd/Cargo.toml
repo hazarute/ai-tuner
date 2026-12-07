@@ -14,6 +14,7 @@ sim = ["dep:aituner-hw-sim"]
 [dependencies]
 aituner-schema = { path = "../schema" }
 aituner-hw-api = { path = "../hw-api" }
+aituner-platform = { path = "../platform" }
 aituner-hw-sim = { path = "../hw-sim", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
 serde.workspace = true
@@ -21,6 +22,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aituner-platform-linux = { path = "../platform-linux" }
 
 [dev-dependencies]
 aituner-hw-sim = { path = "../hw-sim" }
