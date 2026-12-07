@@ -45,8 +45,10 @@ impl Hwd {
     /// 2. With a candidate still active, takes it back to LKG if no
     ///    heartbeat came for longer than the heartbeat timeout.
     /// 3. With no candidate active, marks LKG stable once the boot-loop
-    ///    window has passed since it was applied. While a candidate runs,
-    ///    LKG is not on the hardware, so the marker waits until it is gone.
+    ///    window has passed since it was applied. Applying a candidate
+    ///    clears that time; a revert that puts a non-factory LKG back on
+    ///    restarts the window at the next tick, so only time LKG itself
+    ///    spent on the hardware counts.
     ///
     /// At most one revert happens per call. A failed revert is printed and
     /// the remaining checks still run.
@@ -78,6 +80,13 @@ impl Hwd {
         {
             self.log(EventKind::HeartbeatLost);
             self.revert_from_tick(RevertReason::HeartbeatLost);
+        }
+
+        // A revert that put LKG back on the hardware, here or since the last
+        // tick, starts LKG's stability window now.
+        if self.candidate.is_none() && self.lkg_restart_pending {
+            self.lkg_restart_pending = false;
+            self.lkg_applied_at = Some(now);
         }
 
         let window = Duration::from_secs(self.cfg.boot_loop_window_s);
@@ -148,12 +157,16 @@ impl Hwd {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use aituner_hw_api::{HwError, HwModule};
     use aituner_hw_sim::{SimConfig, SimHandle, build};
     use aituner_schema::{
-        EventKind, Goal, KnobChange, KnobId, KnobSpec, MetricId, RevertReason, Sample, ThermalLimit,
+        ApiError, EventKind, Goal, KnobChange, KnobId, KnobSpec, MetricId, RevertReason, Sample,
+        ThermalLimit,
     };
     use tempfile::TempDir;
 
@@ -205,8 +218,20 @@ mod tests {
         h.status().last_event_seq
     }
 
+    fn state(dir: &TempDir) -> PathBuf {
+        dir.path().join("state")
+    }
+
     fn stable_marker(dir: &TempDir) -> bool {
-        dir.path().join("state").join(store::LKG_STABLE).exists()
+        state(dir).join(store::LKG_STABLE).exists()
+    }
+
+    fn lkg_of(h: &Hwd, knob: &str) -> i32 {
+        h.knobs()
+            .into_iter()
+            .find(|s| s.spec.id == k(knob))
+            .map(|s| s.lkg)
+            .unwrap_or_else(|| panic!("no knob {knob}"))
     }
 
     fn thermal_revert() -> EventKind {
@@ -518,36 +543,54 @@ mod tests {
     }
 
     #[test]
-    fn promote_returns_stable_marker_removal_error() {
-        let (mut h, _sim, dir) = ready();
+    fn promote_fails_if_stable_marker_cannot_be_removed() {
+        let (mut h, sim, dir) = ready();
         let t0 = Instant::now();
         h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
         // A non-empty directory in place of the marker cannot be removed.
-        let marker = dir.path().join("state").join(store::LKG_STABLE);
+        let marker = state(&dir).join(store::LKG_STABLE);
         fs::create_dir(&marker).unwrap();
         fs::write(marker.join("x"), "").unwrap();
+        let s = seq(&h);
         let result = h.promote_candidate(t0);
-        let Err(aituner_schema::ApiError::Hardware { message }) = result else {
+        let Err(ApiError::Hardware { message }) = result else {
             panic!("expected a hardware error, got {result:?}");
         };
         assert!(message.contains(store::LKG_STABLE), "{message}");
-        // The promote itself went through.
-        assert!(!h.status().candidate_active);
-        assert_eq!(
-            h.knobs()
-                .into_iter()
-                .find(|s| s.spec.id == k(C3))
-                .map(|s| s.lkg),
-            Some(-5)
+        // Nothing was promoted: the candidate stays under test.
+        assert!(h.status().candidate_active);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(lkg_of(&h, C3), 0);
+        assert!(!state(&dir).join(store::LKG).exists());
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(new_kinds(&h, s).is_empty());
+    }
+
+    #[test]
+    fn promote_removes_stable_marker_before_saving_lkg() {
+        let (mut h, _sim, dir) = ready();
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+        h.tick(t0 + secs(600));
+        assert!(stable_marker(&dir));
+
+        // Saving the new LKG fails; the old LKG's marker must already be gone.
+        h.apply_candidate(&[ch(C3, -10)], t0 + secs(700)).unwrap();
+        fs::create_dir(state(&dir).join("lkg.json.tmp")).unwrap();
+        let result = h.promote_candidate(t0 + secs(700));
+        assert!(
+            matches!(result, Err(ApiError::Hardware { .. })),
+            "{result:?}"
         );
-        assert_eq!(h.lkg_applied_at(), Some(t0));
-        let file: BTreeMap<KnobId, i32> = match Store::open(&dir.path().join("state"))
-            .unwrap()
-            .read_json(store::LKG)
-        {
-            store::ReadOutcome::Ok(v) => v,
-            other => panic!("lkg.json not readable: {other:?}"),
-        };
+        assert!(!stable_marker(&dir));
+        assert!(h.status().candidate_active);
+        assert_eq!(lkg_of(&h, C3), -5);
+        let file: BTreeMap<KnobId, i32> =
+            match Store::open(&state(&dir)).unwrap().read_json(store::LKG) {
+                store::ReadOutcome::Ok(v) => v,
+                other => panic!("lkg.json not readable: {other:?}"),
+            };
         assert_eq!(file[&k(C3)], -5);
     }
 
@@ -572,16 +615,127 @@ mod tests {
         let t0 = Instant::now();
         h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
         h.promote_candidate(t0).unwrap();
+        // Candidate time never counts toward the LKG window.
         h.apply_candidate(&[ch(C3, -10)], t0 + secs(1)).unwrap();
+        assert_eq!(h.lkg_applied_at(), None);
         h.heartbeat(t0 + secs(590));
         h.tick(t0 + secs(600));
         assert!(h.status().candidate_active);
         assert!(!stable_marker(&dir));
-        assert_eq!(h.lkg_applied_at(), Some(t0));
 
+        // LKG is back on the hardware: the window starts at the next tick.
         h.revert_to_lkg(RevertReason::Requested).unwrap();
-        h.tick(t0 + secs(601));
+        let t1 = t0 + secs(601);
+        h.tick(t1);
+        assert_eq!(h.lkg_applied_at(), Some(t1));
+        assert!(!stable_marker(&dir));
+        h.tick(t1 + secs(599));
+        assert!(!stable_marker(&dir));
+        h.tick(t1 + secs(600));
         assert!(stable_marker(&dir));
         assert_eq!(h.lkg_applied_at(), None);
+    }
+
+    #[test]
+    fn revert_in_tick_restarts_window_at_that_tick() {
+        let (mut h, _sim, dir) = ready();
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+        h.apply_candidate(&[ch(C3, -10)], t0).unwrap();
+        // The heartbeat is lost at t0+700; LKG goes back on at that tick.
+        let t1 = t0 + secs(700);
+        h.tick(t1);
+        assert!(!h.status().candidate_active);
+        assert_eq!(h.lkg_applied_at(), Some(t1));
+        assert!(!stable_marker(&dir));
+        h.tick(t1 + secs(599));
+        assert!(!stable_marker(&dir));
+        h.tick(t1 + secs(600));
+        assert!(stable_marker(&dir));
+    }
+
+    #[test]
+    fn revert_to_factory_lkg_does_not_restart_window() {
+        let (mut h, _sim, dir) = ready();
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.apply_candidate(&[ch(C3, 0)], t0).unwrap();
+        h.revert_to_lkg(RevertReason::Requested).unwrap();
+        h.tick(t0 + secs(1));
+        assert_eq!(h.lkg_applied_at(), None);
+        h.tick(t0 + secs(1000));
+        assert!(!stable_marker(&dir));
+    }
+
+    /// Wraps a simulated module so that writing one value to one knob
+    /// fails, which the simulator cannot do per value.
+    struct FailOneWrite {
+        inner: Box<dyn HwModule>,
+        knob: KnobId,
+        value: i32,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl HwModule for FailOneWrite {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            if self.armed.load(Ordering::SeqCst) && *id == self.knob && value == self.value {
+                return Err(HwError::Device("rigged write failure".into()));
+            }
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    #[test]
+    fn factory_fallback_does_not_restart_window() {
+        let (modules, sim) = build(&SimConfig::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let modules = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(FailOneWrite {
+                    inner,
+                    knob: k(C3),
+                    value: -5,
+                    armed: armed.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let (mut h, dir) = hwd_on(modules);
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+        h.apply_candidate(&[ch(C3, -10)], t0).unwrap();
+        // Restoring LKG (-5) fails, so factory goes on and becomes LKG.
+        armed.store(true, Ordering::SeqCst);
+        assert!(h.revert_to_lkg(RevertReason::Requested).is_err());
+        assert!(!h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(lkg_of(&h, C3), 0);
+        h.tick(t0 + secs(1));
+        assert_eq!(h.lkg_applied_at(), None);
+        h.tick(t0 + secs(1000));
+        assert!(!stable_marker(&dir));
     }
 }

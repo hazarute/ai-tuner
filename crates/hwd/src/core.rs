@@ -163,6 +163,9 @@ pub struct Hwd {
     /// When the current LKG was put on the hardware, if it differs from
     /// factory; used to decide when it counts as stable.
     pub(crate) lkg_applied_at: Option<Instant>,
+    /// Set when a revert has just put a non-factory LKG back on the
+    /// hardware; the next `tick` starts the stability window at its time.
+    pub(crate) lkg_restart_pending: bool,
 }
 
 impl Hwd {
@@ -225,6 +228,7 @@ impl Hwd {
             stopped: false,
             last_heartbeat: now,
             lkg_applied_at: None,
+            lkg_restart_pending: false,
         })
     }
 
@@ -394,6 +398,9 @@ impl Hwd {
         let changed = differing(&next, &self.on_hardware);
         let applied = differing(&next, &self.lkg);
         self.candidate = Some(next);
+        // From here LKG is no longer what the hardware holds, so time under
+        // the candidate never counts toward LKG's stability.
+        self.clear_lkg_window();
         if let Err(failure) = self.write_verified(&changed) {
             return Err(self.recover(failure));
         }
@@ -404,10 +411,11 @@ impl Hwd {
 
     /// Makes the candidate the new LKG once every changed knob keeps the
     /// required margin from the values that failed before. `now` is kept as
-    /// the time the new LKG took effect, unless it equals factory, and the
-    /// stability marker is removed so the new LKG must prove itself again.
-    /// If a marker cannot be removed, the promote still holds and the error
-    /// is returned afterwards.
+    /// the time the new LKG took effect, unless it equals factory. The
+    /// stability marker is removed before the new LKG is saved, so the old
+    /// LKG's marker never sits next to the new LKG; if it cannot be removed,
+    /// nothing is promoted. If the candidate marker cannot be removed
+    /// afterwards, the promote still holds and that error is returned.
     pub fn promote_candidate(&mut self, now: Instant) -> Result<(), ApiError> {
         let Some(candidate) = self.candidate.clone() else {
             return Err(ApiError::NoCandidate);
@@ -431,19 +439,28 @@ impl Hwd {
         }
 
         self.store
+            .remove(store::LKG_STABLE)
+            .map_err(|e| ApiError::Hardware {
+                message: format!("cannot remove {}: {e}", store::LKG_STABLE),
+            })?;
+        self.store
             .write_json(store::LKG, &candidate)
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = candidate;
         let removed = self.drop_candidate();
-        self.lkg_applied_at = (!self.lkg_is_factory()).then_some(now);
-        let unmarked = self
-            .store
-            .remove(store::LKG_STABLE)
-            .map_err(|e| ApiError::Hardware {
-                message: format!("cannot remove {}: {e}", store::LKG_STABLE),
-            });
+        self.clear_lkg_window();
+        if !self.lkg_is_factory() {
+            self.lkg_applied_at = Some(now);
+        }
         self.log(EventKind::CandidatePromoted { values: promoted });
-        removed.and(unmarked)
+        removed
+    }
+
+    /// Forgets when LKG was applied, including a pending restart, so the
+    /// stability window starts again only when LKG is next put on.
+    pub(crate) fn clear_lkg_window(&mut self) {
+        self.lkg_applied_at = None;
+        self.lkg_restart_pending = false;
     }
 
     /// Takes the candidate off the hardware and goes back to LKG. Returns an
@@ -508,7 +525,7 @@ impl Hwd {
             .write_json(store::LKG, &factory)
             .map_err(|e| save_error(store::LKG, e));
         self.lkg = factory;
-        self.lkg_applied_at = None;
+        self.clear_lkg_window();
         let removed = self.drop_candidate();
         self.stopped = true;
 
@@ -735,7 +752,8 @@ impl Hwd {
     /// Writes LKG to every knob. If any knob fails, writes factory to every
     /// knob. The candidate is dropped in every case.
     ///
-    /// - LKG restored: `Ok`.
+    /// - LKG restored: `Ok`. If LKG differs from factory, its stability
+    ///   window restarts at the next `tick`.
     /// - Factory restored instead: LKG becomes factory (on disk too), since
     ///   that is what the hardware now holds, and `RevertFailed` records it.
     /// - Factory failed too: hwd stops writing to hardware (monitor-only),
@@ -744,6 +762,10 @@ impl Hwd {
         let lkg = self.lkg.clone();
         let to_lkg = self.restore(&lkg);
         let restored = if to_lkg.is_empty() {
+            // LKG is on the hardware again; core has no clock here, so the
+            // next tick starts its stability window.
+            self.clear_lkg_window();
+            self.lkg_restart_pending = !self.lkg_is_factory();
             Ok(())
         } else {
             self.fall_back_to_factory(&to_lkg)
@@ -763,7 +785,7 @@ impl Hwd {
                 describe(to_lkg)
             );
             self.lkg = factory;
-            self.lkg_applied_at = None;
+            self.clear_lkg_window();
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
@@ -777,7 +799,7 @@ impl Hwd {
         self.monitor = Some(MonitorReason::RevertFailed);
         // The hardware holds neither LKG nor factory, so LKG must never be
         // marked stable from here on.
-        self.lkg_applied_at = None;
+        self.clear_lkg_window();
         let message = format!(
             "restoring last-known-good failed: {}; restoring factory failed: {}",
             describe(to_lkg),

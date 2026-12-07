@@ -130,7 +130,7 @@ impl Hwd {
             .write_json(store::LKG, &factory)
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = factory;
-        self.lkg_applied_at = None;
+        self.clear_lkg_window();
         self.store
             .write_json(store::GUARD, &GuardFile::default())
             .map_err(|e| save_error(store::GUARD, e))?;
