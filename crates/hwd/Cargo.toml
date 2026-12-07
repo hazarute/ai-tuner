@@ -13,6 +13,9 @@ sim = ["dep:aituner-hw-sim"]
 aituner-schema = { path = "../schema" }
 aituner-hw-api = { path = "../hw-api" }
 aituner-hw-sim = { path = "../hw-sim", optional = true }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 aituner-hw-sim = { path = "../hw-sim" }
+tempfile.workspace = true

@@ -1,0 +1,497 @@
+//! Persistent state of hwd: factory values, last-known-good, the pending
+//! candidate, guard counters and the event log.
+//!
+//! Every state file is replaced atomically so that a crash or power loss
+//! leaves either the old or the new contents on disk, never a mix.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aituner_schema::{Event, EventKind, KnobId};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Factory values captured on first start: `FactoryFile`.
+pub const FACTORY: &str = "factory.json";
+/// Last-known-good values: `BTreeMap<KnobId, i32>`.
+pub const LKG: &str = "lkg.json";
+/// Currently selected goal.
+pub const GOAL: &str = "goal.json";
+/// Full set of candidate values; present while a candidate is on hardware.
+pub const CANDIDATE: &str = "candidate.pending";
+/// Marker written on orderly shutdown.
+pub const CLEAN: &str = "clean_shutdown";
+/// Marker that the last-known-good values have proven stable.
+pub const LKG_STABLE: &str = "lkg_stable";
+/// Boot-loop guard state: `GuardFile`.
+pub const GUARD: &str = "guard.json";
+/// Values that failed per knob: `BTreeMap<KnobId, Vec<i32>>`.
+pub const FAILURES: &str = "failures.json";
+/// Append-only event log, one JSON object per line.
+pub const EVENTS: &str = "events.jsonl";
+
+/// How many recent events `EventLog` keeps in memory.
+const EVENTS_IN_MEMORY: usize = 10_000;
+
+/// Contents of `FACTORY`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryFile {
+    pub hardware_id: String,
+    pub values: BTreeMap<KnobId, i32>,
+}
+
+/// Contents of `GUARD`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardFile {
+    pub quick_crash_count: u32,
+    pub tripped: bool,
+}
+
+/// Result of reading a state file.
+#[derive(Debug, PartialEq)]
+pub enum ReadOutcome<T> {
+    /// The file does not exist.
+    Missing,
+    /// The file exists and parsed.
+    Ok(T),
+    /// The file exists but could not be read or parsed.
+    Corrupt,
+}
+
+/// Flushes a directory entry change (create, rename, unlink) to disk.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    File::open(dir)?.sync_all()
+}
+
+/// Replaces `path` with `bytes` so that readers see either the old or the
+/// new contents. Writes `<file name>.tmp` next to it, flushes it, renames it
+/// over the target, then flushes the directory so the rename itself survives
+/// a power loss.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut tmp_name = OsString::from(name);
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    fs::rename(&tmp, path)?;
+    sync_dir(path.parent().unwrap_or(Path::new("")))
+}
+
+/// The state directory.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    /// Opens the state directory, creating it if needed.
+    pub fn open(dir: &Path) -> io::Result<Store> {
+        fs::create_dir_all(dir)?;
+        Ok(Store {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Full path of a state file.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Reads and parses a JSON state file. Any failure other than the file
+    /// being absent, including an unreadable file, counts as corrupt.
+    pub fn read_json<T: DeserializeOwned>(&self, name: &str) -> ReadOutcome<T> {
+        match fs::read(self.path(name)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => ReadOutcome::Ok(v),
+                Err(_) => ReadOutcome::Corrupt,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ReadOutcome::Missing,
+            Err(_) => ReadOutcome::Corrupt,
+        }
+    }
+
+    /// Serializes `v` and replaces the file atomically.
+    pub fn write_json<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(v)?;
+        atomic_write(&self.path(name), &bytes)
+    }
+
+    /// Whether the file exists.
+    pub fn exists(&self, name: &str) -> bool {
+        self.path(name).exists()
+    }
+
+    /// Creates an empty marker file atomically.
+    pub fn touch(&self, name: &str) -> io::Result<()> {
+        atomic_write(&self.path(name), b"")
+    }
+
+    /// Deletes the file durably. An absent file is not an error.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        match fs::remove_file(self.path(name)) {
+            Ok(()) => sync_dir(&self.dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Append-only event log stored in `EVENTS`.
+#[derive(Debug)]
+pub struct EventLog {
+    file: File,
+    recent: VecDeque<Event>,
+    last_seq: u64,
+}
+
+impl EventLog {
+    /// Opens the log, creating it if needed. Lines that do not parse are
+    /// skipped. If the last line was cut short by a crash, a newline is
+    /// appended so the next event starts on its own line.
+    pub fn open(store: &Store) -> io::Result<EventLog> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(store.path(EVENTS))?;
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+
+        let mut recent = VecDeque::new();
+        let mut last_seq = 0;
+        for line in bytes.split(|&b| b == b'\n') {
+            if let Ok(ev) = serde_json::from_slice::<Event>(line) {
+                last_seq = last_seq.max(ev.seq);
+                recent.push_back(ev);
+                if recent.len() > EVENTS_IN_MEMORY {
+                    recent.pop_front();
+                }
+            }
+        }
+
+        if bytes.last().is_some_and(|&b| b != b'\n') {
+            file.write_all(b"\n")?;
+            file.sync_data()?;
+        }
+
+        Ok(EventLog {
+            file,
+            recent,
+            last_seq,
+        })
+    }
+
+    /// Appends an event with the next sequence number and flushes it to disk.
+    /// An event that would not read back (for example a NaN temperature,
+    /// which JSON writes as `null`) is refused with `InvalidInput` and
+    /// nothing is written.
+    pub fn push(&mut self, kind: EventKind) -> io::Result<Event> {
+        let at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ev = Event {
+            seq: self.last_seq + 1,
+            at_unix_ms,
+            kind,
+        };
+        let mut line = serde_json::to_string(&ev)?;
+        match serde_json::from_str::<Event>(&line) {
+            Ok(back) if back == ev => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "event does not survive a JSON round trip (non-finite number?)",
+                ));
+            }
+        }
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.file.sync_data()?;
+
+        self.last_seq = ev.seq;
+        self.recent.push_back(ev.clone());
+        if self.recent.len() > EVENTS_IN_MEMORY {
+            self.recent.pop_front();
+        }
+        Ok(ev)
+    }
+
+    /// Events in memory with a sequence number greater than `seq`.
+    pub fn since(&self, seq: u64) -> Vec<Event> {
+        self.recent
+            .iter()
+            .filter(|e| e.seq > seq)
+            .cloned()
+            .collect()
+    }
+
+    /// Sequence number of the newest event, 0 if there is none.
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aituner_schema::{EventKind, KnobId, MetricId, RevertReason};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Write;
+
+    fn knob(s: &str) -> KnobId {
+        KnobId::try_from(s).unwrap()
+    }
+
+    fn values(v: i32) -> BTreeMap<KnobId, i32> {
+        BTreeMap::from([(knob("cpu.co.core0"), v), (knob("cpu.co.core1"), v - 1)])
+    }
+
+    fn reverted() -> EventKind {
+        EventKind::CandidateReverted {
+            reason: RevertReason::Requested,
+        }
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.write_json(LKG, &values(-10)).unwrap();
+        assert_eq!(
+            store.read_json::<BTreeMap<KnobId, i32>>(LKG),
+            ReadOutcome::Ok(values(-10))
+        );
+
+        let factory = FactoryFile {
+            hardware_id: "sim-1".into(),
+            values: values(0),
+        };
+        store.write_json(FACTORY, &factory).unwrap();
+        assert_eq!(store.read_json(FACTORY), ReadOutcome::Ok(factory));
+
+        let guard = GuardFile {
+            quick_crash_count: 1,
+            tripped: true,
+        };
+        store.write_json(GUARD, &guard).unwrap();
+        assert_eq!(store.read_json(GUARD), ReadOutcome::Ok(guard));
+        assert_eq!(
+            GuardFile::default(),
+            GuardFile {
+                quick_crash_count: 0,
+                tripped: false
+            }
+        );
+    }
+
+    #[test]
+    fn open_creates_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        let store = Store::open(&nested).unwrap();
+        assert!(nested.is_dir());
+        store.touch(CLEAN).unwrap();
+        assert!(store.exists(CLEAN));
+    }
+
+    #[test]
+    fn missing_and_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.read_json::<BTreeMap<KnobId, i32>>(LKG),
+            ReadOutcome::Missing
+        );
+        fs::write(dir.path().join(LKG), "{bozuk").unwrap();
+        assert_eq!(
+            store.read_json::<BTreeMap<KnobId, i32>>(LKG),
+            ReadOutcome::Corrupt
+        );
+    }
+
+    #[test]
+    fn leftover_tmp_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.write_json(LKG, &values(-5)).unwrap();
+        let tmp = dir.path().join("lkg.json.tmp");
+        fs::write(&tmp, "{\"cpu.co.co").unwrap();
+
+        assert_eq!(store.read_json(LKG), ReadOutcome::Ok(values(-5)));
+
+        store.write_json(LKG, &values(-8)).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(store.read_json(LKG), ReadOutcome::Ok(values(-8)));
+    }
+
+    #[test]
+    fn atomic_write_replaces_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.bin");
+        atomic_write(&path, b"first").unwrap();
+        atomic_write(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(!dir.path().join("x.bin.tmp").exists());
+    }
+
+    #[test]
+    fn touch_exists_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.exists(CLEAN));
+        store.touch(CLEAN).unwrap();
+        assert!(store.exists(CLEAN));
+        assert_eq!(fs::read(dir.path().join(CLEAN)).unwrap(), b"");
+        store.remove(CLEAN).unwrap();
+        assert!(!store.exists(CLEAN));
+        store.remove(CLEAN).unwrap();
+    }
+
+    #[test]
+    fn event_seq_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 0);
+        for _ in 0..3 {
+            log.push(reverted()).unwrap();
+        }
+        assert_eq!(log.last_seq(), 3);
+        drop(log);
+
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 3);
+        let ev = log.push(EventKind::HeartbeatLost).unwrap();
+        assert_eq!(ev.seq, 4);
+        assert_eq!(ev.kind, EventKind::HeartbeatLost);
+        assert!(ev.at_unix_ms > 0);
+        let seqs: Vec<u64> = log.since(2).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4]);
+    }
+
+    #[test]
+    fn event_log_skips_corrupt_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        log.push(reverted()).unwrap();
+        log.push(reverted()).unwrap();
+        drop(log);
+
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(EVENTS))
+            .unwrap();
+        f.write_all(b"bozuk\n").unwrap();
+        drop(f);
+
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 2);
+        assert_eq!(log.since(0).len(), 2);
+        assert_eq!(log.push(reverted()).unwrap().seq, 3);
+    }
+
+    #[test]
+    fn event_log_repairs_torn_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        log.push(reverted()).unwrap();
+        drop(log);
+
+        // A crash in the middle of a write leaves a line without its newline.
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(EVENTS))
+            .unwrap();
+        f.write_all(b"{\"seq\":2,\"at_un").unwrap();
+        drop(f);
+
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 1);
+        log.push(reverted()).unwrap();
+        drop(log);
+
+        let log = EventLog::open(&store).unwrap();
+        let seqs: Vec<u64> = log.since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+    }
+
+    #[test]
+    fn event_log_keeps_last_10000_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut text = String::new();
+        for seq in 1..=10_005u64 {
+            let ev = Event {
+                seq,
+                at_unix_ms: 1,
+                kind: EventKind::HeartbeatLost,
+            };
+            text.push_str(&serde_json::to_string(&ev).unwrap());
+            text.push('\n');
+        }
+        fs::write(dir.path().join(EVENTS), text).unwrap();
+
+        let mut log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 10_005);
+        let all = log.since(0);
+        assert_eq!(all.len(), 10_000);
+        assert_eq!(all[0].seq, 6);
+
+        log.push(EventKind::HeartbeatLost).unwrap();
+        let all = log.since(0);
+        assert_eq!(all.len(), 10_000);
+        assert_eq!(all[0].seq, 7);
+        assert_eq!(all.last().unwrap().seq, 10_006);
+    }
+
+    #[test]
+    fn event_with_non_finite_float_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open(&store).unwrap();
+        log.push(reverted()).unwrap();
+
+        let err = log
+            .push(EventKind::ThermalTrip {
+                metric: MetricId::try_from("cpu.temp.tctl").unwrap(),
+                value_c: f64::NAN,
+                limit_c: 95.0,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(log.last_seq(), 1);
+        assert_eq!(log.since(0).len(), 1);
+
+        assert_eq!(log.push(reverted()).unwrap().seq, 2);
+        drop(log);
+
+        let log = EventLog::open(&store).unwrap();
+        let seqs: Vec<u64> = log.since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+    }
+}
