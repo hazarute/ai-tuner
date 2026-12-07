@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use zbus::proxy::{Builder, CacheProperties};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
@@ -41,6 +42,21 @@ impl LogindSource {
     }
 }
 
+/// Proxy without property caching, so every read is a real D-Bus Get.
+async fn uncached(conn: &Connection, path: &str, iface: &'static str) -> Option<Proxy<'static>> {
+    Builder::new(conn)
+        .destination(DEST)
+        .ok()?
+        .path(path.to_owned())
+        .ok()?
+        .interface(iface)
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()
+}
+
 struct Session {
     proxy: Proxy<'static>,
 }
@@ -48,9 +64,9 @@ struct Session {
 impl Session {
     async fn open() -> Option<Session> {
         let conn = Connection::system().await.ok()?;
-        let user = Proxy::new(&conn, DEST, USER_PATH, USER_IFACE).await.ok()?;
+        let user = uncached(&conn, USER_PATH, USER_IFACE).await?;
         let (_id, path): (String, OwnedObjectPath) = user.get_property("Display").await.ok()?;
-        let proxy = Proxy::new(&conn, DEST, path, SESSION_IFACE).await.ok()?;
+        let proxy = uncached(&conn, path.as_str(), SESSION_IFACE).await?;
         Some(Session { proxy })
     }
 
