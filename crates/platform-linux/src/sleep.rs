@@ -386,20 +386,20 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the real system bus"]
     async fn real_logind_delay_inhibitor() {
-        assert!(!listed_locks().contains("AI Tuner"));
+        assert!(!listed_locks().contains("take back a candidate setting"));
         let mut events = LogindSleepEvents::connect().await.unwrap();
-        assert!(listed_locks().contains("AI Tuner"));
+        assert!(listed_locks().contains("take back a candidate setting"));
         events.ready_for_sleep();
-        assert!(!listed_locks().contains("AI Tuner"));
+        assert!(!listed_locks().contains("take back a candidate setting"));
     }
 
     #[tokio::test]
     #[ignore = "uses the real system bus"]
     async fn real_awake_guard() {
-        assert!(!listed_locks().contains("AI Tuner"));
+        assert!(!listed_locks().contains("AI Tuner lock test"));
         let guard = AwakeGuard::acquire("AI Tuner lock test").await.unwrap();
-        assert!(listed_locks().contains("AI Tuner"));
+        assert!(listed_locks().contains("AI Tuner lock test"));
         drop(guard);
-        assert!(!listed_locks().contains("AI Tuner"));
+        assert!(!listed_locks().contains("AI Tuner lock test"));
     }
 }
