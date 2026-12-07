@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aituner_platform::{SleepEvent, SleepEvents};
+use aituner_platform::{SleepEvent, SleepEvents, WatchdogControl};
 use aituner_schema::{
     ApiError, IPC_VERSION, Request, RequestEnvelope, Response, ResponseBody, ResponseEnvelope,
     RevertReason,
@@ -84,9 +84,7 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             events: hwd.events_since(since_seq),
         },
         Request::GetWatchdog | Request::SetWatchdog { .. } => {
-            return Err(ApiError::Platform {
-                message: "watchdog control is not available".into(),
-            });
+            return Err(watchdog_unavailable());
         }
     })
 }
@@ -138,13 +136,22 @@ pub fn bind(path: &Path, mode: u32) -> io::Result<UnixListener> {
 
 /// Accepts connections forever, each in its own task. A failing or
 /// panicking connection affects only itself.
-pub async fn serve(listener: UnixListener, hwd: Shared, max_line_bytes: usize) -> io::Result<()> {
+///
+/// `hw_watchdog` answers the hardware-watchdog requests; without it they fail
+/// with a platform error.
+pub async fn serve(
+    listener: UnixListener,
+    hwd: Shared,
+    hw_watchdog: Option<Arc<dyn WatchdogControl>>,
+    max_line_bytes: usize,
+) -> io::Result<()> {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let hwd = hwd.clone();
+                let hw_watchdog = hw_watchdog.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = connection(stream, hwd, max_line_bytes).await {
+                    if let Err(e) = connection(stream, hwd, hw_watchdog, max_line_bytes).await {
                         eprintln!("hwd: connection ended with error: {e}");
                     }
                 });
@@ -195,7 +202,12 @@ pub async fn run_sleep_guard(hwd: Shared, mut events: Box<dyn SleepEvents>) {
 
 /// Serves one client until it closes the connection or sends a line longer
 /// than `max_line_bytes`. A final line without a newline is still answered.
-async fn connection(stream: UnixStream, hwd: Shared, max_line_bytes: usize) -> io::Result<()> {
+async fn connection(
+    stream: UnixStream,
+    hwd: Shared,
+    hw_watchdog: Option<Arc<dyn WatchdogControl>>,
+    max_line_bytes: usize,
+) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
@@ -230,14 +242,19 @@ async fn connection(stream: UnixStream, hwd: Shared, max_line_bytes: usize) -> i
             // End of stream after a line without a newline.
             None => &buf[..],
         };
-        let reply = answer(&hwd, line).await;
+        let reply = answer(&hwd, hw_watchdog.as_ref(), line).await;
         send(&mut write, &reply).await?;
     }
 }
 
 /// Turns one request line into its response. The core is locked only for
-/// a request that parsed, and only while it is handled.
-async fn answer(hwd: &Shared, line: &[u8]) -> ResponseEnvelope {
+/// a request that parsed, and only while it is handled. The hardware-watchdog
+/// requests never take the core lock: they can run commands that take long.
+async fn answer(
+    hwd: &Shared,
+    hw_watchdog: Option<&Arc<dyn WatchdogControl>>,
+    line: &[u8],
+) -> ResponseEnvelope {
     let value: serde_json::Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => return envelope(None, Err(malformed(e))),
@@ -269,11 +286,47 @@ async fn answer(hwd: &Shared, line: &[u8]) -> ResponseEnvelope {
             }),
         );
     }
-    let result = {
-        let mut core = hwd.lock().await;
-        handle(&mut core, request.req)
+    let result = match request.req {
+        req @ (Request::GetWatchdog | Request::SetWatchdog { .. }) => {
+            watchdog_request(hw_watchdog, req).await
+        }
+        req => {
+            let mut core = hwd.lock().await;
+            handle(&mut core, req)
+        }
     };
     envelope(Some(request.id), result)
+}
+
+/// Runs a hardware-watchdog request on a blocking thread, outside the core.
+async fn watchdog_request(
+    hw_watchdog: Option<&Arc<dyn WatchdogControl>>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let Some(control) = hw_watchdog else {
+        return Err(watchdog_unavailable());
+    };
+    let control = Arc::clone(control);
+    let outcome = tokio::task::spawn_blocking(move || match req {
+        Request::SetWatchdog { enabled } => control.set_enabled(enabled),
+        _ => control.status(),
+    })
+    .await;
+    match outcome {
+        Ok(Ok(status)) => Ok(Response::Watchdog(status)),
+        Ok(Err(e)) => Err(ApiError::Platform {
+            message: e.to_string(),
+        }),
+        Err(e) => Err(ApiError::Platform {
+            message: format!("watchdog task failed: {e}"),
+        }),
+    }
+}
+
+fn watchdog_unavailable() -> ApiError {
+    ApiError::Platform {
+        message: "watchdog control is not available".into(),
+    }
 }
 
 fn malformed(e: serde_json::Error) -> ApiError {

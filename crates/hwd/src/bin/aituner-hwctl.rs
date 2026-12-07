@@ -64,6 +64,12 @@ enum Cmd {
     AckGuard,
     /// Tell the daemon the tuner is still alive.
     Heartbeat,
+    /// Show the hardware watchdog, or turn it on or off.
+    Watchdog {
+        /// `on` or `off`; without it the current state is shown.
+        #[arg(value_enum)]
+        state: Option<Switch>,
+    },
     /// Show the events after a sequence number.
     Events {
         /// Sequence number to list events after.
@@ -79,6 +85,13 @@ enum GoalArg {
     CoolQuiet,
     CoolPerformance,
     PushLimits,
+}
+
+/// The two values of `watchdog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 impl From<GoalArg> for Goal {
@@ -118,6 +131,10 @@ impl Cmd {
             Cmd::FactoryReset => Request::FactoryReset,
             Cmd::AckGuard => Request::AcknowledgeGuard,
             Cmd::Heartbeat => Request::Heartbeat,
+            Cmd::Watchdog { state: None } => Request::GetWatchdog,
+            Cmd::Watchdog { state: Some(s) } => Request::SetWatchdog {
+                enabled: s == Switch::On,
+            },
             Cmd::Events { since } => Request::GetEvents { since_seq: since },
         }
     }
@@ -174,4 +191,45 @@ fn exchange(socket: &Path, request: &RequestEnvelope) -> Result<(String, bool), 
         ResponseBody::Err(e) => (serde_json::to_string(e), false),
     };
     Ok((json.map_err(|e| e.to_string())?, ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> Request {
+        let mut argv = vec!["aituner-hwctl"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv)
+            .expect("arguments parse")
+            .command
+            .into_request()
+    }
+
+    #[test]
+    fn watchdog_without_value_reads_the_state() {
+        assert_eq!(request(&["watchdog"]), Request::GetWatchdog);
+    }
+
+    #[test]
+    fn watchdog_on_and_off_set_the_state() {
+        assert_eq!(
+            request(&["watchdog", "on"]),
+            Request::SetWatchdog { enabled: true }
+        );
+        assert_eq!(
+            request(&["watchdog", "off"]),
+            Request::SetWatchdog { enabled: false }
+        );
+    }
+
+    #[test]
+    fn watchdog_rejects_other_values_with_usage_error() {
+        for args in [&["watchdog", "maybe"][..], &["watchdog", "on", "off"]] {
+            let mut argv = vec!["aituner-hwctl"];
+            argv.extend_from_slice(args);
+            let err = Cli::try_parse_from(argv).expect_err("rejected");
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+    }
 }

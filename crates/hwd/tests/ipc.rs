@@ -3,6 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use aituner_hw_sim::{SimConfig, SimHandle, build};
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::server::{Shared, bind, handle, run_watchdog, serve};
-use aituner_platform::NoKernelLog;
+use aituner_platform::{NoKernelLog, PlatformError, WatchdogControl, WatchdogStatus};
 use aituner_schema::{Goal, KnobId, KnobSpec, Request, Response, Sample, ThermalLimit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -51,7 +52,7 @@ async fn serve_with(max_line_bytes: usize) -> Fixture {
     let cfg = config(&dir, max_line_bytes);
     let (hwd, sim) = start_hwd(&cfg);
     let listener = bind(&cfg.socket_path, 0o660).expect("socket binds");
-    tokio::spawn(serve(listener, hwd.clone(), max_line_bytes));
+    tokio::spawn(serve(listener, hwd.clone(), None, max_line_bytes));
     Fixture {
         path: cfg.socket_path.clone(),
         _dir: dir,
@@ -574,7 +575,7 @@ async fn panicking_request_affects_only_its_connection() {
         Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap(),
     ));
     let listener = bind(&cfg.socket_path, 0o660).unwrap();
-    tokio::spawn(serve(listener, hwd.clone(), 65536));
+    tokio::spawn(serve(listener, hwd.clone(), None, 65536));
 
     let mut other = Client::connect(&cfg.socket_path).await;
     assert_eq!(other.ok(json!({"type": "hello"})).await["type"], "hello");
@@ -617,4 +618,155 @@ async fn bind_refuses_live_socket() {
     let (client, accepted) = tokio::join!(UnixStream::connect(&path), again.accept());
     client.expect("connects");
     accepted.expect("accepts");
+}
+
+/// A watchdog that only remembers the on/off choice; it can be slow.
+struct FakeWatchdog {
+    enabled: Mutex<bool>,
+    delay: Duration,
+    fail: bool,
+}
+
+impl FakeWatchdog {
+    fn new(delay: Duration, fail: bool) -> Arc<FakeWatchdog> {
+        Arc::new(FakeWatchdog {
+            enabled: Mutex::new(false),
+            delay,
+            fail,
+        })
+    }
+
+    fn snapshot(&self) -> WatchdogStatus {
+        let enabled = *self.enabled.lock().unwrap();
+        WatchdogStatus {
+            available: true,
+            driver: Some("sp5100_tco".into()),
+            running_now: enabled,
+            enabled,
+            nowayout: false,
+            change_needs_reboot: false,
+        }
+    }
+}
+
+impl WatchdogControl for FakeWatchdog {
+    fn status(&self) -> Result<WatchdogStatus, PlatformError> {
+        std::thread::sleep(self.delay);
+        Ok(self.snapshot())
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<WatchdogStatus, PlatformError> {
+        std::thread::sleep(self.delay);
+        if self.fail {
+            return Err(PlatformError::Io("no watchdog device".into()));
+        }
+        *self.enabled.lock().unwrap() = enabled;
+        Ok(self.snapshot())
+    }
+
+    fn apply_at_start(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+async fn serve_with_watchdog(watchdog: Option<Arc<dyn WatchdogControl>>) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir, 65536);
+    let (hwd, sim) = start_hwd(&cfg);
+    let listener = bind(&cfg.socket_path, 0o660).expect("socket binds");
+    tokio::spawn(serve(listener, hwd.clone(), watchdog, 65536));
+    Fixture {
+        path: cfg.socket_path.clone(),
+        _dir: dir,
+        hwd,
+        sim,
+    }
+}
+
+#[tokio::test]
+async fn watchdog_status_over_socket() {
+    let fake = FakeWatchdog::new(Duration::ZERO, false);
+    let f = serve_with_watchdog(Some(fake)).await;
+    let mut c = Client::connect(&f.path).await;
+    let body = c.ok(json!({"type": "get_watchdog"})).await;
+    assert_eq!(body["type"], "watchdog", "{body}");
+    assert_eq!(body["enabled"], false, "{body}");
+    assert_eq!(body["available"], true, "{body}");
+}
+
+#[tokio::test]
+async fn set_watchdog_over_socket_reports_new_status() {
+    let fake = FakeWatchdog::new(Duration::ZERO, false);
+    let f = serve_with_watchdog(Some(fake)).await;
+    let mut c = Client::connect(&f.path).await;
+    let on = c.ok(json!({"type": "set_watchdog", "enabled": true})).await;
+    assert_eq!(on["type"], "watchdog", "{on}");
+    assert_eq!(on["enabled"], true, "{on}");
+    let seen = c.ok(json!({"type": "get_watchdog"})).await;
+    assert_eq!(seen["enabled"], true, "{seen}");
+    let off = c
+        .ok(json!({"type": "set_watchdog", "enabled": false}))
+        .await;
+    assert_eq!(off["enabled"], false, "{off}");
+}
+
+#[tokio::test]
+async fn watchdog_platform_failure_is_platform_error() {
+    let fake = FakeWatchdog::new(Duration::ZERO, true);
+    let f = serve_with_watchdog(Some(fake)).await;
+    let mut c = Client::connect(&f.path).await;
+    let resp = c
+        .call(json!({"type": "set_watchdog", "enabled": true}))
+        .await;
+    assert_eq!(resp["err"]["code"], "platform", "{resp}");
+    assert!(
+        resp["err"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no watchdog device"),
+        "{resp}"
+    );
+}
+
+#[tokio::test]
+async fn watchdog_unavailable_is_platform_error() {
+    let f = serve_with_watchdog(None).await;
+    let mut c = Client::connect(&f.path).await;
+    for req in [
+        json!({"type": "get_watchdog"}),
+        json!({"type": "set_watchdog", "enabled": true}),
+    ] {
+        let resp = c.call(req).await;
+        assert_eq!(resp["err"]["code"], "platform", "{resp}");
+        assert_eq!(
+            resp["err"]["message"], "watchdog control is not available",
+            "{resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn watchdog_request_does_not_hold_core_lock() {
+    let fake = FakeWatchdog::new(Duration::from_millis(500), false);
+    let f = serve_with_watchdog(Some(fake)).await;
+    let mut slow = Client::connect(&f.path).await;
+    let mut quick = Client::connect(&f.path).await;
+    // Warm-up, so connection setup is not part of the measured time.
+    quick.ok(json!({"type": "hello"})).await;
+
+    slow.send_raw(b"{\"v\":1,\"id\":1,\"req\":{\"type\":\"set_watchdog\",\"enabled\":true}}\n")
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    let status = quick.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["type"], "status");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "get_status waited {:?}",
+        started.elapsed()
+    );
+
+    let reply = slow.read_line().await.expect("watchdog answer");
+    assert_eq!(reply["ok"]["enabled"], true, "{reply}");
 }

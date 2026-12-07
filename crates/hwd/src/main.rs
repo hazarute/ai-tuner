@@ -58,6 +58,14 @@ async fn run(args: Args) -> Result<Infallible, String> {
 
     let (modules, _sim) = registry::modules_for(&cfg.hardware);
     let platform = platform_for(cfg.platform, &cfg.state_dir, cfg.watchdog_timeout_s).await;
+    // Before the core starts and before any client is served: a last-known-good
+    // value written at startup that freezes the computer is then caught by the
+    // watchdog, and no client request can race with this call.
+    if let Some(hw_watchdog) = &platform.watchdog
+        && let Err(e) = hw_watchdog.apply_at_start()
+    {
+        eprintln!("aituner-hwd: cannot restore the hardware watchdog setting: {e}");
+    }
     let hwd = match Hwd::start(&cfg, modules, &*platform.kernel_log, Instant::now()) {
         Ok(hwd) => hwd,
         Err(e) => {
@@ -74,7 +82,12 @@ async fn run(args: Args) -> Result<Infallible, String> {
     );
 
     let shared: Shared = Arc::new(tokio::sync::Mutex::new(hwd));
-    let mut server = tokio::spawn(serve(listener, shared.clone(), cfg.max_line_bytes));
+    let mut server = tokio::spawn(serve(
+        listener,
+        shared.clone(),
+        platform.watchdog.clone(),
+        cfg.max_line_bytes,
+    ));
     let mut watchdog = tokio::spawn(run_watchdog(
         shared.clone(),
         Duration::from_secs(cfg.thermal_poll_s),

@@ -33,18 +33,18 @@ impl Platform {
 /// is none, it gives the same result as `None`.
 pub async fn platform_for(
     sel: PlatformSelect,
-    _state_dir: &Path,
-    _watchdog_timeout_s: u64,
+    state_dir: &Path,
+    watchdog_timeout_s: u64,
 ) -> Platform {
     match sel {
         PlatformSelect::None => Platform::none(),
-        PlatformSelect::Auto => auto().await,
+        PlatformSelect::Auto => auto(state_dir, watchdog_timeout_s).await,
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn auto() -> Platform {
-    use aituner_platform_linux::{JournalKernelLog, LogindSleepEvents, RealRunner};
+async fn auto(state_dir: &Path, watchdog_timeout_s: u64) -> Platform {
+    use aituner_platform_linux::{JournalKernelLog, LinuxWatchdog, LogindSleepEvents, RealRunner};
 
     let sleep: Option<Box<dyn SleepEvents>> = match LogindSleepEvents::connect().await {
         Ok(events) => Some(Box::new(events)),
@@ -53,15 +53,30 @@ async fn auto() -> Platform {
             None
         }
     };
+    let watchdog: Option<Arc<dyn WatchdogControl>> = match watchdog_timeout_s.checked_mul(1_000_000)
+    {
+        Some(timeout_us) => Some(Arc::new(LinuxWatchdog::new(
+            "/".into(),
+            state_dir.join("watchdog.json"),
+            timeout_us,
+            RealRunner,
+        ))),
+        None => {
+            eprintln!(
+                "hwd: watchdog timeout of {watchdog_timeout_s} s is too large, running without hardware watchdog control"
+            );
+            None
+        }
+    };
     Platform {
         kernel_log: Box::new(JournalKernelLog::new(RealRunner)),
         sleep,
-        watchdog: None,
+        watchdog,
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn auto() -> Platform {
+async fn auto(_state_dir: &Path, _watchdog_timeout_s: u64) -> Platform {
     Platform::none()
 }
 
