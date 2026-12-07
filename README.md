@@ -108,7 +108,7 @@ There is no end-user usage yet. Developers can run the hardware service against 
 
 ### Running with the simulator
 
-Start the hardware service with the example configuration. Its socket and state go to `/tmp/aituner-sim`, so no root rights are needed:
+Start the hardware service with the example configuration. Its socket and state go to `/tmp/aituner-sim`, so no root rights are needed. The example turns the Linux platform support off (`platform = "none"`), so the simulator run never touches the real system's journal, sleep handling or watchdog:
 
 ```sh
 cargo run -p aituner-hwd -- --config examples/hwd-sim.toml

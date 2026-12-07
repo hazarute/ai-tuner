@@ -9,5 +9,10 @@
 socket_path = "/tmp/aituner-sim/hwd.sock"
 state_dir = "/tmp/aituner-sim/state"
 
+# "auto" turns on the real Linux platform (journal scan, sleep handling,
+# hardware watchdog control) and is meant for real installs. The simulator
+# stays away from the real system.
+platform = "none"
+
 # Simulated 8-core CPU and a GPU, with default settings.
 [hardware.sim]

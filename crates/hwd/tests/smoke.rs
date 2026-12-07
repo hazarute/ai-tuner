@@ -334,6 +334,7 @@ fn example_config_selects_the_simulator() {
         cfg.hardware,
         aituner_hwd::config::HardwareSelect::Sim(_)
     ));
+    assert_eq!(cfg.platform, aituner_hwd::config::PlatformSelect::None);
     assert!(cfg.socket_path.starts_with("/tmp/aituner-sim"));
     assert!(cfg.state_dir.starts_with("/tmp/aituner-sim"));
 }
@@ -342,7 +343,7 @@ fn example_config_selects_the_simulator() {
 fn auto_hardware_is_monitor_only() {
     let sim = Sim::new();
     let cfg = format!(
-        "socket_path = \"{}\"\nstate_dir = \"{}\"\nhardware = \"auto\"\n",
+        "platform = \"none\"\nsocket_path = \"{}\"\nstate_dir = \"{}\"\nhardware = \"auto\"\n",
         sim.socket().display(),
         sim.state().display()
     );

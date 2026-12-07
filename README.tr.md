@@ -108,7 +108,7 @@ Henüz son kullanıcıya yönelik bir kullanım yok. Geliştiriciler donanım se
 
 ### Benzetimle çalıştırma
 
-Donanım servisini örnek yapılandırmayla başlatın. Soket ve durum dosyaları `/tmp/aituner-sim` altına yazılır, bu yüzden root yetkisi gerekmez:
+Donanım servisini örnek yapılandırmayla başlatın. Soket ve durum dosyaları `/tmp/aituner-sim` altına yazılır, bu yüzden root yetkisi gerekmez. Örnek, Linux platform desteğini kapatır (`platform = "none"`); böylece benzetim çalışması gerçek sistemin günlüğüne, uyku yönetimine ya da bekçisine dokunmaz:
 
 ```sh
 cargo run -p aituner-hwd -- --config examples/hwd-sim.toml
