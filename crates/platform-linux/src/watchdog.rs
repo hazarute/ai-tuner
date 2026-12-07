@@ -81,12 +81,26 @@ impl<R: CommandRunner> LinuxWatchdog<R> {
         }
     }
 
+    /// Reads a sysfs flag file strictly: a missing file is `false`, only the
+    /// two known values are accepted, anything else is an error.
+    fn read_flag(path: &Path, off: &str, on: &str) -> io::Result<bool> {
+        match Self::read_line(path)? {
+            None => Ok(false),
+            Some(v) if v == on => Ok(true),
+            Some(v) if v == off => Ok(false),
+            Some(v) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unrecognized content {v:?}"),
+            )),
+        }
+    }
+
     fn read_running(&self) -> io::Result<bool> {
-        Ok(Self::read_line(&self.device_dir().join("state"))?.as_deref() == Some("active"))
+        Self::read_flag(&self.device_dir().join("state"), "inactive", "active")
     }
 
     fn read_nowayout(&self) -> io::Result<bool> {
-        Ok(Self::read_line(&self.device_dir().join("nowayout"))?.as_deref() == Some("1"))
+        Self::read_flag(&self.device_dir().join("nowayout"), "0", "1")
     }
 
     /// Status without taking the lock. A file that cannot be read counts as
@@ -470,6 +484,26 @@ mod tests {
         // A directory cannot be read as a file: an error other than NotFound.
         fs::remove_file(fx.device().join("state")).unwrap();
         fs::create_dir(fx.device().join("state")).unwrap();
+        let wd = fx.watchdog(FakeRunner::new());
+        let status = wd.set_enabled(false).unwrap();
+        assert!(wd.runner.calls().is_empty());
+        assert!(status.change_needs_reboot);
+    }
+
+    #[test]
+    fn disable_with_unrecognized_nowayout_runs_no_command() {
+        let fx = Fixture::new();
+        fx.with_device("active\n", "garbage\n");
+        let wd = fx.watchdog(FakeRunner::new());
+        let status = wd.set_enabled(false).unwrap();
+        assert!(wd.runner.calls().is_empty());
+        assert!(status.change_needs_reboot);
+    }
+
+    #[test]
+    fn disable_with_unrecognized_state_runs_no_command() {
+        let fx = Fixture::new();
+        fx.with_device("", "1\n");
         let wd = fx.watchdog(FakeRunner::new());
         let status = wd.set_enabled(false).unwrap();
         assert!(wd.runner.calls().is_empty());
