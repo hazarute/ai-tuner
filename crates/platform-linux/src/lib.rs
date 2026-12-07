@@ -5,9 +5,11 @@ pub mod idle;
 mod idle_logind;
 mod idle_wayland;
 pub mod kernel_log;
+mod sleep;
 pub mod topology;
 
 pub use command::{CommandOutput, CommandRunner, RealRunner};
 pub use idle::{IdleMonitor, SourceState, combine};
 pub use kernel_log::{JournalKernelLog, classify, parse_journal_json, previous_boot_id};
+pub use sleep::{AwakeGuard, LogindSleepEvents};
 pub use topology::SysfsTopology;
