@@ -1,0 +1,11 @@
+[package]
+name = "aituner-platform-linux"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux implementation of the AI Tuner platform contract"
+
+[dependencies]
+aituner-platform = { path = "../platform" }
+serde_json.workspace = true

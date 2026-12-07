@@ -45,6 +45,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aituner-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "aituner-platform",
+ "serde_json",
+]
+
+[[package]]
 name = "aituner-schema"
 version = "0.1.0"
 dependencies = [
