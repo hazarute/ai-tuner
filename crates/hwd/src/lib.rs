@@ -1,4 +1,6 @@
 //! Hardware daemon for AI Tuner: the only process that writes to hardware.
 
+pub mod config;
+pub mod core;
 pub mod guard;
 pub mod store;
