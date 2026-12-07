@@ -8,12 +8,12 @@ use std::io;
 use std::time::Instant;
 
 use aituner_hw_api::HwModule;
-use aituner_schema::{ApiError, Direction, EventKind, Goal, KnobId, RevertReason};
+use aituner_schema::{ApiError, EventKind, Goal, KnobId, RevertReason};
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
-use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, OwnChange, ReadOutcome, Store};
+use crate::store::{self, CandidateMarker, FactoryFile, GuardFile, ReadOutcome, Store};
 
 /// Why hwd could not start.
 #[derive(Debug, thiserror::Error)]
@@ -319,22 +319,6 @@ impl Hwd {
         self.store.write_json(store::GUARD, &guard)?;
         self.guard_tripped = guard.tripped;
         Ok(())
-    }
-
-    /// Whether `change` moved the knob away from its stable direction, the
-    /// only kind of move that can be blamed for a crash. A move toward
-    /// stability cannot plausibly have caused one, and blaming it would
-    /// forbid ever going back (a failure at CO 0 would rule out every
-    /// undervolt). A change that cannot be judged, because its earlier
-    /// value or the knob is unknown, counts as away.
-    fn moved_away_from_stable(&self, id: &KnobId, change: &OwnChange) -> bool {
-        let (Some(from), Some((_, spec))) = (change.from, self.knobs.get(id)) else {
-            return true;
-        };
-        match spec.stable_direction {
-            Direction::Increase => change.value < from,
-            Direction::Decrease => change.value > from,
-        }
     }
 
     /// Writes the boot values to every knob and verifies them (step 7).

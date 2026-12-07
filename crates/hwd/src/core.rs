@@ -20,13 +20,13 @@ use std::time::Instant;
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_schema::{
-    ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RevertReason,
-    Sample, Status,
+    ApiError, Direction, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState,
+    RevertReason, Sample, Status,
 };
 
 use crate::config::HwdConfig;
 use crate::guard;
-use crate::store::{self, CandidateFile, EventLog, Store};
+use crate::store::{self, CandidateFile, EventLog, OwnChange, Store};
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
@@ -521,8 +521,9 @@ impl Hwd {
         result
     }
 
-    /// Records every candidate value that differs from LKG as a failure
-    /// point, then goes back to LKG. The note is not stored; the caller
+    /// Records every candidate value that moved a knob away from its stable
+    /// direction relative to LKG as a failure point (see
+    /// [`Hwd::moved_away_from_stable`]), then goes back to LKG. The note is not stored; the caller
     /// keeps its own history. If `failures.json` cannot be saved, the revert
     /// still happens and the save error is returned afterwards, together
     /// with any revert error.
@@ -530,7 +531,16 @@ impl Hwd {
         let Some(candidate) = &self.candidate else {
             return Err(ApiError::NoCandidate);
         };
-        let failed = differing(candidate, &self.lkg);
+        let failed: Values = differing(candidate, &self.lkg)
+            .into_iter()
+            .filter(|(id, value)| {
+                let change = OwnChange {
+                    value: *value,
+                    from: self.lkg.get(id).copied(),
+                };
+                self.moved_away_from_stable(id, &change)
+            })
+            .collect();
         self.add_failures(failed);
         let saved = self
             .store
@@ -538,6 +548,22 @@ impl Hwd {
             .map_err(|e| save_error(store::FAILURES, e));
         let reverted = self.revert_to_lkg(RevertReason::MarkedFailed);
         both(reverted, saved)
+    }
+
+    /// Whether `change` moved the knob away from its stable direction, the
+    /// only kind of move that can be blamed for a crash or a failed test. A
+    /// move toward stability cannot plausibly have caused one, and blaming
+    /// it would forbid ever going back (a failure at CO 0 would rule out
+    /// every undervolt). A change that cannot be judged, because its earlier
+    /// value or the knob is unknown, counts as away.
+    pub(crate) fn moved_away_from_stable(&self, id: &KnobId, change: &OwnChange) -> bool {
+        let (Some(from), Some((_, spec))) = (change.from, self.knobs.get(id)) else {
+            return true;
+        };
+        match spec.stable_direction {
+            Direction::Increase => change.value < from,
+            Direction::Decrease => change.value > from,
+        }
     }
 
     /// Adds each value to the failure points of its knob, skipping values
@@ -1340,6 +1366,38 @@ mod tests {
         h.apply_candidate(&[ch(C3, -7)], now).unwrap();
         assert_eq!(h.promote_candidate(now), Ok(()));
         assert_eq!(file_lkg(&dir)[&k(C3)], -7);
+    }
+
+    #[test]
+    fn mark_failed_records_only_moves_away_from_stable() {
+        let (mut h, _sim, dir) = ready();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        // Core 3 goes back up to factory (toward stable), core 4 goes down.
+        h.apply_candidate(&[ch(C3, 0), ch("cpu.co.core4", -5)], now)
+            .unwrap();
+        h.mark_candidate_failed(String::new()).unwrap();
+        assert_eq!(
+            file_failures(&dir),
+            BTreeMap::from([(k("cpu.co.core4"), vec![-5])])
+        );
+    }
+
+    #[test]
+    fn mark_failed_records_a_raised_power_limit() {
+        let (mut h, _sim, dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        // Lowering is toward stable and raising is away from it.
+        h.apply_candidate(&[ch(POWER, 290)], now).unwrap();
+        h.mark_candidate_failed(String::new()).unwrap();
+        assert!(file_failures(&dir).is_empty());
+        h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+        h.mark_candidate_failed(String::new()).unwrap();
+        assert_eq!(file_failures(&dir), BTreeMap::from([(k(POWER), vec![300])]));
     }
 
     #[test]
