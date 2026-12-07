@@ -13,8 +13,14 @@ Early development. Nothing here is ready for end users yet.
 What exists today:
 
 - Four Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), and the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator.
-- Two programs: the hardware service `aituner-hwd` and a small command-line client `aituner-hwctl`. They run against the built-in simulator.
-- Nothing touches real hardware yet.
+- Linux platform support for the hardware service, which only reads the system unless you ask for more:
+  - At start-up it scans the previous boot's kernel log for CPU machine-check and NVIDIA GPU errors and reports each previous boot at most once. These events always require a consultation before tuning continues.
+  - Before the computer sleeps, a setting under test is taken back to the last known good one. No change is accepted while the computer sleeps, and after waking the settings are written and verified again (or only observed, in monitor-only mode).
+  - Idle detection sources: the desktop session's idle state and a lock that keeps the computer awake during a test.
+  - A hardware watchdog switch, off by default. It only changes when requested with `aituner-hwctl watchdog on` or `off`, and it never edits files under `/etc`, never removes the driver and never changes the watchdog's no-way-out setting.
+- Verified CPU loads (`aituner-stress`): light, heavy, all-core and alternating load/rest patterns, each pinned to chosen CPUs. Every iteration's result is compared with a precomputed reference, so a wrong result is counted as a mismatch.
+- Three programs: the hardware service `aituner-hwd`, a small command-line client `aituner-hwctl`, and the load tool `aituner-stress`. The service and client run against the built-in simulator.
+- No tuning setting is written to real hardware yet.
 
 ## Safety notice
 
@@ -94,7 +100,7 @@ cargo build
 cargo test
 ```
 
-The build produces two programs, `aituner-hwd` and `aituner-hwctl`, in `target/debug/`. See [Usage](#usage) to run them against the simulator.
+The build produces three programs, `aituner-hwd`, `aituner-hwctl` and `aituner-stress`, in `target/debug/`. See [Usage](#usage) to run them against the simulator.
 
 ## Usage
 
@@ -118,7 +124,18 @@ cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.so
 
 Each command prints the answer as one line of JSON and exits with code 1 if the service refuses the request. `--help` lists every command. Stop the service with Ctrl+C. Delete `/tmp/aituner-sim` to start again from factory values.
 
-This version never writes to real hardware: the only hardware it can drive is the simulator.
+### Running a CPU load
+
+`aituner-stress` runs one verified load for a number of seconds and prints a one-line JSON report with the iteration count and any mismatches. Its loads are `single-core-light`, `single-core-heavy`, `all-core-heavy` (one CPU with `--cpu`, otherwise all), `transitions` (needs `--period-ms`) and `idle`:
+
+```sh
+cargo run -p aituner-stress -- single-core-light --seconds 5 --cpu 0
+cargo run -p aituner-stress -- all-core-heavy --seconds 5
+```
+
+The exit code is 1 if a result was wrong and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
+
+This version never writes tuning settings to real hardware: the only hardware it can drive is the simulator.
 
 ## Roadmap
 

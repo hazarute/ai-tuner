@@ -72,6 +72,7 @@ dependencies = [
 name = "aituner-stress"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "core_affinity",
  "serde",
  "serde_json",

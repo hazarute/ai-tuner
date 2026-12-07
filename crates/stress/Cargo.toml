@@ -7,9 +7,8 @@ license.workspace = true
 description = "Self-verifying CPU stress workloads for AI Tuner"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 core_affinity = "0.8"
 serde.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true

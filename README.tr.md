@@ -13,8 +13,14 @@ Erken geliştirme aşamasında. Henüz son kullanıcıya hazır bir şey yok.
 Bugün var olanlar:
 
 - Dört Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`) ve donanım servisi (`aituner-hwd`); servis sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir; hepsi benzetim üzerinde test edilmiştir.
-- İki program: donanım servisi `aituner-hwd` ve küçük bir komut satırı istemcisi `aituner-hwctl`. İkisi de yerleşik benzetim donanımıyla çalışır.
-- Henüz hiçbir şey gerçek donanıma dokunmaz.
+- Donanım servisi için Linux platform desteği; siz daha fazlasını istemedikçe sistemi yalnızca okur:
+  - Başlangıçta önceki açılışın çekirdek günlüğünü işlemci makine kontrolü ve NVIDIA ekran kartı hataları için tarar; her önceki açılışı en fazla bir kez bildirir. Bu olaylarda ayara devam etmeden önce danışma her zaman zorunludur.
+  - Bilgisayar uykuya girmeden önce test edilen ayar bilinen son güvenli ayara geri alınır. Bilgisayar uyurken hiçbir değişiklik kabul edilmez; uyanınca ayarlar yeniden yazılıp doğrulanır (yalnız izleme kipinde sadece gözlenir).
+  - Boşta algılama kaynakları: masaüstü oturumunun boşta durumu ve test sırasında bilgisayarı uyanık tutan bir kilit.
+  - Varsayılan olarak kapalı bir donanım bekçisi (watchdog) anahtarı. Yalnızca `aituner-hwctl watchdog on` ya da `off` ile istenince değişir ve `/etc` altındaki hiçbir dosyayı düzenlemez, sürücüyü kaldırmaz, bekçinin geri dönüşsüz (nowayout) ayarını değiştirmez.
+- Doğrulamalı işlemci yükleri (`aituner-stress`): hafif, ağır, tüm çekirdek ve dönüşümlü yük/dinlenme desenleri; her biri seçilen işlemci çekirdeklerine sabitlenir. Her turun sonucu önceden hesaplanmış bir referansla karşılaştırılır, yanlış sonuç uyuşmazlık olarak sayılır.
+- Üç program: donanım servisi `aituner-hwd`, küçük bir komut satırı istemcisi `aituner-hwctl` ve yük aracı `aituner-stress`. Servis ve istemci yerleşik benzetim donanımıyla çalışır.
+- Henüz gerçek donanıma hiçbir ayar yazılmaz.
 
 ## Güvenlik uyarısı
 
@@ -94,7 +100,7 @@ cargo build
 cargo test
 ```
 
-Derleme `target/debug/` altında iki program üretir: `aituner-hwd` ve `aituner-hwctl`. Bunları benzetimle çalıştırmak için [Kullanım](#kullanım) bölümüne bakın.
+Derleme `target/debug/` altında üç program üretir: `aituner-hwd`, `aituner-hwctl` ve `aituner-stress`. Bunları benzetimle çalıştırmak için [Kullanım](#kullanım) bölümüne bakın.
 
 ## Kullanım
 
@@ -118,7 +124,18 @@ cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.so
 
 Her komut yanıtı tek satırlık JSON olarak yazar; servis isteği reddederse çıkış kodu 1 olur. `--help` bütün komutları listeler. Servisi Ctrl+C ile durdurun. Fabrika değerlerinden yeniden başlamak için `/tmp/aituner-sim` dizinini silin.
 
-Bu sürüm gerçek donanıma hiçbir zaman yazmaz: kullanabildiği tek donanım benzetimdir.
+### İşlemci yükü çalıştırma
+
+`aituner-stress`, doğrulamalı bir yükü belirtilen saniye boyunca çalıştırır ve tur sayısı ile varsa uyuşmazlıkları içeren tek satırlık JSON rapor yazar. Yükler: `single-core-light`, `single-core-heavy`, `all-core-heavy` (`--cpu` ile tek çekirdek, yoksa hepsi), `transitions` (`--period-ms` ister) ve `idle`:
+
+```sh
+cargo run -p aituner-stress -- single-core-light --seconds 5 --cpu 0
+cargo run -p aituner-stress -- all-core-heavy --seconds 5
+```
+
+Bir sonuç yanlışsa çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
+
+Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: kullanabildiği tek donanım benzetimdir.
 
 ## Yol haritası
 
