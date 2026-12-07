@@ -738,8 +738,8 @@ impl Hwd {
     /// - LKG restored: `Ok`.
     /// - Factory restored instead: LKG becomes factory (on disk too), since
     ///   that is what the hardware now holds, and `RevertFailed` records it.
-    /// - Factory failed too: hwd stops writing to hardware (monitor-only)
-    ///   and `RevertFailed` records it.
+    /// - Factory failed too: hwd stops writing to hardware (monitor-only),
+    ///   LKG no longer counts as applied, and `RevertFailed` records it.
     fn fall_back(&mut self) -> Result<(), ApiError> {
         let lkg = self.lkg.clone();
         let to_lkg = self.restore(&lkg);
@@ -775,6 +775,9 @@ impl Hwd {
 
         self.log_mismatches(&to_factory);
         self.monitor = Some(MonitorReason::RevertFailed);
+        // The hardware holds neither LKG nor factory, so LKG must never be
+        // marked stable from here on.
+        self.lkg_applied_at = None;
         let message = format!(
             "restoring last-known-good failed: {}; restoring factory failed: {}",
             describe(to_lkg),

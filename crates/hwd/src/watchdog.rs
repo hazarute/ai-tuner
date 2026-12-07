@@ -4,8 +4,8 @@
 //!   must be readable and within its limit;
 //! - **heartbeat**: while a candidate is active, the tuning side must keep
 //!   calling in;
-//! - **LKG stability**: an LKG that stayed on the hardware for the
-//!   boot-loop window is marked stable.
+//! - **LKG stability**: with no candidate active, an LKG applied at least
+//!   the boot-loop window ago is marked stable.
 //!
 //! A candidate that fails a check is taken back to LKG.
 
@@ -44,8 +44,9 @@ impl Hwd {
     ///    that or an unreadable temperature takes the candidate back to LKG.
     /// 2. With a candidate still active, takes it back to LKG if no
     ///    heartbeat came for longer than the heartbeat timeout.
-    /// 3. Marks LKG stable once it has been on the hardware for the
-    ///    boot-loop window.
+    /// 3. With no candidate active, marks LKG stable once the boot-loop
+    ///    window has passed since it was applied. While a candidate runs,
+    ///    LKG is not on the hardware, so the marker waits until it is gone.
     ///
     /// At most one revert happens per call. A failed revert is printed and
     /// the remaining checks still run.
@@ -80,7 +81,8 @@ impl Hwd {
         }
 
         let window = Duration::from_secs(self.cfg.boot_loop_window_s);
-        if let Some(applied) = self.lkg_applied_at
+        if self.candidate.is_none()
+            && let Some(applied) = self.lkg_applied_at
             && now.saturating_duration_since(applied) >= window
         {
             // On failure the time is kept, so the next tick tries again.
@@ -547,5 +549,39 @@ mod tests {
             other => panic!("lkg.json not readable: {other:?}"),
         };
         assert_eq!(file[&k(C3)], -5);
+    }
+
+    #[test]
+    fn no_stable_marker_after_total_revert_failure() {
+        let (mut h, sim, dir) = ready();
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+        h.apply_candidate(&[ch(C3, -10)], t0).unwrap();
+        sim.set_fail_writes(true);
+        assert!(h.revert_to_lkg(RevertReason::Requested).is_err());
+        assert!(h.status().monitor_only);
+        assert_eq!(h.lkg_applied_at(), None);
+        h.tick(t0 + secs(600));
+        assert!(!stable_marker(&dir));
+    }
+
+    #[test]
+    fn no_stable_marker_while_candidate_active() {
+        let (mut h, _sim, dir) = ready();
+        let t0 = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+        h.apply_candidate(&[ch(C3, -10)], t0 + secs(1)).unwrap();
+        h.heartbeat(t0 + secs(590));
+        h.tick(t0 + secs(600));
+        assert!(h.status().candidate_active);
+        assert!(!stable_marker(&dir));
+        assert_eq!(h.lkg_applied_at(), Some(t0));
+
+        h.revert_to_lkg(RevertReason::Requested).unwrap();
+        h.tick(t0 + secs(601));
+        assert!(stable_marker(&dir));
+        assert_eq!(h.lkg_applied_at(), None);
     }
 }
