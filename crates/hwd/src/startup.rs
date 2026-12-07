@@ -736,7 +736,14 @@ mod tests {
         drop(h);
         state(&dir).write_json(store::LKG, &sim_factory()).unwrap();
         state(&dir)
-            .write_json(store::CANDIDATE, &CandidateFile { base, values })
+            .write_json(
+                store::CANDIDATE,
+                &CandidateFile {
+                    base,
+                    values,
+                    dirs: BTreeMap::new(),
+                },
+            )
             .unwrap();
 
         let (h, _sim) = boot(&dir);
@@ -761,7 +768,11 @@ mod tests {
         values.insert(k("cpu.co.core6"), -3);
         // Core 7 moved up from its factory value, toward stability.
         values.insert(k("cpu.co.core7"), 2);
-        let (dir, h) = boot_after_crash_with_marker(&CandidateFile { base, values });
+        let (dir, h) = boot_after_crash_with_marker(&CandidateFile {
+            base,
+            values,
+            dirs: BTreeMap::new(),
+        });
         assert_eq!(
             failures_of(&dir),
             BTreeMap::from([(k("cpu.co.core6"), vec![-3])])
@@ -806,6 +817,114 @@ mod tests {
             crashed_events(&h),
             vec![EventKind::CandidateCrashed {
                 values: BTreeMap::from([(k(C3), 0), (k(C4), -5)])
+            }]
+        );
+    }
+
+    /// Boots the simulator with only `cores` CPU cores, so the higher cores
+    /// are not exposed.
+    fn boot_with_cores(dir: &TempDir, cores: u8) -> (Hwd, SimHandle) {
+        let sim = SimConfig {
+            cpu_cores: cores,
+            ..SimConfig::default()
+        };
+        boot_with(dir, sim, Instant::now())
+    }
+
+    #[test]
+    fn hidden_knob_moved_toward_stable_is_not_a_failure_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        // Core 3 goes back up from -5 to 0, core 4 down to -5.
+        h.apply_candidate(&[ch(C3, 0), ch(C4, -5)], Instant::now())
+            .unwrap();
+        drop(h);
+
+        // Neither core is exposed at the next boot.
+        let (h, _sim) = boot_with_cores(&dir, 3);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C4), vec![-5])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C3), 0), (k(C4), -5)])
+            }]
+        );
+        drop(h);
+
+        // Later, with all cores back, core 3 can still be promoted past 0.
+        let (mut h, _sim) = boot(&dir);
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -6)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        assert_eq!(knob(&h, C3).lkg, -6);
+    }
+
+    #[test]
+    fn hidden_power_limit_lowered_from_promoted_is_not_a_failure_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch(POWER, 290)], now).unwrap();
+        drop(h);
+
+        let sim = SimConfig {
+            gpu: false,
+            ..SimConfig::default()
+        };
+        let (h, _sim) = boot_with(&dir, sim, Instant::now());
+        assert!(failures_of(&dir).is_empty(), "{:?}", failures_of(&dir));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(POWER), 290)])
+            }]
+        );
+    }
+
+    #[test]
+    fn hidden_knob_moved_away_from_stable_is_blamed_through_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C3, -10)], Instant::now()).unwrap();
+        drop(h);
+
+        let (h, _sim) = boot_with_cores(&dir, 3);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(C3), vec![-10])]));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C3), -10)])
+            }]
+        );
+    }
+
+    #[test]
+    fn hidden_knob_in_a_marker_without_directions_is_listed_not_blamed() {
+        // The earlier `{base, values}` format: no direction is known for a
+        // knob that is not exposed, so nothing is blamed for it.
+        let mut base = sim_factory();
+        base.insert(k(C3), -5);
+        let mut values = base.clone();
+        values.insert(k(C3), -10);
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+        state(&dir)
+            .write_json(
+                store::CANDIDATE,
+                &serde_json::json!({ "base": base, "values": values }),
+            )
+            .unwrap();
+
+        let (h, _sim) = boot_with_cores(&dir, 3);
+        assert!(failures_of(&dir).is_empty(), "{:?}", failures_of(&dir));
+        assert_eq!(
+            crashed_events(&h),
+            vec![EventKind::CandidateCrashed {
+                values: BTreeMap::from([(k(C3), -10)])
             }]
         );
     }

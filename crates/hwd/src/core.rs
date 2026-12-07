@@ -537,6 +537,7 @@ impl Hwd {
                 let change = OwnChange {
                     value: *value,
                     from: self.lkg.get(id).copied(),
+                    dir: None,
                 };
                 self.moved_away_from_stable(id, &change)
             })
@@ -554,13 +555,19 @@ impl Hwd {
     /// only kind of move that can be blamed for a crash or a failed test. A
     /// move toward stability cannot plausibly have caused one, and blaming
     /// it would forbid ever going back (a failure at CO 0 would rule out
-    /// every undervolt). A change that cannot be judged, because its earlier
-    /// value or the knob is unknown, counts as away.
+    /// every undervolt). The direction comes from the exposed knob, else
+    /// from the one the candidate marker recorded; with neither, nothing is
+    /// blamed, since an inherited or factory value must not become a
+    /// failure point. An unknown earlier value counts as away.
     pub(crate) fn moved_away_from_stable(&self, id: &KnobId, change: &OwnChange) -> bool {
-        let (Some(from), Some((_, spec))) = (change.from, self.knobs.get(id)) else {
+        let live = self.knobs.get(id).map(|(_, spec)| spec.stable_direction);
+        let Some(direction) = live.or(change.dir) else {
+            return false;
+        };
+        let Some(from) = change.from else {
             return true;
         };
-        match spec.stable_direction {
+        match direction {
             Direction::Increase => change.value < from,
             Direction::Decrease => change.value > from,
         }
@@ -631,15 +638,21 @@ impl Hwd {
         both(both(both(saved, marked), written), removed)
     }
 
-    /// Saves the candidate marker: the candidate's full `values` and the
-    /// LKG `base` they are built on. At boot, the values that differ from
+    /// Saves the candidate marker: the candidate's full `values`, the
+    /// LKG `base` they are built on and the stable direction of every
+    /// exposed knob among the values. At boot, the values that differ from
     /// `base` are the candidate's own changes, whatever `lkg.json` holds by
     /// then. Whoever changes LKG while a candidate stays active saves the
     /// marker again, before or after `lkg.json`, as suits it.
     fn save_candidate_marker(&self, base: &Values, values: &Values) -> Result<(), ApiError> {
+        let dirs = values
+            .keys()
+            .filter_map(|id| Some((id.clone(), self.knobs.get(id)?.1.stable_direction)))
+            .collect();
         let marker = CandidateFile {
             base: base.clone(),
             values: values.clone(),
+            dirs,
         };
         self.store
             .write_json(store::CANDIDATE, &marker)
@@ -1071,6 +1084,20 @@ mod tests {
     }
 
     /// The candidate values saved in the marker.
+    /// The marker names the stable direction of every knob it holds values
+    /// for, as the exposed knobs state it.
+    fn assert_marker_dirs(h: &Hwd, dir: &TempDir) {
+        let marker = file_marker(dir);
+        assert_eq!(marker.dirs.len(), marker.values.len());
+        for id in marker.values.keys() {
+            assert_eq!(
+                marker.dirs[id],
+                knob(h, id.as_str()).spec.stable_direction,
+                "{id}"
+            );
+        }
+    }
+
     fn file_candidate(dir: &TempDir) -> BTreeMap<KnobId, i32> {
         file_marker(dir).values
     }
@@ -1118,6 +1145,9 @@ mod tests {
         let base = file_marker(&dir).base;
         assert_eq!(base.len(), 11);
         assert_eq!(base[&k(C3)], 0);
+        assert_marker_dirs(&h, &dir);
+        assert_eq!(file_marker(&dir).dirs[&k(C3)], Direction::Increase);
+        assert_eq!(file_marker(&dir).dirs[&k(POWER)], Direction::Decrease);
 
         assert_eq!(h.last_heartbeat(), now);
         assert_eq!(
@@ -1477,6 +1507,7 @@ mod tests {
         // the candidate's own change.
         assert_eq!(file_marker(&dir).base, file_lkg(&dir));
         assert_eq!(file_marker(&dir).base[&k(BOOST)], 0);
+        assert_marker_dirs(&h, &dir);
         assert_eq!(knob(&h, POWER).current, 285);
         assert_eq!(knob(&h, POWER).effective_max, 285);
         let new: Vec<_> = h.events_since(seq).into_iter().map(|e| e.kind).collect();

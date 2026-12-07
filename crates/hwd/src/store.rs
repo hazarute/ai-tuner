@@ -11,7 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aituner_schema::{Event, EventKind, KnobId};
+use aituner_schema::{Direction, Event, EventKind, KnobId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -51,11 +51,15 @@ pub struct FactoryFile {
 /// Contents of `CANDIDATE`: the full set of candidate values and the LKG the
 /// candidate was built on when the marker was written. Whatever differs
 /// between the two is the candidate's own change; that does not depend on
-/// when `lkg.json` was saved.
+/// when `lkg.json` was saved. `dirs` holds each knob's stable direction at
+/// that time, so a change can still be judged at boot when its knob is no
+/// longer exposed. A marker written without `dirs` reads as empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateFile {
     pub base: BTreeMap<KnobId, i32>,
     pub values: BTreeMap<KnobId, i32>,
+    #[serde(default)]
+    pub dirs: BTreeMap<KnobId, Direction>,
 }
 
 /// A candidate marker as read from disk.
@@ -82,9 +86,9 @@ impl CandidateMarker {
         factory: &BTreeMap<KnobId, i32>,
         saved_lkg: &BTreeMap<KnobId, i32>,
     ) -> BTreeMap<KnobId, OwnChange> {
-        let (values, base) = match self {
-            CandidateMarker::Based(file) => (&file.values, Some(&file.base)),
-            CandidateMarker::Plain(values) => (values, None),
+        let (values, base, dirs) = match self {
+            CandidateMarker::Based(file) => (&file.values, Some(&file.base), Some(&file.dirs)),
+            CandidateMarker::Plain(values) => (values, None, None),
         };
         values
             .iter()
@@ -94,7 +98,8 @@ impl CandidateMarker {
                     None => saved_lkg.get(id),
                 }
                 .copied();
-                (from != Some(value)).then(|| (id.clone(), OwnChange { value, from }))
+                let dir = dirs.and_then(|d| d.get(id)).copied();
+                (from != Some(value)).then(|| (id.clone(), OwnChange { value, from, dir }))
             })
             .collect()
     }
@@ -107,6 +112,8 @@ pub struct OwnChange {
     pub value: i32,
     /// The value it was changed from, if known.
     pub from: Option<i32>,
+    /// The knob's stable direction as the marker recorded it, if it did.
+    pub dir: Option<Direction>,
 }
 
 /// Contents of `GUARD`.
@@ -412,11 +419,24 @@ mod tests {
         let file = CandidateFile {
             base: values(-5),
             values: values(-7),
+            dirs: BTreeMap::from([(knob("cpu.co.core0"), Direction::Increase)]),
         };
         store.write_json(CANDIDATE, &file).unwrap();
         assert_eq!(
             store.read_json(CANDIDATE),
             ReadOutcome::Ok(CandidateMarker::Based(file))
+        );
+
+        // The format without directions reads with an empty map.
+        let without_dirs = serde_json::json!({ "base": values(-5), "values": values(-7) });
+        store.write_json(CANDIDATE, &without_dirs).unwrap();
+        assert_eq!(
+            store.read_json(CANDIDATE),
+            ReadOutcome::Ok(CandidateMarker::Based(CandidateFile {
+                base: values(-5),
+                values: values(-7),
+                dirs: BTreeMap::new(),
+            }))
         );
 
         // The earlier format, a plain map; also an empty one.
