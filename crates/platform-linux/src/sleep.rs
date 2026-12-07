@@ -90,9 +90,22 @@ impl Login1 for ZbusLogin1 {
     async fn next_prepare_for_sleep(&mut self) -> Option<bool> {
         loop {
             let msg = std::future::poll_fn(|cx| self.signals.as_mut().poll_next(cx)).await?;
-            if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
+            if let Some(going_to_sleep) = parse_prepare_for_sleep(&msg) {
                 return Some(going_to_sleep);
             }
+        }
+    }
+}
+
+/// Reads the flag of a `PrepareForSleep` signal. A body that cannot be read
+/// is reported, because a lost signal would leave a candidate setting on the
+/// hardware during sleep.
+fn parse_prepare_for_sleep(msg: &zbus::Message) -> Option<bool> {
+    match msg.body().deserialize::<bool>() {
+        Ok(flag) => Some(flag),
+        Err(e) => {
+            eprintln!("PrepareForSleep signal could not be read: {e}");
+            None
         }
     }
 }
@@ -345,17 +358,48 @@ mod tests {
         );
     }
 
+    fn listed_locks() -> String {
+        let out = std::process::Command::new("systemd-inhibit")
+            .args(["--list", "--no-pager"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn prepare_for_sleep_body_is_parsed() {
+        for flag in [true, false] {
+            let msg = zbus::Message::signal(PATH, IFACE, "PrepareForSleep")
+                .unwrap()
+                .build(&(flag,))
+                .unwrap();
+            assert_eq!(parse_prepare_for_sleep(&msg), Some(flag));
+        }
+        let bad = zbus::Message::signal(PATH, IFACE, "PrepareForSleep")
+            .unwrap()
+            .build(&("text",))
+            .unwrap();
+        assert_eq!(parse_prepare_for_sleep(&bad), None);
+    }
+
     #[tokio::test]
     #[ignore = "uses the real system bus"]
     async fn real_logind_delay_inhibitor() {
-        let events = LogindSleepEvents::connect().await.unwrap();
-        drop(events);
+        assert!(!listed_locks().contains("AI Tuner"));
+        let mut events = LogindSleepEvents::connect().await.unwrap();
+        assert!(listed_locks().contains("AI Tuner"));
+        events.ready_for_sleep();
+        assert!(!listed_locks().contains("AI Tuner"));
     }
 
     #[tokio::test]
     #[ignore = "uses the real system bus"]
     async fn real_awake_guard() {
+        assert!(!listed_locks().contains("AI Tuner"));
         let guard = AwakeGuard::acquire("AI Tuner lock test").await.unwrap();
+        assert!(listed_locks().contains("AI Tuner"));
         drop(guard);
+        assert!(!listed_locks().contains("AI Tuner"));
     }
 }
