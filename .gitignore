@@ -20,3 +20,6 @@ dist/
 /PROJE_NOTLARI.md
 /docs/
 /.superpowers/
+
+# CodeGraph yerel indeksi
+.codegraph/
