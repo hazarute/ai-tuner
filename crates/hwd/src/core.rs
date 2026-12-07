@@ -558,19 +558,40 @@ impl Hwd {
         Ok(next)
     }
 
-    /// At boot under a goal other than `push_limits` (or none): brings raised
-    /// limits back to factory as [`Hwd::set_goal`] does and records which
-    /// knobs moved. Fails only if the lowered LKG cannot be saved; a
-    /// hardware failure is already handled and recorded by then.
-    pub(crate) fn snap_raised_limits_at_boot(&mut self) -> Result<(), ApiError> {
-        let snap = self.snap_raised_limits()?;
-        if !snap.knobs.is_empty() {
-            self.log(EventKind::LimitsSnappedToFactory { knobs: snap.knobs });
+    /// At boot under a goal other than `push_limits` (or none): lowers
+    /// raised limits in LKG to factory, in memory and in `lkg.json`, and
+    /// records which knobs moved. Writes nothing to hardware; the boot
+    /// write that follows puts every knob on the hardware. Fails only if
+    /// the lowered LKG cannot be saved.
+    pub(crate) fn lower_raised_lkg_at_boot(&mut self) -> Result<(), ApiError> {
+        let raised: Vec<(KnobId, i32)> = self
+            .push_only_factory()
+            .into_iter()
+            .filter(|(id, factory)| self.lkg.get(id).is_some_and(|v| v > factory))
+            .collect();
+        if raised.is_empty() {
+            return Ok(());
         }
-        if let Err(e) = snap.hardware {
-            eprintln!("hwd: bringing raised limits back to factory at boot: {e}");
-        }
+        let mut lkg = self.lkg.clone();
+        lkg.extend(raised.iter().cloned());
+        self.store
+            .write_json(store::LKG, &lkg)
+            .map_err(|e| save_error(store::LKG, e))?;
+        self.lkg = lkg;
+        self.log(EventKind::LimitsSnappedToFactory {
+            knobs: raised.into_iter().map(|(id, _)| id).collect(),
+        });
         Ok(())
+    }
+
+    /// Each knob that may exceed factory only under `push_limits`, with its
+    /// factory value.
+    fn push_only_factory(&self) -> Vec<(KnobId, i32)> {
+        self.knobs
+            .iter()
+            .filter(|(_, (_, spec))| spec.above_factory_requires_push_limits)
+            .filter_map(|(id, _)| Some((id.clone(), *self.factory.get(id)?)))
+            .collect()
     }
 
     /// Brings knobs that may exceed factory only under `push_limits` back to
@@ -579,12 +600,7 @@ impl Hwd {
     /// back too. Fails only if the lowered values cannot be saved; a
     /// hardware failure is carried in the result.
     fn snap_raised_limits(&mut self) -> Result<Snap, ApiError> {
-        let limited: Vec<(KnobId, i32)> = self
-            .knobs
-            .iter()
-            .filter(|(_, (_, spec))| spec.above_factory_requires_push_limits)
-            .filter_map(|(id, _)| Some((id.clone(), *self.factory.get(id)?)))
-            .collect();
+        let limited = self.push_only_factory();
         let mut target = Values::new();
         for (id, factory) in limited {
             let above = |values: Option<&Values>| {

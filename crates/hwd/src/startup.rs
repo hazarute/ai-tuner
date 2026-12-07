@@ -69,9 +69,13 @@ impl Hwd {
     ) -> Result<Hwd, StartError> {
         let store = Store::open(&cfg.state_dir)?;
         let mut h = Hwd::assemble(modules, store, cfg.clone(), now)?;
-        let first_start = h.load_factory()?;
+        let (first_start, saved_factory) = h.load_factory()?;
 
         let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
+        // A crashed candidate holds every knob exposed when it was applied,
+        // so it is compared with the saved LKG over all of those knobs.
+        let mut crashed_base = saved_factory;
+        crashed_base.extend(saved_lkg.clone());
         h.lkg = h.factory.clone();
         h.lkg.extend(
             saved_lkg
@@ -83,13 +87,13 @@ impl Hwd {
         h.failures = h.load(store::FAILURES).unwrap_or_default();
 
         let unclean = !first_start && !h.store.exists(store::CLEAN);
-        h.check_boot(unclean, guard)?;
+        h.check_boot(unclean, guard, &crashed_base)?;
 
         h.store.remove(store::CLEAN)?;
         h.store.remove(store::LKG_STABLE)?;
 
         if h.goal != Some(Goal::PushLimits) && !h.factory_unknown() {
-            h.snap_raised_limits_at_boot()
+            h.lower_raised_lkg_at_boot()
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
 
@@ -136,9 +140,10 @@ impl Hwd {
     }
 
     /// Loads the factory values (step 2). Returns whether this is the first
-    /// start, when they are read from the hardware and saved. Never
+    /// start, when they are read from the hardware and saved, and every
+    /// value the file holds, including knobs not exposed now. Never
     /// replaces a saved file, even a damaged one.
-    fn load_factory(&mut self) -> Result<bool, StartError> {
+    fn load_factory(&mut self) -> Result<(bool, Values), StartError> {
         match self.store.read_json::<FactoryFile>(store::FACTORY) {
             ReadOutcome::Missing => {
                 let values = self.read_hardware()?;
@@ -148,15 +153,15 @@ impl Hwd {
                 };
                 self.store.write_json(store::FACTORY, &file)?;
                 self.on_hardware = file.values.clone();
-                self.factory = file.values;
-                Ok(true)
+                self.factory = file.values.clone();
+                Ok((true, file.values))
             }
             ReadOutcome::Corrupt => {
                 self.enter_monitor_only(MonitorReason::FactoryCorrupt);
                 self.log(EventKind::StateCorrupt {
                     file: store::FACTORY.into(),
                 });
-                Ok(false)
+                Ok((false, Values::new()))
             }
             ReadOutcome::Ok(saved) if saved.hardware_id != self.hardware_id => {
                 // The saved map belongs to other hardware and is not loaded.
@@ -165,7 +170,7 @@ impl Hwd {
                     expected: saved.hardware_id,
                     found: self.hardware_id.clone(),
                 });
-                Ok(false)
+                Ok((false, saved.values))
             }
             ReadOutcome::Ok(mut saved) => {
                 // A knob the file does not know (for example from a module
@@ -185,9 +190,10 @@ impl Hwd {
                 }
                 // Entries for knobs no longer exposed stay in the file but
                 // are left out here, so no restore touches them.
+                let all = saved.values.clone();
                 saved.values.retain(|id, _| self.knobs.contains_key(id));
                 self.factory = saved.values;
-                Ok(false)
+                Ok((false, all))
             }
         }
     }
@@ -219,14 +225,22 @@ impl Hwd {
     /// While the factory values are unknown hwd writes nothing, so a crash
     /// cannot be blamed on its settings: no crash is counted and the guard
     /// is not tripped (a trip saved earlier stays on disk).
-    fn check_boot(&mut self, unclean: bool, mut guard: GuardFile) -> io::Result<()> {
+    ///
+    /// `crashed_base` is the saved LKG over every knob the saved files know;
+    /// only candidate values that differ from it count as failures.
+    fn check_boot(
+        &mut self,
+        unclean: bool,
+        mut guard: GuardFile,
+        crashed_base: &Values,
+    ) -> io::Result<()> {
         let had_candidate = self.store.exists(store::CANDIDATE);
         if had_candidate {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
             let candidate: Values = self.load(store::CANDIDATE).unwrap_or_default();
             if unclean {
-                let values = differing(&candidate, &self.lkg);
+                let values = differing(&candidate, crashed_base);
                 self.add_failures(values.clone());
                 self.store.write_json(store::FAILURES, &self.failures)?;
                 self.log(EventKind::CandidateCrashed { values });
@@ -314,6 +328,8 @@ impl Hwd {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use aituner_hw_api::{HwError, HwModule};
@@ -1152,6 +1168,116 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EventKind::LimitsSnappedToFactory { .. }))
         );
+    }
+
+    /// Every write a [`Recording`] module received, in order.
+    type WriteLog = Arc<Mutex<Vec<(KnobId, i32)>>>;
+
+    /// Wraps a module, records every write and fails the next
+    /// `fail_power` writes to the GPU power limit.
+    struct Recording {
+        inner: Box<dyn HwModule>,
+        writes: WriteLog,
+        fail_power: Arc<AtomicU32>,
+    }
+
+    impl HwModule for Recording {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            self.writes.lock().unwrap().push((id.clone(), value));
+            let left = self.fail_power.load(Ordering::SeqCst);
+            if id.as_str() == POWER && left > 0 {
+                self.fail_power.store(left - 1, Ordering::SeqCst);
+                return Err(HwError::Device("transient write failure".into()));
+            }
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    #[test]
+    fn tripped_boot_never_writes_raised_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.shutdown();
+        drop(h);
+        // A crash-looping LKG with a raised limit, a tripped guard and no
+        // goal on disk.
+        let mut lkg = sim_factory();
+        lkg.insert(k(C3), -20);
+        lkg.insert(k(POWER), 300);
+        state(&dir).write_json(store::LKG, &lkg).unwrap();
+        let tripped = GuardFile {
+            quick_crash_count: 2,
+            tripped: true,
+        };
+        state(&dir).write_json(store::GUARD, &tripped).unwrap();
+        fs::remove_file(state(&dir).path(store::GOAL)).ok();
+
+        let (modules, _sim) = build(&SimConfig::default());
+        let writes = WriteLog::default();
+        let fail_power = Arc::new(AtomicU32::new(1));
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(Recording {
+                    inner,
+                    writes: writes.clone(),
+                    fail_power: fail_power.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+
+        let factory = sim_factory();
+        let writes = writes.lock().unwrap().clone();
+        assert!(!writes.is_empty());
+        for (id, value) in &writes {
+            assert_eq!(*value, factory[id], "{id} written {value}: {writes:?}");
+        }
+        assert!(h.status().guard_tripped);
+        // LKG keeps the crash-looping value until acknowledged; only the
+        // raised limit is lowered, on disk too.
+        let saved: BTreeMap<KnobId, i32> = file(&dir, store::LKG);
+        assert_eq!((saved[&k(C3)], saved[&k(POWER)]), (-20, 285));
+        assert!(kinds(&h).contains(&EventKind::LimitsSnappedToFactory {
+            knobs: vec![k(POWER)]
+        }));
+    }
+
+    #[test]
+    fn hidden_module_after_crash_records_only_candidate_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C3, -10)], Instant::now()).unwrap();
+        drop(h);
+
+        let (modules, _sim) = gpu_read_only();
+        let h = Hwd::start(&cfg(&dir), modules, Instant::now()).unwrap();
+        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        assert_eq!(failures, BTreeMap::from([(k(C3), vec![-10])]));
+        assert!(kinds(&h).contains(&EventKind::CandidateCrashed {
+            values: BTreeMap::from([(k(C3), -10)])
+        }));
     }
 
     #[test]
