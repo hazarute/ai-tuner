@@ -1,0 +1,15 @@
+[package]
+name = "aituner-ai-openrouter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OpenRouter provider for AI Tuner"
+
+[dependencies]
+aituner-ai = { path = "../ai" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+wiremock = "0.6"

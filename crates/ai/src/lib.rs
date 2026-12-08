@@ -1,10 +1,11 @@
-//! Provider contract, prompts, tolerant reading of model answers and their
-//! checks.
+//! Provider contract, prompts, tolerant reading of model answers, their checks
+//! and the HTTP client shared by OpenAI-compatible providers.
 
 pub mod ask;
 pub mod check;
 pub mod context;
 pub mod extract;
+pub mod openai_compat;
 pub mod parse;
 pub mod prompt;
 pub mod provider;

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Provider contract and tolerant answer parsing for AI Tuner"
+description = "Provider contract, answer parsing and the OpenAI-compatible client of AI Tuner"
 
 [features]
 # Exposes `FakeProvider` to the tests of other crates.
@@ -12,9 +12,11 @@ testing = []
 
 [dependencies]
 aituner-schema = { path = "../schema" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+wiremock = "0.6"
