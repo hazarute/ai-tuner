@@ -8,7 +8,9 @@ description = "User service of AI Tuner that tunes the hardware with a language 
 
 [dependencies]
 aituner-ai = { path = "../ai" }
+aituner-platform = { path = "../platform" }
 aituner-schema = { path = "../schema" }
+aituner-stress = { path = "../stress" }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -20,5 +22,4 @@ toml.workspace = true
 aituner-ai = { path = "../ai", features = ["testing"] }
 aituner-hw-sim = { path = "../hw-sim" }
 aituner-hwd = { path = "../hwd" }
-aituner-platform = { path = "../platform" }
 tempfile.workspace = true

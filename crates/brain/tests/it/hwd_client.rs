@@ -1,16 +1,14 @@
 //! The brain's socket client against an in-process daemon, and against
 //! hand-written answers for the ways a daemon can misbehave.
 
-mod support;
-
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::support::{SimHwd, SimHwdOptions, restart_sim_hwd, start_sim_hwd};
 use aituner_brain::{HwdClient, HwdError, SocketHwdClient, spawn_heartbeat};
 use aituner_schema::{ApiError, Event, EventKind, Goal, IPC_VERSION, KnobChange, KnobId};
-use support::{SimHwd, SimHwdOptions, restart_sim_hwd, start_sim_hwd};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 

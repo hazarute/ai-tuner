@@ -65,6 +65,7 @@ dependencies = [
  "aituner-hwd",
  "aituner-platform",
  "aituner-schema",
+ "aituner-stress",
  "rusqlite",
  "serde",
  "serde_json",
