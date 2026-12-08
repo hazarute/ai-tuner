@@ -1,105 +1,12 @@
-//! Limit guard: pure checks that reject out-of-range knob values.
-//!
-//! Values are never clamped. A value that breaks a rule is refused with a
-//! [`Rejection`] naming the rule.
-//!
-//! Differences and margins are computed in `i64`, so no `i32` input can
-//! overflow or panic.
+//! Limit guard. The rules live in [`aituner_schema::limits`] so the brain
+//! applies exactly the same ones; this module re-exports them for hwd.
 
-use aituner_schema::{Direction, Goal, KnobSpec, Rejection};
-
-/// Inclusive range a knob value may take under the current goal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bounds {
-    pub min: i32,
-    pub max: i32,
-}
-
-/// Range allowed for `spec` given its factory value and the active goal.
-///
-/// Starts as the safe range. If the knob may exceed factory only under
-/// `push_limits` and that goal is not active, the upper bound drops to
-/// `min(safe_max, factory)`.
-pub fn effective_bounds(spec: &KnobSpec, factory: i32, goal: Option<Goal>) -> Bounds {
-    let max = if spec.above_factory_requires_push_limits && goal != Some(Goal::PushLimits) {
-        spec.safe_max.min(factory)
-    } else {
-        spec.safe_max
-    };
-    Bounds {
-        min: spec.safe_min,
-        max,
-    }
-}
-
-/// Checks a requested change from `current` to `value`.
-///
-/// Rules, in order: safe range, goal's upper bound, step multiple of the
-/// distance from factory, per-change delta.
-pub fn check_change(
-    spec: &KnobSpec,
-    factory: i32,
-    current: i32,
-    goal: Option<Goal>,
-    value: i32,
-) -> Result<(), Rejection> {
-    if value < spec.safe_min || value > spec.safe_max {
-        return Err(Rejection::OutOfSafeRange {
-            min: spec.safe_min,
-            max: spec.safe_max,
-        });
-    }
-    if value > effective_bounds(spec, factory, goal).max {
-        return Err(Rejection::GoalForbidsAboveFactory { factory });
-    }
-    // A zero step makes no value a valid multiple; refuse rather than panic.
-    let off_step = (i64::from(value) - i64::from(factory))
-        .checked_rem(i64::from(spec.step))
-        .is_none_or(|r| r != 0);
-    if off_step {
-        return Err(Rejection::NotStepMultiple { step: spec.step });
-    }
-    if (i64::from(value) - i64::from(current)).abs() > i64::from(spec.max_delta_per_change) {
-        return Err(Rejection::DeltaTooLarge {
-            max: spec.max_delta_per_change,
-        });
-    }
-    Ok(())
-}
-
-/// Checks that `value` keeps the required margin from known failure points.
-///
-/// For an `Increase` knob the worst failure is the largest one and `value`
-/// must be at least `margin * step` above it; for `Decrease` the smallest,
-/// and `value` must be at least that far below it.
-pub fn check_margin(spec: &KnobSpec, value: i32, failures: &[i32]) -> Result<(), Rejection> {
-    let worst = match spec.stable_direction {
-        Direction::Increase => failures.iter().max(),
-        Direction::Decrease => failures.iter().min(),
-    };
-    let Some(&f) = worst else {
-        return Ok(());
-    };
-    let gap = i64::from(spec.min_margin_steps).saturating_mul(i64::from(spec.step));
-    let v = i64::from(value);
-    let ok = match spec.stable_direction {
-        Direction::Increase => v >= i64::from(f).saturating_add(gap),
-        Direction::Decrease => v <= i64::from(f).saturating_sub(gap),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(Rejection::MarginTooSmall {
-            failed_at: f,
-            min_margin_steps: spec.min_margin_steps,
-        })
-    }
-}
+pub use aituner_schema::limits::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aituner_schema::{KnobId, Unit};
+    use aituner_schema::{Direction, Goal, KnobId, KnobSpec, Rejection, Unit};
 
     /// Curve Optimizer, as in the simulator's factory table.
     fn co() -> KnobSpec {

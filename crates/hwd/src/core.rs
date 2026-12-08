@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_schema::{
-    ApiError, Direction, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState,
-    RevertReason, Sample, Status,
+    ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RevertReason,
+    Sample, Status,
 };
 
 use crate::config::HwdConfig;
@@ -581,10 +581,7 @@ impl Hwd {
         let Some(from) = change.from else {
             return true;
         };
-        match direction {
-            Direction::Increase => change.value < from,
-            Direction::Decrease => change.value > from,
-        }
+        guard::moved_away_in(direction, from, change.value)
     }
 
     /// Adds each value to the failure points of its knob, skipping values
@@ -1033,7 +1030,7 @@ mod tests {
     use aituner_hw_api::{HwError, HwModule};
     use aituner_hw_sim::{SimConfig, SimHandle, build};
     use aituner_schema::{
-        ApiError, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, Rejection,
+        ApiError, Direction, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, Rejection,
         RevertReason, Sample, ThermalLimit,
     };
     use tempfile::TempDir;
