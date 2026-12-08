@@ -144,6 +144,20 @@ impl Session {
         }
     }
 
+    /// Forgets the plan and the progress made on it. What was learned from
+    /// trials stays in the history.
+    pub fn drop_plan(&mut self) {
+        self.plan = None;
+        self.phase_index = 0;
+        self.done_knobs.clear();
+        self.trial = None;
+        self.next_consult_minutes = None;
+        self.factory_reset_seen = false;
+        // It spoke of a phase of the dropped plan.
+        self.pending_reasons
+            .retain(|&reason| reason != ConsultReason::PhaseStart);
+    }
+
     /// Whether every phase of the plan has been gone through.
     pub fn is_monitoring(&self) -> bool {
         self.plan

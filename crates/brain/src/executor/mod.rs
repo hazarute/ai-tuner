@@ -98,6 +98,22 @@ pub enum ProviderLookup {
 /// Looks up the provider with the key and model currently set.
 pub type ProviderSource = Arc<dyn Fn() -> BoxFuture<'static, ProviderLookup> + Send + Sync>;
 
+/// What an [`Executor`] is built from.
+pub struct ExecutorParts {
+    pub hwd: Arc<dyn HwdClient>,
+    pub providers: ProviderSource,
+    pub bench: Box<dyn TestBench>,
+    pub store: HistoryStore,
+    pub clock: Arc<dyn Clock>,
+    /// `None` where it cannot be told whether the user is away.
+    pub gate: Option<IdleGate>,
+    pub cfg: ExecConfig,
+    /// Where the executor publishes what it is doing.
+    pub status: watch::Sender<BrainStatus>,
+    /// The physical CPU cores of this computer.
+    pub cores: Vec<PhysicalCore>,
+}
+
 /// A test took the computer down.
 struct MachineCrashed;
 
@@ -125,21 +141,18 @@ pub struct Executor {
 
 impl Executor {
     /// An executor that carries on with the session saved in `store`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "every collaborator is injected separately so that tests can replace it"
-    )]
-    pub fn new(
-        hwd: Arc<dyn HwdClient>,
-        providers: ProviderSource,
-        bench: Box<dyn TestBench>,
-        store: HistoryStore,
-        clock: Arc<dyn Clock>,
-        gate: Option<IdleGate>,
-        cfg: ExecConfig,
-        status: watch::Sender<BrainStatus>,
-        cores: Vec<PhysicalCore>,
-    ) -> Executor {
+    pub fn new(parts: ExecutorParts) -> Executor {
+        let ExecutorParts {
+            hwd,
+            providers,
+            bench,
+            store,
+            clock,
+            gate,
+            cfg,
+            status,
+            cores,
+        } = parts;
         // An unreadable session leaves tuning stopped until the next start.
         let session = store.load_session().unwrap_or_else(|e| {
             eprintln!("brain: cannot read the saved session: {e}");

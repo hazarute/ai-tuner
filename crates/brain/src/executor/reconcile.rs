@@ -73,17 +73,20 @@ impl Executor {
         for event in &events {
             self.take_event(event);
         }
+        // Before anything else is awaited: trials recorded for these events
+        // must not be recorded again if the brain ends here.
+        self.save();
 
         // A candidate nobody is testing: the brain ended in mid-trial.
         if status.candidate_active {
             let reverted = self.hwd.revert().await;
             self.drop_trial(TrialOutcome::Interrupted);
+            self.save();
             match reverted {
                 Ok(()) | Err(HwdError::Api(ApiError::NoCandidate)) => {}
                 Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
             }
         }
-        self.save();
         Reconciled::Ready
     }
 
@@ -118,6 +121,14 @@ impl Executor {
             EventKind::UncleanBootAtLkg { .. } => {
                 self.forget_trial();
                 Some(ConsultReason::Crash)
+            }
+            // Also seen here when the daemon was not stopped any more by the
+            // time it was looked at.
+            EventKind::FactoryReset => {
+                if let Some(session) = &mut self.session {
+                    session.drop_plan();
+                }
+                None
             }
             // Our own doing.
             EventKind::GoalChanged { .. } => return,

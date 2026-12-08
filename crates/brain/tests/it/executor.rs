@@ -13,8 +13,8 @@ use aituner_ai::{
 };
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
-    Executor, HistoryStore, HwdClient, IdleGate, Interrupt, ManualClock, Observation, PendingTrial,
-    ProviderLookup, ProviderSource, Session, SocketHwdClient, TestBench,
+    Executor, ExecutorParts, HistoryStore, HwdClient, IdleGate, Interrupt, ManualClock,
+    Observation, PendingTrial, ProviderLookup, ProviderSource, Session, SocketHwdClient, TestBench,
 };
 use aituner_platform::{Activity, KernelError, PhysicalCore};
 use aituner_schema::{
@@ -166,17 +166,17 @@ impl Rig {
             calls_today: 0,
             waiting: None,
         });
-        let exec = Executor::new(
-            parts.hwd,
+        let exec = Executor::new(ExecutorParts {
+            hwd: parts.hwd,
             providers,
-            parts.bench,
-            self.store(),
-            self.clock.clone(),
-            parts.gate,
-            parts.cfg,
+            bench: parts.bench,
+            store: self.store(),
+            clock: self.clock.clone(),
+            gate: parts.gate,
+            cfg: parts.cfg,
             status,
-            cores(),
-        );
+            cores: cores(),
+        });
         spawn_executor(exec, self.clock.clone())
     }
 
@@ -667,6 +667,98 @@ async fn hwd_factory_reset_stops_and_start_resumes() {
     .await;
     assert!(!hwd.hwd.lock().await.status().stopped);
     assert!(!rig.session().factory_reset_seen);
+}
+
+/// The panel resets hwd while tuning is stopped, so hwd is never seen in its
+/// stopped state: the start lifts it first.
+#[tokio::test]
+async fn factory_reset_while_stopped_drops_the_plan() {
+    for restart in [false, true] {
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+        let mut h = rig.spawn(rig.parts(&hwd));
+        h.send(START).await;
+        until_planned(&mut h).await;
+        h.send(Command::Stop).await;
+        until_stopped(&mut h).await;
+        if restart {
+            // With some progress made, and the start queued at once.
+            assert_eq!(h.close().await, ExecOutcome::Stopped);
+            let session = Session {
+                phase_index: 1,
+                done_knobs: vec![knob()],
+                next_consult_minutes: Some(10),
+                ..rig.session()
+            };
+            rig.store().save_session(&session).unwrap();
+            h = rig.spawn(rig.parts(&hwd));
+        }
+        hwd.hwd.lock().await.factory_reset().unwrap();
+        // No plan can be asked for, so the dropped one stays to be seen.
+        rig.set_key(Key::Missing);
+
+        h.send(START).await;
+        until_waiting(&mut h, WaitReason::NoApiKey).await;
+
+        let session = rig.session();
+        assert_eq!(session.plan, None, "restart: {restart}");
+        assert_eq!(session.phase_index, 0);
+        assert!(session.done_knobs.is_empty());
+        assert_eq!(session.next_consult_minutes, None);
+        assert!(!session.user_stopped);
+        assert!(
+            !session.pending_reasons.contains(&ConsultReason::PhaseStart),
+            "{:?}",
+            session.pending_reasons
+        );
+        rig.set_key(Key::Ready);
+        until_planned(&mut h).await;
+        assert_eq!(rig.requests(), 2);
+    }
+}
+
+/// A brain that dies while taking a candidate back must not read the same
+/// events again, or it would record their trials twice.
+#[tokio::test]
+async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let (seq, last) = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        let seq = core.status().last_event_seq;
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        hwd.sim.set_metric("cpu.temp_c", 99.0);
+        core.tick(Instant::now());
+        hwd.sim.set_metric("cpu.temp_c", 50.0);
+        core.apply_candidate(&change(-3), Instant::now()).unwrap();
+        (seq, core.status().last_event_seq)
+    };
+    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let stored = Arc::new(Mutex::new(None));
+    let (seen, db) = (stored.clone(), rig.db());
+    counting.on_call(
+        "revert",
+        Box::new(move || {
+            let store = HistoryStore::open(&db).unwrap();
+            *seen.lock().unwrap() = store.load_session().unwrap();
+        }),
+    );
+
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+
+    let stored = stored.lock().unwrap().clone().expect("a revert");
+    assert_eq!(stored.last_event_seq, Some(last));
+    assert_eq!(stored.trial, None);
+    assert!(stored.pending_reasons.contains(&ConsultReason::Thermal));
+    assert!(!stored.pending_events.is_empty());
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Thermal)]);
 }
 
 #[tokio::test]

@@ -84,11 +84,15 @@ pub async fn run_until(
     }
 }
 
-/// Counts every call made to the daemon, and can make some of them fail.
+type Hook = Box<dyn Fn() + Send>;
+
+/// Counts every call made to the daemon, can make some of them fail and can
+/// look around as one is made.
 pub struct CountingHwd {
     inner: Arc<dyn HwdClient>,
     counts: Mutex<BTreeMap<&'static str, usize>>,
     failing: Mutex<BTreeSet<&'static str>>,
+    hooks: Mutex<BTreeMap<&'static str, Hook>>,
 }
 
 impl CountingHwd {
@@ -97,6 +101,7 @@ impl CountingHwd {
             inner,
             counts: Mutex::default(),
             failing: Mutex::default(),
+            hooks: Mutex::default(),
         }
     }
 
@@ -120,6 +125,11 @@ impl CountingHwd {
         }
     }
 
+    /// Calls `hook` on every call of `method`, before it reaches the daemon.
+    pub fn on_call(&self, method: &'static str, hook: Hook) {
+        self.hooks.lock().unwrap().insert(method, hook);
+    }
+
     fn call<'a, T: Send + 'a>(
         &'a self,
         method: &'static str,
@@ -127,6 +137,9 @@ impl CountingHwd {
     ) -> BoxFuture<'a, Result<T, HwdError>> {
         Box::pin(async move {
             *self.counts.lock().unwrap().entry(method).or_default() += 1;
+            if let Some(hook) = self.hooks.lock().unwrap().get(method) {
+                hook();
+            }
             if self.failing.lock().unwrap().contains(method) {
                 return Err(HwdError::Unavailable("made to fail".into()));
             }

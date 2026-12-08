@@ -58,16 +58,7 @@ impl Executor {
         if start_over {
             // A candidate that stays is dealt with by the reconciliation.
             self.revert_candidate().await;
-            session.plan = None;
-            session.phase_index = 0;
-            session.done_knobs.clear();
-            session.trial = None;
-            session.next_consult_minutes = None;
-            session.factory_reset_seen = false;
-            // It spoke of a phase of the dropped plan.
-            session
-                .pending_reasons
-                .retain(|&reason| reason != ConsultReason::PhaseStart);
+            session.drop_plan();
         }
         session.goal = goal;
         session.test_mode = test_mode;
