@@ -82,8 +82,9 @@ A plan with a value outside these is refused as a whole.
 # Decision rules
 A value that breaks a rule is rejected, never clamped. The reason comes back to you in `rejections` at the next consultation.
 - Values are integers.
-- Name only knobs of the current phase; while `monitoring`, only knobs of the plan.
-- Name each knob at most once across `actions` and `mark_done`. A knob already finished in this phase cannot change.
+- Name only knobs listed in `allowed_knobs`: the knobs of the current phase, or all knobs of the plan while `monitoring`.
+- A knob listed in `done_knobs` is finished: name it neither in `actions` nor in `mark_done`.
+- Name each knob at most once across `actions` and `mark_done`.
 - A value lies between the knob's `effective_min` and `effective_max`.
 - For a knob whose `above_factory_requires_push_limits` is true, a value above `factory` is allowed only when the goal is `push_limits`.
 - The distance from `factory` is a multiple of `step`.
@@ -205,6 +206,8 @@ mod tests {
             monitoring: true,
             reasons: vec![ConsultReason::Rejected],
             knobs: Vec::new(),
+            allowed_knobs: vec![knob()],
+            done_knobs: Vec::new(),
             windows: Vec::new(),
             events: private_events(),
             history: Vec::new(),
@@ -277,6 +280,28 @@ mod tests {
             serde_json::from_value::<ConsultContext>(value).unwrap(),
             context
         );
+    }
+
+    #[test]
+    fn consult_prompt_names_the_knob_sets() {
+        let second = KnobId::try_from("cpu.co.core1").unwrap();
+        let mut context = consult_context();
+        context.monitoring = false;
+        context.allowed_knobs = vec![knob(), second.clone()];
+        context.done_knobs = vec![second];
+        let messages = consult_messages(Lang::En, &context);
+        let value = embedded(&messages);
+        assert_eq!(
+            value["allowed_knobs"],
+            serde_json::json!(["cpu.co.core0", "cpu.co.core1"])
+        );
+        assert_eq!(value["done_knobs"], serde_json::json!(["cpu.co.core1"]));
+        for rule in [
+            "Name only knobs listed in `allowed_knobs`",
+            "A knob listed in `done_knobs` is finished",
+        ] {
+            assert!(messages[0].content.contains(rule), "{rule}");
+        }
     }
 
     #[test]

@@ -252,6 +252,11 @@ pub struct ConsultContext {
     pub monitoring: bool,
     pub reasons: Vec<ConsultReason>,
     pub knobs: Vec<KnobState>,
+    /// Knobs a decision may name: those of the phase, or all knobs of the
+    /// plan while monitoring.
+    pub allowed_knobs: Vec<KnobId>,
+    /// Knobs already finished in the phase; empty while monitoring.
+    pub done_knobs: Vec<KnobId>,
     pub windows: Vec<WindowSummary>,
     pub events: Vec<EventBrief>,
     pub history: Vec<TrialRecord>,
