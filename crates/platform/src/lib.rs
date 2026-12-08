@@ -3,10 +3,15 @@
 //! Traits and types only, plus empty implementations for platforms that
 //! offer nothing.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 pub use aituner_schema::{KernelError, KernelErrorKind, WatchdogStatus};
+
+/// A boxed future, for traits that need to stay object safe.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Failure of a platform operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,6 +87,91 @@ pub trait WatchdogControl: Send + Sync {
     fn apply_at_start(&self) -> Result<(), PlatformError>;
 }
 
+/// Storage for secrets such as API keys, kept by the operating system.
+///
+/// Implementations must never put a secret value into an error message.
+pub trait SecretStore: Send + Sync {
+    /// The stored secret of `account`, or `None` if there is none.
+    fn get<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<Option<String>, PlatformError>>;
+    /// Stores `secret` for `account`, replacing any earlier value.
+    fn set<'a>(
+        &'a self,
+        account: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), PlatformError>>;
+    /// Removes the secret of `account`. A missing secret is not an error.
+    fn delete<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<(), PlatformError>>;
+}
+
+/// Secret store for platforms without one: nothing is ever stored.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSecretStore;
+
+fn no_secret_store<T>() -> Result<T, PlatformError> {
+    Err(PlatformError::Unsupported(
+        "secret storage is not available".into(),
+    ))
+}
+
+impl SecretStore for NoSecretStore {
+    fn get<'a>(
+        &'a self,
+        _account: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, PlatformError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn set<'a>(
+        &'a self,
+        _account: &'a str,
+        _secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async { no_secret_store() })
+    }
+    fn delete<'a>(&'a self, _account: &'a str) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async { no_secret_store() })
+    }
+}
+
+/// In-memory secret store for tests.
+#[derive(Default)]
+pub struct MemorySecretStore {
+    secrets: Mutex<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for MemorySecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemorySecretStore(***)")
+    }
+}
+
+impl MemorySecretStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<Option<String>, PlatformError>> {
+        Box::pin(async move { Ok(self.lock().get(account).cloned()) })
+    }
+    fn set<'a>(
+        &'a self,
+        account: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async move {
+            self.lock().insert(account.to_owned(), secret.to_owned());
+            Ok(())
+        })
+    }
+    fn delete<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async move {
+            self.lock().remove(account);
+            Ok(())
+        })
+    }
+}
+
 /// Kernel log source for platforms without one: there is never a previous boot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoKernelLog;
@@ -136,6 +226,34 @@ mod tests {
         ));
         assert!(matches!(
             NoWatchdog.apply_at_start(),
+            Err(PlatformError::Unsupported(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_store_round_trip() {
+        let store = MemorySecretStore::default();
+        assert_eq!(store.get("a").await, Ok(None));
+        store.set("a", "test-key-not-real").await.unwrap();
+        assert_eq!(store.get("a").await, Ok(Some("test-key-not-real".into())));
+        store.set("a", "second").await.unwrap();
+        assert_eq!(store.get("a").await, Ok(Some("second".into())));
+        assert_eq!(store.get("b").await, Ok(None));
+        store.delete("a").await.unwrap();
+        assert_eq!(store.get("a").await, Ok(None));
+        store.delete("a").await.unwrap();
+        assert!(!format!("{store:?}").contains("second"));
+    }
+
+    #[tokio::test]
+    async fn no_secret_store_get_is_none() {
+        assert_eq!(NoSecretStore.get("a").await, Ok(None));
+        assert!(matches!(
+            NoSecretStore.set("a", "x").await,
+            Err(PlatformError::Unsupported(_))
+        ));
+        assert!(matches!(
+            NoSecretStore.delete("a").await,
             Err(PlatformError::Unsupported(_))
         ));
     }
