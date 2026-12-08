@@ -7,9 +7,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use aituner_ai::CallRecord;
 use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord, WindowSummary};
+use aituner_ai::{CallFailure, CallRecord};
 use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -29,7 +29,9 @@ CREATE TABLE llm_calls (
     cost_usd REAL,
     request_json TEXT NOT NULL,
     response_text TEXT NOT NULL,
-    ok INTEGER NOT NULL
+    ok INTEGER NOT NULL,
+    failure TEXT,
+    http_status INTEGER
 );
 CREATE TABLE plans (
     id INTEGER PRIMARY KEY,
@@ -178,10 +180,16 @@ impl HistoryStore {
             Ok(text) => (true, text),
             Err(error) => (false, error),
         };
+        let failure = call.failure.map(failure_name).transpose()?;
+        let status = match call.failure {
+            Some(CallFailure::Http { status }) => Some(status),
+            _ => None,
+        };
         self.conn.execute(
             "INSERT INTO llm_calls (at_ms, provider, model, purpose, prompt_tokens,
-                 completion_tokens, cost_usd, request_json, response_text, ok)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 completion_tokens, cost_usd, request_json, response_text, ok,
+                 failure, http_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 db_ms(at_ms),
                 provider,
@@ -193,17 +201,41 @@ impl HistoryStore {
                 serde_json::to_string(&call.request)?,
                 text,
                 ok,
+                failure,
+                status,
             ],
         )?;
         Ok(())
     }
 
-    /// The cost of the UTC calendar month that holds `at_ms`.
+    /// How each recorded call failed, oldest first.
+    pub fn call_failures(&self) -> Result<Vec<Option<CallFailure>>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT failure, http_status FROM llm_calls ORDER BY at_ms, id")?;
+        let mut rows = statement.query([])?;
+        let mut failures = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind: Option<String> = row.get(0)?;
+            let status: Option<u16> = row.get(1)?;
+            failures.push(
+                kind.map(|kind| {
+                    serde_json::from_value(serde_json::json!({"kind": kind, "status": status}))
+                })
+                .transpose()?,
+            );
+        }
+        Ok(failures)
+    }
+
+    /// The cost of the UTC calendar month that holds `at_ms`. A call that
+    /// never reached the provider does not count as one of unknown price.
     pub fn month_cost(&self, at_ms: u64) -> Result<MonthCost, StoreError> {
         let (start, end) = self.period(at_ms, "start of month", "+1 month")?;
         let cost = self.conn.query_row(
-            "SELECT TOTAL(cost_usd), COUNT(*) - COUNT(cost_usd) FROM llm_calls
-             WHERE at_ms >= ?1 AND at_ms < ?2",
+            "SELECT TOTAL(cost_usd),
+                    COUNT(*) FILTER (WHERE cost_usd IS NULL AND failure IS NOT 'unreachable')
+             FROM llm_calls WHERE at_ms >= ?1 AND at_ms < ?2",
             [start, end],
             |row| {
                 Ok(MonthCost {
@@ -215,11 +247,13 @@ impl HistoryStore {
         Ok(cost)
     }
 
-    /// The number of calls on the UTC day that holds `at_ms`.
+    /// The number of calls the provider answered, with an answer or an error,
+    /// on the UTC day that holds `at_ms`.
     pub fn calls_on_day(&self, at_ms: u64) -> Result<u32, StoreError> {
         let (start, end) = self.period(at_ms, "start of day", "+1 day")?;
         let calls = self.conn.query_row(
-            "SELECT COUNT(*) FROM llm_calls WHERE at_ms >= ?1 AND at_ms < ?2",
+            "SELECT COUNT(*) FROM llm_calls
+             WHERE at_ms >= ?1 AND at_ms < ?2 AND failure IS NOT 'unreachable'",
             [start, end],
             |row| row.get(0),
         )?;
@@ -439,6 +473,12 @@ fn wire_name<T: Serialize>(value: &T) -> Result<String, StoreError> {
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
 
+/// The `kind` a failed call has in JSON.
+fn failure_name(failure: CallFailure) -> Result<String, StoreError> {
+    let json = serde_json::to_value(failure)?;
+    Ok(serde_json::from_value(json["kind"].clone())?)
+}
+
 fn from_wire_name<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
     Ok(serde_json::from_value(name.into())?)
 }
@@ -481,6 +521,7 @@ mod tests {
                 cost_usd,
             }),
             model: Some("m".into()),
+            failure: None,
         }
     }
 
@@ -638,6 +679,7 @@ mod tests {
             response: Err("the provider is rate limiting requests".into()),
             usage: None,
             model: None,
+            failure: Some(CallFailure::RateLimited),
             ..call(None)
         };
         store.record_call("groq", &failed, DEC_8).unwrap();
@@ -669,6 +711,62 @@ mod tests {
         let request: Vec<ChatMessage> = serde_json::from_str(&row.8).unwrap();
         assert_eq!(request, failed.request);
         assert_eq!(store.month_cost(DEC_8).unwrap().unknown_calls, 1);
+    }
+
+    fn failed_call(failure: CallFailure) -> CallRecord {
+        CallRecord {
+            response: Err("the message says something else".into()),
+            usage: None,
+            model: None,
+            failure: Some(failure),
+            ..call(None)
+        }
+    }
+
+    #[test]
+    fn every_failure_kind_is_stored_and_read_back() {
+        let store = store();
+        let kinds = [
+            CallFailure::Unreachable,
+            CallFailure::RateLimited,
+            CallFailure::Auth,
+            CallFailure::Http { status: 503 },
+            CallFailure::BadResponse,
+        ];
+        for (at, kind) in (DEC_8..).zip(kinds) {
+            store.record_call("fake", &failed_call(kind), at).unwrap();
+        }
+        store.record_call("fake", &call(None), DEC_8_NOON).unwrap();
+
+        let mut expected: Vec<_> = kinds.into_iter().map(Some).collect();
+        expected.push(None);
+        assert_eq!(store.call_failures().unwrap(), expected);
+    }
+
+    #[test]
+    fn only_unreachable_calls_are_not_counted() {
+        let store = store();
+        store
+            .record_call("fake", &failed_call(CallFailure::Unreachable), DEC_8)
+            .unwrap();
+        assert_eq!(store.calls_on_day(DEC_8).unwrap(), 0);
+        assert_eq!(store.month_cost(DEC_8).unwrap().unknown_calls, 0);
+
+        for kind in [
+            CallFailure::RateLimited,
+            CallFailure::Auth,
+            CallFailure::Http { status: 400 },
+            CallFailure::BadResponse,
+        ] {
+            store
+                .record_call("fake", &failed_call(kind), DEC_8)
+                .unwrap();
+        }
+        store.record_call("fake", &call(Some(0.5)), DEC_8).unwrap();
+
+        assert_eq!(store.calls_on_day(DEC_8).unwrap(), 5);
+        let cost = store.month_cost(DEC_8).unwrap();
+        assert_eq!((cost.usd, cost.unknown_calls), (0.5, 4));
     }
 
     #[test]

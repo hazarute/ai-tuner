@@ -13,7 +13,7 @@ pub mod qualify;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use ask::{AskFailure, AskOutcome, CallRecord, ask};
+pub use ask::{AskFailure, AskOutcome, CallFailure, CallRecord, ask};
 pub use check::{DecisionReview, PlanIssue, RejectReason, Rejected, check_decision, check_plan};
 pub use context::{
     ConsultContext, ConsultReason, EventBrief, KernelErrorBrief, MetricSummary, PlanContext,

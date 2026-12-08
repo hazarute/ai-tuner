@@ -15,6 +15,31 @@ pub struct CallRecord {
     pub response: Result<String, String>,
     pub usage: Option<Usage>,
     pub model: Option<String>,
+    /// How the call failed; `None` when an answer came back.
+    pub failure: Option<CallFailure>,
+}
+
+/// The kind of a provider error, kept apart from its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallFailure {
+    Unreachable,
+    RateLimited,
+    Auth,
+    Http { status: u16 },
+    BadResponse,
+}
+
+impl From<&AiError> for CallFailure {
+    fn from(error: &AiError) -> Self {
+        match error {
+            AiError::Unreachable(_) => Self::Unreachable,
+            AiError::RateLimited => Self::RateLimited,
+            AiError::Auth => Self::Auth,
+            AiError::Http { status, .. } => Self::Http { status: *status },
+            AiError::BadResponse(_) => Self::BadResponse,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +111,7 @@ async fn call(
         response,
         usage,
         model,
+        failure: outcome.as_ref().err().map(CallFailure::from),
     });
     outcome.map(|done| done.text)
 }
@@ -182,8 +208,34 @@ mod tests {
                 response: Err(AiError::Auth.to_string()),
                 usage: None,
                 model: None,
+                failure: Some(CallFailure::Auth),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn every_provider_error_is_recorded_with_its_kind() {
+        let http = AiError::Http {
+            status: 503,
+            body: "busy".into(),
+        };
+        for (error, kind) in [
+            (
+                AiError::Unreachable("down".into()),
+                CallFailure::Unreachable,
+            ),
+            (AiError::RateLimited, CallFailure::RateLimited),
+            (AiError::Auth, CallFailure::Auth),
+            (http, CallFailure::Http { status: 503 }),
+            (AiError::BadResponse("x".into()), CallFailure::BadResponse),
+        ] {
+            let provider = FakeProvider::scripted(vec![Err(error)]);
+            let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
+            assert_eq!(outcome.calls[0].failure, Some(kind));
+        }
+        let provider = FakeProvider::scripted(vec![text(GOOD)]);
+        let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
+        assert_eq!(outcome.calls[0].failure, None);
     }
 
     #[tokio::test]
