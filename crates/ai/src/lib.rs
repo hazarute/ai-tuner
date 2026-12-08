@@ -9,6 +9,7 @@ pub mod openai_compat;
 pub mod parse;
 pub mod prompt;
 pub mod provider;
+pub mod qualify;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -24,3 +25,4 @@ pub use prompt::{Lang, consult_messages, plan_messages, system_prompt};
 pub use provider::{
     AiError, BoxFuture, ChatMessage, Completion, CompletionRequest, Provider, Purpose, Role, Usage,
 };
+pub use qualify::{QualificationReport, ScenarioResult, qualify};
