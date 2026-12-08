@@ -1,0 +1,248 @@
+//! Getting a plan: the baseline measurement, then asking the model.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aituner_ai::{
+    AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose,
+    WindowSummary, ask, check_plan, parse_plan, plan_messages,
+};
+use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
+
+use super::model::{Blocked, Hold};
+use super::{Executor, MachineCrashed, add_reason};
+use crate::bench::{BenchRun, Interrupt};
+use crate::idle_gate::IdleHold;
+
+/// Most trial records sent to the model.
+pub(super) const HISTORY_LIMIT: usize = 200;
+/// The `phase_id` of the baseline runs.
+const BASELINE_ID: &str = "baseline";
+
+impl Executor {
+    /// Takes one step toward a plan: measures the baseline if there is none,
+    /// otherwise asks for the plan.
+    pub(super) async fn make_plan(
+        &mut self,
+        provider: Arc<dyn Provider>,
+    ) -> Result<(), MachineCrashed> {
+        match self.store.load_baseline() {
+            Ok(Some((at_factory, baseline))) => {
+                self.ask_plan(provider, at_factory, baseline).await;
+                Ok(())
+            }
+            // Asked for on the next round, after looking at the daemon again:
+            // measuring can take long.
+            Ok(None) => self.measure_baseline().await,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                self.wait(self.bench_blocked()).await;
+                Ok(())
+            }
+        }
+    }
+
+    fn bench_blocked(&self) -> Blocked {
+        Blocked {
+            reason: WaitReason::BenchFailed,
+            hold: Hold::For(self.cfg.hwd_retry),
+        }
+    }
+
+    /// Waits for the user to be away and keeps the computer awake. `None`
+    /// means there is nothing to hold: a command came or the lock failed.
+    async fn wait_for_idle(&mut self, why: &str) -> Option<IdleHold> {
+        let gate = self.gate.clone()?;
+        self.publish(Stage::Waiting, Some(WaitReason::NotIdle));
+        self.inbox.unless_command(gate.wait_idle()).await?;
+        match self.inbox.unless_command(gate.hold(why)).await? {
+            Ok(hold) => Some(hold),
+            Err(e) => {
+                eprintln!("brain: cannot keep the computer awake: {e}");
+                self.wait(self.bench_blocked()).await;
+                None
+            }
+        }
+    }
+
+    /// Measures how the computer behaves as it is. Nothing is kept unless
+    /// every run went through.
+    async fn measure_baseline(&mut self) -> Result<(), MachineCrashed> {
+        let Some(mode) = self.session.as_ref().map(|s| s.test_mode) else {
+            return Ok(());
+        };
+        // A synthetic load only while the user is away.
+        let load = mode == TestMode::IdleOnly;
+        let hold = if load {
+            match self.wait_for_idle("measuring the baseline").await {
+                Some(hold) => Some(hold),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        let at_factory = match self.hwd.knobs().await {
+            Ok(knobs) => knobs.iter().all(|k| k.lkg == k.factory),
+            Err(e) => {
+                self.wait(self.hwd_blocked(&e)).await;
+                return Ok(());
+            }
+        };
+        let Some(&cpu) = self.cores.first().and_then(|c| c.logical_cpus.first()) else {
+            eprintln!("brain: no CPU core is known");
+            self.wait(self.bench_blocked()).await;
+            return Ok(());
+        };
+
+        self.publish(Stage::Baseline, None);
+        let token = hold
+            .as_ref()
+            .map(IdleHold::cancel_token)
+            .unwrap_or_default();
+        let mut windows = Vec::new();
+        for (kind, cpu) in [
+            (PatternKind::Idle, None),
+            (PatternKind::CpuSingleCoreLight, Some(cpu)),
+            (PatternKind::CpuAllCoreHeavy, None),
+        ] {
+            if self.inbox.is_pending() {
+                return Ok(());
+            }
+            let run = BenchRun {
+                phase_id: BASELINE_ID.into(),
+                kind,
+                cpu,
+                period_ms: None,
+                duration: self.cfg.baseline,
+                sampling: Duration::from_secs(Sampling::default().interval_s.into()),
+                metrics: Vec::new(),
+                load,
+            };
+            let result = self
+                .inbox
+                .during_run(&token, self.bench.run(&run, token.clone()))
+                .await;
+            let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
+            if interrupted == Some(Interrupt::Crashed) {
+                return Err(MachineCrashed);
+            }
+            if self.inbox.stop_requested() {
+                return Ok(());
+            }
+            match (result, interrupted) {
+                (Ok(seen), None) => windows.push(seen.window),
+                (Ok(_), Some(Interrupt::UserReturned)) => {
+                    drop(hold);
+                    // Also keeps a broken activity source from spinning.
+                    self.sleep(self.cfg.hwd_retry).await;
+                    return Ok(());
+                }
+                (result, _) => {
+                    if let Err(e) = result {
+                        eprintln!("brain: baseline run failed: {e}");
+                    }
+                    self.wait(self.bench_blocked()).await;
+                    return Ok(());
+                }
+            }
+        }
+        let now = self.clock.now_unix_ms();
+        if let Err(e) = self.store.save_baseline(at_factory, &windows, now) {
+            eprintln!("brain: cannot save the baseline: {e}");
+            self.wait(self.bench_blocked()).await;
+        }
+        Ok(())
+    }
+
+    async fn ask_plan(
+        &mut self,
+        provider: Arc<dyn Provider>,
+        baseline_at_factory: bool,
+        baseline: Vec<WindowSummary>,
+    ) {
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                self.wait(self.hwd_blocked(&e)).await;
+                return;
+            }
+        };
+        let history = self.store.history_for_prompt(HISTORY_LIMIT);
+        let history = history.unwrap_or_else(|e| {
+            eprintln!("brain: {e}");
+            Vec::new()
+        });
+        let Some(session) = &self.session else {
+            return;
+        };
+        let (goal, test_mode) = (session.goal, session.test_mode);
+        let context = PlanContext {
+            goal,
+            test_mode,
+            cpu_cores: u32::try_from(self.cores.len()).unwrap_or(u32::MAX),
+            has_gpu: knobs.iter().any(|k| k.spec.id.as_str().starts_with("gpu.")),
+            knobs: knobs.clone(),
+            baseline,
+            baseline_at_factory,
+            history,
+            reasons: session.pending_reasons.clone(),
+            events: session.pending_events.clone(),
+        };
+        self.publish(Stage::Planning, None);
+
+        let messages = plan_messages(self.cfg.lang, &context);
+        let parse = |answer: &str| checked_plan(answer, &knobs, goal, test_mode);
+        // Not abandoned for a command: the call is paid for and recorded.
+        let outcome = ask(provider.as_ref(), Purpose::Plan, messages, &parse).await;
+        self.record_calls(provider.name(), &outcome.calls);
+
+        let blocked = match outcome.result {
+            Ok(plan) => {
+                self.accept_plan(plan);
+                self.publish(Stage::Planning, None);
+                return;
+            }
+            Err(AskFailure::Answer(e)) => {
+                eprintln!("brain: unusable plan: {e}");
+                self.invalid_answer()
+            }
+            Err(AskFailure::Provider(e)) => self.provider_failed(&e),
+        };
+        self.wait(blocked).await;
+    }
+
+    fn accept_plan(&mut self, plan: Plan) {
+        if let Err(e) = self.store.save_plan(&plan, self.clock.now_unix_ms()) {
+            eprintln!("brain: cannot save the plan: {e}");
+        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.plan = Some(plan);
+        session.phase_index = 0;
+        session.done_knobs.clear();
+        session.invalid_answers = 0;
+        // These went out with the request.
+        session.pending_reasons.clear();
+        session.pending_events.clear();
+        add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
+    }
+}
+
+/// The plan in `answer`, if it fits the user's choice and the knobs.
+fn checked_plan(
+    answer: &str,
+    knobs: &[KnobState],
+    goal: Goal,
+    mode: TestMode,
+) -> Result<Plan, AnswerError> {
+    let plan = parse_plan(answer)?;
+    check_plan(&plan, knobs, goal, mode).map_err(|issues| AnswerError::Invalid {
+        message: issues
+            .iter()
+            .map(PlanIssue::describe)
+            .collect::<Vec<_>>()
+            .join(" "),
+    })?;
+    Ok(plan)
+}

@@ -1,0 +1,172 @@
+//! Running an executor inside a test.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aituner_ai::BoxFuture;
+use aituner_brain::{
+    Clock, Command, ExecOutcome, Executor, HelloInfo, HwdClient, HwdError, ManualClock,
+};
+use aituner_schema::{BrainStatus, Event, Goal, KnobChange, KnobState, Sample, Status};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+/// Upper bound in real time for anything a test waits for.
+const REAL_LIMIT: Duration = Duration::from_secs(20);
+/// How often a waiting test looks again when the status does not change.
+const LOOK_AGAIN: Duration = Duration::from_millis(5);
+
+pub struct ExecHarness {
+    pub commands: mpsc::Sender<Command>,
+    pub status: watch::Receiver<BrainStatus>,
+    pub clock: Arc<ManualClock>,
+    pub task: JoinHandle<ExecOutcome>,
+}
+
+/// Starts `exec` in the background. `clock` is the one it was built with.
+pub fn spawn_executor(mut exec: Executor, clock: Arc<ManualClock>) -> ExecHarness {
+    let (commands, inbox) = mpsc::channel(8);
+    let status = exec.subscribe();
+    let task = tokio::spawn(async move { exec.run(inbox).await });
+    ExecHarness {
+        commands,
+        status,
+        clock,
+        task,
+    }
+}
+
+impl ExecHarness {
+    pub async fn send(&self, command: Command) {
+        self.commands
+            .send(command)
+            .await
+            .expect("the executor runs");
+    }
+
+    /// Closes the command channel and waits for the executor to return.
+    pub async fn close(self) -> ExecOutcome {
+        drop(self.commands);
+        tokio::time::timeout(REAL_LIMIT, self.task)
+            .await
+            .expect("the executor ends")
+            .expect("the executor does not panic")
+    }
+}
+
+/// Waits until `pred` holds for the status, failing when more than
+/// `max_sim` of simulated time passes first.
+pub async fn run_until(
+    h: &mut ExecHarness,
+    pred: impl Fn(&BrainStatus) -> bool,
+    max_sim: Duration,
+) -> BrainStatus {
+    let start = h.clock.now_unix_ms();
+    let wait = async {
+        loop {
+            let status = h.status.borrow_and_update().clone();
+            if pred(&status) {
+                return status;
+            }
+            let passed = Duration::from_millis(h.clock.now_unix_ms() - start);
+            assert!(
+                passed <= max_sim,
+                "not reached after {passed:?}: {status:?}"
+            );
+            assert!(!h.task.is_finished(), "the executor ended: {status:?}");
+            let _ = tokio::time::timeout(LOOK_AGAIN, h.status.changed()).await;
+        }
+    };
+    match tokio::time::timeout(REAL_LIMIT, wait).await {
+        Ok(status) => status,
+        Err(_) => panic!("not reached in real time: {:?}", *h.status.borrow()),
+    }
+}
+
+/// Counts every call made to the daemon, and can make some of them fail.
+pub struct CountingHwd {
+    inner: Arc<dyn HwdClient>,
+    counts: Mutex<BTreeMap<&'static str, usize>>,
+    failing: Mutex<BTreeSet<&'static str>>,
+}
+
+impl CountingHwd {
+    pub fn new(inner: Arc<dyn HwdClient>) -> Self {
+        Self {
+            inner,
+            counts: Mutex::default(),
+            failing: Mutex::default(),
+        }
+    }
+
+    /// How often `method` was called.
+    pub fn count(&self, method: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap()
+            .get(method)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Makes `method` answer that the daemon is unavailable, or stop doing so.
+    pub fn set_failing(&self, method: &'static str, failing: bool) {
+        let mut set = self.failing.lock().unwrap();
+        if failing {
+            set.insert(method);
+        } else {
+            set.remove(method);
+        }
+    }
+
+    fn call<'a, T: Send + 'a>(
+        &'a self,
+        method: &'static str,
+        inner: BoxFuture<'a, Result<T, HwdError>>,
+    ) -> BoxFuture<'a, Result<T, HwdError>> {
+        Box::pin(async move {
+            *self.counts.lock().unwrap().entry(method).or_default() += 1;
+            if self.failing.lock().unwrap().contains(method) {
+                return Err(HwdError::Unavailable("made to fail".into()));
+            }
+            inner.await
+        })
+    }
+}
+
+impl HwdClient for CountingHwd {
+    fn hello(&self) -> BoxFuture<'_, Result<HelloInfo, HwdError>> {
+        self.call("hello", self.inner.hello())
+    }
+    fn status(&self) -> BoxFuture<'_, Result<Status, HwdError>> {
+        self.call("status", self.inner.status())
+    }
+    fn knobs(&self) -> BoxFuture<'_, Result<Vec<KnobState>, HwdError>> {
+        self.call("knobs", self.inner.knobs())
+    }
+    fn telemetry(&self) -> BoxFuture<'_, Result<Vec<Sample>, HwdError>> {
+        self.call("telemetry", self.inner.telemetry())
+    }
+    fn set_goal(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("set_goal", self.inner.set_goal(goal))
+    }
+    fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("apply_candidate", self.inner.apply_candidate(changes))
+    }
+    fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("promote", self.inner.promote())
+    }
+    fn revert(&self) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("revert", self.inner.revert())
+    }
+    fn mark_failed(&self, note: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("mark_failed", self.inner.mark_failed(note))
+    }
+    fn heartbeat(&self) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("heartbeat", self.inner.heartbeat())
+    }
+    fn events_since(&self, seq: u64) -> BoxFuture<'_, Result<Vec<Event>, HwdError>> {
+        self.call("events_since", self.inner.events_since(seq))
+    }
+}

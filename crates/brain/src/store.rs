@@ -119,6 +119,31 @@ pub struct Session {
 }
 
 impl Session {
+    /// The session of a first start: no plan, nothing seen yet.
+    pub fn new(goal: Goal, test_mode: TestMode) -> Self {
+        Self {
+            goal,
+            test_mode,
+            user_stopped: false,
+            plan: None,
+            phase_index: 0,
+            done_knobs: Vec::new(),
+            last_event_seq: None,
+            last_consult_ms: 0,
+            next_consult_minutes: None,
+            last_check_ms: 0,
+            pending_reasons: Vec::new(),
+            pending_events: Vec::new(),
+            pending_rejections: Vec::new(),
+            trial: None,
+            invalid_answers: 0,
+            rejected_only_consults: 0,
+            factory_reset_seen: false,
+            stage: Stage::Stopped,
+            waiting: None,
+        }
+    }
+
     /// Whether every phase of the plan has been gone through.
     pub fn is_monitoring(&self) -> bool {
         self.plan

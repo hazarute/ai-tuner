@@ -1,0 +1,999 @@
+//! The executor against an in-process daemon, a scripted model and a
+//! scripted test bench.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_ai::testing::FakeProvider;
+use aituner_ai::{
+    AiError, BoxFuture, CompletionRequest, ConsultReason, EventBrief, PlanContext, Provider,
+    Purpose, TrialOutcome,
+};
+use aituner_brain::{
+    BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
+    Executor, HistoryStore, HwdClient, IdleGate, Interrupt, ManualClock, Observation, PendingTrial,
+    ProviderLookup, ProviderSource, Session, SocketHwdClient, TestBench,
+};
+use aituner_platform::{Activity, KernelError, PhysicalCore};
+use aituner_schema::{
+    BrainStatus, Goal, KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason,
+};
+use tokio::sync::watch;
+
+use crate::support::{
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
+    clean_observation, restart_sim_hwd, run_until, spawn_executor, start_sim_hwd,
+};
+
+/// 2026-12-08 00:10 UTC, so that retries do not run into the next day.
+const START_MS: u64 = 1_796_688_600_000;
+const DAYS_30: Duration = Duration::from_secs(30 * 86_400);
+const C0: &str = "cpu.co.core0";
+/// Long enough in real time for an executor that does not wait to act.
+const SETTLE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy)]
+enum Key {
+    Ready,
+    Missing,
+    NoModel,
+}
+
+type Answer = Result<String, AiError>;
+
+fn plan_json(goal: Goal, mode: TestMode, after_minutes: u32) -> String {
+    let goal = serde_json::to_string(&goal).unwrap();
+    let mode = serde_json::to_string(&mode).unwrap();
+    format!(
+        r#"{{"schema":"aituner.plan/1","goal":{goal},"phases":[{{"id":"co","knobs":["{C0}"],
+            "test":{{"mode":{mode},"patterns":[{{"kind":"idle","minutes":1}}]}},
+            "consult":{{"after_minutes":{after_minutes}}}}}]}}"#
+    )
+}
+
+fn context_of(request: &CompletionRequest) -> PlanContext {
+    let text = &request.messages[1].content;
+    let (_, json) = text.split_once("```json\n").expect("a json block");
+    serde_json::from_str(json.trim_end_matches("\n```")).expect("a plan context")
+}
+
+/// A model that proposes a plan fitting what it was asked.
+fn good_plan(request: &CompletionRequest) -> Answer {
+    let context = context_of(request);
+    Ok(plan_json(context.goal, context.test_mode, 30))
+}
+
+/// Answers `answers` in order, then like [`good_plan`].
+fn first_then_good(answers: Vec<Answer>) -> FakeProvider {
+    let script = Mutex::new(std::collections::VecDeque::from(answers));
+    FakeProvider::responder(move |request| {
+        let next = script.lock().unwrap().pop_front();
+        next.unwrap_or_else(|| good_plan(request))
+    })
+}
+
+fn nonsense() -> Answer {
+    Ok("no plan here".into())
+}
+
+fn cores() -> Vec<PhysicalCore> {
+    (0..8)
+        .map(|index| PhysicalCore {
+            index,
+            logical_cpus: vec![index, index + 8],
+        })
+        .collect()
+}
+
+fn config() -> ExecConfig {
+    ExecConfig::from(&BrainConfig::default())
+}
+
+/// What stays when an executor is replaced: the daemon's directory, the
+/// history, the clock and the model.
+struct Rig {
+    dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    model: Arc<FakeProvider>,
+    key: Arc<Mutex<Key>>,
+}
+
+struct Parts {
+    cfg: ExecConfig,
+    bench: Box<dyn TestBench>,
+    gate: Option<IdleGate>,
+    hwd: Arc<dyn HwdClient>,
+}
+
+impl Rig {
+    async fn new(model: FakeProvider) -> (Self, SimHwd) {
+        let dir = tempfile::tempdir().unwrap();
+        let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+        let rig = Self {
+            dir,
+            clock: Arc::new(ManualClock::new(START_MS)),
+            model: Arc::new(model),
+            key: Arc::new(Mutex::new(Key::Ready)),
+        };
+        (rig, hwd)
+    }
+
+    fn set_key(&self, key: Key) {
+        *self.key.lock().unwrap() = key;
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join("history.db")
+    }
+
+    fn store(&self) -> HistoryStore {
+        HistoryStore::open(&self.db()).unwrap()
+    }
+
+    fn session(&self) -> Session {
+        self.store().load_session().unwrap().expect("a session")
+    }
+
+    fn parts(&self, hwd: &SimHwd) -> Parts {
+        Parts {
+            cfg: config(),
+            bench: Box::new(ScriptedBench::new(Vec::new())),
+            gate: None,
+            hwd: Arc::new(SocketHwdClient::new(&hwd.socket)),
+        }
+    }
+
+    fn spawn(&self, parts: Parts) -> ExecHarness {
+        let (key, model) = (self.key.clone(), self.model.clone());
+        let providers: ProviderSource = Arc::new(move || {
+            let lookup = match *key.lock().unwrap() {
+                Key::Ready => ProviderLookup::Ready(model.clone() as Arc<dyn Provider>),
+                Key::Missing => ProviderLookup::NoKey,
+                Key::NoModel => ProviderLookup::NoModel,
+            };
+            Box::pin(async move { lookup })
+        });
+        let (status, _) = watch::channel(BrainStatus {
+            stage: Stage::Stopped,
+            goal: None,
+            test_mode: None,
+            phase_id: None,
+            last_explain: None,
+            month_cost_usd: 0.0,
+            cost_unknown_calls: 0,
+            calls_today: 0,
+            waiting: None,
+        });
+        let exec = Executor::new(
+            parts.hwd,
+            providers,
+            parts.bench,
+            self.store(),
+            self.clock.clone(),
+            parts.gate,
+            parts.cfg,
+            status,
+            cores(),
+        );
+        spawn_executor(exec, self.clock.clone())
+    }
+
+    fn requests(&self) -> usize {
+        self.model.requests().len()
+    }
+
+    fn context(&self, request: usize) -> PlanContext {
+        context_of(&self.model.requests()[request])
+    }
+}
+
+const START: Command = Command::Start {
+    goal: Goal::CoolQuiet,
+    test_mode: TestMode::NormalUse,
+};
+
+const START_IDLE: Command = Command::Start {
+    goal: Goal::CoolQuiet,
+    test_mode: TestMode::IdleOnly,
+};
+
+async fn until(h: &mut ExecHarness, pred: impl Fn(&BrainStatus) -> bool) -> BrainStatus {
+    run_until(h, pred, DAYS_30).await
+}
+
+async fn until_waiting(h: &mut ExecHarness, why: WaitReason) -> BrainStatus {
+    until(h, |s| s.stage == Stage::Waiting && s.waiting == Some(why)).await
+}
+
+/// The stage after a plan was accepted.
+async fn until_planned(h: &mut ExecHarness) -> BrainStatus {
+    until(h, |s| s.stage == Stage::Consulting).await
+}
+
+async fn until_stopped(h: &mut ExecHarness) -> BrainStatus {
+    until(h, |s| s.stage == Stage::Stopped).await
+}
+
+fn knob() -> KnobId {
+    C0.parse().unwrap()
+}
+
+fn change(value: i32) -> Vec<KnobChange> {
+    vec![KnobChange {
+        knob: knob(),
+        value,
+    }]
+}
+
+/// A session as left behind in the middle of a trial.
+fn session_with_trial(last_event_seq: u64) -> Session {
+    Session {
+        last_event_seq: Some(last_event_seq),
+        trial: Some(PendingTrial {
+            changes: change(-5),
+            done_after: Vec::new(),
+            base: [(knob(), 0)].into(),
+            interruptions: 0,
+        }),
+        ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
+    }
+}
+
+fn outcomes(rig: &Rig) -> Vec<(i32, TrialOutcome)> {
+    let trials = rig.store().trials().unwrap();
+    trials.iter().map(|t| (t.value, t.outcome)).collect()
+}
+
+#[tokio::test]
+async fn no_key_waits_and_reloads_on_start() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+    assert_eq!(rig.requests(), 0);
+
+    rig.set_key(Key::Ready);
+    h.send(START).await;
+
+    let status = until_planned(&mut h).await;
+    assert_eq!(rig.model.requests()[0].purpose, Purpose::Plan);
+    assert_eq!(status.goal, Some(Goal::CoolQuiet));
+    assert_eq!(status.test_mode, Some(TestMode::NormalUse));
+    assert_eq!(status.phase_id.as_deref(), Some("co"));
+    assert_eq!((status.calls_today, status.waiting), (1, None));
+    assert!(status.month_cost_usd > 0.0);
+    let session = rig.session();
+    assert_eq!(session.phase_index, 0);
+    assert!(session.plan.is_some());
+    assert_eq!(session.pending_reasons, [ConsultReason::PhaseStart]);
+    assert!(session.pending_events.is_empty());
+}
+
+#[tokio::test]
+async fn nothing_happens_before_the_first_start() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_stopped(&mut h).await;
+    h.send(Command::Stop).await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(rig.requests(), 0);
+    assert_eq!(counting.count("set_goal"), 0);
+    assert_eq!(h.close().await, ExecOutcome::Stopped);
+}
+
+#[tokio::test]
+async fn empty_model_is_no_model() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::NoModel);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+
+    until_waiting(&mut h, WaitReason::NoModel).await;
+
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn baseline_runs_three_patterns_then_asks_plan() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    let runs = runs.lock().unwrap().clone();
+    let asked: Vec<_> = runs.iter().map(|r| (r.kind, r.cpu)).collect();
+    assert_eq!(
+        asked,
+        [
+            (PatternKind::Idle, None),
+            (PatternKind::CpuSingleCoreLight, Some(0)),
+            (PatternKind::CpuAllCoreHeavy, None),
+        ]
+    );
+    for run in &runs {
+        // In normal use no synthetic load runs.
+        assert!(!run.load);
+        assert_eq!(run.duration, Duration::from_secs(60));
+        assert!(run.metrics.is_empty());
+    }
+    let context = rig.context(0);
+    assert_eq!(context.baseline.len(), 3);
+    assert!(context.baseline_at_factory);
+    assert_eq!((context.cpu_cores, context.has_gpu), (8, true));
+    assert!(!context.knobs.is_empty());
+}
+
+#[tokio::test]
+async fn baseline_reused_next_session() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    until(&mut h, |_| rig.requests() == 2).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 3);
+    let context = rig.context(1);
+    assert_eq!(context.goal, Goal::CoolPerformance);
+    assert_eq!(context.baseline.len(), 3);
+    // The first plan's phase was never consulted on, so that reason is
+    // still there.
+    assert_eq!(
+        context.reasons,
+        [ConsultReason::PhaseStart, ConsultReason::GoalChanged]
+    );
+}
+
+#[tokio::test]
+async fn invalid_plan_twice_waits_on_lkg() {
+    let (rig, hwd) = Rig::new(FakeProvider::scripted(vec![nonsense(), nonsense()])).await;
+    let mut parts = rig.parts(&hwd);
+    // Keeps the executor from asking again while the test looks.
+    parts.cfg.max_invalid_answers = 1;
+    let mut h = rig.spawn(parts);
+    h.send(START).await;
+
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::InvalidAnswer) && s.calls_today == 2
+    })
+    .await;
+
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(rig.store().call_failures().unwrap(), [None, None]);
+    assert!(rig.session().plan.is_none());
+}
+
+#[tokio::test]
+async fn plan_out_of_bounds_reasked_with_issues() {
+    let early = plan_json(Goal::CoolQuiet, TestMode::NormalUse, 1);
+    let (rig, hwd) = Rig::new(first_then_good(vec![Ok(early)])).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    let again = rig.model.requests()[1].messages.last().unwrap().clone();
+    assert!(again.content.contains("after_minutes"), "{}", again.content);
+    assert_eq!(rig.session().invalid_answers, 0);
+}
+
+#[tokio::test]
+async fn plan_mode_mismatch_reasked() {
+    let idle = plan_json(Goal::CoolQuiet, TestMode::IdleOnly, 30);
+    let (rig, hwd) = Rig::new(first_then_good(vec![Ok(idle)])).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    assert_eq!(rig.requests(), 2);
+    let again = rig.model.requests()[1].messages.last().unwrap().clone();
+    assert!(again.content.contains("test mode"), "{}", again.content);
+    let plan = rig.session().plan.unwrap();
+    assert_eq!(plan.phases[0].test.mode, TestMode::NormalUse);
+}
+
+#[tokio::test]
+async fn invalid_answer_limit_stops_until_start() {
+    let bad = std::iter::repeat_with(nonsense).take(4).collect();
+    let (rig, hwd) = Rig::new(first_then_good(bad)).await;
+    let mut parts = rig.parts(&hwd);
+    parts.cfg.max_invalid_answers = 2;
+    let mut h = rig.spawn(parts);
+    h.send(START).await;
+    until(&mut h, |s| {
+        rig.requests() == 4 && s.waiting == Some(WaitReason::InvalidAnswer)
+    })
+    .await;
+    // Past the retry delay nothing more is asked.
+    tokio::time::sleep(SETTLE).await;
+    let clock = rig.clock.now_unix_ms();
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(rig.requests(), 4);
+    assert_eq!(rig.clock.now_unix_ms(), clock, "the executor is not idle");
+    assert!(clock >= START_MS + 30 * 60_000);
+
+    h.send(START).await;
+
+    until_planned(&mut h).await;
+    assert_eq!(rig.requests(), 5);
+}
+
+#[tokio::test]
+async fn call_limit_waits() {
+    let (rig, hwd) = Rig::new(first_then_good(vec![nonsense(), nonsense()])).await;
+    let mut parts = rig.parts(&hwd);
+    parts.cfg.max_calls_per_day = 3;
+    let mut h = rig.spawn(parts);
+    h.send(START).await;
+
+    let status = until_waiting(&mut h, WaitReason::CallLimit).await;
+    assert_eq!(status.calls_today, 2);
+
+    // The next UTC day brings a new allowance.
+    until(&mut h, |_| rig.requests() == 3).await;
+    assert!(rig.clock.now_unix_ms() >= START_MS - 600_000 + 86_400_000);
+}
+
+#[tokio::test]
+async fn spent_budget_waits() {
+    let (rig, hwd) = Rig::new(first_then_good(vec![nonsense(), nonsense()])).await;
+    let mut parts = rig.parts(&hwd);
+    parts.cfg.monthly_budget_usd = Some(0.002);
+    let mut h = rig.spawn(parts);
+    h.send(START).await;
+
+    until_waiting(&mut h, WaitReason::BudgetExhausted).await;
+
+    assert_eq!(rig.requests(), 2);
+}
+
+#[tokio::test]
+async fn provider_errors_wait_by_kind() {
+    let http = |status| AiError::Http {
+        status,
+        body: "x".into(),
+    };
+    for (error, why) in [
+        (
+            AiError::Unreachable("down".into()),
+            WaitReason::NoConnection,
+        ),
+        (AiError::RateLimited, WaitReason::NoConnection),
+        (http(503), WaitReason::NoConnection),
+        (http(429), WaitReason::NoConnection),
+        (AiError::Auth, WaitReason::ProviderRefused),
+        (http(402), WaitReason::ProviderRefused),
+        (AiError::BadResponse("x".into()), WaitReason::InvalidAnswer),
+    ] {
+        let (rig, hwd) = Rig::new(first_then_good(vec![Err(error.clone())])).await;
+        let mut h = rig.spawn(rig.parts(&hwd));
+        h.send(START).await;
+        until_waiting(&mut h, why).await;
+        let invalid = u32::from(why == WaitReason::InvalidAnswer);
+        assert_eq!(rig.session().invalid_answers, invalid, "{error:?}");
+        if why == WaitReason::ProviderRefused {
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(rig.requests(), 1, "asked again after {error:?}");
+            h.send(START).await;
+        }
+        until_planned(&mut h).await;
+        assert_eq!(rig.requests(), 2);
+    }
+}
+
+#[tokio::test]
+async fn mandatory_event_reaches_plan_context() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+
+    {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        hwd.sim.set_metric("cpu.temp_c", 99.0);
+        core.tick(Instant::now());
+        hwd.sim.set_metric("cpu.temp_c", 50.0);
+    }
+    rig.set_key(Key::Ready);
+    until_planned(&mut h).await;
+
+    let context = rig.context(0);
+    assert!(context.reasons.contains(&ConsultReason::Thermal));
+    assert!(
+        context
+            .events
+            .iter()
+            .any(|e| matches!(e, EventBrief::ThermalTrip { .. })),
+        "{:?}",
+        context.events
+    );
+}
+
+#[tokio::test]
+async fn new_session_does_not_replay_old_events() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        hwd.sim.set_metric("cpu.temp_c", 99.0);
+        core.tick(Instant::now());
+        hwd.sim.set_metric("cpu.temp_c", 50.0);
+    }
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    let context = rig.context(0);
+    assert!(context.reasons.is_empty(), "{:?}", context.reasons);
+    assert!(context.events.is_empty(), "{:?}", context.events);
+}
+
+#[tokio::test]
+async fn own_goal_change_not_a_reason() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+    // A second start sets the goal again, which hwd logs after the first
+    // reading of its events.
+    h.send(START).await;
+    rig.set_key(Key::Ready);
+    until_planned(&mut h).await;
+
+    let context = rig.context(0);
+    assert!(context.reasons.is_empty(), "{:?}", context.reasons);
+    assert!(context.events.is_empty(), "{:?}", context.events);
+}
+
+#[tokio::test]
+async fn leftover_candidate_reverted_on_start() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        let seq = core.status().last_event_seq;
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        seq
+    };
+    rig.store().save_session(&session_with_trial(seq)).unwrap();
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(hwd.sim.value(&knob()), 0);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Interrupted)]);
+    assert_eq!(rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn mandatory_event_drops_resumed_trial() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        let seq = core.status().last_event_seq;
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        hwd.sim.set_metric("cpu.temp_c", 99.0);
+        core.tick(Instant::now());
+        hwd.sim.set_metric("cpu.temp_c", 50.0);
+        seq
+    };
+    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(rig.context(0).reasons.contains(&ConsultReason::Thermal));
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Thermal)]);
+    assert_eq!(rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn crashed_candidate_is_recorded_once() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        let seq = core.status().last_event_seq;
+        core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        seq
+    };
+    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Crashed)]);
+    assert!(rig.context(0).reasons.contains(&ConsultReason::Crash));
+    assert_eq!(rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn hwd_factory_reset_stops_and_start_resumes() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+    assert_eq!(h.close().await, ExecOutcome::Stopped);
+    hwd.hwd.lock().await.factory_reset().unwrap();
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_stopped(&mut h).await;
+    let session = rig.session();
+    assert!(session.user_stopped && session.factory_reset_seen);
+    assert!(hwd.hwd.lock().await.status().stopped);
+    assert_eq!(rig.requests(), 1);
+
+    h.send(START).await;
+
+    until(&mut h, |s| {
+        rig.requests() == 2 && s.stage == Stage::Consulting
+    })
+    .await;
+    assert!(!hwd.hwd.lock().await.status().stopped);
+    assert!(!rig.session().factory_reset_seen);
+}
+
+#[tokio::test]
+async fn failed_set_goal_is_retried_not_taken_as_factory_reset() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    hwd.hwd.lock().await.factory_reset().unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    counting.set_failing("set_goal", true);
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    assert!(!rig.session().user_stopped);
+
+    counting.set_failing("set_goal", false);
+
+    until_planned(&mut h).await;
+    assert!(!hwd.hwd.lock().await.status().stopped);
+}
+
+#[tokio::test]
+async fn unreachable_hwd_waits() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    counting.set_failing("status", true);
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    assert_eq!(rig.requests(), 0);
+
+    counting.set_failing("status", false);
+
+    until_planned(&mut h).await;
+}
+
+#[tokio::test]
+async fn events_while_stopped_are_processed_after_start() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    rig.set_key(Key::Missing);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+    h.send(Command::Stop).await;
+    until_stopped(&mut h).await;
+    let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+
+    rig.set_key(Key::Ready);
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    assert!(rig.context(0).reasons.contains(&ConsultReason::Crash));
+    drop(hwd);
+}
+
+#[tokio::test]
+async fn user_stop_survives_hwd_outage_and_restart() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+    h.send(Command::Stop).await;
+    until_stopped(&mut h).await;
+
+    let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(h.status.borrow().stage, Stage::Stopped);
+    assert_eq!(h.close().await, ExecOutcome::Stopped);
+
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    tokio::time::sleep(SETTLE).await;
+    until_stopped(&mut h).await;
+    assert_eq!(rig.requests(), 1);
+    assert_eq!(counting.count("set_goal"), 0);
+    assert!(rig.session().user_stopped);
+}
+
+#[tokio::test]
+async fn start_with_new_mode_drops_plan() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    let mut h = rig.spawn(Parts {
+        gate: Some(IdleGate::new(user, Arc::new(FakeAwake::default()))),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_planned(&mut h).await;
+    // The same choice again keeps the plan.
+    h.send(START).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(rig.requests(), 1);
+
+    h.send(START_IDLE).await;
+    until(&mut h, |s| {
+        rig.requests() == 2 && s.stage == Stage::Consulting
+    })
+    .await;
+
+    assert_eq!(rig.context(1).test_mode, TestMode::IdleOnly);
+    assert!(!rig.context(1).reasons.contains(&ConsultReason::GoalChanged));
+}
+
+#[tokio::test]
+async fn idle_only_without_a_gate_waits() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START_IDLE).await;
+
+    until_waiting(&mut h, WaitReason::IdleUnsupported).await;
+
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn idle_only_baseline_waits_for_the_user_to_leave() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    let awake = Arc::new(FakeAwake::default());
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (seen, lock) = (held.clone(), awake.clone());
+    bench.on_run(Box::new(move |_| seen.lock().unwrap().push(lock.held())));
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        gate: Some(IdleGate::new(user.clone(), awake.clone())),
+        ..rig.parts(&hwd)
+    });
+    h.send(START_IDLE).await;
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    assert!(runs.lock().unwrap().is_empty());
+
+    user.set(Activity::Idle { since_unix_ms: 1 });
+    until_planned(&mut h).await;
+
+    assert!(runs.lock().unwrap().iter().all(|r| r.load));
+    assert_eq!(*held.lock().unwrap(), [1, 1, 1]);
+    assert_eq!(awake.held(), 0);
+}
+
+/// A bench whose first run lasts until it is cancelled.
+struct EndlessBench {
+    started: Arc<AtomicBool>,
+    cancelled: Arc<Mutex<Option<Interrupt>>>,
+}
+
+impl TestBench for EndlessBench {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        Box::pin(async move {
+            self.started.store(true, Ordering::SeqCst);
+            while !cancel.flag().load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            *self.cancelled.lock().unwrap() = cancel.reason();
+            Ok(Observation {
+                interrupted: cancel.reason(),
+                ..clean_observation(run)
+            })
+        })
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        _since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn stop_cancels_a_running_test() {
+    for close in [false, true] {
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(Mutex::new(None));
+        let mut h = rig.spawn(Parts {
+            bench: Box::new(EndlessBench {
+                started: started.clone(),
+                cancelled: cancelled.clone(),
+            }),
+            ..rig.parts(&hwd)
+        });
+        h.send(START).await;
+        until(&mut h, |_| started.load(Ordering::SeqCst)).await;
+        // A start does not cut a running test short.
+        h.send(START).await;
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(*cancelled.lock().unwrap(), None);
+
+        if close {
+            assert_eq!(h.close().await, ExecOutcome::Stopped);
+        } else {
+            h.send(Command::Stop).await;
+            until_stopped(&mut h).await;
+            assert!(rig.session().user_stopped);
+        }
+
+        assert_eq!(*cancelled.lock().unwrap(), Some(Interrupt::Stopped));
+        assert_eq!(rig.store().load_baseline().unwrap(), None);
+        assert_eq!(rig.requests(), 0);
+    }
+}
+
+/// What the first run of a script shows, the rest being clean.
+fn cut_short(why: Interrupt) -> ScriptedBench {
+    let run = BenchRun {
+        phase_id: "baseline".into(),
+        kind: PatternKind::Idle,
+        cpu: None,
+        period_ms: None,
+        duration: Duration::from_secs(60),
+        sampling: Duration::from_secs(2),
+        metrics: Vec::new(),
+        load: false,
+    };
+    ScriptedBench::new(vec![Ok(Observation {
+        interrupted: Some(why),
+        ..clean_observation(&run)
+    })])
+}
+
+#[tokio::test]
+async fn interrupted_baseline_starts_over() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let bench = cut_short(Interrupt::UserReturned);
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 4);
+    assert_eq!(rig.context(0).baseline.len(), 3);
+}
+
+#[tokio::test]
+async fn bench_failure_waits_without_asking() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let bench = ScriptedBench::new(vec![Err(BenchError::NeedsPeriod)]);
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::BenchFailed).await;
+    assert_eq!(rig.requests(), 0);
+
+    until_planned(&mut h).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 4);
+    assert!(rig.clock.now_unix_ms() >= START_MS + 30_000);
+}
+
+#[tokio::test]
+async fn crash_under_test_ends_the_executor_without_writing() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        bench: Box::new(cut_short(Interrupt::Crashed)),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(20), h.task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(outcome, ExecOutcome::MachineCrashed);
+    for method in ["apply_candidate", "promote", "revert", "mark_failed"] {
+        assert_eq!(counting.count(method), 0, "{method}");
+    }
+    assert_eq!(rig.store().load_baseline().unwrap(), None);
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn closing_the_channel_takes_the_candidate_back() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+    hwd.hwd
+        .lock()
+        .await
+        .apply_candidate(&change(-5), Instant::now())
+        .unwrap();
+
+    assert_eq!(h.close().await, ExecOutcome::Stopped);
+
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert!(!rig.session().user_stopped);
+}
+
+#[test]
+fn exec_config_follows_the_brain_config() {
+    let exec = config();
+    assert_eq!(exec.baseline, Duration::from_secs(60));
+    assert_eq!(exec.budget_recheck, Duration::from_secs(3600));
+    assert_eq!(exec.no_key_retry, Duration::from_secs(60));
+    assert_eq!((exec.max_calls_per_day, exec.max_invalid_answers), (48, 3));
+}

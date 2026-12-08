@@ -1,0 +1,337 @@
+//! The state machine that drives tuning.
+//!
+//! Each round of [`Executor::run`] carries out the commands that arrived,
+//! brings the session in line with the daemon and takes one step of work.
+//! Every wait also listens for commands.
+
+mod commands;
+mod inbox;
+mod model;
+mod plan;
+mod reconcile;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aituner_ai::{BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord};
+use aituner_platform::PhysicalCore;
+use aituner_schema::{BrainStatus, Goal, KnobChange, Stage, TestMode, WaitReason};
+use tokio::sync::{mpsc, watch};
+
+use crate::bench::TestBench;
+use crate::clock::Clock;
+use crate::config::{BrainConfig, LangSelect};
+use crate::hwd_client::HwdClient;
+use crate::idle_gate::IdleGate;
+use crate::store::{HistoryStore, MonthCost, Session};
+use inbox::Inbox;
+use model::{Blocked, Hold};
+use reconcile::Reconciled;
+
+/// The settings the executor works with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecConfig {
+    /// Language of the texts the model writes for the user.
+    pub lang: Lang,
+    pub monthly_budget_usd: Option<f64>,
+    pub max_calls_per_day: u32,
+    pub max_invalid_answers: u32,
+    /// Length of each run of the baseline measurement.
+    pub baseline: Duration,
+    /// Wait after the daemon or the test bench could not be used.
+    pub hwd_retry: Duration,
+    pub sleeping_retry: Duration,
+    pub no_key_retry: Duration,
+    pub budget_recheck: Duration,
+    pub no_connection_retry: Duration,
+    pub invalid_answer_retry: Duration,
+    pub monitor_interval: Duration,
+}
+
+impl From<&BrainConfig> for ExecConfig {
+    fn from(config: &BrainConfig) -> Self {
+        let seconds = Duration::from_secs;
+        let minutes = |m: u64| Duration::from_secs(m.saturating_mul(60));
+        Self {
+            lang: match config.language {
+                LangSelect::Tr => Lang::Tr,
+                LangSelect::En => Lang::En,
+            },
+            monthly_budget_usd: config.monthly_budget_usd,
+            max_calls_per_day: config.max_calls_per_day,
+            max_invalid_answers: config.max_invalid_answers,
+            baseline: minutes(config.baseline_minutes.into()),
+            hwd_retry: seconds(config.hwd_retry_s),
+            sleeping_retry: seconds(config.sleeping_retry_s),
+            no_key_retry: seconds(config.no_key_retry_s),
+            budget_recheck: minutes(config.budget_recheck_min),
+            no_connection_retry: minutes(config.no_connection_retry_min),
+            invalid_answer_retry: minutes(config.invalid_answer_retry_min),
+            monitor_interval: minutes(config.monitor_interval_min),
+        }
+    }
+}
+
+/// What the user asks of the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Start { goal: Goal, test_mode: TestMode },
+    Stop,
+}
+
+/// Why [`Executor::run`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecOutcome {
+    /// The command channel was closed.
+    Stopped,
+    /// The computer is going down under a test; nothing more may be written.
+    MachineCrashed,
+}
+
+/// Whether a model can be asked right now.
+pub enum ProviderLookup {
+    Ready(Arc<dyn Provider>),
+    NoKey,
+    NoModel,
+}
+
+/// Looks up the provider with the key and model currently set.
+pub type ProviderSource = Arc<dyn Fn() -> BoxFuture<'static, ProviderLookup> + Send + Sync>;
+
+/// A test took the computer down.
+struct MachineCrashed;
+
+/// Drives tuning: one instance for the life of the service.
+pub struct Executor {
+    hwd: Arc<dyn HwdClient>,
+    providers: ProviderSource,
+    bench: Box<dyn TestBench>,
+    store: HistoryStore,
+    clock: Arc<dyn Clock>,
+    gate: Option<Arc<IdleGate>>,
+    cfg: ExecConfig,
+    status: watch::Sender<BrainStatus>,
+    cores: Vec<PhysicalCore>,
+    /// `None` until the user starts for the first time.
+    session: Option<Session>,
+    /// Kept until the next start or until the provider refuses us.
+    provider: Option<Arc<dyn Provider>>,
+    inbox: Inbox,
+    /// The daemon has not yet taken the goal of the last start.
+    goal_unsent: bool,
+    /// A candidate may be on the hardware although tuning is stopped.
+    revert_owed: bool,
+}
+
+impl Executor {
+    /// An executor that carries on with the session saved in `store`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every collaborator is injected separately so that tests can replace it"
+    )]
+    pub fn new(
+        hwd: Arc<dyn HwdClient>,
+        providers: ProviderSource,
+        bench: Box<dyn TestBench>,
+        store: HistoryStore,
+        clock: Arc<dyn Clock>,
+        gate: Option<IdleGate>,
+        cfg: ExecConfig,
+        status: watch::Sender<BrainStatus>,
+        cores: Vec<PhysicalCore>,
+    ) -> Executor {
+        // An unreadable session leaves tuning stopped until the next start.
+        let session = store.load_session().unwrap_or_else(|e| {
+            eprintln!("brain: cannot read the saved session: {e}");
+            None
+        });
+        let mut executor = Executor {
+            hwd,
+            providers,
+            bench,
+            store,
+            clock,
+            gate: gate.map(Arc::new),
+            cfg,
+            status,
+            cores,
+            revert_owed: session.as_ref().is_some_and(|s| s.user_stopped),
+            session,
+            provider: None,
+            inbox: Inbox::default(),
+            goal_unsent: false,
+        };
+        let (stage, waiting) = match &executor.session {
+            Some(s) if !s.user_stopped => (s.stage, s.waiting),
+            _ => (Stage::Stopped, None),
+        };
+        executor.publish(stage, waiting);
+        executor
+    }
+
+    /// The status the executor publishes.
+    pub fn subscribe(&self) -> watch::Receiver<BrainStatus> {
+        self.status.subscribe()
+    }
+
+    /// Works until the command channel closes or the computer crashes.
+    ///
+    /// Closing the channel takes a candidate back but does not stop tuning:
+    /// the next run carries on.
+    pub async fn run(&mut self, commands: mpsc::Receiver<Command>) -> ExecOutcome {
+        self.inbox = Inbox::new(commands);
+        loop {
+            while let Some(command) = self.inbox.next() {
+                self.handle(command).await;
+            }
+            if self.inbox.is_closed() {
+                self.revert_candidate().await;
+                self.save();
+                return ExecOutcome::Stopped;
+            }
+            if self.session.as_ref().is_none_or(|s| s.user_stopped) {
+                self.stay_stopped().await;
+                continue;
+            }
+            if let Err(MachineCrashed) = self.step().await {
+                return ExecOutcome::MachineCrashed;
+            }
+            self.save();
+        }
+    }
+
+    async fn stay_stopped(&mut self) {
+        if self.revert_owed {
+            self.revert_owed = !self.revert_candidate().await;
+        }
+        self.publish(Stage::Stopped, None);
+        if self.revert_owed {
+            self.sleep(self.cfg.hwd_retry).await;
+        } else {
+            self.inbox.wait().await;
+        }
+    }
+
+    /// One step of the work of a running session.
+    async fn step(&mut self) -> Result<(), MachineCrashed> {
+        match self.reconcile().await {
+            Reconciled::Ready => {}
+            Reconciled::Stopped => return Ok(()),
+            Reconciled::Blocked(blocked) => {
+                self.wait(blocked).await;
+                return Ok(());
+            }
+        }
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let planless = session.plan.is_none();
+        let consult = session.trial.is_none() && !session.pending_reasons.is_empty();
+        if self.inbox.is_pending() {
+            return Ok(());
+        }
+        if planless || consult {
+            let provider = match self.gates().await {
+                Ok(Some(provider)) => provider,
+                Ok(None) => return Ok(()),
+                Err(blocked) => {
+                    self.wait(blocked).await;
+                    return Ok(());
+                }
+            };
+            if planless {
+                return self.make_plan(provider).await;
+            }
+        }
+        self.not_yet().await;
+        Ok(())
+    }
+
+    /// Stands for testing, consulting and monitoring, which do not exist yet:
+    /// waits for the next command.
+    async fn not_yet(&mut self) {
+        self.publish(Stage::Consulting, None);
+        self.inbox.wait().await;
+    }
+
+    async fn wait(&mut self, blocked: Blocked) {
+        self.publish(Stage::Waiting, Some(blocked.reason));
+        match blocked.hold {
+            Hold::For(delay) => self.sleep(delay).await,
+            Hold::UntilCommand => self.inbox.wait().await,
+        }
+    }
+
+    /// Waits for `delay` or until a command comes.
+    async fn sleep(&mut self, delay: Duration) {
+        let clock = self.clock.clone();
+        self.inbox.unless_command(clock.sleep(delay)).await;
+    }
+
+    fn save(&self) {
+        if let Some(session) = &self.session
+            && let Err(e) = self.store.save_session(session)
+        {
+            eprintln!("brain: cannot save the session: {e}");
+        }
+    }
+
+    /// Saves the session in its new stage and tells whoever watches.
+    fn publish(&mut self, stage: Stage, waiting: Option<WaitReason>) {
+        if let Some(session) = &mut self.session {
+            session.stage = stage;
+            session.waiting = waiting;
+        }
+        self.save();
+        let now = self.clock.now_unix_ms();
+        let cost = self.store.month_cost(now).unwrap_or(MonthCost {
+            usd: 0.0,
+            unknown_calls: 0,
+        });
+        let session = self.session.as_ref();
+        let status = BrainStatus {
+            stage,
+            goal: session.map(|s| s.goal),
+            test_mode: session.map(|s| s.test_mode),
+            phase_id: session.and_then(|s| {
+                let phase = s.plan.as_ref()?.phases.get(s.phase_index)?;
+                Some(phase.id.clone())
+            }),
+            last_explain: None,
+            month_cost_usd: cost.usd,
+            cost_unknown_calls: cost.unknown_calls,
+            calls_today: self.store.calls_on_day(now).unwrap_or(0),
+            waiting,
+        };
+        self.status.send_if_modified(|current| {
+            let changed = *current != status;
+            *current = status;
+            changed
+        });
+    }
+
+    fn record_trials(&self, changes: &[KnobChange], outcome: TrialOutcome) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let at_unix_ms = self.clock.now_unix_ms();
+        for change in changes {
+            let record = TrialRecord {
+                goal: session.goal,
+                knob: change.knob.clone(),
+                value: change.value,
+                outcome,
+                at_unix_ms,
+            };
+            if let Err(e) = self.store.record_trial(&record) {
+                eprintln!("brain: cannot record a trial: {e}");
+            }
+        }
+    }
+}
+
+fn add_reason(reasons: &mut Vec<ConsultReason>, reason: ConsultReason) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}

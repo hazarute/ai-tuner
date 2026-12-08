@@ -1,6 +1,10 @@
 //! Test doubles: a hardware daemon on simulated hardware run inside the test
 //! process, a scripted test bench and a controllable user.
 
+mod exec;
+
+pub use exec::{CountingHwd, ExecHarness, run_until, spawn_executor};
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
