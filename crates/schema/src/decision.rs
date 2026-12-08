@@ -39,18 +39,19 @@ mod tests {
     #[test]
     fn spec_decision_example_parses() {
         let json = r#"{
-            "schema": "aituner.decision/1",
-            "actions": [{"knob": "cpu.co.core0", "value": -20}],
-            "mark_done": [{"knob": "cpu.co.core1", "final": -18}],
-            "explain": "core1 is stable at -18",
-            "next_consult_minutes": 30
-        }"#;
+  "schema": "aituner.decision/1",
+  "actions": [{"knob": "cpu.co.core3", "value": -20}],
+  "mark_done": [{"knob": "cpu.co.core5", "final": -18}],
+  "plan_revision": null,
+  "explain": "3. çekirdek -15'te 2 saat sorunsuz. -20 deniyorum.",
+  "next_consult_minutes": 45
+}"#;
         let d: Decision = serde_json::from_str(json).unwrap();
         assert_eq!(d.schema, DECISION_SCHEMA);
         assert_eq!(d.actions[0].value, -20);
         assert_eq!(d.mark_done[0].final_value, -18);
         assert_eq!(d.plan_revision, None);
-        assert_eq!(d.next_consult_minutes, Some(30));
+        assert_eq!(d.next_consult_minutes, Some(45));
         let back: Decision = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
         assert_eq!(back, d);
         assert!(

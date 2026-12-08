@@ -197,41 +197,49 @@ mod tests {
     use super::*;
 
     const CONCRETE: &str = r#"{
-        "schema": "aituner.plan/1",
-        "goal": "cool_quiet",
-        "rationale": "start with the Curve Optimizer on two cores",
-        "phases": [{
-            "id": "co-first",
-            "knobs": ["cpu.co.core0", "cpu.co.core1"],
-            "strategy": "step down by 5 per round",
-            "test": {
-                "mode": "idle_only",
-                "patterns": [
-                    {"kind": "cpu_single_core_light", "core": "each", "minutes": 5},
-                    {"kind": "cpu_transitions", "core": "all", "minutes": 5, "period_ms": 500},
-                    {"kind": "idle", "minutes": 10}
-                ]
-            },
-            "sampling": {"interval_s": 2, "metrics": ["cpu.temp_c", "cpu.core0.freq_mhz", "cpu.package_w"]},
-            "watch_logs": ["mce", "nvidia_xid", "compute_mismatch"],
-            "success": "no errors for the whole phase",
-            "consult": {"after_minutes": 30, "on": ["phase_end", "error_event"]}
-        }]
-    }"#;
+  "schema": "aituner.plan/1",
+  "goal": "cool_performance",
+  "rationale": "…",
+  "phases": [
+    {
+      "id": "cpu-co-sweep",
+      "knobs": ["cpu.co.core0", "cpu.co.core1"],
+      "strategy": "Kullanıcıya okunur açıklama",
+      "test": {
+        "mode": "idle_only",
+        "patterns": [
+          {"kind": "cpu_single_core_light", "core": "each", "minutes": 10},
+          {"kind": "cpu_all_core_heavy", "minutes": 10},
+          {"kind": "idle", "minutes": 5}
+        ]
+      },
+      "sampling": {"interval_s": 2, "metrics": ["cpu.temp_c", "cpu.core0.freq_mhz", "cpu.package_w"]},
+      "watch_logs": ["mce", "nvidia_xid", "compute_mismatch"],
+      "success": "Yük doğrulaması hatasız ve günlükte hata yok",
+      "consult": {"after_minutes": 30, "on": ["phase_end", "error_event"]}
+    }
+  ]
+}"#;
 
     #[test]
     fn concrete_plan_example_parses() {
         let plan: Plan = serde_json::from_str(CONCRETE).unwrap();
         assert_eq!(plan.schema, PLAN_SCHEMA);
-        assert_eq!(plan.goal, Goal::CoolQuiet);
+        assert_eq!(plan.goal, Goal::CoolPerformance);
         let phase = &plan.phases[0];
+        assert_eq!(phase.id, "cpu-co-sweep");
         assert_eq!(phase.knobs.len(), 2);
         assert_eq!(phase.test.mode, TestMode::IdleOnly);
-        assert_eq!(phase.test.patterns.len(), 3);
-        assert_eq!(phase.test.patterns[0].core, CoreSelector::Each);
-        assert_eq!(phase.test.patterns[1].core, CoreSelector::All);
-        assert_eq!(phase.test.patterns[1].period_ms, Some(500));
-        assert_eq!(phase.test.patterns[2].core, CoreSelector::All);
+        let p = &phase.test.patterns;
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].kind, PatternKind::CpuSingleCoreLight);
+        assert_eq!(p[0].core, CoreSelector::Each);
+        assert_eq!(p[0].minutes, 10);
+        assert_eq!(p[1].kind, PatternKind::CpuAllCoreHeavy);
+        assert_eq!(p[1].core, CoreSelector::All);
+        assert_eq!(p[2].kind, PatternKind::Idle);
+        assert_eq!(p[2].minutes, 5);
+        assert_eq!(phase.sampling.interval_s, 2);
         assert_eq!(phase.sampling.metrics.len(), 3);
         assert_eq!(phase.watch_logs.len(), 3);
         assert_eq!(phase.consult.after_minutes, 30);
