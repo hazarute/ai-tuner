@@ -1,0 +1,415 @@
+//! What the model is told: summaries only.
+//!
+//! Everything here is sent to a third party, so no type may hold raw samples,
+//! kernel log text, host or user names, hardware identifiers or error
+//! messages from the system.
+
+use std::collections::BTreeMap;
+
+use aituner_schema::{
+    ApiError, EventKind, Goal, KernelErrorKind, KnobId, KnobState, MetricId, PatternKind, Phase,
+    RevertReason, TestMode,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::check::Rejected;
+
+/// Statistics of one metric over a window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricSummary {
+    pub metric: MetricId,
+    pub min: f64,
+    pub avg: f64,
+    pub max: f64,
+    pub p95: f64,
+}
+
+/// A hardware error without the log line it was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelErrorBrief {
+    #[serde(flatten)]
+    pub kind: KernelErrorKind,
+    pub cpu: Option<u32>,
+}
+
+/// What one run of a load pattern showed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub phase_id: String,
+    pub pattern: PatternKind,
+    pub cpu: Option<u32>,
+    pub minutes: u32,
+    pub load: bool,
+    pub metrics: Vec<MetricSummary>,
+    pub iterations_per_s: f64,
+    pub mismatches: u64,
+    pub kernel_errors: Vec<KernelErrorBrief>,
+}
+
+/// How the test of one knob value ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialOutcome {
+    Passed,
+    Mce,
+    NvidiaXid,
+    ComputeMismatch,
+    Crashed,
+    Thermal,
+    Rejected,
+    Interrupted,
+    SteppedBack,
+}
+
+/// One tried knob value and its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialRecord {
+    pub goal: Goal,
+    pub knob: KnobId,
+    pub value: i32,
+    pub outcome: TrialOutcome,
+    pub at_unix_ms: u64,
+}
+
+/// An [`EventKind`] without the fields that must not leave the machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventBrief {
+    CandidateApplied {
+        values: BTreeMap<KnobId, i32>,
+    },
+    CandidatePromoted {
+        values: BTreeMap<KnobId, i32>,
+    },
+    CandidateReverted {
+        reason: RevertReason,
+    },
+    CandidateCrashed {
+        values: BTreeMap<KnobId, i32>,
+    },
+    CandidateDiscardedOnShutdown,
+    ReadbackMismatch {
+        knob: KnobId,
+        wrote: i32,
+        read: i32,
+    },
+    RevertFailed,
+    ThermalTrip {
+        metric: MetricId,
+        value_c: f64,
+        limit_c: f64,
+    },
+    HeartbeatLost,
+    FactoryReset,
+    GoalChanged {
+        from: Option<Goal>,
+        to: Goal,
+    },
+    LimitsSnappedToFactory {
+        knobs: Vec<KnobId>,
+    },
+    BootLoopGuardTripped,
+    GuardAcknowledged,
+    HardwareChanged,
+    StateCorrupt,
+    /// Only the error code; messages stay on the machine.
+    ChangeRejected {
+        code: String,
+    },
+    KernelErrorsInPreviousBoot {
+        mce: u32,
+        nvidia_xid: u32,
+    },
+    UncleanBootAtLkg {
+        lkg_is_factory: bool,
+    },
+}
+
+impl From<&EventKind> for EventBrief {
+    fn from(event: &EventKind) -> Self {
+        match event {
+            EventKind::CandidateApplied { values } => Self::CandidateApplied {
+                values: values.clone(),
+            },
+            EventKind::CandidatePromoted { values } => Self::CandidatePromoted {
+                values: values.clone(),
+            },
+            EventKind::CandidateReverted { reason } => Self::CandidateReverted { reason: *reason },
+            EventKind::CandidateCrashed { values } => Self::CandidateCrashed {
+                values: values.clone(),
+            },
+            EventKind::CandidateDiscardedOnShutdown => Self::CandidateDiscardedOnShutdown,
+            EventKind::ReadbackMismatch { knob, wrote, read } => Self::ReadbackMismatch {
+                knob: knob.clone(),
+                wrote: *wrote,
+                read: *read,
+            },
+            EventKind::RevertFailed { message: _ } => Self::RevertFailed,
+            EventKind::ThermalTrip {
+                metric,
+                value_c,
+                limit_c,
+            } => Self::ThermalTrip {
+                metric: metric.clone(),
+                value_c: *value_c,
+                limit_c: *limit_c,
+            },
+            EventKind::HeartbeatLost => Self::HeartbeatLost,
+            EventKind::FactoryReset => Self::FactoryReset,
+            EventKind::GoalChanged { from, to } => Self::GoalChanged {
+                from: *from,
+                to: *to,
+            },
+            EventKind::LimitsSnappedToFactory { knobs } => Self::LimitsSnappedToFactory {
+                knobs: knobs.clone(),
+            },
+            EventKind::BootLoopGuardTripped => Self::BootLoopGuardTripped,
+            EventKind::GuardAcknowledged => Self::GuardAcknowledged,
+            EventKind::HardwareChanged {
+                expected: _,
+                found: _,
+            } => Self::HardwareChanged,
+            EventKind::StateCorrupt { file: _ } => Self::StateCorrupt,
+            EventKind::ChangeRejected { error } => Self::ChangeRejected {
+                code: error_code(error).to_string(),
+            },
+            EventKind::KernelErrorsInPreviousBoot {
+                mce,
+                nvidia_xid,
+                samples: _,
+            } => Self::KernelErrorsInPreviousBoot {
+                mce: *mce,
+                nvidia_xid: *nvidia_xid,
+            },
+            EventKind::UncleanBootAtLkg { lkg_is_factory } => Self::UncleanBootAtLkg {
+                lkg_is_factory: *lkg_is_factory,
+            },
+        }
+    }
+}
+
+/// The wire name of an error, without any of its data.
+fn error_code(error: &ApiError) -> &'static str {
+    match error {
+        ApiError::UnknownKnob { .. } => "unknown_knob",
+        ApiError::DuplicateKnob { .. } => "duplicate_knob",
+        ApiError::KnobRejected { .. } => "knob_rejected",
+        ApiError::NoGoal => "no_goal",
+        ApiError::Stopped => "stopped",
+        ApiError::MonitorOnly => "monitor_only",
+        ApiError::GuardTripped => "guard_tripped",
+        ApiError::GuardNotTripped => "guard_not_tripped",
+        ApiError::EmptyChange => "empty_change",
+        ApiError::NoCandidate => "no_candidate",
+        ApiError::ReadbackMismatch { .. } => "readback_mismatch",
+        ApiError::Hardware { .. } => "hardware",
+        ApiError::Malformed { .. } => "malformed",
+        ApiError::VersionMismatch { .. } => "version_mismatch",
+        ApiError::LineTooLong { .. } => "line_too_long",
+        ApiError::Platform { .. } => "platform",
+        ApiError::Sleeping => "sleeping",
+    }
+}
+
+/// What the model gets when asked for a tuning plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanContext {
+    pub goal: Goal,
+    pub test_mode: TestMode,
+    pub cpu_cores: u32,
+    pub has_gpu: bool,
+    pub knobs: Vec<KnobState>,
+    pub baseline: Vec<WindowSummary>,
+    pub baseline_at_factory: bool,
+    pub history: Vec<TrialRecord>,
+    pub reasons: Vec<ConsultReason>,
+    pub events: Vec<EventBrief>,
+}
+
+/// Why the model is being consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsultReason {
+    PhaseStart,
+    TrialPassed,
+    Scheduled,
+    ErrorEvent,
+    Crash,
+    Thermal,
+    GoalChanged,
+    Monitoring,
+    Rejected,
+    Interrupted,
+}
+
+/// What the model gets when asked for the next decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsultContext {
+    pub goal: Goal,
+    pub test_mode: TestMode,
+    /// `None` while monitoring.
+    pub phase: Option<Phase>,
+    pub monitoring: bool,
+    pub reasons: Vec<ConsultReason>,
+    pub knobs: Vec<KnobState>,
+    pub windows: Vec<WindowSummary>,
+    pub events: Vec<EventBrief>,
+    pub history: Vec<TrialRecord>,
+    pub rejections: Vec<Rejected>,
+    pub minutes_since_last_consult: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn knob() -> KnobId {
+        KnobId::try_from("cpu.co.core0").unwrap()
+    }
+
+    fn brief(event: EventKind) -> Value {
+        serde_json::to_value(EventBrief::from(&event)).unwrap()
+    }
+
+    #[test]
+    fn private_fields_are_dropped_from_events() {
+        assert_eq!(
+            brief(EventKind::KernelErrorsInPreviousBoot {
+                mce: 2,
+                nvidia_xid: 1,
+                samples: vec!["line".into()],
+            }),
+            json!({"type": "kernel_errors_in_previous_boot", "mce": 2, "nvidia_xid": 1})
+        );
+        assert_eq!(
+            brief(EventKind::HardwareChanged {
+                expected: "a".into(),
+                found: "b".into(),
+            }),
+            json!({"type": "hardware_changed"})
+        );
+        assert_eq!(
+            brief(EventKind::RevertFailed {
+                message: "m".into()
+            }),
+            json!({"type": "revert_failed"})
+        );
+        assert_eq!(
+            brief(EventKind::StateCorrupt { file: "f".into() }),
+            json!({"type": "state_corrupt"})
+        );
+        assert_eq!(
+            brief(EventKind::ChangeRejected {
+                error: ApiError::Hardware {
+                    message: "m".into()
+                },
+            }),
+            json!({"type": "change_rejected", "code": "hardware"})
+        );
+    }
+
+    #[test]
+    fn other_events_are_copied_unchanged() {
+        let values = BTreeMap::from([(knob(), -5)]);
+        let metric = MetricId::try_from("cpu.temp_c").unwrap();
+        for event in [
+            EventKind::CandidateApplied {
+                values: values.clone(),
+            },
+            EventKind::CandidatePromoted {
+                values: values.clone(),
+            },
+            EventKind::CandidateReverted {
+                reason: RevertReason::Thermal,
+            },
+            EventKind::CandidateCrashed { values },
+            EventKind::CandidateDiscardedOnShutdown,
+            EventKind::ReadbackMismatch {
+                knob: knob(),
+                wrote: -5,
+                read: 0,
+            },
+            EventKind::ThermalTrip {
+                metric,
+                value_c: 96.0,
+                limit_c: 95.0,
+            },
+            EventKind::HeartbeatLost,
+            EventKind::FactoryReset,
+            EventKind::GoalChanged {
+                from: None,
+                to: Goal::CoolQuiet,
+            },
+            EventKind::LimitsSnappedToFactory {
+                knobs: vec![knob()],
+            },
+            EventKind::BootLoopGuardTripped,
+            EventKind::GuardAcknowledged,
+            EventKind::UncleanBootAtLkg {
+                lkg_is_factory: true,
+            },
+        ] {
+            assert_eq!(
+                brief(event.clone()),
+                serde_json::to_value(&event).unwrap(),
+                "{event:?}"
+            );
+        }
+    }
+
+    /// The codes are written by hand, so compare them with the wire names.
+    #[test]
+    fn rejected_change_codes_match_the_wire_names() {
+        for error in [
+            ApiError::UnknownKnob { knob: knob() },
+            ApiError::DuplicateKnob { knob: knob() },
+            ApiError::KnobRejected {
+                knob: knob(),
+                rejection: aituner_schema::Rejection::DeltaTooLarge { max: 5 },
+            },
+            ApiError::NoGoal,
+            ApiError::Stopped,
+            ApiError::MonitorOnly,
+            ApiError::GuardTripped,
+            ApiError::GuardNotTripped,
+            ApiError::EmptyChange,
+            ApiError::NoCandidate,
+            ApiError::ReadbackMismatch {
+                knob: knob(),
+                wrote: 1,
+                read: 0,
+            },
+            ApiError::Hardware {
+                message: "m".into(),
+            },
+            ApiError::Malformed {
+                message: "m".into(),
+            },
+            ApiError::VersionMismatch { expected: 1 },
+            ApiError::LineTooLong { max_bytes: 1 },
+            ApiError::Platform {
+                message: "m".into(),
+            },
+            ApiError::Sleeping,
+        ] {
+            let wire = serde_json::to_value(&error).unwrap();
+            let event = EventKind::ChangeRejected { error };
+            assert_eq!(brief(event)["code"], wire["code"]);
+        }
+    }
+
+    #[test]
+    fn kernel_error_brief_round_trips() {
+        let brief = KernelErrorBrief {
+            kind: KernelErrorKind::NvidiaXid { xid: Some(79) },
+            cpu: None,
+        };
+        let value = serde_json::to_value(&brief).unwrap();
+        assert_eq!(value, json!({"kind": "nvidia_xid", "xid": 79, "cpu": null}));
+        assert_eq!(
+            serde_json::from_value::<KernelErrorBrief>(value).unwrap(),
+            brief
+        );
+    }
+}

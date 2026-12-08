@@ -6,8 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 description = "Provider contract and tolerant answer parsing for AI Tuner"
 
+[features]
+# Exposes `FakeProvider` to the tests of other crates.
+testing = []
+
 [dependencies]
 aituner-schema = { path = "../schema" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,9 +1,25 @@
-//! Provider contract, tolerant reading of model answers and their checks.
+//! Provider contract, prompts, tolerant reading of model answers and their
+//! checks.
 
+pub mod ask;
 pub mod check;
+pub mod context;
 pub mod extract;
 pub mod parse;
+pub mod prompt;
+pub mod provider;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
+pub use ask::{AskFailure, AskOutcome, CallRecord, ask};
 pub use check::{DecisionReview, PlanIssue, RejectReason, Rejected, check_decision, check_plan};
+pub use context::{
+    ConsultContext, ConsultReason, EventBrief, KernelErrorBrief, MetricSummary, PlanContext,
+    TrialOutcome, TrialRecord, WindowSummary,
+};
 pub use extract::{MAX_ANSWER_BYTES, extract_json_object};
 pub use parse::{AnswerError, parse_decision, parse_plan};
+pub use prompt::{Lang, consult_messages, plan_messages, system_prompt};
+pub use provider::{
+    AiError, BoxFuture, ChatMessage, Completion, CompletionRequest, Provider, Purpose, Role, Usage,
+};

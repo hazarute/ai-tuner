@@ -12,13 +12,13 @@ use aituner_schema::{
 };
 use serde::{Deserialize, Serialize};
 
-const PHASES: (i64, i64) = (1, 20);
-const PATTERNS_PER_PHASE: (i64, i64) = (1, 10);
-const CONSULT_MINUTES: (u32, u32) = (5, 360);
-const SAMPLING_INTERVAL_S: (i64, i64) = (1, 60);
-const PATTERN_MINUTES: (i64, i64) = (1, 120);
-const PERIOD_MS: (i64, i64) = (100, 60_000);
-const MAX_TRIAL_MINUTES: u32 = 480;
+pub(crate) const PHASES: (i64, i64) = (1, 20);
+pub(crate) const PATTERNS_PER_PHASE: (i64, i64) = (1, 10);
+pub(crate) const CONSULT_MINUTES: (u32, u32) = (5, 360);
+pub(crate) const SAMPLING_INTERVAL_S: (i64, i64) = (1, 60);
+pub(crate) const PATTERN_MINUTES: (i64, i64) = (1, 120);
+pub(crate) const PERIOD_MS: (i64, i64) = (100, 60_000);
+pub(crate) const MAX_TRIAL_MINUTES: u32 = 480;
 
 /// One reason a plan cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]

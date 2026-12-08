@@ -1,0 +1,446 @@
+//! The texts sent to the model.
+
+use aituner_schema::{DECISION_SCHEMA, PLAN_SCHEMA};
+use serde::Serialize;
+
+use crate::check::{
+    CONSULT_MINUTES, MAX_TRIAL_MINUTES, PATTERN_MINUTES, PATTERNS_PER_PHASE, PERIOD_MS, PHASES,
+    SAMPLING_INTERVAL_S,
+};
+use crate::context::{ConsultContext, PlanContext};
+use crate::provider::{ChatMessage, Role};
+
+/// Language of the texts the model writes for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Tr,
+    En,
+}
+
+/// The fixed instructions that precede every request.
+pub fn system_prompt(lang: Lang) -> String {
+    let language = match lang {
+        Lang::Tr => "Turkish",
+        Lang::En => "English",
+    };
+    let (consult_min, consult_max) = CONSULT_MINUTES;
+    let (interval_min, interval_max) = SAMPLING_INTERVAL_S;
+    let (minutes_min, minutes_max) = PATTERN_MINUTES;
+    let (phases_min, phases_max) = PHASES;
+    let (patterns_min, patterns_max) = PATTERNS_PER_PHASE;
+    let (period_min, period_max) = PERIOD_MS;
+    format!(
+        r#"You tune the CPU and GPU settings ("knobs") of one computer for stability, temperature and performance. A program carries out your answers on real hardware and checks every number.
+
+Each request gives you a context as JSON. Answer with exactly one JSON object and nothing else. Field names and string values are spelled exactly as written below.
+
+# Goals
+The user chose the goal and the test mode; you cannot change either.
+- `cool_quiet`: temperature and fan noise first; a small performance loss is acceptable.
+- `cool_performance`: performance must not fall below the baseline; lower temperature and power.
+- `push_limits`: performance first, with temperatures inside the safety limits.
+Test modes: `idle_only` (test only while the user is away) and `normal_use` (test while the user works).
+
+# Tuning plan, `schema` "{PLAN_SCHEMA}"
+- `schema`
+- `goal`: the goal from the context.
+- `rationale`: why you chose this plan.
+- `phases`: ordered list. Each phase has:
+  - `id`: unique name.
+  - `knobs`: ids of the knobs this phase explores, taken from the context; at least one.
+  - `strategy`: what the phase does, for the user.
+  - `test`:
+    - `mode`: the test mode from the context.
+    - `patterns`: list of load patterns. Each has:
+      - `kind`: `cpu_single_core_light`, `cpu_single_core_heavy`, `cpu_all_core_heavy`, `cpu_transitions` or `idle`.
+      - `core`: `all` (default), `each`, or a core number as a JSON number. Cores are numbered from 0 and the number must be below the count of `cpu.co.coreN` knobs.
+      - `minutes`
+      - `period_ms`: required for `cpu_transitions`.
+  - `sampling`: `interval_s` and `metrics` (metric ids; an empty list means all telemetry).
+  - `watch_logs`: any of `mce`, `nvidia_xid`, `compute_mismatch`. All three are always watched.
+  - `success`: when the phase counts as passed.
+  - `consult`: `after_minutes` and `on`, a list of `phase_end` and `error_event`.
+
+# Decision, `schema` "{DECISION_SCHEMA}"
+- `schema`
+- `actions`: list of `knob` and `value`, the changes to try next.
+- `mark_done`: list of `knob` and `final`, the knobs that are finished.
+- `plan_revision`: null, or a complete tuning plan object that replaces the current one.
+- `explain` (required): what you saw and what you do next.
+- `next_consult_minutes`: when to consult you again, or null.
+
+# Plan ranges
+A plan with a value outside these is refused as a whole.
+- `phases`: {phases_min} to {phases_max}
+- `patterns` per phase: {patterns_min} to {patterns_max}
+- `minutes` of one pattern: {minutes_min} to {minutes_max}
+- `consult.after_minutes`: {consult_min} to {consult_max}
+- `sampling.interval_s`: {interval_min} to {interval_max}
+- `period_ms`: {period_min} to {period_max}
+- Test time of one phase: at most {MAX_TRIAL_MINUTES} minutes. It is the sum of the pattern minutes, where `cpu_single_core_light`, `cpu_single_core_heavy` and `cpu_transitions` with `core` `all` or `each` count their minutes once per `cpu.co.coreN` knob. A single core number, `cpu_all_core_heavy` and `idle` count once.
+
+# Decision rules
+A value that breaks a rule is rejected, never clamped. The reason comes back to you in `rejections` at the next consultation.
+- Values are integers.
+- Name only knobs of the current phase; while `monitoring`, only knobs of the plan.
+- Name each knob at most once across `actions` and `mark_done`. A knob already finished in this phase cannot change.
+- A value lies between the knob's `effective_min` and `effective_max`.
+- Above `factory` is allowed only when the goal is `push_limits`, for knobs with `above_factory_requires_push_limits` set to true.
+- The distance from `factory` is a multiple of `step`.
+- The distance from `current` is at most `max_delta_per_change`.
+- Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch` or `crashed`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`.
+- `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
+- `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
+
+# Stability
+The result must be fully stable. Once you find a limit, step back from it by the margin, let that value pass its test, and then finish the knob with `mark_done`, giving `final` equal to its `lkg`.
+
+# Language
+Write `explain`, `rationale`, `strategy` and `success` in {language}; the user reads them."#
+    )
+}
+
+/// Messages asking for a tuning plan.
+pub fn plan_messages(lang: Lang, context: &PlanContext) -> Vec<ChatMessage> {
+    let instruction = format!(
+        "Propose a tuning plan for the context below. \
+         Reply with only an `{PLAN_SCHEMA}` JSON object."
+    );
+    messages(lang, &instruction, context)
+}
+
+/// Messages asking for the next decision.
+pub fn consult_messages(lang: Lang, context: &ConsultContext) -> Vec<ChatMessage> {
+    let instruction = format!(
+        "Decide the next step from the context below. \
+         Reply with only an `{DECISION_SCHEMA}` JSON object."
+    );
+    messages(lang, &instruction, context)
+}
+
+fn messages(lang: Lang, instruction: &str, context: &impl Serialize) -> Vec<ChatMessage> {
+    // The context types hold only strings, numbers, lists and string-keyed
+    // maps, which always serialize.
+    let json = serde_json::to_string(context).expect("context serializes");
+    vec![
+        ChatMessage {
+            role: Role::System,
+            content: system_prompt(lang),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: format!("{instruction}\n\n```json\n{json}\n```"),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::{RejectReason, Rejected};
+    use crate::context::{ConsultReason, EventBrief};
+    use crate::extract::extract_json_object;
+    use crate::provider::Role;
+    use aituner_schema::{
+        ApiError, ConsultRule, ConsultTrigger, CoreSelector, DECISION_SCHEMA, Decision, EventKind,
+        Goal, KnobChange, KnobId, LogSource, MarkDone, MetricId, PLAN_SCHEMA, PatternKind, Phase,
+        PhaseTest, Plan, PlannedPattern, Rejection, Sampling, TestMode,
+    };
+    use serde::Serialize;
+    use serde_json::Value;
+
+    fn knob() -> KnobId {
+        KnobId::try_from("cpu.co.core0").unwrap()
+    }
+
+    fn private_events() -> Vec<EventBrief> {
+        [
+            EventKind::HardwareChanged {
+                expected: "MARK-HW-1".into(),
+                found: "MARK-HW-2".into(),
+            },
+            EventKind::KernelErrorsInPreviousBoot {
+                mce: 1,
+                nvidia_xid: 0,
+                samples: vec!["MARK-LINE".into()],
+            },
+            EventKind::RevertFailed {
+                message: "MARK-MSG".into(),
+            },
+            EventKind::ChangeRejected {
+                error: ApiError::Hardware {
+                    message: "MARK-HWE".into(),
+                },
+            },
+            EventKind::StateCorrupt {
+                file: "MARK-FILE".into(),
+            },
+        ]
+        .iter()
+        .map(EventBrief::from)
+        .collect()
+    }
+
+    fn plan_context() -> PlanContext {
+        PlanContext {
+            goal: Goal::CoolPerformance,
+            test_mode: TestMode::IdleOnly,
+            cpu_cores: 8,
+            has_gpu: false,
+            knobs: Vec::new(),
+            baseline: Vec::new(),
+            baseline_at_factory: true,
+            history: Vec::new(),
+            reasons: Vec::new(),
+            events: private_events(),
+        }
+    }
+
+    fn consult_context() -> ConsultContext {
+        ConsultContext {
+            goal: Goal::CoolQuiet,
+            test_mode: TestMode::NormalUse,
+            phase: None,
+            monitoring: true,
+            reasons: vec![ConsultReason::Rejected],
+            knobs: Vec::new(),
+            windows: Vec::new(),
+            events: private_events(),
+            history: Vec::new(),
+            rejections: vec![Rejected::Action {
+                knob: knob(),
+                value: -45,
+                reason: RejectReason::Limit {
+                    rejection: Rejection::OutOfSafeRange { min: -40, max: 10 },
+                },
+            }],
+            minutes_since_last_consult: 30,
+        }
+    }
+
+    /// The context object inside the single fenced block of the user message.
+    fn embedded(messages: &[ChatMessage]) -> Value {
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::User);
+        let user = &messages[1].content;
+        assert_eq!(user.matches("```").count(), 2, "{user}");
+        assert!(user.contains("```json\n"), "{user}");
+        extract_json_object(user, None).expect("context JSON")
+    }
+
+    #[test]
+    fn prompt_contains_no_private_data() {
+        for messages in [
+            plan_messages(Lang::Tr, &plan_context()),
+            consult_messages(Lang::En, &consult_context()),
+        ] {
+            let all: String = messages.iter().map(|m| m.content.as_str()).collect();
+            // The events are there, only without their private parts.
+            for kind in [
+                "hardware_changed",
+                "kernel_errors_in_previous_boot",
+                "revert_failed",
+                "change_rejected",
+                "state_corrupt",
+            ] {
+                assert!(all.contains(kind), "{kind}");
+            }
+            assert!(!all.contains("MARK-"), "{all}");
+        }
+    }
+
+    #[test]
+    fn plan_prompt_embeds_the_context() {
+        let context = plan_context();
+        let messages = plan_messages(Lang::En, &context);
+        assert_eq!(messages[0].content, system_prompt(Lang::En));
+        assert!(messages[1].content.contains(PLAN_SCHEMA));
+        let value = embedded(&messages);
+        assert_eq!(
+            serde_json::from_value::<PlanContext>(value).unwrap(),
+            context
+        );
+    }
+
+    #[test]
+    fn consult_prompt_embeds_rejections() {
+        let context = consult_context();
+        let messages = consult_messages(Lang::Tr, &context);
+        assert_eq!(messages[0].content, system_prompt(Lang::Tr));
+        assert!(messages[1].content.contains(DECISION_SCHEMA));
+        let value = embedded(&messages);
+        assert_eq!(value["phase"], Value::Null);
+        assert_eq!(value["rejections"][0]["reason"]["why"], "limit");
+        assert_eq!(
+            serde_json::from_value::<ConsultContext>(value).unwrap(),
+            context
+        );
+    }
+
+    #[test]
+    fn system_prompt_language() {
+        let tr = system_prompt(Lang::Tr);
+        let en = system_prompt(Lang::En);
+        assert!(tr.contains("Turkish"));
+        assert!(!en.contains("Turkish"));
+        assert!(en.contains("in English"));
+    }
+
+    #[test]
+    fn system_prompt_states_the_rules() {
+        let prompt = system_prompt(Lang::En);
+        for needle in [
+            PLAN_SCHEMA,
+            DECISION_SCHEMA,
+            "`consult.after_minutes`: 5 to 360",
+            "`next_consult_minutes`: 5 to 360",
+            "`sampling.interval_s`: 1 to 60",
+            "`minutes` of one pattern: 1 to 120",
+            "`phases`: 1 to 20",
+            "`patterns` per phase: 1 to 10",
+            "`period_ms`: 100 to 60000",
+            "at most 480",
+            "rejected, never clamped",
+            "only when the goal is `push_limits`",
+            "`above_factory_requires_push_limits`",
+            "`final` equal to its `lkg`",
+        ] {
+            assert!(prompt.contains(needle), "{needle}");
+        }
+    }
+
+    /// Every variant of an enum; `next` must match exhaustively, so a new
+    /// variant fails to compile here.
+    fn variants<T: Copy>(first: T, next: fn(T) -> Option<T>) -> Vec<T> {
+        std::iter::successors(Some(first), |v| next(*v)).collect()
+    }
+
+    fn goals() -> Vec<Goal> {
+        variants(Goal::CoolQuiet, |g| match g {
+            Goal::CoolQuiet => Some(Goal::CoolPerformance),
+            Goal::CoolPerformance => Some(Goal::PushLimits),
+            Goal::PushLimits => None,
+        })
+    }
+
+    fn modes() -> Vec<TestMode> {
+        variants(TestMode::IdleOnly, |m| match m {
+            TestMode::IdleOnly => Some(TestMode::NormalUse),
+            TestMode::NormalUse => None,
+        })
+    }
+
+    fn kinds() -> Vec<PatternKind> {
+        use PatternKind::*;
+        variants(CpuSingleCoreLight, |k| match k {
+            CpuSingleCoreLight => Some(CpuSingleCoreHeavy),
+            CpuSingleCoreHeavy => Some(CpuAllCoreHeavy),
+            CpuAllCoreHeavy => Some(CpuTransitions),
+            CpuTransitions => Some(Idle),
+            Idle => None,
+        })
+    }
+
+    fn log_sources() -> Vec<LogSource> {
+        variants(LogSource::Mce, |l| match l {
+            LogSource::Mce => Some(LogSource::NvidiaXid),
+            LogSource::NvidiaXid => Some(LogSource::ComputeMismatch),
+            LogSource::ComputeMismatch => None,
+        })
+    }
+
+    fn triggers() -> Vec<ConsultTrigger> {
+        variants(ConsultTrigger::PhaseEnd, |t| match t {
+            ConsultTrigger::PhaseEnd => Some(ConsultTrigger::ErrorEvent),
+            ConsultTrigger::ErrorEvent => None,
+        })
+    }
+
+    fn keys(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    found.push(key.clone());
+                    keys(inner, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| keys(item, found)),
+            _ => {}
+        }
+    }
+
+    fn wire<T: Serialize>(items: &[T]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match serde_json::to_value(item).unwrap() {
+                Value::String(name) => name,
+                other => panic!("not a string: {other}"),
+            })
+            .collect()
+    }
+
+    /// The struct literals fail to compile when a field is added, and the
+    /// names come from serde, so a rename shows up as a missing name.
+    #[test]
+    fn system_prompt_spells_every_wire_name() {
+        let plan = Plan {
+            schema: PLAN_SCHEMA.into(),
+            goal: Goal::CoolQuiet,
+            rationale: "r".into(),
+            phases: vec![Phase {
+                id: "p".into(),
+                knobs: vec![knob()],
+                strategy: "s".into(),
+                test: PhaseTest {
+                    mode: TestMode::IdleOnly,
+                    patterns: vec![PlannedPattern {
+                        kind: PatternKind::CpuTransitions,
+                        core: CoreSelector::All,
+                        minutes: 5,
+                        period_ms: Some(500),
+                    }],
+                },
+                sampling: Sampling {
+                    interval_s: 2,
+                    metrics: vec![MetricId::try_from("cpu.temp_c").unwrap()],
+                },
+                watch_logs: log_sources(),
+                success: "s".into(),
+                consult: ConsultRule {
+                    after_minutes: 30,
+                    on: triggers(),
+                },
+            }],
+        };
+        let decision = Decision {
+            schema: DECISION_SCHEMA.into(),
+            actions: vec![KnobChange {
+                knob: knob(),
+                value: -5,
+            }],
+            mark_done: vec![MarkDone {
+                knob: knob(),
+                final_value: -5,
+            }],
+            plan_revision: Some(plan.clone()),
+            explain: "e".into(),
+            next_consult_minutes: Some(30),
+        };
+        let mut names = Vec::new();
+        keys(&serde_json::to_value(&decision).unwrap(), &mut names);
+        names.extend(wire(&goals()));
+        names.extend(wire(&modes()));
+        names.extend(wire(&kinds()));
+        names.extend(wire(&log_sources()));
+        names.extend(wire(&triggers()));
+        names.extend(wire(&[CoreSelector::All, CoreSelector::Each]));
+        assert!(names.iter().any(|n| n == "final"));
+        assert!(names.iter().any(|n| n == "period_ms"));
+
+        let prompt = system_prompt(Lang::En);
+        for name in names {
+            assert!(prompt.contains(&format!("`{name}`")), "`{name}`");
+        }
+    }
+}
