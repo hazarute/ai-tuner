@@ -64,6 +64,10 @@ impl Executor {
             session.trial = None;
             session.next_consult_minutes = None;
             session.factory_reset_seen = false;
+            // It spoke of a phase of the dropped plan.
+            session
+                .pending_reasons
+                .retain(|&reason| reason != ConsultReason::PhaseStart);
         }
         session.goal = goal;
         session.test_mode = test_mode;

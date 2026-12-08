@@ -361,12 +361,8 @@ async fn baseline_reused_next_session() {
     let context = rig.context(1);
     assert_eq!(context.goal, Goal::CoolPerformance);
     assert_eq!(context.baseline.len(), 3);
-    // The first plan's phase was never consulted on, so that reason is
-    // still there.
-    assert_eq!(
-        context.reasons,
-        [ConsultReason::PhaseStart, ConsultReason::GoalChanged]
-    );
+    // Nothing of the dropped plan is left over.
+    assert_eq!(context.reasons, [ConsultReason::GoalChanged]);
 }
 
 #[tokio::test]
@@ -784,7 +780,7 @@ async fn start_with_new_mode_drops_plan() {
     .await;
 
     assert_eq!(rig.context(1).test_mode, TestMode::IdleOnly);
-    assert!(!rig.context(1).reasons.contains(&ConsultReason::GoalChanged));
+    assert!(rig.context(1).reasons.is_empty());
 }
 
 #[tokio::test]
