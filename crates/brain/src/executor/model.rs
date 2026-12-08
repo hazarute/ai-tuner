@@ -36,7 +36,7 @@ impl Blocked {
         }
     }
 
-    fn until_command(reason: WaitReason) -> Self {
+    pub(super) fn until_command(reason: WaitReason) -> Self {
         Self {
             reason,
             hold: Hold::UntilCommand,

@@ -5,15 +5,21 @@
 //! Every wait also listens for commands.
 
 mod commands;
+mod consult;
 mod inbox;
 mod model;
 mod plan;
 mod reconcile;
+mod schedule;
+mod trial;
+mod verdict;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord};
+use aituner_ai::{
+    BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord, WindowSummary,
+};
 use aituner_platform::PhysicalCore;
 use aituner_schema::{BrainStatus, Goal, KnobChange, Stage, TestMode, WaitReason};
 use tokio::sync::{mpsc, watch};
@@ -27,6 +33,7 @@ use crate::store::{HistoryStore, MonthCost, Session};
 use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
+pub use trial::watch_revert;
 
 /// The settings the executor works with.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +144,10 @@ pub struct Executor {
     goal_unsent: bool,
     /// A candidate may be on the hardware although tuning is stopped.
     revert_owed: bool,
+    /// Trials in a row that could not be carried out.
+    broken_trials: u32,
+    /// What the model said about its last decision.
+    last_explain: Option<String>,
 }
 
 impl Executor {
@@ -173,6 +184,8 @@ impl Executor {
             provider: None,
             inbox: Inbox::default(),
             goal_unsent: false,
+            broken_trials: 0,
+            last_explain: None,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),
@@ -239,11 +252,16 @@ impl Executor {
             return Ok(());
         };
         let planless = session.plan.is_none();
-        let consult = session.trial.is_none() && !session.pending_reasons.is_empty();
+        let trial = session.trial.is_some();
+        let reasons = !session.pending_reasons.is_empty();
+        let monitoring = session.is_monitoring();
         if self.inbox.is_pending() {
             return Ok(());
         }
-        if planless || consult {
+        if !planless && trial {
+            return self.run_trial().await;
+        }
+        if planless || reasons {
             let provider = match self.gates().await {
                 Ok(Some(provider)) => provider,
                 Ok(None) => return Ok(()),
@@ -255,16 +273,15 @@ impl Executor {
             if planless {
                 return self.make_plan(provider).await;
             }
+            self.consult(provider).await;
+        } else if self.consult_due() {
+            self.check_for_errors().await;
+        } else if monitoring {
+            self.rest_while_monitoring().await;
+        } else {
+            return self.wait_until_consult().await;
         }
-        self.not_yet().await;
         Ok(())
-    }
-
-    /// Stands for testing, consulting and monitoring, which do not exist yet:
-    /// waits for the next command.
-    async fn not_yet(&mut self) {
-        self.publish(Stage::Consulting, None);
-        self.inbox.wait().await;
     }
 
     async fn wait(&mut self, blocked: Blocked) {
@@ -310,7 +327,7 @@ impl Executor {
                 let phase = s.plan.as_ref()?.phases.get(s.phase_index)?;
                 Some(phase.id.clone())
             }),
-            last_explain: None,
+            last_explain: self.last_explain.clone(),
             month_cost_usd: cost.usd,
             cost_unknown_calls: cost.unknown_calls,
             calls_today: self.store.calls_on_day(now).unwrap_or(0),
@@ -321,6 +338,12 @@ impl Executor {
             *current = status;
             changed
         });
+    }
+
+    fn record_window(&self, window: &WindowSummary) {
+        if let Err(e) = self.store.record_window(window, self.clock.now_unix_ms()) {
+            eprintln!("brain: cannot record a window: {e}");
+        }
     }
 
     fn record_trials(&self, changes: &[KnobChange], outcome: TrialOutcome) {

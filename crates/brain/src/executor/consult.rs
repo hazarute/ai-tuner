@@ -1,0 +1,269 @@
+//! Consulting the model about the next step and taking up its decision.
+
+use std::sync::Arc;
+
+use aituner_ai::{
+    AskFailure, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected, ask,
+    check_decision, check_plan, consult_messages, parse_decision,
+};
+use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Stage};
+
+use super::model::Blocked;
+use super::plan::HISTORY_LIMIT;
+use super::{Executor, add_reason};
+use crate::store::{PendingTrial, Session};
+
+/// Most measurement windows sent with one consultation.
+const WINDOW_LIMIT: usize = 20;
+/// Most consultations in a row that may end in nothing but refusals before
+/// the next one waits for its time.
+const MAX_REJECTED_ONLY: u32 = 3;
+
+impl Executor {
+    pub(super) async fn consult(&mut self, provider: Arc<dyn Provider>) {
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                self.wait(self.hwd_blocked(&e)).await;
+                return;
+            }
+        };
+        let Some(context) = self.consult_context(knobs) else {
+            return;
+        };
+        // A stop may have come while the knobs were read.
+        if self.inbox.is_pending() {
+            return;
+        }
+        self.publish(Stage::Consulting, None);
+
+        let messages = consult_messages(self.cfg.lang, &context);
+        // Only the reading: a value that breaks a limit is not asked again
+        // but reported with the next consultation.
+        let outcome = ask(
+            provider.as_ref(),
+            Purpose::Decision,
+            messages,
+            &parse_decision,
+        )
+        .await;
+        self.record_calls(provider.name(), &outcome.calls);
+
+        let blocked = match outcome.result {
+            Ok(decision) => match self.take_decision(&decision, &context) {
+                Ok(()) => {
+                    self.publish(Stage::Consulting, None);
+                    return;
+                }
+                Err(blocked) => blocked,
+            },
+            Err(failure) => {
+                self.revert_candidate().await;
+                match failure {
+                    AskFailure::Answer(e) => {
+                        eprintln!("brain: unusable decision: {e}");
+                        self.invalid_answer()
+                    }
+                    AskFailure::Provider(e) => self.provider_failed(&e),
+                }
+            }
+        };
+        self.wait(blocked).await;
+    }
+
+    /// What the model is told. `None` without a plan.
+    fn consult_context(&self, knobs: Vec<KnobState>) -> Option<ConsultContext> {
+        let session = self.session.as_ref()?;
+        let plan = session.plan.as_ref()?;
+        let phase = plan.phases.get(session.phase_index).cloned();
+        let (allowed_knobs, done_knobs) = match &phase {
+            Some(phase) => (phase.knobs.clone(), session.done_knobs.clone()),
+            // Monitoring: anything the plan ever touched.
+            None => {
+                let mut all = Vec::new();
+                for knob in plan.phases.iter().flat_map(|p| &p.knobs) {
+                    if !all.contains(knob) {
+                        all.push(knob.clone());
+                    }
+                }
+                (all, Vec::new())
+            }
+        };
+        let windows = self
+            .store
+            .windows_since(session.last_consult_ms, WINDOW_LIMIT);
+        let history = self.store.history_for_prompt(HISTORY_LIMIT);
+        let since = match session.last_consult_ms {
+            0 => 0,
+            last => self.clock.now_unix_ms().saturating_sub(last) / 60_000,
+        };
+        Some(ConsultContext {
+            goal: session.goal,
+            test_mode: session.test_mode,
+            monitoring: phase.is_none(),
+            phase,
+            reasons: session.pending_reasons.clone(),
+            knobs,
+            allowed_knobs,
+            done_knobs,
+            windows: windows.unwrap_or_else(|e| {
+                eprintln!("brain: {e}");
+                Vec::new()
+            }),
+            events: session.pending_events.clone(),
+            history: history.unwrap_or_else(|e| {
+                eprintln!("brain: {e}");
+                Vec::new()
+            }),
+            rejections: session.pending_rejections.clone(),
+            minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Takes up what passes the checks. Nothing changes if the failures seen
+    /// so far cannot be read.
+    fn take_decision(
+        &mut self,
+        decision: &Decision,
+        context: &ConsultContext,
+    ) -> Result<(), Blocked> {
+        let failures = self.store.failure_points().map_err(|e| {
+            eprintln!("brain: {e}");
+            self.bench_blocked()
+        })?;
+        let review = check_decision(
+            decision,
+            &context.knobs,
+            context.goal,
+            &context.allowed_knobs,
+            &context.done_knobs,
+            &failures,
+        );
+        let now = self.clock.now_unix_ms();
+        if let Err(e) = self.store.save_decision(decision, &review, now) {
+            eprintln!("brain: cannot save the decision: {e}");
+        }
+        self.last_explain = Some(decision.explain.clone());
+
+        let mut rejected = review.rejected;
+        let revision = decision.plan_revision.as_ref().and_then(|plan| {
+            match check_plan(plan, &context.knobs, context.goal, context.test_mode) {
+                Ok(()) => Some(plan.clone()),
+                Err(issues) => {
+                    rejected.push(Rejected::PlanRevision {
+                        issues: issues.iter().map(PlanIssue::describe).collect(),
+                    });
+                    None
+                }
+            }
+        });
+        if let Some(plan) = &revision
+            && let Err(e) = self.store.save_plan(plan, now)
+        {
+            eprintln!("brain: cannot save the plan: {e}");
+        }
+
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        session.invalid_answers = 0;
+        session.pending_reasons.clear();
+        session.pending_events.clear();
+        session.last_consult_ms = now;
+        session.next_consult_minutes = review.next_consult_minutes;
+
+        let revised = revision.is_some();
+        if let Some(plan) = revision {
+            session.phase_index = plan
+                .phases
+                .iter()
+                .position(|phase| !is_finished(phase, &session.done_knobs))
+                .unwrap_or(plan.phases.len());
+            session.plan = Some(plan);
+        }
+
+        let lkg_of = |change: &KnobChange| {
+            let state = context.knobs.iter().find(|k| k.spec.id == change.knob);
+            state.map(|k| k.lkg)
+        };
+        let mut changes = review.accepted;
+        let mut done_after = Vec::new();
+        for mark in review.done {
+            let change = KnobChange {
+                knob: mark.knob,
+                value: mark.final_value,
+            };
+            if lkg_of(&change) == Some(change.value) {
+                finish(session, change.knob);
+            } else {
+                done_after.push(change.knob.clone());
+                changes.push(change);
+            }
+        }
+        if !changes.is_empty() {
+            let base = changes
+                .iter()
+                .filter_map(|c| Some((c.knob.clone(), lkg_of(c)?)))
+                .collect();
+            session.trial = Some(PendingTrial {
+                changes,
+                done_after,
+                base,
+                interruptions: 0,
+            });
+        }
+
+        let advanced = advance_phase(session);
+        let refused = !rejected.is_empty();
+        session.pending_rejections = rejected;
+        // With a trial it is the daemon's answer to it that counts.
+        if session.trial.is_none() {
+            if !refused {
+                session.rejected_only_consults = 0;
+            } else if !advanced && !revised {
+                count_rejected(session);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Counts a round that ended in a refusal and asks again at once, unless
+/// that happened too often in a row.
+pub(super) fn count_rejected(session: &mut Session) {
+    session.rejected_only_consults = session.rejected_only_consults.saturating_add(1);
+    if session.rejected_only_consults < MAX_REJECTED_ONLY {
+        add_reason(&mut session.pending_reasons, ConsultReason::Rejected);
+    }
+}
+
+pub(super) fn finish(session: &mut Session, knob: KnobId) {
+    if !session.done_knobs.contains(&knob) {
+        session.done_knobs.push(knob);
+    }
+}
+
+fn is_finished(phase: &Phase, done: &[KnobId]) -> bool {
+    phase.knobs.iter().all(|knob| done.contains(knob))
+}
+
+/// Moves past every phase whose knobs are all finished. Past the last one
+/// the plan is only monitored.
+fn advance_phase(session: &mut Session) -> bool {
+    let Some(plan) = &session.plan else {
+        return false;
+    };
+    let before = session.phase_index;
+    while plan
+        .phases
+        .get(session.phase_index)
+        .is_some_and(|phase| is_finished(phase, &session.done_knobs))
+    {
+        session.phase_index += 1;
+    }
+    let advanced = session.phase_index != before;
+    if advanced {
+        add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
+    }
+    advanced
+}

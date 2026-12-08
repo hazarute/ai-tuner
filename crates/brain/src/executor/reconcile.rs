@@ -100,7 +100,7 @@ impl Executor {
 
     /// Notes one event of the daemon. After one that demands a consultation
     /// no trial goes on without it.
-    fn take_event(&mut self, event: &Event) {
+    pub(super) fn take_event(&mut self, event: &Event) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
         }

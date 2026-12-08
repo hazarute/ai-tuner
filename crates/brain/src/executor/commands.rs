@@ -17,14 +17,15 @@ impl Executor {
 
     async fn stop(&mut self) {
         self.goal_unsent = false;
-        if self.session.is_none() {
+        let Some(session) = &mut self.session else {
             return;
-        }
+        };
+        session.user_stopped = true;
+        session.trial = None;
+        // The stop must hold even if the brain ends while the daemon is
+        // being asked.
+        self.save();
         self.revert_owed = !self.revert_candidate().await;
-        if let Some(session) = &mut self.session {
-            session.user_stopped = true;
-            session.trial = None;
-        }
         self.publish(Stage::Stopped, None);
     }
 
@@ -34,6 +35,7 @@ impl Executor {
         // The key or the model may have changed.
         self.provider = None;
         self.revert_owed = false;
+        self.broken_trials = 0;
         let previous = self.session.take();
         // A first start changes nothing, there being nothing before it.
         let goal_changed = previous.as_ref().is_some_and(|s| s.goal != goal);

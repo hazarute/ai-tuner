@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
-    AiError, BoxFuture, CompletionRequest, ConsultReason, EventBrief, PlanContext, Provider,
-    Purpose, TrialOutcome,
+    AiError, BoxFuture, CompletionRequest, ConsultContext, ConsultReason, EventBrief, PlanContext,
+    Provider, Purpose, TrialOutcome,
 };
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
@@ -18,7 +18,7 @@ use aituner_brain::{
 };
 use aituner_platform::{Activity, KernelError, PhysicalCore};
 use aituner_schema::{
-    BrainStatus, Goal, KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason,
+    BrainStatus, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
 };
 use tokio::sync::watch;
 
@@ -28,22 +28,22 @@ use crate::support::{
 };
 
 /// 2026-12-08 00:10 UTC, so that retries do not run into the next day.
-const START_MS: u64 = 1_796_688_600_000;
-const DAYS_30: Duration = Duration::from_secs(30 * 86_400);
-const C0: &str = "cpu.co.core0";
+pub(crate) const START_MS: u64 = 1_796_688_600_000;
+pub(crate) const DAYS_30: Duration = Duration::from_secs(30 * 86_400);
+pub(crate) const C0: &str = "cpu.co.core0";
 /// Long enough in real time for an executor that does not wait to act.
-const SETTLE: Duration = Duration::from_millis(200);
+pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy)]
-enum Key {
+pub(crate) enum Key {
     Ready,
     Missing,
     NoModel,
 }
 
-type Answer = Result<String, AiError>;
+pub(crate) type Answer = Result<String, AiError>;
 
-fn plan_json(goal: Goal, mode: TestMode, after_minutes: u32) -> String {
+pub(crate) fn plan_json(goal: Goal, mode: TestMode, after_minutes: u32) -> String {
     let goal = serde_json::to_string(&goal).unwrap();
     let mode = serde_json::to_string(&mode).unwrap();
     format!(
@@ -53,24 +53,58 @@ fn plan_json(goal: Goal, mode: TestMode, after_minutes: u32) -> String {
     )
 }
 
-fn context_of(request: &CompletionRequest) -> PlanContext {
+fn embedded<T: serde::de::DeserializeOwned>(request: &CompletionRequest) -> T {
     let text = &request.messages[1].content;
     let (_, json) = text.split_once("```json\n").expect("a json block");
-    serde_json::from_str(json.trim_end_matches("\n```")).expect("a plan context")
+    serde_json::from_str(json.trim_end_matches("\n```")).expect("a context")
 }
 
-/// A model that proposes a plan fitting what it was asked.
-fn good_plan(request: &CompletionRequest) -> Answer {
+pub(crate) fn context_of(request: &CompletionRequest) -> PlanContext {
+    embedded(request)
+}
+
+pub(crate) fn consult_of(request: &CompletionRequest) -> ConsultContext {
+    embedded(request)
+}
+
+/// A decision with `actions`, a JSON list, and whatever `extra` adds.
+pub(crate) fn decision(actions: &str, extra: &str) -> String {
+    format!(r#"{{"schema":"aituner.decision/1","explain":"because","actions":{actions}{extra}}}"#)
+}
+
+/// A decision that finishes every knob where it is. It ends the plan, after
+/// which nothing more is scheduled and the executor comes to rest.
+pub(crate) fn finish_all(request: &CompletionRequest) -> Answer {
+    let context = consult_of(request);
+    let done: Vec<String> = context
+        .knobs
+        .iter()
+        .filter(|k| context.allowed_knobs.contains(&k.spec.id))
+        .filter(|k| !context.done_knobs.contains(&k.spec.id))
+        .map(|k| format!(r#"{{"knob":"{}","final":{}}}"#, k.spec.id, k.lkg))
+        .collect();
+    Ok(decision(
+        "[]",
+        &format!(r#","mark_done":[{}]"#, done.join(",")),
+    ))
+}
+
+/// A model that proposes a plan fitting what it was asked and then finishes
+/// it.
+pub(crate) fn good_model(request: &CompletionRequest) -> Answer {
+    if request.purpose == Purpose::Decision {
+        return finish_all(request);
+    }
     let context = context_of(request);
     Ok(plan_json(context.goal, context.test_mode, 30))
 }
 
-/// Answers `answers` in order, then like [`good_plan`].
+/// Answers `answers` in order, then like [`good_model`].
 fn first_then_good(answers: Vec<Answer>) -> FakeProvider {
     let script = Mutex::new(std::collections::VecDeque::from(answers));
     FakeProvider::responder(move |request| {
         let next = script.lock().unwrap().pop_front();
-        next.unwrap_or_else(|| good_plan(request))
+        next.unwrap_or_else(|| good_model(request))
     })
 }
 
@@ -78,7 +112,7 @@ fn nonsense() -> Answer {
     Ok("no plan here".into())
 }
 
-fn cores() -> Vec<PhysicalCore> {
+pub(crate) fn cores() -> Vec<PhysicalCore> {
     (0..8)
         .map(|index| PhysicalCore {
             index,
@@ -93,22 +127,22 @@ fn config() -> ExecConfig {
 
 /// What stays when an executor is replaced: the daemon's directory, the
 /// history, the clock and the model.
-struct Rig {
-    dir: tempfile::TempDir,
-    clock: Arc<ManualClock>,
-    model: Arc<FakeProvider>,
+pub(crate) struct Rig {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) model: Arc<FakeProvider>,
     key: Arc<Mutex<Key>>,
 }
 
-struct Parts {
-    cfg: ExecConfig,
-    bench: Box<dyn TestBench>,
-    gate: Option<IdleGate>,
-    hwd: Arc<dyn HwdClient>,
+pub(crate) struct Parts {
+    pub(crate) cfg: ExecConfig,
+    pub(crate) bench: Box<dyn TestBench>,
+    pub(crate) gate: Option<IdleGate>,
+    pub(crate) hwd: Arc<dyn HwdClient>,
 }
 
 impl Rig {
-    async fn new(model: FakeProvider) -> (Self, SimHwd) {
+    pub(crate) async fn new(model: FakeProvider) -> (Self, SimHwd) {
         let dir = tempfile::tempdir().unwrap();
         let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
         let rig = Self {
@@ -120,23 +154,23 @@ impl Rig {
         (rig, hwd)
     }
 
-    fn set_key(&self, key: Key) {
+    pub(crate) fn set_key(&self, key: Key) {
         *self.key.lock().unwrap() = key;
     }
 
-    fn db(&self) -> PathBuf {
+    pub(crate) fn db(&self) -> PathBuf {
         self.dir.path().join("history.db")
     }
 
-    fn store(&self) -> HistoryStore {
+    pub(crate) fn store(&self) -> HistoryStore {
         HistoryStore::open(&self.db()).unwrap()
     }
 
-    fn session(&self) -> Session {
+    pub(crate) fn session(&self) -> Session {
         self.store().load_session().unwrap().expect("a session")
     }
 
-    fn parts(&self, hwd: &SimHwd) -> Parts {
+    pub(crate) fn parts(&self, hwd: &SimHwd) -> Parts {
         Parts {
             cfg: config(),
             bench: Box::new(ScriptedBench::new(Vec::new())),
@@ -145,7 +179,7 @@ impl Rig {
         }
     }
 
-    fn spawn(&self, parts: Parts) -> ExecHarness {
+    pub(crate) fn spawn(&self, parts: Parts) -> ExecHarness {
         let (key, model) = (self.key.clone(), self.model.clone());
         let providers: ProviderSource = Arc::new(move || {
             let lookup = match *key.lock().unwrap() {
@@ -180,16 +214,36 @@ impl Rig {
         spawn_executor(exec, self.clock.clone())
     }
 
-    fn requests(&self) -> usize {
+    pub(crate) fn requests(&self) -> usize {
         self.model.requests().len()
     }
 
-    fn context(&self, request: usize) -> PlanContext {
-        context_of(&self.model.requests()[request])
+    fn sent(&self, purpose: Purpose) -> Vec<CompletionRequest> {
+        let mut requests = self.model.requests();
+        requests.retain(|r| r.purpose == purpose);
+        requests
+    }
+
+    /// How often a plan was asked for.
+    pub(crate) fn plans(&self) -> usize {
+        self.sent(Purpose::Plan).len()
+    }
+
+    /// What the `n`th request for a plan said.
+    pub(crate) fn context(&self, n: usize) -> PlanContext {
+        context_of(&self.sent(Purpose::Plan)[n])
+    }
+
+    /// What every consultation said, oldest first.
+    pub(crate) fn consults(&self) -> Vec<ConsultContext> {
+        self.sent(Purpose::Decision)
+            .iter()
+            .map(consult_of)
+            .collect()
     }
 }
 
-const START: Command = Command::Start {
+pub(crate) const START: Command = Command::Start {
     goal: Goal::CoolQuiet,
     test_mode: TestMode::NormalUse,
 };
@@ -199,32 +253,40 @@ const START_IDLE: Command = Command::Start {
     test_mode: TestMode::IdleOnly,
 };
 
-async fn until(h: &mut ExecHarness, pred: impl Fn(&BrainStatus) -> bool) -> BrainStatus {
+pub(crate) async fn until(h: &mut ExecHarness, pred: impl Fn(&BrainStatus) -> bool) -> BrainStatus {
     run_until(h, pred, DAYS_30).await
 }
 
-async fn until_waiting(h: &mut ExecHarness, why: WaitReason) -> BrainStatus {
+pub(crate) async fn until_waiting(h: &mut ExecHarness, why: WaitReason) -> BrainStatus {
     until(h, |s| s.stage == Stage::Waiting && s.waiting == Some(why)).await
 }
 
-/// The stage after a plan was accepted.
-async fn until_planned(h: &mut ExecHarness) -> BrainStatus {
-    until(h, |s| s.stage == Stage::Consulting).await
+/// The rest the executor comes to once [`good_model`] finished its plan.
+pub(crate) async fn until_planned(h: &mut ExecHarness) -> BrainStatus {
+    until(h, |s| s.stage == Stage::Monitoring).await
 }
 
-async fn until_stopped(h: &mut ExecHarness) -> BrainStatus {
+pub(crate) async fn until_stopped(h: &mut ExecHarness) -> BrainStatus {
     until(h, |s| s.stage == Stage::Stopped).await
 }
 
-fn knob() -> KnobId {
+pub(crate) fn knob() -> KnobId {
     C0.parse().unwrap()
 }
 
-fn change(value: i32) -> Vec<KnobChange> {
+pub(crate) fn change(value: i32) -> Vec<KnobChange> {
     vec![KnobChange {
         knob: knob(),
         value,
     }]
+}
+
+/// A one-phase plan over `knobs`.
+pub(crate) fn plan_over(knobs: &[&str]) -> Plan {
+    let mut plan: Plan =
+        serde_json::from_str(&plan_json(Goal::CoolQuiet, TestMode::NormalUse, 30)).unwrap();
+    plan.phases[0].knobs = knobs.iter().map(|k| k.parse().unwrap()).collect();
+    plan
 }
 
 /// A session as left behind in the middle of a trial.
@@ -241,14 +303,14 @@ fn session_with_trial(last_event_seq: u64) -> Session {
     }
 }
 
-fn outcomes(rig: &Rig) -> Vec<(i32, TrialOutcome)> {
+pub(crate) fn outcomes(rig: &Rig) -> Vec<(i32, TrialOutcome)> {
     let trials = rig.store().trials().unwrap();
     trials.iter().map(|t| (t.value, t.outcome)).collect()
 }
 
 #[tokio::test]
 async fn no_key_waits_and_reloads_on_start() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -262,19 +324,19 @@ async fn no_key_waits_and_reloads_on_start() {
     assert_eq!(rig.model.requests()[0].purpose, Purpose::Plan);
     assert_eq!(status.goal, Some(Goal::CoolQuiet));
     assert_eq!(status.test_mode, Some(TestMode::NormalUse));
-    assert_eq!(status.phase_id.as_deref(), Some("co"));
-    assert_eq!((status.calls_today, status.waiting), (1, None));
+    // The plan, the consultation on it and the one after its end.
+    assert_eq!((status.calls_today, status.waiting), (3, None));
     assert!(status.month_cost_usd > 0.0);
-    let session = rig.session();
-    assert_eq!(session.phase_index, 0);
-    assert!(session.plan.is_some());
-    assert_eq!(session.pending_reasons, [ConsultReason::PhaseStart]);
-    assert!(session.pending_events.is_empty());
+    assert!(rig.session().plan.is_some());
+    let first = &rig.consults()[0];
+    assert_eq!(first.reasons, [ConsultReason::PhaseStart]);
+    assert_eq!(first.phase.as_ref().unwrap().id, "co");
+    assert!(first.events.is_empty());
 }
 
 #[tokio::test]
 async fn nothing_happens_before_the_first_start() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
@@ -293,7 +355,7 @@ async fn nothing_happens_before_the_first_start() {
 
 #[tokio::test]
 async fn empty_model_is_no_model() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::NoModel);
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -305,7 +367,7 @@ async fn empty_model_is_no_model() {
 
 #[tokio::test]
 async fn baseline_runs_three_patterns_then_asks_plan() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let bench = ScriptedBench::new(Vec::new());
     let runs = bench.runs();
     let mut h = rig.spawn(Parts {
@@ -315,7 +377,8 @@ async fn baseline_runs_three_patterns_then_asks_plan() {
     h.send(START).await;
     until_planned(&mut h).await;
 
-    let runs = runs.lock().unwrap().clone();
+    let mut runs = runs.lock().unwrap().clone();
+    runs.retain(|r| r.phase_id == "baseline");
     let asked: Vec<_> = runs.iter().map(|r| (r.kind, r.cpu)).collect();
     assert_eq!(
         asked,
@@ -340,7 +403,7 @@ async fn baseline_runs_three_patterns_then_asks_plan() {
 
 #[tokio::test]
 async fn baseline_reused_next_session() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let bench = ScriptedBench::new(Vec::new());
     let runs = bench.runs();
     let mut h = rig.spawn(Parts {
@@ -355,7 +418,7 @@ async fn baseline_reused_next_session() {
         test_mode: TestMode::NormalUse,
     })
     .await;
-    until(&mut h, |_| rig.requests() == 2).await;
+    until(&mut h, |_| rig.plans() == 2).await;
 
     assert_eq!(runs.lock().unwrap().len(), 3);
     let context = rig.context(1);
@@ -405,7 +468,7 @@ async fn plan_mode_mismatch_reasked() {
     h.send(START).await;
     until_planned(&mut h).await;
 
-    assert_eq!(rig.requests(), 2);
+    assert_eq!(rig.plans(), 2);
     let again = rig.model.requests()[1].messages.last().unwrap().clone();
     assert!(again.content.contains("test mode"), "{}", again.content);
     let plan = rig.session().plan.unwrap();
@@ -435,7 +498,7 @@ async fn invalid_answer_limit_stops_until_start() {
     h.send(START).await;
 
     until_planned(&mut h).await;
-    assert_eq!(rig.requests(), 5);
+    assert_eq!(rig.plans(), 5);
 }
 
 #[tokio::test]
@@ -497,13 +560,13 @@ async fn provider_errors_wait_by_kind() {
             h.send(START).await;
         }
         until_planned(&mut h).await;
-        assert_eq!(rig.requests(), 2);
+        assert_eq!(rig.plans(), 2);
     }
 }
 
 #[tokio::test]
 async fn mandatory_event_reaches_plan_context() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -534,7 +597,7 @@ async fn mandatory_event_reaches_plan_context() {
 
 #[tokio::test]
 async fn new_session_does_not_replay_old_events() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     {
         let mut core = hwd.hwd.lock().await;
         core.set_goal(Goal::CoolQuiet).unwrap();
@@ -554,7 +617,7 @@ async fn new_session_does_not_replay_old_events() {
 
 #[tokio::test]
 async fn own_goal_change_not_a_reason() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -572,7 +635,7 @@ async fn own_goal_change_not_a_reason() {
 
 #[tokio::test]
 async fn leftover_candidate_reverted_on_start() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let seq = {
         let mut core = hwd.hwd.lock().await;
@@ -581,20 +644,33 @@ async fn leftover_candidate_reverted_on_start() {
         core.apply_candidate(&change(-5), Instant::now()).unwrap();
         seq
     };
-    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    // With a plan, a trial that stayed would be applied again at once.
+    let session = Session {
+        plan: Some(plan_over(&[C0])),
+        last_consult_ms: START_MS,
+        ..session_with_trial(seq)
+    };
+    rig.store().save_session(&session).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
 
-    let mut h = rig.spawn(rig.parts(&hwd));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
     until_waiting(&mut h, WaitReason::NoApiKey).await;
 
     assert!(!hwd.hwd.lock().await.status().candidate_active);
     assert_eq!(hwd.sim.value(&knob()), 0);
+    assert_eq!(counting.count("apply_candidate"), 0);
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Interrupted)]);
     assert_eq!(rig.session().trial, None);
 }
 
 #[tokio::test]
 async fn mandatory_event_drops_resumed_trial() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let seq = {
         let mut core = hwd.hwd.lock().await;
         core.set_goal(Goal::CoolQuiet).unwrap();
@@ -605,7 +681,12 @@ async fn mandatory_event_drops_resumed_trial() {
         hwd.sim.set_metric("cpu.temp_c", 50.0);
         seq
     };
-    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    let session = Session {
+        plan: Some(plan_over(&[C0])),
+        last_consult_ms: START_MS,
+        ..session_with_trial(seq)
+    };
+    rig.store().save_session(&session).unwrap();
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
@@ -617,14 +698,14 @@ async fn mandatory_event_drops_resumed_trial() {
     until_planned(&mut h).await;
 
     assert_eq!(counting.count("apply_candidate"), 0);
-    assert!(rig.context(0).reasons.contains(&ConsultReason::Thermal));
+    assert!(rig.consults()[0].reasons.contains(&ConsultReason::Thermal));
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Thermal)]);
     assert_eq!(rig.session().trial, None);
 }
 
 #[tokio::test]
 async fn crashed_candidate_is_recorded_once() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let seq = {
         let mut core = hwd.hwd.lock().await;
         core.set_goal(Goal::CoolQuiet).unwrap();
@@ -645,7 +726,7 @@ async fn crashed_candidate_is_recorded_once() {
 
 #[tokio::test]
 async fn hwd_factory_reset_stops_and_start_resumes() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
     until_planned(&mut h).await;
@@ -657,14 +738,11 @@ async fn hwd_factory_reset_stops_and_start_resumes() {
     let session = rig.session();
     assert!(session.user_stopped && session.factory_reset_seen);
     assert!(hwd.hwd.lock().await.status().stopped);
-    assert_eq!(rig.requests(), 1);
+    assert_eq!(rig.plans(), 1);
 
     h.send(START).await;
 
-    until(&mut h, |s| {
-        rig.requests() == 2 && s.stage == Stage::Consulting
-    })
-    .await;
+    until(&mut h, |s| rig.plans() == 2 && s.stage == Stage::Monitoring).await;
     assert!(!hwd.hwd.lock().await.status().stopped);
     assert!(!rig.session().factory_reset_seen);
 }
@@ -674,7 +752,7 @@ async fn hwd_factory_reset_stops_and_start_resumes() {
 #[tokio::test]
 async fn factory_reset_while_stopped_drops_the_plan() {
     for restart in [false, true] {
-        let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
         let mut h = rig.spawn(rig.parts(&hwd));
         h.send(START).await;
         until_planned(&mut h).await;
@@ -712,7 +790,7 @@ async fn factory_reset_while_stopped_drops_the_plan() {
         );
         rig.set_key(Key::Ready);
         until_planned(&mut h).await;
-        assert_eq!(rig.requests(), 2);
+        assert_eq!(rig.plans(), 2);
     }
 }
 
@@ -720,7 +798,7 @@ async fn factory_reset_while_stopped_drops_the_plan() {
 /// events again, or it would record their trials twice.
 #[tokio::test]
 async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let (seq, last) = {
         let mut core = hwd.hwd.lock().await;
@@ -763,7 +841,7 @@ async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
 
 #[tokio::test]
 async fn failed_set_goal_is_retried_not_taken_as_factory_reset() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     hwd.hwd.lock().await.factory_reset().unwrap();
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
@@ -785,7 +863,7 @@ async fn failed_set_goal_is_retried_not_taken_as_factory_reset() {
 
 #[tokio::test]
 async fn unreachable_hwd_waits() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
@@ -805,7 +883,7 @@ async fn unreachable_hwd_waits() {
 
 #[tokio::test]
 async fn events_while_stopped_are_processed_after_start() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -824,7 +902,7 @@ async fn events_while_stopped_are_processed_after_start() {
 
 #[tokio::test]
 async fn user_stop_survives_hwd_outage_and_restart() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
     until_planned(&mut h).await;
@@ -845,14 +923,14 @@ async fn user_stop_survives_hwd_outage_and_restart() {
     });
     tokio::time::sleep(SETTLE).await;
     until_stopped(&mut h).await;
-    assert_eq!(rig.requests(), 1);
+    assert_eq!(rig.plans(), 1);
     assert_eq!(counting.count("set_goal"), 0);
     assert!(rig.session().user_stopped);
 }
 
 #[tokio::test]
 async fn start_with_new_mode_drops_plan() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
     let mut h = rig.spawn(Parts {
         gate: Some(IdleGate::new(user, Arc::new(FakeAwake::default()))),
@@ -863,13 +941,10 @@ async fn start_with_new_mode_drops_plan() {
     // The same choice again keeps the plan.
     h.send(START).await;
     tokio::time::sleep(SETTLE).await;
-    assert_eq!(rig.requests(), 1);
+    assert_eq!(rig.plans(), 1);
 
     h.send(START_IDLE).await;
-    until(&mut h, |s| {
-        rig.requests() == 2 && s.stage == Stage::Consulting
-    })
-    .await;
+    until(&mut h, |s| rig.plans() == 2 && s.stage == Stage::Monitoring).await;
 
     assert_eq!(rig.context(1).test_mode, TestMode::IdleOnly);
     assert!(rig.context(1).reasons.is_empty());
@@ -877,7 +952,7 @@ async fn start_with_new_mode_drops_plan() {
 
 #[tokio::test]
 async fn idle_only_without_a_gate_waits() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START_IDLE).await;
 
@@ -888,7 +963,7 @@ async fn idle_only_without_a_gate_waits() {
 
 #[tokio::test]
 async fn idle_only_baseline_waits_for_the_user_to_leave() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let user = Arc::new(FakeActivity::new(Activity::Active));
     let awake = Arc::new(FakeAwake::default());
     let mut bench = ScriptedBench::new(Vec::new());
@@ -914,9 +989,9 @@ async fn idle_only_baseline_waits_for_the_user_to_leave() {
 }
 
 /// A bench whose first run lasts until it is cancelled.
-struct EndlessBench {
-    started: Arc<AtomicBool>,
-    cancelled: Arc<Mutex<Option<Interrupt>>>,
+pub(crate) struct EndlessBench {
+    pub(crate) started: Arc<AtomicBool>,
+    pub(crate) cancelled: Arc<Mutex<Option<Interrupt>>>,
 }
 
 impl TestBench for EndlessBench {
@@ -949,7 +1024,7 @@ impl TestBench for EndlessBench {
 #[tokio::test]
 async fn stop_cancels_a_running_test() {
     for close in [false, true] {
-        let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
         let started = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(Mutex::new(None));
         let mut h = rig.spawn(Parts {
@@ -1000,7 +1075,7 @@ fn cut_short(why: Interrupt) -> ScriptedBench {
 
 #[tokio::test]
 async fn interrupted_baseline_starts_over() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let bench = cut_short(Interrupt::UserReturned);
     let runs = bench.runs();
     let mut h = rig.spawn(Parts {
@@ -1016,7 +1091,7 @@ async fn interrupted_baseline_starts_over() {
 
 #[tokio::test]
 async fn bench_failure_waits_without_asking() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let bench = ScriptedBench::new(vec![Err(BenchError::NeedsPeriod)]);
     let runs = bench.runs();
     let mut h = rig.spawn(Parts {
@@ -1035,33 +1110,60 @@ async fn bench_failure_waits_without_asking() {
 
 #[tokio::test]
 async fn crash_under_test_ends_the_executor_without_writing() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
-    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
-        &hwd.socket,
-    ))));
-    let h = rig.spawn(Parts {
-        hwd: counting.clone(),
-        bench: Box::new(cut_short(Interrupt::Crashed)),
-        ..rig.parts(&hwd)
-    });
-    h.send(START).await;
+    for trial in [false, true] {
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+        let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+            &hwd.socket,
+        ))));
+        if trial {
+            let seq = {
+                let mut core = hwd.hwd.lock().await;
+                core.set_goal(Goal::CoolQuiet).unwrap();
+                core.status().last_event_seq
+            };
+            let session = Session {
+                plan: Some(plan_over(&[C0])),
+                last_consult_ms: START_MS,
+                ..session_with_trial(seq)
+            };
+            rig.store().save_session(&session).unwrap();
+        }
+        let h = rig.spawn(Parts {
+            hwd: counting.clone(),
+            bench: Box::new(cut_short(Interrupt::Crashed)),
+            ..rig.parts(&hwd)
+        });
+        if !trial {
+            h.send(START).await;
+        }
 
-    let outcome = tokio::time::timeout(Duration::from_secs(20), h.task)
-        .await
-        .unwrap()
-        .unwrap();
+        // The channel stays open: only the crash may end the executor.
+        let ExecHarness { commands, task, .. } = h;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(commands);
 
-    assert_eq!(outcome, ExecOutcome::MachineCrashed);
-    for method in ["apply_candidate", "promote", "revert", "mark_failed"] {
-        assert_eq!(counting.count(method), 0, "{method}");
+        assert_eq!(outcome, ExecOutcome::MachineCrashed, "trial: {trial}");
+        assert_eq!(counting.count("apply_candidate"), usize::from(trial));
+        for method in ["promote", "revert", "mark_failed"] {
+            assert_eq!(counting.count(method), 0, "{method}, trial: {trial}");
+        }
+        assert_eq!(hwd.hwd.lock().await.status().candidate_active, trial);
+        assert!(outcomes(&rig).is_empty());
+        assert!(rig.store().windows_since(0, 10).unwrap().is_empty());
+        assert_eq!(rig.store().load_baseline().unwrap(), None);
+        assert_eq!(rig.requests(), 0);
+        if trial {
+            assert!(rig.session().trial.is_some());
+        }
     }
-    assert_eq!(rig.store().load_baseline().unwrap(), None);
-    assert_eq!(rig.requests(), 0);
 }
 
 #[tokio::test]
 async fn closing_the_channel_takes_the_candidate_back() {
-    let (rig, hwd) = Rig::new(FakeProvider::responder(good_plan)).await;
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
     until_planned(&mut h).await;

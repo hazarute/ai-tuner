@@ -42,7 +42,7 @@ impl Executor {
         }
     }
 
-    fn bench_blocked(&self) -> Blocked {
+    pub(super) fn bench_blocked(&self) -> Blocked {
         Blocked {
             reason: WaitReason::BenchFailed,
             hold: Hold::For(self.cfg.hwd_retry),
@@ -188,6 +188,10 @@ impl Executor {
             reasons: session.pending_reasons.clone(),
             events: session.pending_events.clone(),
         };
+        // A stop may have come while the knobs were read.
+        if self.inbox.is_pending() {
+            return;
+        }
         self.publish(Stage::Planning, None);
 
         let messages = plan_messages(self.cfg.lang, &context);
@@ -212,12 +216,16 @@ impl Executor {
     }
 
     fn accept_plan(&mut self, plan: Plan) {
-        if let Err(e) = self.store.save_plan(&plan, self.clock.now_unix_ms()) {
+        let now = self.clock.now_unix_ms();
+        if let Err(e) = self.store.save_plan(&plan, now) {
             eprintln!("brain: cannot save the plan: {e}");
         }
         let Some(session) = &mut self.session else {
             return;
         };
+        // Hardware errors from before there was anything to test are not
+        // about this plan.
+        session.last_check_ms = now;
         session.plan = Some(plan);
         session.phase_index = 0;
         session.done_knobs.clear();

@@ -1,0 +1,118 @@
+//! When the model is consulted again, and what happens until then.
+
+use std::time::Duration;
+
+use aituner_ai::ConsultReason;
+use aituner_schema::{Stage, TestMode};
+
+use super::{Executor, MachineCrashed, add_reason};
+use crate::bench::{CancelToken, Interrupt};
+
+impl Executor {
+    /// When the next scheduled consultation is. While monitoring only a time
+    /// the model asked for counts.
+    fn consult_at(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        let phase = session.plan.as_ref()?.phases.get(session.phase_index);
+        let minutes = session
+            .next_consult_minutes
+            .or_else(|| phase.map(|phase| phase.consult.after_minutes))?;
+        Some(
+            session
+                .last_consult_ms
+                .saturating_add(u64::from(minutes) * 60_000),
+        )
+    }
+
+    pub(super) fn consult_due(&self) -> bool {
+        self.consult_at()
+            .is_some_and(|at| at <= self.clock.now_unix_ms())
+    }
+
+    fn until_consult(&self) -> Option<Duration> {
+        let at = self.consult_at()?;
+        Some(Duration::from_millis(
+            at.saturating_sub(self.clock.now_unix_ms()),
+        ))
+    }
+
+    /// The time has come: gives the consultation its reason.
+    pub(super) async fn check_for_errors(&mut self) {
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return;
+        };
+        let now = self.clock.now_unix_ms();
+        let Some(errors) = self
+            .inbox
+            .unless_command(self.bench.errors_since(since))
+            .await
+        else {
+            return;
+        };
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let reason = match errors {
+            Ok(errors) => {
+                session.last_check_ms = now;
+                if errors.is_empty() {
+                    ConsultReason::Scheduled
+                } else {
+                    ConsultReason::ErrorEvent
+                }
+            }
+            Err(e) => {
+                eprintln!("brain: cannot look for hardware errors: {e}");
+                ConsultReason::Scheduled
+            }
+        };
+        add_reason(&mut session.pending_reasons, reason);
+    }
+
+    /// Waits for the time of the next consultation. In normal use the wait
+    /// is an observation of the computer as it is.
+    pub(super) async fn wait_until_consult(&mut self) -> Result<(), MachineCrashed> {
+        let Some(left) = self.until_consult() else {
+            self.inbox.wait().await;
+            return Ok(());
+        };
+        self.publish(Stage::Testing, None);
+        let observe = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.test_mode == TestMode::NormalUse);
+        if observe && let Some(mut run) = self.phase_run(&[]) {
+            run.duration = left;
+            run.load = false;
+            // Nothing is under test, so any command may cut it short.
+            let seen = self
+                .inbox
+                .unless_command(self.bench.run(&run, CancelToken::new()))
+                .await;
+            match seen {
+                None => return Ok(()),
+                Some(Ok(seen)) => match seen.interrupted {
+                    None => self.record_window(&seen.window),
+                    Some(Interrupt::Crashed) => return Err(MachineCrashed),
+                    Some(_) => {}
+                },
+                Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
+            }
+        }
+        // A bench that came back early leaves the rest to be waited out.
+        if let Some(left) = self.until_consult() {
+            self.sleep(left).await;
+        }
+        Ok(())
+    }
+
+    /// Every phase has been gone through. Only a consultation the model
+    /// asked for, or a command, ends the wait.
+    pub(super) async fn rest_while_monitoring(&mut self) {
+        self.publish(Stage::Monitoring, None);
+        match self.until_consult() {
+            Some(left) => self.sleep(left).await,
+            None => self.inbox.wait().await,
+        }
+    }
+}

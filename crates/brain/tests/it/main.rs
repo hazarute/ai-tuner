@@ -2,8 +2,10 @@
 //! harness in `support`.
 
 mod bench;
+mod consult;
 mod executor;
 mod hwd_client;
 mod idle_gate;
 mod scripted_bench;
 mod support;
+mod trial;
