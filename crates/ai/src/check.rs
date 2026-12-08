@@ -1,0 +1,1064 @@
+//! Checks of parsed plans and decisions against the knobs and limit rules.
+//!
+//! Nothing is clamped: a value that breaks a rule is refused with the reason,
+//! so the reason can be told to the model.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aituner_schema::limits::{check_change, check_margin};
+use aituner_schema::{
+    CoreSelector, Decision, Goal, KnobChange, KnobId, KnobState, MarkDone, PatternKind, Phase,
+    Plan, Rejection, TestMode,
+};
+use serde::{Deserialize, Serialize};
+
+const PHASES: (i64, i64) = (1, 20);
+const PATTERNS_PER_PHASE: (i64, i64) = (1, 10);
+const CONSULT_MINUTES: (u32, u32) = (5, 360);
+const SAMPLING_INTERVAL_S: (i64, i64) = (1, 60);
+const PATTERN_MINUTES: (i64, i64) = (1, 120);
+const PERIOD_MS: (i64, i64) = (100, 60_000);
+const MAX_TRIAL_MINUTES: u32 = 480;
+
+/// One reason a plan cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanIssue {
+    GoalMismatch,
+    ModeMismatch {
+        phase: String,
+    },
+    UnknownKnob {
+        phase: String,
+        knob: KnobId,
+    },
+    OutOfRange {
+        field: String,
+        value: i64,
+        min: i64,
+        max: i64,
+    },
+    DuplicatePhaseId {
+        id: String,
+    },
+    MissingPeriod {
+        phase: String,
+    },
+    CoreOutOfRange {
+        phase: String,
+        core: u32,
+        cores: u32,
+    },
+    EmptyKnobs {
+        phase: String,
+    },
+    TrialTooLong {
+        phase: String,
+        minutes: u64,
+        max: u32,
+    },
+}
+
+impl PlanIssue {
+    /// One English sentence suitable for feeding back to the model.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::GoalMismatch => "The plan's `goal` differs from the user's goal.".to_string(),
+            Self::ModeMismatch { phase } => {
+                format!("Phase {phase:?} uses a test mode other than the user's.")
+            }
+            Self::UnknownKnob { phase, knob } => {
+                format!("Phase {phase:?} names the unknown knob `{knob}`.")
+            }
+            Self::OutOfRange {
+                field,
+                value,
+                min,
+                max,
+            } => format!("`{field}` is {value} but must be between {min} and {max}."),
+            Self::DuplicatePhaseId { id } => {
+                format!("The phase id {id:?} is used more than once.")
+            }
+            Self::MissingPeriod { phase } => {
+                format!("Phase {phase:?} has a `cpu_transitions` pattern without `period_ms`.")
+            }
+            Self::CoreOutOfRange { phase, core, cores } => format!(
+                "Phase {phase:?} names core {core}, but there are {cores} cores numbered from 0."
+            ),
+            Self::EmptyKnobs { phase } => format!("Phase {phase:?} lists no knobs."),
+            Self::TrialTooLong {
+                phase,
+                minutes,
+                max,
+            } => format!(
+                "Phase {phase:?} takes {minutes} test minutes after expanding over cores; \
+                 the limit is {max}."
+            ),
+        }
+    }
+}
+
+/// Outcome of checking a decision: what may be acted on and what was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionReview {
+    pub accepted: Vec<KnobChange>,
+    pub done: Vec<MarkDone>,
+    pub rejected: Vec<Rejected>,
+    pub next_consult_minutes: Option<u32>,
+}
+
+/// A refused part of a model answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Rejected {
+    Action {
+        knob: KnobId,
+        value: i32,
+        reason: RejectReason,
+    },
+    MarkDone {
+        knob: KnobId,
+        value: i32,
+        reason: RejectReason,
+    },
+    NextConsult {
+        value: u32,
+        min: u32,
+        max: u32,
+    },
+    PlanRevision {
+        issues: Vec<String>,
+    },
+}
+
+/// Why a single knob entry was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum RejectReason {
+    UnknownKnob,
+    NotInPhase,
+    AlreadyDone,
+    Duplicate,
+    Limit { rejection: Rejection },
+}
+
+/// Checks a plan against the user's goal and test mode, the known knobs and
+/// the plan range limits. Returns every issue found.
+pub fn check_plan(
+    plan: &Plan,
+    knobs: &[KnobState],
+    goal: Goal,
+    mode: TestMode,
+) -> Result<(), Vec<PlanIssue>> {
+    let mut issues = Vec::new();
+    if plan.goal != goal {
+        issues.push(PlanIssue::GoalMismatch);
+    }
+    check_range(
+        &mut issues,
+        || "phases".into(),
+        count(plan.phases.len()),
+        PHASES,
+    );
+    let cores = core_count(knobs);
+    let mut ids = BTreeSet::new();
+    for (index, phase) in plan.phases.iter().enumerate() {
+        if !ids.insert(phase.id.as_str()) {
+            issues.push(PlanIssue::DuplicatePhaseId {
+                id: phase.id.clone(),
+            });
+        }
+        check_phase(&mut issues, index, phase, knobs, cores, mode);
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
+
+fn check_phase(
+    issues: &mut Vec<PlanIssue>,
+    index: usize,
+    phase: &Phase,
+    knobs: &[KnobState],
+    cores: u32,
+    mode: TestMode,
+) {
+    let name = || phase.id.clone();
+    let path = |field: &str| format!("phases[{index}].{field}");
+    if phase.test.mode != mode {
+        issues.push(PlanIssue::ModeMismatch { phase: name() });
+    }
+    if phase.knobs.is_empty() {
+        issues.push(PlanIssue::EmptyKnobs { phase: name() });
+    }
+    for knob in &phase.knobs {
+        if find(knobs, knob).is_none() {
+            issues.push(PlanIssue::UnknownKnob {
+                phase: name(),
+                knob: knob.clone(),
+            });
+        }
+    }
+    check_range(
+        issues,
+        || path("consult.after_minutes"),
+        phase.consult.after_minutes.into(),
+        (CONSULT_MINUTES.0.into(), CONSULT_MINUTES.1.into()),
+    );
+    check_range(
+        issues,
+        || path("sampling.interval_s"),
+        phase.sampling.interval_s.into(),
+        SAMPLING_INTERVAL_S,
+    );
+    check_range(
+        issues,
+        || path("test.patterns"),
+        count(phase.test.patterns.len()),
+        PATTERNS_PER_PHASE,
+    );
+    let mut trial_minutes: u64 = 0;
+    for (i, pattern) in phase.test.patterns.iter().enumerate() {
+        let path = |field: &str| path(&format!("test.patterns[{i}].{field}"));
+        check_range(
+            issues,
+            || path("minutes"),
+            pattern.minutes.into(),
+            PATTERN_MINUTES,
+        );
+        if pattern.kind == PatternKind::CpuTransitions {
+            match pattern.period_ms {
+                None => issues.push(PlanIssue::MissingPeriod { phase: name() }),
+                Some(period) => check_range(
+                    issues,
+                    || path("period_ms"),
+                    i64::try_from(period).unwrap_or(i64::MAX),
+                    PERIOD_MS,
+                ),
+            }
+        }
+        // How many times the pattern runs: once per core it is spread over.
+        let runs = match (is_single_core(pattern.kind), pattern.core) {
+            (false, _) => 1,
+            (true, CoreSelector::All | CoreSelector::Each) => cores,
+            (true, CoreSelector::One(core)) => {
+                if core >= cores {
+                    issues.push(PlanIssue::CoreOutOfRange {
+                        phase: name(),
+                        core,
+                        cores,
+                    });
+                }
+                1
+            }
+        };
+        trial_minutes =
+            trial_minutes.saturating_add(u64::from(pattern.minutes).saturating_mul(runs.into()));
+    }
+    if trial_minutes > u64::from(MAX_TRIAL_MINUTES) {
+        issues.push(PlanIssue::TrialTooLong {
+            phase: name(),
+            minutes: trial_minutes,
+            max: MAX_TRIAL_MINUTES,
+        });
+    }
+}
+
+fn check_range(
+    issues: &mut Vec<PlanIssue>,
+    field: impl FnOnce() -> String,
+    value: i64,
+    (min, max): (i64, i64),
+) {
+    if value < min || value > max {
+        issues.push(PlanIssue::OutOfRange {
+            field: field(),
+            value,
+            min,
+            max,
+        });
+    }
+}
+
+fn count(len: usize) -> i64 {
+    i64::try_from(len).unwrap_or(i64::MAX)
+}
+
+fn is_single_core(kind: PatternKind) -> bool {
+    match kind {
+        PatternKind::CpuSingleCoreLight
+        | PatternKind::CpuSingleCoreHeavy
+        | PatternKind::CpuTransitions => true,
+        PatternKind::CpuAllCoreHeavy | PatternKind::Idle => false,
+    }
+}
+
+/// Number of CPU cores, taken from the `cpu.co.coreN` knobs.
+fn core_count(knobs: &[KnobState]) -> u32 {
+    let cores = knobs
+        .iter()
+        .filter(|k| {
+            k.spec
+                .id
+                .as_str()
+                .strip_prefix("cpu.co.core")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    u32::try_from(cores).unwrap_or(u32::MAX)
+}
+
+fn find<'a>(knobs: &'a [KnobState], id: &KnobId) -> Option<&'a KnobState> {
+    knobs.iter().find(|k| &k.spec.id == id)
+}
+
+/// Checks the knob values and consult delay of a decision.
+///
+/// `phase_knobs` are the knobs that may be touched now, `done` those already
+/// finished and `failures` the values at which each knob was seen to fail.
+/// `plan_revision` is not looked at; check it with [`check_plan`].
+pub fn check_decision(
+    d: &Decision,
+    knobs: &[KnobState],
+    goal: Goal,
+    phase_knobs: &[KnobId],
+    done: &[KnobId],
+    failures: &BTreeMap<KnobId, Vec<i32>>,
+) -> DecisionReview {
+    let mut review = DecisionReview {
+        accepted: Vec::new(),
+        done: Vec::new(),
+        rejected: Vec::new(),
+        next_consult_minutes: None,
+    };
+    let mut seen = BTreeSet::new();
+    // The first failing rule wins. `unchanged_ok` lets a knob be finished at
+    // its last known good value without passing the rules for a change.
+    let mut judge = |knob: &KnobId, value: i32, unchanged_ok: bool| {
+        let first = seen.insert(knob.clone());
+        let state = find(knobs, knob).ok_or(RejectReason::UnknownKnob)?;
+        if !phase_knobs.contains(knob) {
+            return Err(RejectReason::NotInPhase);
+        }
+        if !first {
+            return Err(RejectReason::Duplicate);
+        }
+        let limit = |rejection| RejectReason::Limit { rejection };
+        if !(unchanged_ok && value == state.lkg) {
+            check_change(&state.spec, state.factory, state.current, Some(goal), value)
+                .map_err(limit)?;
+        }
+        let failed_at = failures.get(knob).map_or(&[][..], Vec::as_slice);
+        check_margin(&state.spec, value, failed_at).map_err(limit)?;
+        if done.contains(knob) {
+            return Err(RejectReason::AlreadyDone);
+        }
+        Ok(())
+    };
+    for change in &d.actions {
+        match judge(&change.knob, change.value, false) {
+            Ok(()) => review.accepted.push(change.clone()),
+            Err(reason) => review.rejected.push(Rejected::Action {
+                knob: change.knob.clone(),
+                value: change.value,
+                reason,
+            }),
+        }
+    }
+    for mark in &d.mark_done {
+        match judge(&mark.knob, mark.final_value, true) {
+            Ok(()) => review.done.push(mark.clone()),
+            Err(reason) => review.rejected.push(Rejected::MarkDone {
+                knob: mark.knob.clone(),
+                value: mark.final_value,
+                reason,
+            }),
+        }
+    }
+    if let Some(value) = d.next_consult_minutes {
+        let (min, max) = CONSULT_MINUTES;
+        if (min..=max).contains(&value) {
+            review.next_consult_minutes = Some(value);
+        } else {
+            review
+                .rejected
+                .push(Rejected::NextConsult { value, min, max });
+        }
+    }
+    review
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aituner_schema::{
+        ConsultRule, DECISION_SCHEMA, Direction, KnobSpec, PLAN_SCHEMA, PhaseTest, PlannedPattern,
+        Sampling, Unit,
+    };
+
+    const BOOST: &str = "cpu.boost_override_mhz";
+
+    fn id(s: &str) -> KnobId {
+        KnobId::try_from(s).unwrap()
+    }
+
+    fn core(n: u32) -> KnobId {
+        id(&format!("cpu.co.core{n}"))
+    }
+
+    fn co_state(n: u32) -> KnobState {
+        KnobState {
+            spec: KnobSpec {
+                id: core(n),
+                unit: Unit::Step,
+                step: 1,
+                hw_min: -50,
+                hw_max: 30,
+                safe_min: -40,
+                safe_max: 10,
+                max_delta_per_change: 5,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 3,
+                above_factory_requires_push_limits: false,
+                readback: true,
+            },
+            factory: 0,
+            lkg: 0,
+            current: 0,
+            effective_min: -40,
+            effective_max: 10,
+        }
+    }
+
+    /// Eight Curve Optimizer cores followed by the boost override knob.
+    fn knobs() -> Vec<KnobState> {
+        let mut v: Vec<_> = (0..8).map(co_state).collect();
+        let mut boost = co_state(0);
+        boost.spec = KnobSpec {
+            id: id(BOOST),
+            unit: Unit::Mhz,
+            step: 25,
+            hw_min: 0,
+            hw_max: 200,
+            safe_min: 0,
+            safe_max: 200,
+            max_delta_per_change: 50,
+            stable_direction: Direction::Decrease,
+            min_margin_steps: 1,
+            above_factory_requires_push_limits: true,
+            readback: true,
+        };
+        boost.effective_min = 0;
+        boost.effective_max = 0;
+        v.push(boost);
+        v
+    }
+
+    /// `knobs()` with core 3 moved to `value`.
+    fn knobs_with_core3(value: i32) -> Vec<KnobState> {
+        let mut v = knobs();
+        v[3].current = value;
+        v[3].lkg = value;
+        v
+    }
+
+    fn pattern(kind: PatternKind, core: CoreSelector, minutes: u32) -> PlannedPattern {
+        PlannedPattern {
+            kind,
+            core,
+            minutes,
+            period_ms: None,
+        }
+    }
+
+    fn phase(id: &str) -> Phase {
+        Phase {
+            id: id.into(),
+            knobs: vec![core(0), core(1)],
+            strategy: String::new(),
+            test: PhaseTest {
+                mode: TestMode::IdleOnly,
+                patterns: vec![pattern(PatternKind::Idle, CoreSelector::All, 5)],
+            },
+            sampling: Sampling::default(),
+            watch_logs: Vec::new(),
+            success: String::new(),
+            consult: ConsultRule::default(),
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            schema: PLAN_SCHEMA.into(),
+            goal: Goal::CoolPerformance,
+            rationale: String::new(),
+            phases: vec![phase("p1")],
+        }
+    }
+
+    fn check(p: &Plan) -> Result<(), Vec<PlanIssue>> {
+        check_plan(p, &knobs(), Goal::CoolPerformance, TestMode::IdleOnly)
+    }
+
+    fn out_of_range(field: &str, value: i64, min: i64, max: i64) -> PlanIssue {
+        PlanIssue::OutOfRange {
+            field: field.into(),
+            value,
+            min,
+            max,
+        }
+    }
+
+    fn decision(actions: &[(KnobId, i32)], mark_done: &[(KnobId, i32)]) -> Decision {
+        Decision {
+            schema: DECISION_SCHEMA.into(),
+            actions: actions
+                .iter()
+                .map(|(knob, value)| KnobChange {
+                    knob: knob.clone(),
+                    value: *value,
+                })
+                .collect(),
+            mark_done: mark_done
+                .iter()
+                .map(|(knob, value)| MarkDone {
+                    knob: knob.clone(),
+                    final_value: *value,
+                })
+                .collect(),
+            plan_revision: None,
+            explain: "x".into(),
+            next_consult_minutes: None,
+        }
+    }
+
+    /// Reviews `d` with every knob allowed and nothing done or failed.
+    fn review(d: &Decision, knobs: &[KnobState]) -> DecisionReview {
+        review_with(d, knobs, &[], &BTreeMap::new())
+    }
+
+    fn review_with(
+        d: &Decision,
+        knobs: &[KnobState],
+        done: &[KnobId],
+        failures: &BTreeMap<KnobId, Vec<i32>>,
+    ) -> DecisionReview {
+        let allowed: Vec<KnobId> = knobs.iter().map(|k| k.spec.id.clone()).collect();
+        check_decision(d, knobs, Goal::CoolPerformance, &allowed, done, failures)
+    }
+
+    fn action(knob: KnobId, value: i32, reason: RejectReason) -> Rejected {
+        Rejected::Action {
+            knob,
+            value,
+            reason,
+        }
+    }
+
+    fn marked(knob: KnobId, value: i32, reason: RejectReason) -> Rejected {
+        Rejected::MarkDone {
+            knob,
+            value,
+            reason,
+        }
+    }
+
+    fn limit(rejection: Rejection) -> RejectReason {
+        RejectReason::Limit { rejection }
+    }
+
+    fn margin_at_minus_20() -> RejectReason {
+        limit(Rejection::MarginTooSmall {
+            failed_at: -20,
+            min_margin_steps: 3,
+        })
+    }
+
+    fn core3_failed_at_minus_20() -> BTreeMap<KnobId, Vec<i32>> {
+        BTreeMap::from([(core(3), vec![-20])])
+    }
+
+    #[test]
+    fn valid_plan_passes() {
+        assert_eq!(check(&plan()), Ok(()));
+    }
+
+    #[test]
+    fn consult_after_minutes_bounds() {
+        let field = "phases[0].consult.after_minutes";
+        for bad in [4, 361] {
+            let mut p = plan();
+            p.phases[0].consult.after_minutes = bad;
+            assert_eq!(
+                check(&p),
+                Err(vec![out_of_range(field, bad.into(), 5, 360)])
+            );
+        }
+        for good in [5, 360] {
+            let mut p = plan();
+            p.phases[0].consult.after_minutes = good;
+            assert_eq!(check(&p), Ok(()));
+        }
+    }
+
+    #[test]
+    fn pattern_minutes_bounds() {
+        let field = "phases[0].test.patterns[0].minutes";
+        for bad in [0, 121] {
+            let mut p = plan();
+            p.phases[0].test.patterns[0].minutes = bad;
+            assert_eq!(
+                check(&p),
+                Err(vec![out_of_range(field, bad.into(), 1, 120)])
+            );
+        }
+        for good in [1, 120] {
+            let mut p = plan();
+            p.phases[0].test.patterns[0].minutes = good;
+            assert_eq!(check(&p), Ok(()));
+        }
+    }
+
+    #[test]
+    fn sampling_phase_pattern_and_period_bounds() {
+        for (interval, ok) in [(0, false), (1, true), (60, true), (61, false)] {
+            let mut p = plan();
+            p.phases[0].sampling.interval_s = interval;
+            assert_eq!(check(&p).is_ok(), ok, "interval {interval}");
+        }
+        for (count, ok) in [(0, false), (1, true), (20, true), (21, false)] {
+            let mut p = plan();
+            p.phases = (0..count).map(|i| phase(&format!("p{i}"))).collect();
+            assert_eq!(check(&p).is_ok(), ok, "phases {count}");
+        }
+        for (count, ok) in [(0, false), (1, true), (10, true), (11, false)] {
+            let mut p = plan();
+            p.phases[0].test.patterns =
+                vec![pattern(PatternKind::Idle, CoreSelector::All, 1); count];
+            assert_eq!(check(&p).is_ok(), ok, "patterns {count}");
+        }
+        for (period, ok) in [(99, false), (100, true), (60_000, true), (60_001, false)] {
+            let mut p = plan();
+            p.phases[0].test.patterns[0] =
+                pattern(PatternKind::CpuTransitions, CoreSelector::One(0), 5);
+            p.phases[0].test.patterns[0].period_ms = Some(period);
+            assert_eq!(check(&p).is_ok(), ok, "period {period}");
+        }
+    }
+
+    #[test]
+    fn mode_mismatch_rejected() {
+        let mut p = plan();
+        p.phases[0].test.mode = TestMode::NormalUse;
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::ModeMismatch { phase: "p1".into() }])
+        );
+    }
+
+    #[test]
+    fn unknown_knob_in_plan() {
+        let mut p = plan();
+        p.phases[0].knobs.push(core(8));
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::UnknownKnob {
+                phase: "p1".into(),
+                knob: core(8),
+            }])
+        );
+    }
+
+    #[test]
+    fn transitions_without_period() {
+        let mut p = plan();
+        p.phases[0].test.patterns[0] = pattern(PatternKind::CpuTransitions, CoreSelector::All, 5);
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::MissingPeriod { phase: "p1".into() }])
+        );
+    }
+
+    #[test]
+    fn trial_too_long_rejected() {
+        let mut p = plan();
+        p.phases[0].test.patterns = vec![pattern(
+            PatternKind::CpuSingleCoreLight,
+            CoreSelector::Each,
+            61,
+        )];
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::TrialTooLong {
+                phase: "p1".into(),
+                minutes: 488,
+                max: 480,
+            }])
+        );
+        p.phases[0].test.patterns[0].minutes = 60;
+        assert_eq!(check(&p), Ok(()));
+    }
+
+    #[test]
+    fn only_single_core_kinds_expand_over_cores() {
+        for kind in [
+            PatternKind::CpuSingleCoreLight,
+            PatternKind::CpuSingleCoreHeavy,
+            PatternKind::CpuTransitions,
+        ] {
+            for (selector, ok) in [
+                (CoreSelector::All, false),
+                (CoreSelector::Each, false),
+                (CoreSelector::One(7), true),
+            ] {
+                let mut p = plan();
+                p.phases[0].test.patterns = vec![pattern(kind, selector, 61)];
+                p.phases[0].test.patterns[0].period_ms = Some(1000);
+                assert_eq!(check(&p).is_ok(), ok, "{kind:?} {selector:?}");
+            }
+        }
+        for kind in [PatternKind::CpuAllCoreHeavy, PatternKind::Idle] {
+            for selector in [CoreSelector::All, CoreSelector::Each, CoreSelector::One(99)] {
+                let mut p = plan();
+                p.phases[0].test.patterns = vec![pattern(kind, selector, 120)];
+                assert_eq!(check(&p), Ok(()), "{kind:?} {selector:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn core_out_of_range_counts_only_core_knobs() {
+        let mut p = plan();
+        p.phases[0].test.patterns = vec![pattern(
+            PatternKind::CpuSingleCoreHeavy,
+            CoreSelector::One(8),
+            5,
+        )];
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::CoreOutOfRange {
+                phase: "p1".into(),
+                core: 8,
+                cores: 8,
+            }])
+        );
+    }
+
+    #[test]
+    fn empty_phase_knobs_rejected() {
+        let mut p = plan();
+        p.phases[0].knobs.clear();
+        assert_eq!(
+            check(&p),
+            Err(vec![PlanIssue::EmptyKnobs { phase: "p1".into() }])
+        );
+    }
+
+    #[test]
+    fn every_issue_is_returned() {
+        let mut p = plan();
+        p.goal = Goal::PushLimits;
+        p.phases.push(phase("p1"));
+        p.phases[1].knobs.clear();
+        p.phases[1].consult.after_minutes = 0;
+        assert_eq!(
+            check(&p),
+            Err(vec![
+                PlanIssue::GoalMismatch,
+                PlanIssue::DuplicatePhaseId { id: "p1".into() },
+                PlanIssue::EmptyKnobs { phase: "p1".into() },
+                out_of_range("phases[1].consult.after_minutes", 0, 5, 360),
+            ])
+        );
+    }
+
+    #[test]
+    fn huge_numbers_do_not_overflow() {
+        let mut p = plan();
+        p.phases[0].consult.after_minutes = u32::MAX;
+        p.phases[0].sampling.interval_s = u32::MAX;
+        p.phases[0].test.patterns =
+            vec![pattern(PatternKind::CpuTransitions, CoreSelector::Each, u32::MAX); 2];
+        p.phases[0].test.patterns[0].period_ms = Some(u64::MAX);
+        p.phases[0].test.patterns[1].core = CoreSelector::One(u32::MAX);
+        p.phases[0].test.patterns[1].period_ms = Some(1000);
+        let issues = check(&p).unwrap_err();
+        assert!(issues.contains(&out_of_range(
+            "phases[0].test.patterns[0].period_ms",
+            i64::MAX,
+            100,
+            60_000
+        )));
+        assert!(issues.contains(&PlanIssue::TrialTooLong {
+            phase: "p1".into(),
+            minutes: u64::from(u32::MAX) * 9,
+            max: 480,
+        }));
+
+        let d = decision(&[(core(0), i32::MIN)], &[(core(1), i32::MAX)]);
+        let failures = BTreeMap::from([(core(1), vec![i32::MAX])]);
+        let r = review_with(&d, &knobs(), &[], &failures);
+        assert_eq!(r.rejected.len(), 2);
+    }
+
+    #[test]
+    fn plan_issues_describe_themselves() {
+        assert_eq!(
+            out_of_range("phases", 0, 1, 20).describe(),
+            "`phases` is 0 but must be between 1 and 20."
+        );
+        assert_eq!(
+            PlanIssue::TrialTooLong {
+                phase: "p1".into(),
+                minutes: 488,
+                max: 480,
+            }
+            .describe(),
+            "Phase \"p1\" takes 488 test minutes after expanding over cores; the limit is 480."
+        );
+    }
+
+    #[test]
+    fn valid_decision_is_accepted() {
+        let mut d = decision(&[(core(0), -5)], &[(core(1), 0)]);
+        d.next_consult_minutes = Some(45);
+        let r = review(&d, &knobs());
+        assert_eq!(r.accepted, d.actions);
+        assert_eq!(r.done, d.mark_done);
+        assert!(r.rejected.is_empty());
+        assert_eq!(r.next_consult_minutes, Some(45));
+    }
+
+    #[test]
+    fn out_of_range_action_rejected_not_clamped() {
+        let r = review(&decision(&[(core(0), -41)], &[]), &knobs());
+        assert!(r.accepted.is_empty());
+        assert_eq!(
+            r.rejected,
+            vec![action(
+                core(0),
+                -41,
+                limit(Rejection::OutOfSafeRange { min: -40, max: 10 })
+            )]
+        );
+    }
+
+    #[test]
+    fn unknown_knob_in_decision() {
+        let d = decision(&[(core(8), -1)], &[(core(9), 0)]);
+        let r = review(&d, &knobs());
+        assert_eq!(
+            r.rejected,
+            vec![
+                action(core(8), -1, RejectReason::UnknownKnob),
+                marked(core(9), 0, RejectReason::UnknownKnob),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_across_lists_rejected() {
+        let r = review(&decision(&[(core(3), -3)], &[(core(3), 0)]), &knobs());
+        assert_eq!(r.accepted.len(), 1);
+        assert!(r.done.is_empty());
+        assert_eq!(
+            r.rejected,
+            vec![marked(core(3), 0, RejectReason::Duplicate)]
+        );
+    }
+
+    #[test]
+    fn duplicate_even_when_first_was_rejected() {
+        let r = review(&decision(&[(core(3), -41), (core(3), -3)], &[]), &knobs());
+        assert!(r.accepted.is_empty());
+        assert_eq!(r.rejected[1], action(core(3), -3, RejectReason::Duplicate));
+    }
+
+    #[test]
+    fn goal_forbids_above_factory() {
+        let d = decision(&[(id(BOOST), 50)], &[]);
+        let r = check_decision(
+            &d,
+            &knobs(),
+            Goal::CoolQuiet,
+            &[id(BOOST)],
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            r.rejected,
+            vec![action(
+                id(BOOST),
+                50,
+                limit(Rejection::GoalForbidsAboveFactory { factory: 0 })
+            )]
+        );
+        let r = check_decision(
+            &d,
+            &knobs(),
+            Goal::PushLimits,
+            &[id(BOOST)],
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(r.accepted, d.actions);
+    }
+
+    #[test]
+    fn delta_too_large_rejected() {
+        let r = review(&decision(&[(core(0), -6)], &[]), &knobs());
+        assert_eq!(
+            r.rejected,
+            vec![action(
+                core(0),
+                -6,
+                limit(Rejection::DeltaTooLarge { max: 5 })
+            )]
+        );
+    }
+
+    #[test]
+    fn margin_checked_up_front() {
+        let r = review_with(
+            &decision(&[(core(3), -18)], &[]),
+            &knobs_with_core3(-15),
+            &[],
+            &core3_failed_at_minus_20(),
+        );
+        assert!(r.accepted.is_empty());
+        assert_eq!(r.rejected, vec![action(core(3), -18, margin_at_minus_20())]);
+    }
+
+    #[test]
+    fn mark_done_at_lkg_inside_new_margin_rejected() {
+        let r = review_with(
+            &decision(&[], &[(core(3), -18)]),
+            &knobs_with_core3(-18),
+            &[],
+            &core3_failed_at_minus_20(),
+        );
+        assert!(r.done.is_empty());
+        assert_eq!(r.rejected, vec![marked(core(3), -18, margin_at_minus_20())]);
+    }
+
+    #[test]
+    fn mark_done_at_lkg_skips_change_rules() {
+        // The delta from `current` would be too large for an action.
+        let mut k = knobs();
+        k[3].lkg = -18;
+        let d = decision(&[], &[(core(3), -18)]);
+        assert_eq!(review(&d, &k).done, d.mark_done);
+    }
+
+    #[test]
+    fn mark_done_new_value_gets_full_check() {
+        let r = review(&decision(&[], &[(core(3), -8)]), &knobs());
+        assert_eq!(
+            r.rejected,
+            vec![marked(
+                core(3),
+                -8,
+                limit(Rejection::DeltaTooLarge { max: 5 })
+            )]
+        );
+    }
+
+    #[test]
+    fn action_on_done_knob_rejected() {
+        let r = review_with(
+            &decision(&[(core(0), -3)], &[(core(1), 0)]),
+            &knobs(),
+            &[core(0), core(1)],
+            &BTreeMap::new(),
+        );
+        assert!(r.accepted.is_empty() && r.done.is_empty());
+        assert_eq!(
+            r.rejected,
+            vec![
+                action(core(0), -3, RejectReason::AlreadyDone),
+                marked(core(1), 0, RejectReason::AlreadyDone),
+            ]
+        );
+    }
+
+    #[test]
+    fn action_outside_phase_rejected() {
+        let d = decision(&[(core(2), -41)], &[(core(4), 0)]);
+        let r = check_decision(
+            &d,
+            &knobs(),
+            Goal::CoolPerformance,
+            &[core(0)],
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            r.rejected,
+            vec![
+                action(core(2), -41, RejectReason::NotInPhase),
+                marked(core(4), 0, RejectReason::NotInPhase),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_consult_out_of_range_reported() {
+        for bad in [2, 361, u32::MAX] {
+            let mut d = decision(&[], &[]);
+            d.next_consult_minutes = Some(bad);
+            let r = review(&d, &knobs());
+            assert_eq!(r.next_consult_minutes, None);
+            assert_eq!(
+                r.rejected,
+                vec![Rejected::NextConsult {
+                    value: bad,
+                    min: 5,
+                    max: 360,
+                }]
+            );
+        }
+        for good in [5, 360] {
+            let mut d = decision(&[], &[]);
+            d.next_consult_minutes = Some(good);
+            assert_eq!(review(&d, &knobs()).next_consult_minutes, Some(good));
+        }
+    }
+
+    #[test]
+    fn rejected_wire_form_round_trips() {
+        let value = action(core(3), -18, margin_at_minus_20());
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "action",
+                "knob": "cpu.co.core3",
+                "value": -18,
+                "reason": {
+                    "why": "limit",
+                    "rejection": {
+                        "reason": "margin_too_small",
+                        "failed_at": -20,
+                        "min_margin_steps": 3,
+                    },
+                },
+            })
+        );
+        for value in [
+            value,
+            marked(core(1), 0, RejectReason::AlreadyDone),
+            Rejected::NextConsult {
+                value: 2,
+                min: 5,
+                max: 360,
+            },
+            Rejected::PlanRevision {
+                issues: vec!["x".into()],
+            },
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<Rejected>(&json).unwrap(), value);
+        }
+    }
+}
