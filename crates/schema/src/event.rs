@@ -80,6 +80,12 @@ pub enum EventKind {
         nvidia_xid: u32,
         samples: Vec<String>,
     },
+    /// The computer shut down uncleanly while no candidate was on the
+    /// hardware. `lkg_is_factory` tells whether the values it ran on were
+    /// factory values.
+    UncleanBootAtLkg {
+        lkg_is_factory: bool,
+    },
 }
 
 /// Kind of hardware error found in a kernel log.
@@ -99,6 +105,9 @@ pub struct KernelError {
     pub kind: KernelErrorKind,
     pub at_unix_ms: u64,
     pub line: String,
+    /// Logical CPU number when the line names one.
+    #[serde(default)]
+    pub cpu: Option<u32>,
 }
 
 impl EventKind {
@@ -115,6 +124,7 @@ impl EventKind {
                 | EventKind::BootLoopGuardTripped
                 | EventKind::HardwareChanged { .. }
                 | EventKind::KernelErrorsInPreviousBoot { .. }
+                | EventKind::UncleanBootAtLkg { .. }
         )
     }
 }

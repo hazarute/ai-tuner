@@ -54,8 +54,34 @@ fn parse_line(line: &str) -> Option<KernelError> {
     Some(KernelError {
         kind,
         at_unix_ms: micros / 1000,
+        cpu: parse_cpu(&message),
         line: message,
     })
+}
+
+/// Reads the number from `CPU <n>` or `CPU: <n>`.
+fn parse_cpu(message: &str) -> Option<u32> {
+    let mut rest = message;
+    while let Some(at) = rest.find("CPU") {
+        let before_ok = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after = &rest[at + 3..];
+        if before_ok {
+            let digits_at = after.trim_start_matches(':').trim_start();
+            let consumed_sep = after.len() - digits_at.len();
+            // Only a bare space or `: ` may separate the word from the number.
+            if consumed_sep > 0 {
+                let digits: String = digits_at.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(n) = digits.parse() {
+                    return Some(n);
+                }
+            }
+        }
+        rest = after;
+    }
+    None
 }
 
 /// Finds the id of the boot right before the current one (`index == -1`).
@@ -112,6 +138,24 @@ impl<R: CommandRunner> KernelLog for JournalKernelLog<R> {
             boot_id,
             errors: parse_journal_json(&log),
         }))
+    }
+
+    fn errors_since(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+        let since = format!("--since=@{}", since_unix_ms / 1000);
+        let log = self.journalctl(&[
+            "-k",
+            "-b",
+            "0",
+            "-o",
+            "json",
+            "--all",
+            "--output-fields=MESSAGE,__REALTIME_TIMESTAMP",
+            "--no-pager",
+            &since,
+        ])?;
+        let mut errors = parse_journal_json(&log);
+        errors.retain(|e| e.at_unix_ms >= since_unix_ms);
+        Ok(errors)
     }
 }
 
@@ -257,6 +301,103 @@ mod tests {
             Err(PlatformError::Command { ref program, ref message })
                 if program == "journalctl" && message.contains("boom")
         ));
+    }
+
+    fn current_args(since: &str) -> [&str; 9] {
+        [
+            "-k",
+            "-b",
+            "0",
+            "-o",
+            "json",
+            "--all",
+            "--output-fields=MESSAGE,__REALTIME_TIMESTAMP",
+            "--no-pager",
+            since,
+        ]
+    }
+
+    #[test]
+    fn errors_since_runs_exact_command() {
+        let runner = FakeRunner::new().expect(
+            "journalctl",
+            &current_args("--since=@1700000000"),
+            ok(FIXTURE),
+        );
+        let log = JournalKernelLog::new(runner);
+        let errors = log.errors_since(1_700_000_000_500).unwrap();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(log.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn errors_since_drops_older_entries() {
+        let runner = FakeRunner::new().expect(
+            "journalctl",
+            &current_args("--since=@1700000003"),
+            ok(FIXTURE),
+        );
+        let log = JournalKernelLog::new(runner);
+        let errors = log.errors_since(1_700_000_003_000).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, KernelErrorKind::NvidiaXid { xid: Some(79) });
+        let runner = FakeRunner::new().expect(
+            "journalctl",
+            &current_args("--since=@1700000000"),
+            ok(FIXTURE),
+        );
+        let log = JournalKernelLog::new(runner);
+        assert_eq!(log.errors_since(1_700_000_000_999).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn errors_since_command_failure_is_error() {
+        let runner = FakeRunner::new().expect(
+            "journalctl",
+            &current_args("--since=@1700000000"),
+            Ok(CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "boom\n".into(),
+            }),
+        );
+        let log = JournalKernelLog::new(runner);
+        assert!(matches!(
+            log.errors_since(1_700_000_000_500),
+            Err(PlatformError::Command { ref program, ref message })
+                if program == "journalctl" && message.contains("boom")
+        ));
+    }
+
+    #[test]
+    fn mce_cpu_number_is_read() {
+        for (line, cpu) in [
+            (
+                "[Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108",
+                Some(3),
+            ),
+            (
+                "mce: [Hardware Error]: CPU: 12 Machine check events logged",
+                Some(12),
+            ),
+            ("mce: [Hardware Error]: Machine check events logged", None),
+        ] {
+            let json = serde_json::json!({"__REALTIME_TIMESTAMP": "5000", "MESSAGE": line});
+            let errors = parse_journal_json(&json.to_string());
+            assert_eq!(errors.len(), 1, "{line}");
+            assert_eq!(errors[0].cpu, cpu, "{line}");
+        }
+    }
+
+    /// Reads this computer's real current-boot kernel log (read only) and
+    /// checks that nothing in a healthy log is reported. Run by hand.
+    #[test]
+    #[ignore]
+    fn real_current_boot_has_no_false_positive() {
+        let log = JournalKernelLog::new(crate::command::RealRunner);
+        let errors = log.errors_since(0).unwrap();
+        println!("current boot: {} classified lines", errors.len());
+        assert!(errors.is_empty());
     }
 
     /// Reads this computer's real previous-boot kernel log (read only) and

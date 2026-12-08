@@ -380,6 +380,11 @@ impl Hwd {
             self.store.remove(store::CANDIDATE)?;
         }
 
+        if unclean && !had_candidate {
+            let lkg_is_factory = self.lkg_is_factory();
+            self.log(EventKind::UncleanBootAtLkg { lkg_is_factory });
+        }
+
         if self.factory_unknown() {
             guard.quick_crash_count = 0;
             self.store.write_json(store::GUARD, &guard)?;
@@ -663,9 +668,8 @@ mod tests {
         // Only the file can tell this start about the failure at -10.
         let (mut h, _sim) = boot(&dir);
         let now = Instant::now();
-        h.apply_candidate(&[ch(C3, -8)], now).unwrap();
         assert_eq!(
-            h.promote_candidate(now),
+            h.apply_candidate(&[ch(C3, -8)], now),
             Err(ApiError::KnobRejected {
                 knob: k(C3),
                 rejection: Rejection::MarginTooSmall {
@@ -674,6 +678,7 @@ mod tests {
                 },
             })
         );
+        assert!(!h.status().candidate_active);
     }
 
     #[test]
@@ -1261,6 +1266,55 @@ mod tests {
             h = next;
         }
         assert_eq!(file::<GuardFile>(&dir, store::GUARD).quick_crash_count, 0);
+    }
+
+    fn unclean_events(h: &Hwd) -> Vec<EventKind> {
+        h.events_since(0)
+            .into_iter()
+            .map(|e| e.kind)
+            .filter(|k| matches!(k, EventKind::UncleanBootAtLkg { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn unclean_boot_without_candidate_logs_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        assert!(unclean_events(&h).is_empty());
+        drop(h);
+        let (h, _sim) = boot(&dir);
+        assert_eq!(
+            unclean_events(&h),
+            vec![EventKind::UncleanBootAtLkg {
+                lkg_is_factory: false
+            }]
+        );
+        assert!(
+            EventKind::UncleanBootAtLkg {
+                lkg_is_factory: false
+            }
+            .is_mandatory_consult()
+        );
+        // A clean shutdown leaves no such event behind.
+        let mut h = h;
+        h.shutdown();
+        drop(h);
+        let (h, _sim) = boot(&dir);
+        assert_eq!(unclean_events(&h).len(), 1);
+    }
+
+    #[test]
+    fn unclean_boot_on_factory_values_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = boot(&dir);
+        drop(h);
+        let (h, _sim) = boot(&dir);
+        assert_eq!(
+            unclean_events(&h),
+            vec![EventKind::UncleanBootAtLkg {
+                lkg_is_factory: true
+            }]
+        );
     }
 
     #[test]
@@ -2117,6 +2171,10 @@ mod tests {
         fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
             self.0.clone()
         }
+
+        fn errors_since(&self, _since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+            Ok(vec![])
+        }
     }
 
     fn kernel_error(kind: KernelErrorKind, line: &str) -> KernelError {
@@ -2124,6 +2182,7 @@ mod tests {
             kind,
             at_unix_ms: 1,
             line: line.into(),
+            cpu: None,
         }
     }
 

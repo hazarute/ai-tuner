@@ -710,6 +710,19 @@ impl Hwd {
                     rejection,
                 },
             )?;
+            // A value at or near one that crashed or errored cannot be
+            // applied again, whatever the brain asks for.
+            let failed = self
+                .failures
+                .get(&change.knob)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            guard::check_margin(spec, change.value, failed).map_err(|rejection| {
+                ApiError::KnobRejected {
+                    knob: change.knob.clone(),
+                    rejection,
+                }
+            })?;
             next.insert(change.knob.clone(), change.value);
         }
         Ok(next)
@@ -1390,7 +1403,8 @@ mod tests {
             }
         );
 
-        assert_eq!(h.apply_candidate(&[ch(C3, -8)], now), Ok(()));
+        // A value inside the margin of the failure is refused when it is
+        // applied: no candidate, nothing on the hardware, a rejection event.
         let err = ApiError::KnobRejected {
             knob: k(C3),
             rejection: Rejection::MarginTooSmall {
@@ -1398,18 +1412,43 @@ mod tests {
                 min_margin_steps: 3,
             },
         };
-        assert_eq!(h.promote_candidate(now), Err(err.clone()));
+        assert_eq!(h.apply_candidate(&[ch(C3, -8)], now), Err(err.clone()));
         assert_eq!(last_kind(&h), EventKind::ChangeRejected { error: err });
-        // The refused candidate stays on the hardware.
-        assert!(h.status().candidate_active);
-        assert!(candidate_marker(&dir));
-        assert_eq!(sim.value(&k(C3)), -8);
+        assert!(!h.status().candidate_active);
+        assert!(!candidate_marker(&dir));
+        assert_eq!(sim.value(&k(C3)), -5);
         assert_eq!(knob(&h, C3).lkg, -5);
 
-        h.revert_to_lkg(RevertReason::Requested).unwrap();
         h.apply_candidate(&[ch(C3, -7)], now).unwrap();
         assert_eq!(h.promote_candidate(now), Ok(()));
         assert_eq!(file_lkg(&dir)[&k(C3)], -7);
+    }
+
+    #[test]
+    fn apply_rejects_value_inside_failure_margin() {
+        let (mut h, _sim, dir) = ready();
+        let now = Instant::now();
+        for value in [-5, -10, -15] {
+            h.apply_candidate(&[ch(C3, value)], now).unwrap();
+            h.promote_candidate(now).unwrap();
+        }
+        assert_eq!(knob(&h, C3).lkg, -15);
+        h.apply_candidate(&[ch(C3, -20)], now).unwrap();
+        h.mark_candidate_failed("froze".into()).unwrap();
+
+        let seq = h.status().last_event_seq;
+        let err = ApiError::KnobRejected {
+            knob: k(C3),
+            rejection: Rejection::MarginTooSmall {
+                failed_at: -20,
+                min_margin_steps: 3,
+            },
+        };
+        assert_eq!(h.apply_candidate(&[ch(C3, -18)], now), Err(err.clone()));
+        let new: Vec<_> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
+        assert_eq!(new, vec![EventKind::ChangeRejected { error: err }]);
+        assert!(!h.status().candidate_active);
+        assert!(!candidate_marker(&dir));
     }
 
     #[test]
@@ -1455,8 +1494,19 @@ mod tests {
         assert!(!state_dir(&dir).join(store::FAILURES).exists());
         h.apply_candidate(&[ch(C3, -5)], now).unwrap();
         h.mark_candidate_failed("x".into()).unwrap();
-        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
-        h.mark_candidate_failed("y".into()).unwrap();
+        // The known failure value cannot be applied again.
+        let err = ApiError::KnobRejected {
+            knob: k(C3),
+            rejection: Rejection::MarginTooSmall {
+                failed_at: -5,
+                min_margin_steps: 3,
+            },
+        };
+        assert_eq!(h.apply_candidate(&[ch(C3, -5)], now), Err(err));
+        assert!(!h.status().candidate_active);
+        // Adding a known value again records it only once.
+        h.add_failures(Values::from([(k(C3), -5)]));
+        assert_eq!(h.failures, BTreeMap::from([(k(C3), vec![-5])]));
         assert_eq!(file_failures(&dir), BTreeMap::from([(k(C3), vec![-5])]));
     }
 

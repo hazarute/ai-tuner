@@ -32,6 +32,9 @@ pub struct BootScan {
 pub trait KernelLog: Send + Sync {
     /// Scans the previous boot. `None` means there is no previous boot.
     fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError>;
+
+    /// Hardware errors of the current boot logged at or after `since_unix_ms`.
+    fn errors_since(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError>;
 }
 
 /// One physical CPU core and the logical CPUs (SMT threads) it holds.
@@ -87,6 +90,10 @@ impl KernelLog for NoKernelLog {
     fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
         Ok(None)
     }
+
+    fn errors_since(&self, _since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+        Ok(vec![])
+    }
 }
 
 /// Watchdog control for platforms without one: every operation is unsupported.
@@ -118,6 +125,7 @@ mod tests {
     #[test]
     fn no_platform_types_behave() {
         assert_eq!(NoKernelLog.scan_previous_boot(), Ok(None));
+        assert_eq!(NoKernelLog.errors_since(0), Ok(vec![]));
         assert!(matches!(
             NoWatchdog.status(),
             Err(PlatformError::Unsupported(_))

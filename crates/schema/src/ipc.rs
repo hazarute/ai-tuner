@@ -235,6 +235,7 @@ mod tests {
                 kind,
                 at_unix_ms: 5,
                 line: "l".into(),
+                cpu: Some(3),
             });
         }
     }
