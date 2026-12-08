@@ -13,7 +13,26 @@ use crate::hwd_client::HwdError;
 use crate::store::PendingTrial;
 
 impl Executor {
-    /// Keeps the candidate if nothing speaks against it.
+    /// Ends a trial whose run saw a wrong computation or a hardware error.
+    pub(super) async fn condemn(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        seen: &Observation,
+    ) {
+        self.record_window(&seen.window);
+        // A stop that is waiting must be stored before the daemon is asked.
+        let stopping = self.inbox.stop_queued();
+        let now = self.clock.now_unix_ms();
+        if let Some(session) = &mut self.session {
+            session.last_check_ms = now;
+            session.user_stopped |= stopping;
+        }
+        self.fail_trial(trial, knobs, seen).await;
+    }
+
+    /// Judges a run that saw no error of its own: keeps the candidate if
+    /// nothing else speaks against it.
     pub(super) async fn judge(
         &mut self,
         trial: PendingTrial,
@@ -32,15 +51,10 @@ impl Executor {
             }
             Err(e) => Err(e),
         };
-        let failed = seen.mismatches > 0 || !seen.kernel_errors.is_empty();
         let (status, events) = match looked {
             Ok(looked) => looked,
+            // The trial stays for the reconciliation to deal with.
             Err(e) => {
-                // A failure that was seen must not be lost. Otherwise the
-                // trial stays for the reconciliation to deal with.
-                if failed {
-                    self.fail_trial(&trial, knobs, &seen).await;
-                }
                 self.wait(self.hwd_blocked(&e)).await;
                 return;
             }
@@ -65,7 +79,7 @@ impl Executor {
         let demanding = events.iter().any(|e| {
             e.kind.is_mandatory_consult() && !matches!(e.kind, EventKind::GoalChanged { .. })
         });
-        if failed || demanding {
+        if demanding {
             self.fail_trial(&trial, knobs, &seen).await;
         } else if self.inbox.is_pending() {
             // The command comes first; the trial is begun again after it.
@@ -104,8 +118,8 @@ impl Executor {
         goes_on
     }
 
-    /// Marks the candidate as failed. Only a value that moved away from
-    /// stability can be blamed.
+    /// Ends the trial as failed and marks a candidate still on the hardware.
+    /// Only a value that moved away from stability can be blamed.
     async fn fail_trial(&mut self, trial: &PendingTrial, knobs: &[KnobState], seen: &Observation) {
         let kind = |wanted: fn(&KernelErrorKind) -> bool| {
             seen.kernel_errors.iter().any(|e| wanted(&e.kind))
@@ -132,6 +146,12 @@ impl Executor {
         self.broken_trials = 0;
         self.end_trial(ConsultReason::ErrorEvent);
         self.save();
+        // The daemon may have taken it back already.
+        if let Ok(status) = self.hwd.status().await
+            && !status.candidate_active
+        {
+            return;
+        }
         // A candidate that stays is taken back by the reconciliation.
         if let Err(e) = self.hwd.mark_failed(note.into()).await {
             eprintln!("brain: cannot mark the candidate as failed: {e}");

@@ -51,6 +51,12 @@ impl Inbox {
         self.is_closed() || !self.queued.is_empty()
     }
 
+    /// Whether a stop is waiting to be carried out.
+    pub(super) fn stop_queued(&mut self) -> bool {
+        self.drain();
+        self.queued.contains(&Command::Stop)
+    }
+
     /// Whether whatever is running must end now.
     pub(super) fn stop_requested(&mut self) -> bool {
         self.is_closed() || self.queued.contains(&Command::Stop)

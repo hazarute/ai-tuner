@@ -150,15 +150,22 @@ impl Executor {
         };
         let result = self.inbox.during_run(&token, watched).await;
 
-        match result.as_ref().ok().and_then(|seen| seen.interrupted) {
-            // Nothing is written: the daemon sees the crash at the next
-            // boot, and the trial is still in the session then.
-            Some(Interrupt::Crashed) => return Err(MachineCrashed),
-            Some(Interrupt::UserReturned) => {
-                self.interrupt_trial(&trial).await;
-                return Ok(());
-            }
-            _ => {}
+        let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
+        // Nothing is written: the daemon sees the crash at the next boot,
+        // and the trial is still in the session then.
+        if interrupted == Some(Interrupt::Crashed) {
+            return Err(MachineCrashed);
+        }
+        // An error seen during the run counts whatever cut the run short.
+        if let Ok(seen) = &result
+            && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
+        {
+            self.condemn(&trial, &knobs, seen).await;
+            return Ok(());
+        }
+        if interrupted == Some(Interrupt::UserReturned) {
+            self.interrupt_trial(&trial).await;
+            return Ok(());
         }
         // The command takes the candidate back.
         if self.inbox.stop_requested() {

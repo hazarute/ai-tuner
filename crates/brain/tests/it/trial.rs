@@ -869,3 +869,208 @@ async fn plan_json_is_not_a_decision() {
     assert_eq!(rig.session().invalid_answers, 1);
     until(&mut h, |s| s.stage == Stage::Monitoring).await;
 }
+
+/// A bench whose run lasts until it is cancelled and then turns out to have
+/// seen a wrong computation.
+struct WrongUntilCancelled {
+    started: Arc<AtomicBool>,
+}
+
+impl TestBench for WrongUntilCancelled {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        Box::pin(async move {
+            self.started.store(true, Ordering::SeqCst);
+            while !cancel.flag().load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(Observation {
+                mismatches: 1,
+                interrupted: cancel.reason(),
+                ..clean_observation(run)
+            })
+        })
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        _since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// A trial of -5 on `core0` waiting to be run, and the daemon's calls.
+async fn trial_to_run(model: FakeProvider) -> (Rig, SimHwd, Arc<CountingHwd>) {
+    let (rig, hwd) = Rig::new(model).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let hwd_calls = counting(&hwd);
+    (rig, hwd, hwd_calls)
+}
+
+/// The value is blamed, the trial is over and it was applied only once.
+fn assert_condemned(rig: &Rig, hwd_calls: &CountingHwd) {
+    assert_eq!(
+        rig.store().failure_points().unwrap(),
+        [(knob(), vec![-5])].into()
+    );
+    assert_eq!(rig.session().trial, None);
+    assert_eq!(hwd_calls.count("apply_candidate"), 1);
+    assert_eq!(hwd_calls.count("promote"), 0);
+}
+
+#[tokio::test]
+async fn error_in_a_run_the_user_cut_short_condemns_the_value() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let seen = Observation {
+        interrupted: Some(Interrupt::UserReturned),
+        ..machine_check()
+    };
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(ScriptedBench::new(vec![Ok(seen)])),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+
+    assert_condemned(&rig, &hwd_calls);
+    assert_eq!(hwd_calls.count("mark_failed"), 1);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+    assert!(
+        rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn error_in_a_stopped_run_condemns_the_value() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let stored = Arc::new(Mutex::new(None));
+    let (seen, db) = (stored.clone(), rig.db());
+    hwd_calls.on_call(
+        "mark_failed",
+        Box::new(move || {
+            let store = aituner_brain::HistoryStore::open(&db).unwrap();
+            *seen.lock().unwrap() = store.load_session().unwrap();
+        }),
+    );
+    let started = Arc::new(AtomicBool::new(false));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(WrongUntilCancelled {
+            started: started.clone(),
+        }),
+        ..rig.parts(&hwd)
+    });
+    until(&mut h, |_| started.load(Ordering::SeqCst)).await;
+    h.send(Command::Stop).await;
+    until_stopped(&mut h).await;
+
+    assert_condemned(&rig, &hwd_calls);
+    assert!(rig.session().user_stopped);
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(rig.requests(), 0);
+    // The stop was stored before the daemon was told of the failure.
+    let stored = stored.lock().unwrap().clone().expect("marked as failed");
+    assert!(stored.user_stopped);
+
+    h.send(START).await;
+    until_planned(&mut h).await;
+    assert_condemned(&rig, &hwd_calls);
+}
+
+#[tokio::test]
+async fn error_in_a_run_ended_by_shutdown_condemns_the_value() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let started = Arc::new(AtomicBool::new(false));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(WrongUntilCancelled {
+            started: started.clone(),
+        }),
+        ..rig.parts(&hwd)
+    });
+    until(&mut h, |_| started.load(Ordering::SeqCst)).await;
+    h.close().await;
+
+    assert_condemned(&rig, &hwd_calls);
+    assert_eq!(hwd_calls.count("mark_failed"), 1);
+    assert!(!rig.session().user_stopped);
+
+    // The next service run does not try it again.
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_condemned(&rig, &hwd_calls);
+}
+
+#[tokio::test]
+async fn error_in_a_run_the_daemon_reverted_condemns_the_value() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let seen = Observation {
+        interrupted: Some(Interrupt::HwdReverted),
+        ..machine_check()
+    };
+    let mut bench = ScriptedBench::new(vec![Ok(seen)]);
+    let core = hwd.hwd.clone();
+    bench.on_run(Box::new(move |_| {
+        let mut core = core.try_lock().expect("the daemon is free");
+        // Only the first run is on a candidate.
+        let _ = core.revert_to_lkg(RevertReason::Thermal);
+    }));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+
+    assert_condemned(&rig, &hwd_calls);
+    // There is no candidate left to mark.
+    assert_eq!(hwd_calls.count("mark_failed"), 0);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+    assert!(
+        rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn error_in_a_run_with_a_factory_reset_condemns_the_value() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let mut bench = ScriptedBench::new(vec![Ok(machine_check())]);
+    let core = hwd.hwd.clone();
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.factory_reset().unwrap();
+        }
+    }));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_stopped(&mut h).await;
+
+    assert_condemned(&rig, &hwd_calls);
+    assert!(rig.session().factory_reset_seen);
+    assert_eq!(rig.requests(), 0);
+
+    h.send(START).await;
+    until_planned(&mut h).await;
+    // The plan from before the reset is not carried on.
+    assert_eq!(rig.plans(), 1);
+    assert_condemned(&rig, &hwd_calls);
+}
