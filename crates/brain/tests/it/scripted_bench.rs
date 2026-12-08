@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aituner_brain::{BenchError, BenchRun, CancelToken, TestBench};
+use aituner_brain::{BenchError, BenchRun, CancelToken, Interrupt, TestBench};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::PatternKind;
 
@@ -46,4 +46,27 @@ async fn scripted_bench_follows_its_script() {
     assert!(bench.errors_since(0).await.unwrap().is_empty());
     assert_eq!(hooked.load(Ordering::SeqCst), 2);
     assert_eq!(*runs.lock().unwrap(), [run.clone(), run]);
+}
+
+#[tokio::test]
+async fn scripted_bench_reports_a_cancelled_run() {
+    let run = BenchRun {
+        phase_id: "p1".into(),
+        kind: PatternKind::Idle,
+        cpu: None,
+        period_ms: None,
+        duration: Duration::from_secs(60),
+        sampling: Duration::from_secs(1),
+        metrics: Vec::new(),
+        load: true,
+    };
+    let mut bench = ScriptedBench::new(Vec::new());
+    let token = CancelToken::new();
+    let remote = token.clone();
+    // Runs only if the bench gives other tasks a turn.
+    tokio::spawn(async move { remote.cancel(Interrupt::Stopped) });
+
+    let seen = bench.run(&run, token).await.unwrap();
+
+    assert_eq!(seen.interrupted, Some(Interrupt::Stopped));
 }

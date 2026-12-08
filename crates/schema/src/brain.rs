@@ -103,6 +103,8 @@ pub enum WaitReason {
     HwdMonitorOnly,
     HwdGuardTripped,
     InvalidAnswer,
+    /// A test run could not be carried out or observed.
+    BenchFailed,
 }
 
 #[cfg(test)]
@@ -227,6 +229,7 @@ mod tests {
             WaitReason::HwdMonitorOnly,
             WaitReason::HwdGuardTripped,
             WaitReason::InvalidAnswer,
+            WaitReason::BenchFailed,
         ] {
             let j = serde_json::to_string(&w).unwrap();
             assert_eq!(serde_json::from_str::<WaitReason>(&j).unwrap(), w);

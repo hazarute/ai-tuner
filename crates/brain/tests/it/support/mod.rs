@@ -165,16 +165,21 @@ impl TestBench for ScriptedBench {
     fn run<'a>(
         &'a mut self,
         run: &'a BenchRun,
-        _cancel: CancelToken,
+        cancel: CancelToken,
     ) -> BoxFuture<'a, Result<Observation, BenchError>> {
         Box::pin(async move {
             self.runs.lock().unwrap().push(run.clone());
             if let Some(hook) = &mut self.hook {
                 hook(run);
             }
-            self.results
-                .pop_front()
-                .unwrap_or_else(|| Ok(clean_observation(run)))
+            // A real run takes time, during which it can be cancelled.
+            tokio::task::yield_now().await;
+            self.results.pop_front().unwrap_or_else(|| {
+                Ok(Observation {
+                    interrupted: cancel.reason(),
+                    ..clean_observation(run)
+                })
+            })
         })
     }
 

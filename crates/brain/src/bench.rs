@@ -101,6 +101,9 @@ pub enum BenchError {
     ZeroSampling,
     #[error("load generator: {0}")]
     Stress(#[from] StressError),
+    /// The run was told to stop, but nobody said why.
+    #[error("the run was cut short without a reason")]
+    CutShort,
     /// No telemetry sample could be read during the whole run.
     #[error("no telemetry: {0}")]
     Telemetry(HwdError),
@@ -229,6 +232,8 @@ impl LocalBench {
             done = work => done?,
             never = self.read_telemetry(run, &mut telemetry) => match never {},
         };
+        // The flag first: a token sets its reason before the flag.
+        let cut = cancel.flag().load(Ordering::SeqCst);
         let interrupted = cancel.reason();
         let mismatches = report.mismatch_count;
         let beyond_doubt = mismatches > 0 || interrupted.is_some();
@@ -249,11 +254,13 @@ impl LocalBench {
                 partial: Box::new(report),
             }));
         }
-        if let Some(failure) = telemetry.failure
-            && !telemetry.answered
-            && !beyond_doubt
-            && kernel_errors.is_empty()
-        {
+        if cut && !beyond_doubt && kernel_errors.is_empty() {
+            return Err(BenchError::CutShort);
+        }
+        if !telemetry.answered && !beyond_doubt && kernel_errors.is_empty() {
+            let failure = telemetry
+                .failure
+                .unwrap_or_else(|| HwdError::Unavailable("no answer during the whole run".into()));
             return Err(BenchError::Telemetry(failure));
         }
 
@@ -396,8 +403,14 @@ mod tests {
     use super::*;
     use crate::hwd_client::HelloInfo;
 
-    /// A daemon that only has telemetry: fixed samples, or none at all.
-    struct StubHwd(Option<Vec<Sample>>);
+    /// A daemon that only has telemetry.
+    enum StubHwd {
+        Answers(Vec<Sample>),
+        /// Refuses every request.
+        Gone,
+        /// Never answers.
+        Silent,
+    }
 
     fn unused<'a, T: 'a>() -> BoxFuture<'a, T> {
         Box::pin(async { panic!("the bench only reads telemetry") })
@@ -405,8 +418,13 @@ mod tests {
 
     impl HwdClient for StubHwd {
         fn telemetry(&self) -> BoxFuture<'_, Result<Vec<Sample>, HwdError>> {
-            let samples = self.0.clone();
-            Box::pin(async move { samples.ok_or_else(|| HwdError::Unavailable("gone".into())) })
+            Box::pin(async move {
+                match self {
+                    Self::Answers(samples) => Ok(samples.clone()),
+                    Self::Gone => Err(HwdError::Unavailable("gone".into())),
+                    Self::Silent => std::future::pending().await,
+                }
+            })
         }
         fn hello(&self) -> BoxFuture<'_, Result<HelloInfo, HwdError>> {
             unused()
@@ -471,11 +489,11 @@ mod tests {
     }
 
     fn hwd() -> Arc<StubHwd> {
-        Arc::new(StubHwd(Some(vec![
+        Arc::new(StubHwd::Answers(vec![
             sample("cpu.temp_c", 50.0),
             sample("cpu.package_w", f64::NAN),
             sample("gpu.temp_c", 40.0),
-        ])))
+        ]))
     }
 
     fn a_run(load: bool) -> BenchRun {
@@ -575,6 +593,8 @@ mod tests {
         let seen = asked.clone();
         let mut b = bench(hwd(), Arc::new(NoKernelLog), move |p, d, _| {
             seen.lock().unwrap().push((p.clone(), d));
+            // Long enough for a telemetry sample to be read.
+            std::thread::sleep(Duration::from_millis(30));
             Ok(report(p, 1, 1, 0))
         });
         for (kind, period_ms) in [
@@ -726,7 +746,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_without_any_telemetry_is_not_clean() {
-        let dead = Arc::new(StubHwd(None));
+        let dead = Arc::new(StubHwd::Gone);
         let clean = |p: &Pattern, _: Duration, _: &AtomicBool| {
             std::thread::sleep(Duration::from_millis(100));
             Ok(report(p, 100, 1, 0))
@@ -744,6 +764,47 @@ mod tests {
             Ok(report(p, 100, 1, 1))
         });
         let seen = b.run(&a_run(true), CancelToken::new()).await.unwrap();
+        assert_eq!(seen.mismatches, 1);
+    }
+
+    #[tokio::test]
+    async fn run_with_no_telemetry_answer_at_all_is_not_clean() {
+        let silent = Arc::new(StubHwd::Silent);
+        let mut b = bench(silent.clone(), Arc::new(NoKernelLog), |p, _, _| {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(report(p, 100, 1, 0))
+        });
+        let result = b.run(&a_run(true), CancelToken::new()).await;
+        assert!(
+            matches!(result, Err(BenchError::Telemetry(_))),
+            "{result:?}"
+        );
+
+        // A run cut short or showing a failure is still reported.
+        let token = CancelToken::new();
+        token.cancel(Interrupt::UserReturned);
+        let seen = b.run(&a_run(false), token).await.unwrap();
+        assert_eq!(seen.interrupted, Some(Interrupt::UserReturned));
+        let mut b = bench(silent, Arc::new(NoKernelLog), |p, _, _| {
+            Ok(report(p, 100, 1, 1))
+        });
+        let seen = b.run(&a_run(true), CancelToken::new()).await.unwrap();
+        assert_eq!(seen.mismatches, 1);
+    }
+
+    #[tokio::test]
+    async fn run_cancelled_without_a_reason_is_not_clean() {
+        let token = CancelToken::new();
+        token.flag().store(true, Ordering::SeqCst);
+        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog));
+        let result = b.run(&a_run(false), token.clone()).await;
+        assert!(matches!(result, Err(BenchError::CutShort)), "{result:?}");
+
+        // Evidence of an unstable setting is never thrown away.
+        let mut b = bench(hwd(), Arc::new(NoKernelLog), |p, _, _| {
+            Ok(report(p, 1, 1, 1))
+        });
+        let seen = b.run(&a_run(true), token).await.unwrap();
         assert_eq!(seen.mismatches, 1);
     }
 
