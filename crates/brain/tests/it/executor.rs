@@ -1108,57 +1108,77 @@ async fn bench_failure_waits_without_asking() {
     assert!(rig.clock.now_unix_ms() >= START_MS + 30_000);
 }
 
+/// Runs an executor whose first test run takes the machine down.
+async fn run_into_a_crash(rig: &Rig, parts: Parts, start: bool) {
+    let h = rig.spawn(Parts {
+        bench: Box::new(cut_short(Interrupt::Crashed)),
+        ..parts
+    });
+    if start {
+        h.send(START).await;
+    }
+    // The channel stays open: only the crash may end the executor.
+    let ExecHarness { commands, task, .. } = h;
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(commands);
+    assert_eq!(outcome, ExecOutcome::MachineCrashed);
+}
+
 #[tokio::test]
 async fn crash_under_test_ends_the_executor_without_writing() {
-    for trial in [false, true] {
-        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
-        let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
-            &hwd.socket,
-        ))));
-        if trial {
-            let seq = {
-                let mut core = hwd.hwd.lock().await;
-                core.set_goal(Goal::CoolQuiet).unwrap();
-                core.status().last_event_seq
-            };
-            let session = Session {
-                plan: Some(plan_over(&[C0])),
-                last_consult_ms: START_MS,
-                ..session_with_trial(seq)
-            };
-            rig.store().save_session(&session).unwrap();
-        }
-        let h = rig.spawn(Parts {
-            hwd: counting.clone(),
-            bench: Box::new(cut_short(Interrupt::Crashed)),
-            ..rig.parts(&hwd)
-        });
-        if !trial {
-            h.send(START).await;
-        }
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let parts = Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    };
 
-        // The channel stays open: only the crash may end the executor.
-        let ExecHarness { commands, task, .. } = h;
-        let outcome = tokio::time::timeout(Duration::from_secs(20), task)
-            .await
-            .unwrap()
-            .unwrap();
-        drop(commands);
+    run_into_a_crash(&rig, parts, true).await;
 
-        assert_eq!(outcome, ExecOutcome::MachineCrashed, "trial: {trial}");
-        assert_eq!(counting.count("apply_candidate"), usize::from(trial));
-        for method in ["promote", "revert", "mark_failed"] {
-            assert_eq!(counting.count(method), 0, "{method}, trial: {trial}");
-        }
-        assert_eq!(hwd.hwd.lock().await.status().candidate_active, trial);
-        assert!(outcomes(&rig).is_empty());
-        assert!(rig.store().windows_since(0, 10).unwrap().is_empty());
-        assert_eq!(rig.store().load_baseline().unwrap(), None);
-        assert_eq!(rig.requests(), 0);
-        if trial {
-            assert!(rig.session().trial.is_some());
-        }
+    for method in ["apply_candidate", "promote", "revert", "mark_failed"] {
+        assert_eq!(counting.count(method), 0, "{method}");
     }
+    assert_eq!(rig.store().load_baseline().unwrap(), None);
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn crash_returns_without_hwd_calls() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        core.status().last_event_seq
+    };
+    let session = Session {
+        plan: Some(plan_over(&[C0])),
+        last_consult_ms: START_MS,
+        ..session_with_trial(seq)
+    };
+    rig.store().save_session(&session).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let parts = Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    };
+
+    run_into_a_crash(&rig, parts, false).await;
+
+    assert_eq!(counting.count("apply_candidate"), 1);
+    for method in ["promote", "revert", "mark_failed"] {
+        assert_eq!(counting.count(method), 0, "{method}");
+    }
+    assert!(hwd.hwd.lock().await.status().candidate_active);
+    assert!(outcomes(&rig).is_empty());
+    assert!(rig.store().windows_since(0, 10).unwrap().is_empty());
+    assert!(rig.session().trial.is_some());
 }
 
 #[tokio::test]

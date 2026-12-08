@@ -221,11 +221,17 @@ impl Executor {
         knob: &KnobId,
         rejection: Rejection,
     ) {
-        self.record_trials(&trial.changes, TrialOutcome::Rejected);
-        let refused = trial
+        // The daemon stops at the first value it refuses; the others were
+        // not judged.
+        let judged: Vec<_> = trial
             .changes
             .iter()
             .filter(|change| &change.knob == knob)
+            .cloned()
+            .collect();
+        self.record_trials(&judged, TrialOutcome::Rejected);
+        let refused = judged
+            .iter()
             .map(|change| {
                 let rejection = rejection.clone();
                 refusal(change, RejectReason::Limit { rejection })

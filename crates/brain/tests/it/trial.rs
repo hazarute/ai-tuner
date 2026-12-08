@@ -334,6 +334,21 @@ async fn hwd_margin_rejection_at_apply() {
     );
 }
 
+/// The daemon stops at the value it refuses and judges no other.
+#[tokio::test]
+async fn daemon_refusal_is_recorded_for_the_refused_value_only() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    daemon_knows_a_failure(&hwd).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut session = with_trial(seq, &[(C0, -18), (C1, -5)]);
+    session.trial.as_mut().unwrap().base.insert(id(C0), -15);
+    rig.store().save_session(&session).unwrap();
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until(&mut h, |_| !rig.consults().is_empty()).await;
+
+    assert_eq!(outcomes(&rig), [(-18, TrialOutcome::Rejected)]);
+}
+
 #[tokio::test]
 async fn known_failure_blocks_trial_before_apply() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
@@ -519,6 +534,7 @@ async fn factory_reset_mid_run_ends_the_trial() {
     let session = rig.session();
     assert!(session.user_stopped && session.factory_reset_seen);
     assert_eq!((session.plan, session.trial), (None, None));
+    assert!(outcomes(&rig).is_empty());
     assert_eq!(hwd_calls.count("promote"), 0);
     assert_eq!(rig.requests(), 0);
 }
@@ -814,6 +830,15 @@ async fn failed_promote_takes_the_candidate_back() {
         .unwrap();
     let hwd_calls = counting(&hwd);
     hwd_calls.set_failing("promote", true);
+    let stored = Arc::new(Mutex::new(None));
+    let (seen, db) = (stored.clone(), rig.db());
+    hwd_calls.on_call(
+        "revert",
+        Box::new(move || {
+            let store = aituner_brain::HistoryStore::open(&db).unwrap();
+            *seen.lock().unwrap() = store.load_session().unwrap();
+        }),
+    );
     let mut h = rig.spawn(Parts {
         hwd: hwd_calls.clone(),
         ..rig.parts(&hwd)
@@ -821,6 +846,9 @@ async fn failed_promote_takes_the_candidate_back() {
     until_planned(&mut h).await;
 
     assert!(!hwd.hwd.lock().await.status().candidate_active);
+    // Taken back by the trial itself, not found left over afterwards.
+    let stored = stored.lock().unwrap().clone().expect("a revert");
+    assert!(stored.trial.is_some());
     assert!(outcomes(&rig).is_empty());
     assert!(
         rig.consults()[0]
