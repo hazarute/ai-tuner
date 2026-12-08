@@ -85,7 +85,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - Name only knobs of the current phase; while `monitoring`, only knobs of the plan.
 - Name each knob at most once across `actions` and `mark_done`. A knob already finished in this phase cannot change.
 - A value lies between the knob's `effective_min` and `effective_max`.
-- Above `factory` is allowed only when the goal is `push_limits`, for knobs with `above_factory_requires_push_limits` set to true.
+- For a knob whose `above_factory_requires_push_limits` is true, a value above `factory` is allowed only when the goal is `push_limits`.
 - The distance from `factory` is a multiple of `step`.
 - The distance from `current` is at most `max_delta_per_change`.
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch` or `crashed`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`.
@@ -138,13 +138,14 @@ fn messages(lang: Lang, instruction: &str, context: &impl Serialize) -> Vec<Chat
 mod tests {
     use super::*;
     use crate::check::{RejectReason, Rejected};
-    use crate::context::{ConsultReason, EventBrief};
+    use crate::context::{ConsultReason, EventBrief, TrialOutcome};
     use crate::extract::extract_json_object;
     use crate::provider::Role;
     use aituner_schema::{
-        ApiError, ConsultRule, ConsultTrigger, CoreSelector, DECISION_SCHEMA, Decision, EventKind,
-        Goal, KnobChange, KnobId, LogSource, MarkDone, MetricId, PLAN_SCHEMA, PatternKind, Phase,
-        PhaseTest, Plan, PlannedPattern, Rejection, Sampling, TestMode,
+        ApiError, ConsultRule, ConsultTrigger, CoreSelector, DECISION_SCHEMA, Decision, Direction,
+        EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, LogSource, MarkDone, MetricId,
+        PLAN_SCHEMA, PatternKind, Phase, PhaseTest, Plan, PlannedPattern, Rejection, Sampling,
+        TestMode, Unit,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -380,10 +381,8 @@ mod tests {
             .collect()
     }
 
-    /// The struct literals fail to compile when a field is added, and the
-    /// names come from serde, so a rename shows up as a missing name.
-    #[test]
-    fn system_prompt_spells_every_wire_name() {
+    /// A decision with every field of every nested type filled in.
+    fn full_decision() -> Decision {
         let plan = Plan {
             schema: PLAN_SCHEMA.into(),
             goal: Goal::CoolQuiet,
@@ -413,7 +412,7 @@ mod tests {
                 },
             }],
         };
-        let decision = Decision {
+        Decision {
             schema: DECISION_SCHEMA.into(),
             actions: vec![KnobChange {
                 knob: knob(),
@@ -426,15 +425,92 @@ mod tests {
             plan_revision: Some(plan.clone()),
             explain: "e".into(),
             next_consult_minutes: Some(30),
-        };
-        let mut names = Vec::new();
-        keys(&serde_json::to_value(&decision).unwrap(), &mut names);
-        names.extend(wire(&goals()));
+        }
+    }
+
+    /// Every enum value a plan can hold.
+    fn enum_names() -> Vec<String> {
+        let mut names = wire(&goals());
         names.extend(wire(&modes()));
         names.extend(wire(&kinds()));
         names.extend(wire(&log_sources()));
         names.extend(wire(&triggers()));
         names.extend(wire(&[CoreSelector::All, CoreSelector::Each]));
+        names
+    }
+
+    fn outcomes() -> Vec<TrialOutcome> {
+        use TrialOutcome::*;
+        variants(Passed, |o| match o {
+            Passed => Some(Mce),
+            Mce => Some(NvidiaXid),
+            NvidiaXid => Some(ComputeMismatch),
+            ComputeMismatch => Some(Crashed),
+            Crashed => Some(Thermal),
+            Thermal => Some(TrialOutcome::Rejected),
+            TrialOutcome::Rejected => Some(Interrupted),
+            Interrupted => Some(SteppedBack),
+            SteppedBack => None,
+        })
+    }
+
+    /// A name the prompt quotes must still exist, so renaming a context or
+    /// knob field cannot leave the prompt behind.
+    #[test]
+    fn system_prompt_quotes_only_existing_names() {
+        let state = KnobState {
+            spec: KnobSpec {
+                id: knob(),
+                unit: Unit::Step,
+                step: 1,
+                hw_min: -50,
+                hw_max: 30,
+                safe_min: -40,
+                safe_max: 10,
+                max_delta_per_change: 5,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 3,
+                above_factory_requires_push_limits: false,
+                readback: true,
+            },
+            factory: 0,
+            lkg: 0,
+            current: 0,
+            effective_min: -40,
+            effective_max: 10,
+        };
+        let mut plan_context = plan_context();
+        plan_context.knobs = vec![state.clone()];
+        let mut consult_context = consult_context();
+        consult_context.knobs = vec![state];
+
+        let mut known = Vec::new();
+        keys(&serde_json::to_value(&plan_context).unwrap(), &mut known);
+        keys(&serde_json::to_value(&consult_context).unwrap(), &mut known);
+        keys(&serde_json::to_value(full_decision()).unwrap(), &mut known);
+        known.extend(enum_names());
+        known.extend(wire(&outcomes()));
+
+        let prompt = system_prompt(Lang::En);
+        let quoted: Vec<&str> = prompt.split('`').skip(1).step_by(2).collect();
+        assert!(quoted.contains(&"max_delta_per_change"), "{quoted:?}");
+        for token in quoted {
+            if token == "cpu.co.coreN" {
+                continue;
+            }
+            for name in token.split('.') {
+                assert!(known.iter().any(|k| k == name), "`{token}`");
+            }
+        }
+    }
+
+    /// The struct literals fail to compile when a field is added, and the
+    /// names come from serde, so a rename shows up as a missing name.
+    #[test]
+    fn system_prompt_spells_every_wire_name() {
+        let mut names = Vec::new();
+        keys(&serde_json::to_value(full_decision()).unwrap(), &mut names);
+        names.extend(enum_names());
         assert!(names.iter().any(|n| n == "final"));
         assert!(names.iter().any(|n| n == "period_ms"));
 
