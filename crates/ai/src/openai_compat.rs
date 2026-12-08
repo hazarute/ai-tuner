@@ -194,9 +194,8 @@ impl Provider for OpenAiCompatible {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
-
     use serde_json::{Value, json};
+    use tokio::net::TcpSocket;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -461,18 +460,19 @@ mod tests {
 
     #[tokio::test]
     async fn connection_refused_is_unreachable() {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let result = client(format!("http://127.0.0.1:{port}"))
+        // Bound but never listening: connections are refused, and no other
+        // test's server can take the port while the socket lives.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let result = client(format!("http://{address}"))
             .complete(&request())
             .await;
         match result {
             Err(AiError::Unreachable(why)) => assert!(!why.contains(KEY), "{why}"),
             other => panic!("expected Unreachable, got {other:?}"),
         }
+        drop(socket);
     }
 
     #[test]
