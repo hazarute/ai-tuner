@@ -18,6 +18,10 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtId
 
 use crate::idle::{Publisher, SourceState};
 
+/// Longest the connection and the first round trip may take before the
+/// source is given up.
+const WAYLAND_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) struct WaylandSource {
     stop: Arc<AtomicBool>,
     conn: Connection,
@@ -44,11 +48,20 @@ impl WaylandSource {
     /// offer the idle-notify protocol.
     pub(crate) async fn start(threshold: Duration, publisher: Publisher) -> Option<WaylandSource> {
         let (ready_tx, ready_rx) = oneshot::channel();
+        let thread_publisher = publisher.clone();
         std::thread::Builder::new()
             .name("idle-wayland".into())
-            .spawn(move || run(threshold, publisher, ready_tx))
+            .spawn(move || run(threshold, thread_publisher, ready_tx))
             .ok()?;
-        ready_rx.await.ok()?
+        match tokio::time::timeout(WAYLAND_SETUP_TIMEOUT, ready_rx).await {
+            Ok(ready) => ready.ok()?,
+            Err(_) => {
+                // The setup thread may still finish later; it notices the
+                // closed channel and withdraws its state.
+                publisher.set_wayland(None);
+                None
+            }
+        }
     }
 }
 
@@ -59,6 +72,8 @@ fn run(threshold: Duration, publisher: Publisher, ready: oneshot::Sender<Option<
     };
     let stop = source.stop.clone();
     if ready.send(Some(source)).is_err() {
+        // The caller gave up waiting (setup timeout).
+        publisher.set_wayland(None);
         return;
     }
     while !stop.load(Ordering::SeqCst) {

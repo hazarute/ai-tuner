@@ -73,11 +73,18 @@ struct Ctx<'a> {
     /// Global iteration counter, shared by all workers.
     counter: &'a AtomicU64,
     fault: Fault,
+    /// Set by a worker that could not be pinned; the others stop between
+    /// iterations.
+    halt: AtomicBool,
+    /// Tests only: the worker (by position) whose pinning is made to fail.
+    fail_pin_worker: Option<usize>,
 }
 
 impl Ctx<'_> {
     fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.cancel.load(Ordering::Relaxed)
+            || self.halt.load(Ordering::Relaxed)
+            || Instant::now() >= self.deadline
     }
 
     fn iterate(&self, cpu: u32, load: Load, out: &mut Findings) {
@@ -122,6 +129,17 @@ fn find_cpu(cpu: u32) -> Result<core_affinity::CoreId, StressError> {
         .ok_or(StressError::InvalidCpu(cpu))
 }
 
+/// A report with nothing run yet, for failures before any worker started.
+fn empty_report(pattern: &Pattern) -> StressReport {
+    StressReport {
+        pattern: pattern.clone(),
+        ran_ms: 0,
+        iterations: 0,
+        mismatch_count: 0,
+        mismatches: Vec::new(),
+    }
+}
+
 fn resolve_cpus(pattern: &Pattern) -> Result<Vec<core_affinity::CoreId>, StressError> {
     match pattern {
         Pattern::SingleCoreLight { cpu }
@@ -130,7 +148,10 @@ fn resolve_cpus(pattern: &Pattern) -> Result<Vec<core_affinity::CoreId>, StressE
         Pattern::AllCoreHeavy { cpus } if cpus.is_empty() => {
             let all = available_cpus();
             if all.is_empty() {
-                Err(StressError::Affinity("no cpus available".to_string()))
+                Err(StressError::Affinity {
+                    message: "no cpus available".to_string(),
+                    partial: Box::new(empty_report(pattern)),
+                })
             } else {
                 Ok(all)
             }
@@ -140,16 +161,26 @@ fn resolve_cpus(pattern: &Pattern) -> Result<Vec<core_affinity::CoreId>, StressE
     }
 }
 
+/// Pins the current thread. Under test the hook can make worker
+/// `fail_pin_worker` fail, after a short pause so the others have started.
+fn pin(ctx: &Ctx<'_>, index: usize, core: core_affinity::CoreId) -> bool {
+    if ctx.fail_pin_worker == Some(index) {
+        std::thread::sleep(Duration::from_millis(50));
+        return false;
+    }
+    core_affinity::set_for_current(core)
+}
+
+/// `Err` carries only the message of a pinning failure.
 fn worker(
     ctx: &Ctx<'_>,
+    index: usize,
     core: core_affinity::CoreId,
     pattern: &Pattern,
-) -> Result<Findings, StressError> {
-    if !core_affinity::set_for_current(core) {
-        return Err(StressError::Affinity(format!(
-            "could not pin thread to cpu {}",
-            core.id
-        )));
+) -> Result<Findings, String> {
+    if !pin(ctx, index, core) {
+        ctx.halt.store(true, Ordering::Relaxed);
+        return Err(format!("could not pin thread to cpu {}", core.id));
     }
     let cpu = core.id as u32;
     let mut out = Findings::default();
@@ -189,6 +220,7 @@ fn run_inner(
     duration: Duration,
     cancel: &AtomicBool,
     fault: Fault,
+    fail_pin_worker: Option<usize>,
 ) -> Result<StressReport, StressError> {
     if duration.is_zero() {
         return Err(StressError::ZeroDuration);
@@ -210,19 +242,23 @@ fn run_inner(
         deadline,
         counter: &counter,
         fault,
+        halt: AtomicBool::new(false),
+        fail_pin_worker,
     };
 
     let mut mismatches = Vec::new();
     let mut mismatch_count = 0u64;
+    let mut pin_failure: Option<String> = None;
     if matches!(pattern, Pattern::Idle) {
         ctx.sleep_until(ctx.deadline);
     } else {
-        let results: Vec<Result<Findings, StressError>> = std::thread::scope(|s| {
+        let results: Vec<Result<Findings, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = cores
                 .iter()
-                .map(|&core| {
+                .enumerate()
+                .map(|(index, &core)| {
                     let ctx = &ctx;
-                    s.spawn(move || worker(ctx, core, pattern))
+                    s.spawn(move || worker(ctx, index, core, pattern))
                 })
                 .collect();
             handles
@@ -231,19 +267,32 @@ fn run_inner(
                 .collect()
         });
         for r in results {
-            let found = r?;
-            mismatch_count += found.count;
-            mismatches.extend(found.kept);
+            match r {
+                Ok(found) => {
+                    mismatch_count += found.count;
+                    mismatches.extend(found.kept);
+                }
+                Err(message) => {
+                    pin_failure.get_or_insert(message);
+                }
+            }
         }
     }
 
-    Ok(StressReport {
+    let report = StressReport {
         pattern: pattern.clone(),
         ran_ms: start.elapsed().as_millis() as u64,
         iterations: counter.load(Ordering::Relaxed),
         mismatch_count,
         mismatches,
-    })
+    };
+    match pin_failure {
+        Some(message) => Err(StressError::Affinity {
+            message,
+            partial: Box::new(report),
+        }),
+        None => Ok(report),
+    }
 }
 
 /// Run `pattern` for `duration` (or until `cancel` is set), verifying every iteration.
@@ -252,7 +301,7 @@ pub fn run(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::None)
+    run_inner(pattern, duration, cancel, Fault::None, None)
 }
 
 /// Like [`run`], but corrupts the computed result of exactly iteration
@@ -264,7 +313,13 @@ pub(crate) fn run_with_fault(
     cancel: &AtomicBool,
     fault_at_iteration: u64,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::At(fault_at_iteration))
+    run_inner(
+        pattern,
+        duration,
+        cancel,
+        Fault::At(fault_at_iteration),
+        None,
+    )
 }
 
 /// Like [`run_with_fault`], but corrupts every iteration.
@@ -274,7 +329,25 @@ pub(crate) fn run_with_fault_every_iteration(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::Every)
+    run_inner(pattern, duration, cancel, Fault::Every, None)
+}
+
+/// Like [`run_with_fault_every_iteration`], but pinning worker
+/// `fail_pin_worker` fails.
+#[cfg(test)]
+pub(crate) fn run_with_pin_failure(
+    pattern: &Pattern,
+    duration: Duration,
+    cancel: &AtomicBool,
+    fail_pin_worker: usize,
+) -> Result<StressReport, StressError> {
+    run_inner(
+        pattern,
+        duration,
+        cancel,
+        Fault::Every,
+        Some(fail_pin_worker),
+    )
 }
 
 #[cfg(test)]
@@ -344,6 +417,32 @@ mod tests {
         assert!(r.mismatch_count > 10, "count {}", r.mismatch_count);
         assert!(r.mismatches.len() <= 10);
         assert_eq!(r.mismatch_count, r.iterations);
+    }
+
+    #[test]
+    fn pin_failure_stops_other_workers_and_keeps_partial() {
+        if available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        let err = run_with_pin_failure(
+            &Pattern::AllCoreHeavy { cpus: vec![0, 1] },
+            Duration::from_secs(10),
+            &cancel,
+            0,
+        )
+        .expect_err("pinning worker 0 fails");
+        assert!(t.elapsed() < MS(500), "took {:?}", t.elapsed());
+        let StressError::Affinity { message, partial } = err else {
+            panic!("expected Affinity, got {err:?}");
+        };
+        assert!(message.contains("cpu 0"), "{message}");
+        assert!(partial.mismatch_count > 0, "{partial:?}");
+        assert!(!partial.mismatches.is_empty());
+        assert!(partial.iterations > 0);
+        assert!(!cancel.load(Ordering::Relaxed), "caller's flag untouched");
     }
 
     #[test]

@@ -51,6 +51,7 @@ name = "aituner-platform-linux"
 version = "0.1.0"
 dependencies = [
  "aituner-platform",
+ "futures-core",
  "serde_json",
  "tempfile",
  "tokio",

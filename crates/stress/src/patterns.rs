@@ -47,6 +47,11 @@ pub enum StressError {
     ZeroDuration,
     #[error("transition period must not be zero")]
     ZeroPeriod,
-    #[error("cpu affinity: {0}")]
-    Affinity(String),
+    /// A worker could not be pinned to its CPU. The other workers were
+    /// stopped; `partial` holds everything found up to that point.
+    #[error("cpu affinity: {message}")]
+    Affinity {
+        message: String,
+        partial: Box<StressReport>,
+    },
 }

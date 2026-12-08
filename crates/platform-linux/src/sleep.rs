@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 
 use aituner_platform::{PlatformError, SleepEvent, SleepEvents};
-use zbus::export::futures_core::Stream;
+use futures_core::Stream;
 use zbus::proxy::{Builder, CacheProperties};
 use zbus::{Connection, Proxy, proxy::SignalStream};
 

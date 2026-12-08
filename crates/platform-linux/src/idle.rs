@@ -10,6 +10,9 @@ use tokio::sync::watch;
 use crate::idle_logind::LogindSource;
 use crate::idle_wayland::WaylandSource;
 
+/// Shortest idle threshold the monitor accepts.
+const MIN_THRESHOLD: Duration = Duration::from_secs(1);
+
 /// What one source reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
@@ -79,11 +82,12 @@ pub struct IdleMonitor {
 
 impl IdleMonitor {
     /// Starts both sources. Succeeds when neither is available; `current`
-    /// is then `Unknown`. Fails only for a zero threshold.
+    /// is then `Unknown` and [`IdleMonitor::has_source`] is false. Fails only
+    /// for a threshold shorter than one second.
     pub async fn start(threshold: Duration) -> Result<IdleMonitor, PlatformError> {
-        if threshold.is_zero() {
-            return Err(PlatformError::Parse(
-                "idle threshold must not be zero".into(),
+        if threshold < MIN_THRESHOLD {
+            return Err(PlatformError::Unsupported(
+                "idle threshold must be at least 1 s".into(),
             ));
         }
         let (publisher, rx) = Publisher::new();
@@ -94,6 +98,12 @@ impl IdleMonitor {
             _wayland: wayland,
             _logind: logind,
         })
+    }
+
+    /// True when at least one source (Wayland or logind) started. Without
+    /// one, `current` stays `Unknown` forever.
+    pub fn has_source(&self) -> bool {
+        self._wayland.is_some() || self._logind.is_some()
     }
 
     pub fn current(&self) -> Activity {
@@ -150,6 +160,15 @@ mod tests {
     #[tokio::test]
     async fn zero_threshold_is_error() {
         assert!(IdleMonitor::start(Duration::ZERO).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sub_second_threshold_is_error() {
+        let err = IdleMonitor::start(Duration::from_millis(999))
+            .await
+            .err()
+            .expect("999 ms is rejected");
+        assert!(matches!(err, PlatformError::Unsupported(_)), "{err:?}");
     }
 
     #[tokio::test]

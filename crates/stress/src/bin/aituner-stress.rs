@@ -125,13 +125,28 @@ fn main() -> ExitCode {
         },
         Err(e) => {
             eprintln!("aituner-stress: {e}");
-            match e {
-                StressError::InvalidCpu(_)
-                | StressError::ZeroDuration
-                | StressError::ZeroPeriod => ExitCode::from(2),
-                StressError::Affinity(_) => ExitCode::FAILURE,
+            if let Some(json) = partial_report_line(&e) {
+                println!("{json}");
             }
+            ExitCode::from(error_exit_code(&e))
         }
+    }
+}
+
+/// Exit code for a run that could not complete.
+fn error_exit_code(error: &StressError) -> u8 {
+    match error {
+        StressError::InvalidCpu(_) | StressError::ZeroDuration | StressError::ZeroPeriod => 2,
+        StressError::Affinity { .. } => 1,
+    }
+}
+
+/// The report found before a pinning failure, as one JSON line. Other
+/// errors carry none.
+fn partial_report_line(error: &StressError) -> Option<String> {
+    match error {
+        StressError::Affinity { partial, .. } => serde_json::to_string(partial).ok(),
+        _ => None,
     }
 }
 
@@ -217,6 +232,37 @@ mod tests {
         ] {
             assert_eq!(usage_error(args), 2, "{args:?}");
         }
+    }
+
+    #[test]
+    fn affinity_failure_prints_partial_report() {
+        use aituner_stress::{Mismatch, StressReport};
+        let partial = StressReport {
+            pattern: Pattern::AllCoreHeavy { cpus: vec![0, 1] },
+            ran_ms: 60,
+            iterations: 4,
+            mismatch_count: 3,
+            mismatches: vec![Mismatch {
+                cpu: 1,
+                workload: "heavy".into(),
+                detail: "x".into(),
+            }],
+        };
+        let error = StressError::Affinity {
+            message: "could not pin thread to cpu 0".into(),
+            partial: Box::new(partial.clone()),
+        };
+        assert_eq!(error_exit_code(&error), 1);
+        let line = partial_report_line(&error).expect("partial report is printed");
+        assert!(!line.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<StressReport>(&line).unwrap(),
+            partial
+        );
+        assert_eq!(error_exit_code(&StressError::InvalidCpu(9)), 2);
+        assert_eq!(error_exit_code(&StressError::ZeroDuration), 2);
+        assert_eq!(error_exit_code(&StressError::ZeroPeriod), 2);
+        assert!(partial_report_line(&StressError::ZeroPeriod).is_none());
     }
 
     #[test]
