@@ -163,6 +163,12 @@ impl TestBench for LocalBench {
     }
 }
 
+/// What the load did, and why it stopped early if pinning failed.
+struct LoadOutcome {
+    report: StressReport,
+    pin_failure: Option<String>,
+}
+
 /// What the telemetry reader collected during one run.
 #[derive(Default)]
 struct Telemetry {
@@ -200,19 +206,31 @@ impl LocalBench {
         let mut telemetry = Telemetry::default();
         let work = async {
             if run.load {
-                let report = self.run_load(pattern, run.duration, &cancel).await?;
-                Ok::<_, BenchError>((report.ran_ms, report.iterations, report.mismatch_count))
+                self.run_load(pattern, run.duration, &cancel).await
             } else {
                 let ran = wait(run.duration, &cancel).await;
-                Ok((u64::try_from(ran.as_millis()).unwrap_or(u64::MAX), 0, 0))
+                Ok(LoadOutcome {
+                    report: StressReport {
+                        pattern,
+                        ran_ms: u64::try_from(ran.as_millis()).unwrap_or(u64::MAX),
+                        iterations: 0,
+                        mismatch_count: 0,
+                        mismatches: Vec::new(),
+                    },
+                    pin_failure: None,
+                })
             }
         };
         // Dropping the reader also abandons a request that hangs.
-        let (ran_ms, iterations, mismatches) = tokio::select! {
+        let LoadOutcome {
+            report,
+            pin_failure,
+        } = tokio::select! {
             done = work => done?,
             never = self.read_telemetry(run, &mut telemetry) => match never {},
         };
         let interrupted = cancel.reason();
+        let mismatches = report.mismatch_count;
         let beyond_doubt = mismatches > 0 || interrupted.is_some();
 
         let kernel_errors = match self.read_kernel_log(started_unix_ms).await {
@@ -220,6 +238,17 @@ impl LocalBench {
             Err(_) if beyond_doubt => Vec::new(),
             Err(e) => return Err(e),
         };
+        // A load that could not be placed on its CPUs tested too little to
+        // count as passed.
+        if let Some(message) = pin_failure
+            && !beyond_doubt
+            && kernel_errors.is_empty()
+        {
+            return Err(BenchError::Stress(StressError::Affinity {
+                message,
+                partial: Box::new(report),
+            }));
+        }
         if let Some(failure) = telemetry.failure
             && !telemetry.answered
             && !beyond_doubt
@@ -228,10 +257,11 @@ impl LocalBench {
             return Err(BenchError::Telemetry(failure));
         }
 
+        let ran_ms = report.ran_ms;
         let iterations_per_s = if ran_ms == 0 {
             0.0
         } else {
-            iterations as f64 / (ran_ms as f64 / 1000.0)
+            report.iterations as f64 / (ran_ms as f64 / 1000.0)
         };
         let window = WindowSummary {
             phase_id: run.phase_id.clone(),
@@ -266,7 +296,7 @@ impl LocalBench {
         pattern: Pattern,
         duration: Duration,
         cancel: &CancelToken,
-    ) -> Result<StressReport, BenchError> {
+    ) -> Result<LoadOutcome, BenchError> {
         let cancelled = cancel.flag();
         // A flag of its own: abandoning a run must not cancel the token,
         // which may serve further runs.
@@ -283,9 +313,15 @@ impl LocalBench {
             }
         };
         match joined.map_err(|e| BenchError::Task(e.to_string()))? {
-            Ok(report) => Ok(report),
+            Ok(report) => Ok(LoadOutcome {
+                report,
+                pin_failure: None,
+            }),
             // What ran before the pinning failed still counts.
-            Err(StressError::Affinity { partial, .. }) => Ok(*partial),
+            Err(StressError::Affinity { message, partial }) => Ok(LoadOutcome {
+                report: *partial,
+                pin_failure: Some(message),
+            }),
             Err(e) => Err(e.into()),
         }
     }
@@ -634,6 +670,26 @@ mod tests {
         assert_eq!(seen.mismatches, 4);
         assert_eq!(seen.window.iterations_per_s, 0.0);
         assert_eq!(seen.window.minutes, 0);
+    }
+
+    #[tokio::test]
+    async fn pin_failure_without_findings_is_not_clean() {
+        let mut b = bench(hwd(), Arc::new(NoKernelLog), |p, _, _| {
+            Err(StressError::Affinity {
+                message: "cpu 3".into(),
+                partial: Box::new(report(p, 40, 5, 0)),
+            })
+        });
+
+        let result = b.run(&a_run(true), CancelToken::new()).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(BenchError::Stress(StressError::Affinity { .. }))
+            ),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
