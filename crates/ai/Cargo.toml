@@ -1,0 +1,13 @@
+[package]
+name = "aituner-ai"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Provider contract and tolerant answer parsing for AI Tuner"
+
+[dependencies]
+aituner-schema = { path = "../schema" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
