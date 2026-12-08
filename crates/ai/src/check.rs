@@ -98,7 +98,7 @@ impl PlanIssue {
 }
 
 /// Outcome of checking a decision: what may be acted on and what was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionReview {
     pub accepted: Vec<KnobChange>,
     pub done: Vec<MarkDone>,

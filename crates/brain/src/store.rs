@@ -1,0 +1,850 @@
+//! The history kept in SQLite: model calls, plans, decisions, trials,
+//! measurement windows and the state of the running session.
+//!
+//! API keys are never written here.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use aituner_ai::CallRecord;
+use aituner_ai::check::{DecisionReview, Rejected};
+use aituner_ai::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord, WindowSummary};
+use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE llm_calls (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT,
+    purpose TEXT NOT NULL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    cost_usd REAL,
+    request_json TEXT NOT NULL,
+    response_text TEXT NOT NULL,
+    ok INTEGER NOT NULL
+);
+CREATE TABLE plans (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    goal TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE TABLE decisions (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    review_json TEXT NOT NULL
+);
+CREATE TABLE trials (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    goal TEXT NOT NULL,
+    knob TEXT NOT NULL,
+    value INTEGER NOT NULL,
+    outcome TEXT NOT NULL
+);
+CREATE TABLE windows (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    phase_id TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE TABLE baseline (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    at_factory INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE TABLE session (
+    key TEXT PRIMARY KEY,
+    json TEXT NOT NULL
+);
+";
+
+/// The one row of the `session` table.
+const SESSION_KEY: &str = "current";
+
+/// Why the history could not be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("history database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("history record: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("history database has unknown schema version {0}")]
+    Version(i64),
+}
+
+/// Money spent on model calls in one month.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonthCost {
+    /// Sum over the calls whose price is known.
+    pub usd: f64,
+    /// Calls without a known price.
+    pub unknown_calls: u32,
+}
+
+/// Everything the brain needs to carry on after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub goal: Goal,
+    pub test_mode: TestMode,
+    pub user_stopped: bool,
+    pub plan: Option<Plan>,
+    pub phase_index: usize,
+    pub done_knobs: Vec<KnobId>,
+    pub last_event_seq: Option<u64>,
+    pub last_consult_ms: u64,
+    pub next_consult_minutes: Option<u32>,
+    pub last_check_ms: u64,
+    pub pending_reasons: Vec<ConsultReason>,
+    pub pending_events: Vec<EventBrief>,
+    pub pending_rejections: Vec<Rejected>,
+    pub trial: Option<PendingTrial>,
+    pub invalid_answers: u32,
+    pub rejected_only_consults: u32,
+    pub factory_reset_seen: bool,
+    pub stage: Stage,
+    pub waiting: Option<WaitReason>,
+}
+
+impl Session {
+    /// Whether every phase of the plan has been gone through.
+    pub fn is_monitoring(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|plan| self.phase_index >= plan.phases.len())
+    }
+}
+
+/// Changes under test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTrial {
+    pub changes: Vec<KnobChange>,
+    /// Knobs to count as finished if the trial passes.
+    pub done_after: Vec<KnobId>,
+    /// Values from before the changes.
+    pub base: BTreeMap<KnobId, i32>,
+    pub interruptions: u32,
+}
+
+/// The history database.
+#[derive(Debug)]
+pub struct HistoryStore {
+    conn: Connection,
+}
+
+impl HistoryStore {
+    /// Opens the database at `path`, creating it if needed. Its directory
+    /// must exist.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::prepare(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    /// Creates the tables of a new database and refuses an unknown one.
+    fn prepare(mut conn: Connection) -> Result<Self, StoreError> {
+        let tx = conn.transaction()?;
+        match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            other => return Err(StoreError::Version(other)),
+        }
+        tx.commit()?;
+        Ok(Self { conn })
+    }
+
+    pub fn record_call(
+        &self,
+        provider: &str,
+        call: &CallRecord,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (ok, text) = match &call.response {
+            Ok(text) => (true, text),
+            Err(error) => (false, error),
+        };
+        self.conn.execute(
+            "INSERT INTO llm_calls (at_ms, provider, model, purpose, prompt_tokens,
+                 completion_tokens, cost_usd, request_json, response_text, ok)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                db_ms(at_ms),
+                provider,
+                call.model,
+                wire_name(&call.purpose)?,
+                call.usage.map(|usage| usage.prompt_tokens),
+                call.usage.map(|usage| usage.completion_tokens),
+                call.usage.and_then(|usage| usage.cost_usd),
+                serde_json::to_string(&call.request)?,
+                text,
+                ok,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The cost of the UTC calendar month that holds `at_ms`.
+    pub fn month_cost(&self, at_ms: u64) -> Result<MonthCost, StoreError> {
+        let (start, end) = self.period(at_ms, "start of month", "+1 month")?;
+        let cost = self.conn.query_row(
+            "SELECT TOTAL(cost_usd), COUNT(*) - COUNT(cost_usd) FROM llm_calls
+             WHERE at_ms >= ?1 AND at_ms < ?2",
+            [start, end],
+            |row| {
+                Ok(MonthCost {
+                    usd: row.get(0)?,
+                    unknown_calls: row.get(1)?,
+                })
+            },
+        )?;
+        Ok(cost)
+    }
+
+    /// The number of calls on the UTC day that holds `at_ms`.
+    pub fn calls_on_day(&self, at_ms: u64) -> Result<u32, StoreError> {
+        let (start, end) = self.period(at_ms, "start of day", "+1 day")?;
+        let calls = self.conn.query_row(
+            "SELECT COUNT(*) FROM llm_calls WHERE at_ms >= ?1 AND at_ms < ?2",
+            [start, end],
+            |row| row.get(0),
+        )?;
+        Ok(calls)
+    }
+
+    /// The bounds in milliseconds, end excluded, of the UTC period holding
+    /// `at_ms`, given as SQLite date modifiers.
+    fn period(&self, at_ms: u64, start: &str, length: &str) -> Result<(i64, i64), StoreError> {
+        let bounds = self.conn.query_row(
+            "SELECT unixepoch(?1, 'unixepoch', ?2) * 1000,
+                    unixepoch(?1, 'unixepoch', ?2, ?3) * 1000",
+            params![db_ms(at_ms) / 1000, start, length],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(bounds)
+    }
+
+    pub fn save_plan(&self, plan: &Plan, at_ms: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO plans (at_ms, goal, json) VALUES (?1, ?2, ?3)",
+            params![
+                db_ms(at_ms),
+                wire_name(&plan.goal)?,
+                serde_json::to_string(plan)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_decision(
+        &self,
+        decision: &Decision,
+        review: &DecisionReview,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO decisions (at_ms, json, review_json) VALUES (?1, ?2, ?3)",
+            params![
+                db_ms(at_ms),
+                serde_json::to_string(decision)?,
+                serde_json::to_string(review)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_trial(&self, trial: &TrialRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO trials (at_ms, goal, knob, value, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                db_ms(trial.at_unix_ms),
+                wire_name(&trial.goal)?,
+                trial.knob.as_str(),
+                trial.value,
+                wire_name(&trial.outcome)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All trials, oldest first.
+    pub fn trials(&self) -> Result<Vec<TrialRecord>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT at_ms, goal, knob, value, outcome FROM trials ORDER BY at_ms, id")?;
+        let mut rows = statement.query([])?;
+        let mut trials = Vec::new();
+        while let Some(row) = rows.next()? {
+            trials.push(TrialRecord {
+                at_unix_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                goal: from_wire_name(row.get(1)?)?,
+                knob: from_wire_name(row.get(2)?)?,
+                value: row.get(3)?,
+                outcome: from_wire_name(row.get(4)?)?,
+            });
+        }
+        Ok(trials)
+    }
+
+    /// One trial for each knob value, newest first, at most `limit`. A value
+    /// that ever failed is shown by its newest failure.
+    pub fn history_for_prompt(&self, limit: usize) -> Result<Vec<TrialRecord>, StoreError> {
+        // The position in `trials` orders the rows in time.
+        let mut chosen: BTreeMap<(KnobId, i32), (usize, TrialRecord)> = BTreeMap::new();
+        for (position, trial) in self.trials()?.into_iter().enumerate() {
+            let key = (trial.knob.clone(), trial.value);
+            let hides_failure = chosen
+                .get(&key)
+                .is_some_and(|(_, kept)| is_failure(kept.outcome) && !is_failure(trial.outcome));
+            if !hides_failure {
+                chosen.insert(key, (position, trial));
+            }
+        }
+        let mut history: Vec<_> = chosen.into_values().collect();
+        history.sort_by_key(|(position, _)| Reverse(*position));
+        history.truncate(limit);
+        Ok(history.into_iter().map(|(_, trial)| trial).collect())
+    }
+
+    /// The values at which each knob failed, in ascending order.
+    pub fn failure_points(&self) -> Result<BTreeMap<KnobId, Vec<i32>>, StoreError> {
+        let mut points: BTreeMap<KnobId, BTreeSet<i32>> = BTreeMap::new();
+        for trial in self.trials()? {
+            if is_failure(trial.outcome) {
+                points.entry(trial.knob).or_default().insert(trial.value);
+            }
+        }
+        Ok(points
+            .into_iter()
+            .map(|(knob, values)| (knob, values.into_iter().collect()))
+            .collect())
+    }
+
+    pub fn record_window(&self, window: &WindowSummary, at_ms: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO windows (at_ms, phase_id, json) VALUES (?1, ?2, ?3)",
+            params![
+                db_ms(at_ms),
+                window.phase_id,
+                serde_json::to_string(window)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The newest `limit` windows recorded at or after `at_ms`, oldest first.
+    pub fn windows_since(
+        &self,
+        at_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<WindowSummary>, StoreError> {
+        // SQLite reads a negative limit as no limit.
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.conn.prepare(
+            "SELECT json FROM
+                 (SELECT id, at_ms, json FROM windows WHERE at_ms >= ?1
+                  ORDER BY at_ms DESC, id DESC LIMIT ?2)
+             ORDER BY at_ms, id",
+        )?;
+        let mut rows = statement.query([db_ms(at_ms), limit])?;
+        let mut windows = Vec::new();
+        while let Some(row) = rows.next()? {
+            windows.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(windows)
+    }
+
+    pub fn save_baseline(
+        &self,
+        at_factory: bool,
+        windows: &[WindowSummary],
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO baseline (at_ms, at_factory, json) VALUES (?1, ?2, ?3)",
+            params![db_ms(at_ms), at_factory, serde_json::to_string(windows)?],
+        )?;
+        Ok(())
+    }
+
+    /// The newest baseline: whether it was taken at factory settings, and its
+    /// windows.
+    pub fn load_baseline(&self) -> Result<Option<(bool, Vec<WindowSummary>)>, StoreError> {
+        let row: Option<(bool, String)> = self
+            .conn
+            .query_row(
+                "SELECT at_factory, json FROM baseline ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(at_factory, json)| Ok((at_factory, serde_json::from_str(&json)?)))
+            .transpose()
+    }
+
+    pub fn save_session(&self, session: &Session) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO session (key, json) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET json = excluded.json",
+            params![SESSION_KEY, serde_json::to_string(session)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session(&self) -> Result<Option<Session>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM session WHERE key = ?1",
+                [SESSION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+    }
+}
+
+fn is_failure(outcome: TrialOutcome) -> bool {
+    matches!(
+        outcome,
+        TrialOutcome::Mce
+            | TrialOutcome::NvidiaXid
+            | TrialOutcome::ComputeMismatch
+            | TrialOutcome::Crashed
+    )
+}
+
+/// SQLite integers are signed.
+fn db_ms(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// The name a unit variant or an id has in JSON.
+fn wire_name<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    Ok(serde_json::from_value(serde_json::to_value(value)?)?)
+}
+
+fn from_wire_name<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
+    Ok(serde_json::from_value(name.into())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_ai::check::RejectReason;
+    use aituner_ai::{ChatMessage, Purpose, Role, Usage};
+    use aituner_schema::{DECISION_SCHEMA, MarkDone};
+
+    use super::*;
+
+    const NOV_1: u64 = 1_793_491_200_000;
+    const NOV_30_NOON: u64 = 1_796_040_000_000;
+    const DEC_1: u64 = 1_796_083_200_000;
+    const DEC_8: u64 = 1_796_688_000_000;
+    const DEC_8_NOON: u64 = 1_796_731_200_000;
+    const DEC_9: u64 = 1_796_774_400_000;
+    const JAN_1: u64 = 1_798_761_600_000;
+
+    fn store() -> HistoryStore {
+        HistoryStore::open_in_memory().unwrap()
+    }
+
+    fn knob(core: u32) -> KnobId {
+        KnobId::try_from(format!("cpu.co.core{core}").as_str()).unwrap()
+    }
+
+    fn call(cost_usd: Option<f64>) -> CallRecord {
+        CallRecord {
+            purpose: Purpose::Decision,
+            request: vec![ChatMessage {
+                role: Role::User,
+                content: "question".into(),
+            }],
+            response: Ok("answer".into()),
+            usage: Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                cost_usd,
+            }),
+            model: Some("m".into()),
+        }
+    }
+
+    fn trial(core: u32, value: i32, outcome: TrialOutcome, at: u64) -> TrialRecord {
+        TrialRecord {
+            goal: Goal::CoolPerformance,
+            knob: knob(core),
+            value,
+            outcome,
+            at_unix_ms: at,
+        }
+    }
+
+    fn window(phase_id: &str) -> WindowSummary {
+        serde_json::from_value(serde_json::json!({
+            "phase_id": phase_id,
+            "pattern": "cpu_single_core_light",
+            "cpu": 2,
+            "minutes": 10,
+            "load": true,
+            "metrics": [{"metric": "cpu.temp_c", "min": 40.1, "avg": 55.5, "max": 71.0, "p95": 69.3}],
+            "iterations_per_s": 123.456,
+            "mismatches": 0,
+            "kernel_errors": []
+        }))
+        .unwrap()
+    }
+
+    fn plan() -> Plan {
+        serde_json::from_value(serde_json::json!({
+            "schema": "aituner.plan/1",
+            "goal": "cool_quiet",
+            "phases": [{
+                "id": "a",
+                "knobs": ["cpu.co.core0"],
+                "test": {
+                    "mode": "idle_only",
+                    "patterns": [{"kind": "cpu_single_core_light", "core": "each", "minutes": 5}]
+                }
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn session() -> Session {
+        Session {
+            goal: Goal::CoolQuiet,
+            test_mode: TestMode::IdleOnly,
+            user_stopped: false,
+            plan: Some(plan()),
+            phase_index: 0,
+            done_knobs: vec![knob(1)],
+            last_event_seq: Some(7),
+            last_consult_ms: DEC_8,
+            next_consult_minutes: Some(45),
+            last_check_ms: DEC_8_NOON,
+            pending_reasons: vec![ConsultReason::Crash, ConsultReason::Rejected],
+            pending_events: vec![
+                EventBrief::CandidateCrashed {
+                    values: BTreeMap::from([(knob(0), -30)]),
+                },
+                EventBrief::HardwareChanged,
+            ],
+            pending_rejections: vec![Rejected::Action {
+                knob: knob(0),
+                value: -99,
+                reason: RejectReason::UnknownKnob,
+            }],
+            trial: Some(PendingTrial {
+                changes: vec![KnobChange {
+                    knob: knob(0),
+                    value: -10,
+                }],
+                done_after: vec![knob(0)],
+                base: BTreeMap::from([(knob(0), -5)]),
+                interruptions: 1,
+            }),
+            invalid_answers: 2,
+            rejected_only_consults: 1,
+            factory_reset_seen: true,
+            stage: Stage::Waiting,
+            waiting: Some(WaitReason::CallLimit),
+        }
+    }
+
+    #[test]
+    fn store_round_trips_session() {
+        let store = store();
+        assert_eq!(store.load_session().unwrap(), None);
+        let mut session = session();
+        store.save_session(&session).unwrap();
+        assert_eq!(store.load_session().unwrap(), Some(session.clone()));
+
+        session.phase_index = 1;
+        session.trial = None;
+        store.save_session(&session).unwrap();
+        assert_eq!(store.load_session().unwrap(), Some(session));
+    }
+
+    #[test]
+    fn session_monitors_after_the_last_phase() {
+        let mut session = session();
+        assert!(!session.is_monitoring());
+        session.phase_index = 1;
+        assert!(session.is_monitoring());
+        session.plan = None;
+        assert!(!session.is_monitoring());
+    }
+
+    #[test]
+    fn month_cost_sums_known_and_counts_unknown() {
+        let store = store();
+        assert_eq!(
+            store.month_cost(DEC_8).unwrap(),
+            MonthCost {
+                usd: 0.0,
+                unknown_calls: 0
+            }
+        );
+        for (cost, at) in [
+            (Some(0.5), DEC_1),
+            (None, DEC_8),
+            (Some(0.25), JAN_1 - 1),
+            (Some(9.0), NOV_30_NOON),
+            (Some(9.0), DEC_1 - 1),
+            (Some(9.0), JAN_1),
+        ] {
+            store.record_call("openrouter", &call(cost), at).unwrap();
+        }
+        assert_eq!(
+            store.month_cost(DEC_8_NOON).unwrap(),
+            MonthCost {
+                usd: 0.75,
+                unknown_calls: 1
+            }
+        );
+        assert_eq!(store.month_cost(NOV_1).unwrap().usd, 18.0);
+    }
+
+    #[test]
+    fn calls_on_day_counts_utc_day() {
+        let store = store();
+        for at in [DEC_8 - 1, DEC_8, DEC_8_NOON, DEC_9 - 1, DEC_9] {
+            store.record_call("groq", &call(None), at).unwrap();
+        }
+        assert_eq!(store.calls_on_day(DEC_8_NOON).unwrap(), 3);
+        assert_eq!(store.calls_on_day(DEC_9).unwrap(), 1);
+        assert_eq!(store.calls_on_day(JAN_1).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_call_is_stored_as_not_ok() {
+        let store = store();
+        let failed = CallRecord {
+            response: Err("the provider is rate limiting requests".into()),
+            usage: None,
+            model: None,
+            ..call(None)
+        };
+        store.record_call("groq", &failed, DEC_8).unwrap();
+        let row = store
+            .conn
+            .query_row(
+                "SELECT ok, response_text, prompt_tokens, completion_tokens, cost_usd,
+                        model, provider, purpose, request_json FROM llm_calls",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<u32>>(2)?,
+                        row.get::<_, Option<u32>>(3)?,
+                        row.get::<_, Option<f64>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert!(!row.0);
+        assert_eq!(row.1, "the provider is rate limiting requests");
+        assert_eq!((row.2, row.3, row.4, row.5), (None, None, None, None));
+        assert_eq!((row.6.as_str(), row.7.as_str()), ("groq", "decision"));
+        let request: Vec<ChatMessage> = serde_json::from_str(&row.8).unwrap();
+        assert_eq!(request, failed.request);
+        assert_eq!(store.month_cost(DEC_8).unwrap().unknown_calls, 1);
+    }
+
+    #[test]
+    fn plan_decision_and_review_round_trip() {
+        let store = store();
+        let plan = plan();
+        store.save_plan(&plan, DEC_8).unwrap();
+        let (goal, json): (String, String) = store
+            .conn
+            .query_row("SELECT goal, json FROM plans", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(goal, "cool_quiet");
+        assert_eq!(serde_json::from_str::<Plan>(&json).unwrap(), plan);
+
+        let done = MarkDone {
+            knob: knob(1),
+            final_value: -12,
+        };
+        let change = KnobChange {
+            knob: knob(0),
+            value: -10,
+        };
+        let decision = Decision {
+            schema: DECISION_SCHEMA.into(),
+            actions: vec![change.clone()],
+            mark_done: vec![done.clone()],
+            plan_revision: Some(plan),
+            explain: "why".into(),
+            next_consult_minutes: Some(999),
+        };
+        let review = DecisionReview {
+            accepted: vec![change],
+            done: vec![done],
+            rejected: vec![Rejected::NextConsult {
+                value: 999,
+                min: 5,
+                max: 360,
+            }],
+            next_consult_minutes: None,
+        };
+        store.save_decision(&decision, &review, DEC_8).unwrap();
+        let (json, review_json): (String, String) = store
+            .conn
+            .query_row("SELECT json, review_json FROM decisions", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Decision>(&json).unwrap(), decision);
+        assert_eq!(
+            serde_json::from_str::<DecisionReview>(&review_json).unwrap(),
+            review
+        );
+    }
+
+    #[test]
+    fn history_for_prompt_keeps_latest_per_value_and_limits() {
+        use TrialOutcome::{ComputeMismatch, Interrupted, Mce, Passed, Rejected, Thermal};
+        let store = store();
+        let other_goal = TrialRecord {
+            goal: Goal::PushLimits,
+            ..trial(0, -10, Passed, 60)
+        };
+        for t in [
+            // Never failed: the newest row stands, whatever its goal.
+            trial(0, -10, Thermal, 10),
+            other_goal.clone(),
+            // Failed twice: the newer failure is not hidden by later rows.
+            trial(0, -20, Mce, 20),
+            trial(0, -20, ComputeMismatch, 30),
+            trial(0, -20, Passed, 70),
+            trial(0, -20, Rejected, 80),
+            // The same value of another knob is a row of its own.
+            trial(1, -10, Interrupted, 50),
+        ] {
+            store.record_trial(&t).unwrap();
+        }
+        let all = vec![
+            other_goal,
+            trial(1, -10, Interrupted, 50),
+            trial(0, -20, ComputeMismatch, 30),
+        ];
+        assert_eq!(store.history_for_prompt(200).unwrap(), all);
+        assert_eq!(store.history_for_prompt(2).unwrap(), all[..2]);
+    }
+
+    #[test]
+    fn failure_points_collects_failures_only() {
+        use TrialOutcome::*;
+        let store = store();
+        for (at, (core, value, outcome)) in [
+            (0, -20, Mce),
+            (0, -30, Crashed),
+            (0, -20, Crashed),
+            (1, -15, NvidiaXid),
+            (1, -25, ComputeMismatch),
+            (2, -5, Passed),
+            (2, -6, Thermal),
+            (2, -7, Rejected),
+            (2, -8, Interrupted),
+            (2, -9, SteppedBack),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .record_trial(&trial(core, value, outcome, at as u64))
+                .unwrap();
+        }
+        assert_eq!(
+            store.failure_points().unwrap(),
+            BTreeMap::from([(knob(0), vec![-30, -20]), (knob(1), vec![-25, -15])])
+        );
+    }
+
+    #[test]
+    fn windows_since_keeps_latest_and_limits() {
+        let store = store();
+        for (id, at) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+            store.record_window(&window(id), at).unwrap();
+        }
+        assert_eq!(
+            store.windows_since(20, 2).unwrap(),
+            vec![window("c"), window("d")]
+        );
+        assert_eq!(
+            store.windows_since(20, 20).unwrap(),
+            vec![window("b"), window("c"), window("d")]
+        );
+        assert!(store.windows_since(41, 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn baseline_round_trips() {
+        let store = store();
+        assert_eq!(store.load_baseline().unwrap(), None);
+        store.save_baseline(false, &[window("old")], DEC_1).unwrap();
+        let windows = vec![window("a"), window("b")];
+        store.save_baseline(true, &windows, DEC_8).unwrap();
+        assert_eq!(store.load_baseline().unwrap(), Some((true, windows)));
+    }
+
+    #[test]
+    fn trials_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let record = trial(0, -10, TrialOutcome::Passed, DEC_8);
+        HistoryStore::open(&path)
+            .unwrap()
+            .record_trial(&record)
+            .unwrap();
+        let reopened = HistoryStore::open(&path).unwrap();
+        assert_eq!(reopened.trials().unwrap(), vec![record]);
+    }
+
+    #[test]
+    fn schema_version_is_1() {
+        let version: i64 = store()
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn unknown_schema_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 2")
+            .unwrap();
+        assert!(matches!(
+            HistoryStore::open(&path),
+            Err(StoreError::Version(2))
+        ));
+    }
+}
