@@ -33,7 +33,7 @@ use crate::store::{HistoryStore, MonthCost, Session};
 use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
-pub use trial::watch_revert;
+pub use trial::{expand, watch_revert};
 
 /// The settings the executor works with.
 #[derive(Debug, Clone, PartialEq)]

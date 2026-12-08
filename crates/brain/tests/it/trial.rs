@@ -11,12 +11,13 @@ use aituner_ai::{
     TrialRecord,
 };
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Command, Interrupt, LocalBench, Observation, PendingTrial,
-    Session, SocketHwdClient, TestBench, watch_revert,
+    BenchError, BenchRun, CancelToken, Clock, Command, IdleGate, Interrupt, LocalBench,
+    Observation, PendingTrial, Session, SocketHwdClient, TestBench, expand, watch_revert,
 };
-use aituner_platform::{KernelError, KernelErrorKind, NoKernelLog};
+use aituner_platform::{Activity, KernelError, KernelErrorKind, NoKernelLog, PhysicalCore};
 use aituner_schema::{
-    EventKind, Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage, TestMode, WaitReason,
+    ApiError, CoreSelector, EventKind, Goal, KnobChange, KnobId, PatternKind, PhaseTest,
+    PlannedPattern, RevertReason, Sampling, Stage, TestMode, WaitReason,
 };
 use tokio::sync::Semaphore;
 
@@ -25,7 +26,9 @@ use crate::executor::{
     good_model, knob, outcomes, plan_json, plan_over, until, until_planned, until_stopped,
     until_waiting,
 };
-use crate::support::{CountingHwd, ExecHarness, ScriptedBench, SimHwd, clean_observation};
+use crate::support::{
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
+};
 
 const C1: &str = "cpu.co.core1";
 
@@ -1073,4 +1076,398 @@ async fn error_in_a_run_with_a_factory_reset_condemns_the_value() {
     // The plan from before the reset is not carried on.
     assert_eq!(rig.plans(), 1);
     assert_condemned(&rig, &hwd_calls);
+}
+
+fn pattern(kind: PatternKind, core: CoreSelector, minutes: u32) -> PlannedPattern {
+    PlannedPattern {
+        kind,
+        core,
+        minutes,
+        period_ms: None,
+    }
+}
+
+/// Four cores of two logical CPUs each, expanded with four core knobs.
+fn expanded(patterns: Vec<PlannedPattern>) -> Vec<BenchRun> {
+    let cores: Vec<_> = (0..4)
+        .map(|index| PhysicalCore {
+            index,
+            logical_cpus: vec![index, index + 8],
+        })
+        .collect();
+    let test = PhaseTest {
+        mode: TestMode::IdleOnly,
+        patterns,
+    };
+    expand(&test, "co", &Sampling::default(), 4, &cores, true)
+}
+
+fn cpus(runs: &[BenchRun]) -> Vec<Option<u32>> {
+    runs.iter().map(|r| r.cpu).collect()
+}
+
+#[test]
+fn each_core_expands() {
+    for core in [CoreSelector::Each, CoreSelector::All] {
+        let runs = expanded(vec![pattern(PatternKind::CpuSingleCoreLight, core, 3)]);
+        assert_eq!(cpus(&runs), [Some(0), Some(1), Some(2), Some(3)]);
+        for run in &runs {
+            assert_eq!(run.phase_id, "co");
+            assert_eq!(run.kind, PatternKind::CpuSingleCoreLight);
+            assert_eq!(run.duration, Duration::from_secs(180));
+            assert_eq!(run.sampling, Duration::from_secs(2));
+            assert!(run.load);
+        }
+    }
+}
+
+#[test]
+fn one_out_of_range_skipped() {
+    let runs = expanded(vec![
+        pattern(PatternKind::CpuSingleCoreHeavy, CoreSelector::One(9), 1),
+        pattern(PatternKind::CpuSingleCoreHeavy, CoreSelector::One(2), 1),
+    ]);
+    assert_eq!(cpus(&runs), [Some(2)]);
+}
+
+#[test]
+fn all_core_has_no_cpu() {
+    let runs = expanded(vec![
+        pattern(PatternKind::CpuAllCoreHeavy, CoreSelector::Each, 1),
+        pattern(PatternKind::Idle, CoreSelector::One(9), 1),
+    ]);
+    assert_eq!(cpus(&runs), [None, None]);
+}
+
+/// [`with_trial`] of -5 on `core0` whose phase has `patterns`.
+fn trial_over(seq: u64, mode: TestMode, patterns: Vec<PlannedPattern>) -> Session {
+    let mut session = with_trial(seq, &[(C0, -5)]);
+    session.test_mode = mode;
+    let test = &mut session.plan.as_mut().unwrap().phases[0].test;
+    test.mode = mode;
+    test.patterns = patterns;
+    session
+}
+
+fn two_patterns() -> Vec<PlannedPattern> {
+    vec![
+        pattern(PatternKind::Idle, CoreSelector::All, 1),
+        pattern(PatternKind::CpuAllCoreHeavy, CoreSelector::All, 1),
+    ]
+}
+
+/// A waiting trial with the idle gate of a user the test controls.
+struct Away {
+    rig: Rig,
+    hwd: SimHwd,
+    calls: Arc<CountingHwd>,
+    user: Arc<FakeActivity>,
+    awake: Arc<FakeAwake>,
+}
+
+impl Away {
+    async fn new(user: Activity, mode: TestMode, patterns: Vec<PlannedPattern>) -> Self {
+        let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+        let seq = goal_set(&hwd).await;
+        rig.store()
+            .save_session(&trial_over(seq, mode, patterns))
+            .unwrap();
+        let calls = counting(&hwd);
+        Self {
+            rig,
+            hwd,
+            calls,
+            user: Arc::new(FakeActivity::new(user)),
+            awake: Arc::new(FakeAwake::default()),
+        }
+    }
+
+    fn spawn(&self, bench: ScriptedBench) -> ExecHarness {
+        self.rig.spawn(Parts {
+            hwd: self.calls.clone(),
+            bench: Box::new(bench),
+            gate: Some(IdleGate::new(self.user.clone(), self.awake.clone())),
+            ..self.rig.parts(&self.hwd)
+        })
+    }
+}
+
+const AWAY: Activity = Activity::Idle { since_unix_ms: 1 };
+
+#[tokio::test]
+async fn normal_use_runs_without_load() {
+    let away = Away::new(Activity::Active, TestMode::NormalUse, two_patterns()).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    let runs = runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|r| !r.load));
+    assert_eq!(away.awake.taken(), 0);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Passed)]);
+}
+
+#[tokio::test]
+async fn idle_only_waits_before_apply() {
+    let away = Away::new(Activity::Active, TestMode::IdleOnly, two_patterns()).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = away.spawn(bench);
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(away.calls.count("apply_candidate"), 0);
+    assert!(runs.lock().unwrap().is_empty());
+
+    away.user.set(AWAY);
+    until_planned(&mut h).await;
+
+    assert_eq!(away.calls.count("apply_candidate"), 1);
+    assert!(runs.lock().unwrap().iter().all(|r| r.load));
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Passed)]);
+}
+
+#[tokio::test]
+async fn factory_reset_during_the_idle_wait_is_seen_before_applying() {
+    let away = Away::new(Activity::Active, TestMode::IdleOnly, two_patterns()).await;
+    let mut h = away.spawn(ScriptedBench::new(Vec::new()));
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    away.hwd.hwd.lock().await.factory_reset().unwrap();
+
+    away.user.set(AWAY);
+    until_stopped(&mut h).await;
+
+    assert_eq!(away.calls.count("apply_candidate"), 0);
+    assert!(away.rig.session().factory_reset_seen);
+}
+
+#[tokio::test]
+async fn user_return_between_patterns_reverts() {
+    let away = Away::new(AWAY, TestMode::IdleOnly, two_patterns()).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    // The user comes back once the first run is over, while the daemon is
+    // asked what happened during it.
+    let ran = Arc::new(AtomicBool::new(false));
+    let first = AtomicBool::new(true);
+    let flag = ran.clone();
+    bench.on_run(Box::new(move |_| {
+        flag.store(first.swap(false, Ordering::SeqCst), Ordering::SeqCst);
+    }));
+    let user = away.user.clone();
+    away.calls.on_call(
+        "events_since",
+        Box::new(move || {
+            if ran.swap(false, Ordering::SeqCst) {
+                user.set(Activity::Active);
+            }
+        }),
+    );
+    let mut h = away.spawn(bench);
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::NotIdle) && runs.lock().unwrap().len() == 1
+    })
+    .await;
+
+    assert!(!away.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Interrupted)]);
+    assert_eq!(away.rig.requests(), 0);
+    assert_eq!(away.rig.session().trial.unwrap().interruptions, 1);
+    assert_eq!(away.awake.held(), 0);
+
+    away.user.set(AWAY);
+    until_planned(&mut h).await;
+
+    assert_eq!(away.calls.count("apply_candidate"), 2);
+    assert_eq!(runs.lock().unwrap().len(), 3);
+    assert_eq!(
+        outcomes(&away.rig),
+        [(-5, TrialOutcome::Interrupted), (-5, TrialOutcome::Passed)]
+    );
+}
+
+#[tokio::test]
+async fn three_interruptions_drop_trial_and_consult() {
+    let away = Away::new(AWAY, TestMode::IdleOnly, two_patterns()).await;
+    let back = || {
+        Ok(Observation {
+            interrupted: Some(Interrupt::UserReturned),
+            ..clean_observation(&any_run())
+        })
+    };
+    let mut h = away.spawn(ScriptedBench::new(vec![back(), back(), back()]));
+    until_planned(&mut h).await;
+
+    assert_eq!(away.calls.count("apply_candidate"), 3);
+    assert_eq!(away.calls.count("promote"), 0);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Interrupted); 3]);
+    assert_eq!(away.rig.consults()[0].reasons, [ConsultReason::Interrupted]);
+    assert_eq!(away.rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn empty_expansion_never_promotes() {
+    let missing = pattern(PatternKind::CpuSingleCoreLight, CoreSelector::One(9), 1);
+    let away = Away::new(AWAY, TestMode::NormalUse, vec![missing]).await;
+    let mut h = away.spawn(ScriptedBench::new(Vec::new()));
+    until_planned(&mut h).await;
+
+    let core = away.hwd.hwd.lock().await;
+    assert!(!core.status().candidate_active);
+    assert_eq!(lkg(&core.knobs(), C0), 0);
+    assert_eq!(away.calls.count("promote"), 0);
+    assert!(outcomes(&away.rig).is_empty());
+    assert!(
+        away.rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn awake_lock_held_for_whole_trial() {
+    let away = Away::new(AWAY, TestMode::IdleOnly, two_patterns()).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (list, lock) = (seen.clone(), away.awake.clone());
+    bench.on_run(Box::new(move |_| {
+        list.lock().unwrap().push(("run", lock.held()));
+    }));
+    let (list, lock) = (seen.clone(), away.awake.clone());
+    away.calls.on_call(
+        "promote",
+        Box::new(move || list.lock().unwrap().push(("promote", lock.held()))),
+    );
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("run", 1), ("run", 1), ("promote", 1)]
+    );
+    assert_eq!((away.awake.taken(), away.awake.held()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_failure_in_a_later_pattern_keeps_the_candidate_off() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    let clean = clean_observation(&any_run());
+    let bench = ScriptedBench::new(vec![Ok(clean), Ok(machine_check())]);
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_eq!(away.calls.count("promote"), 0);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Mce)]);
+}
+
+#[tokio::test]
+async fn observation_covers_every_pattern_of_the_phase() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    let mut session = planned(seq, &[C0]);
+    session.plan.as_mut().unwrap().phases[0].test.patterns = two_patterns();
+    rig.store().save_session(&session).unwrap();
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+
+    let runs = runs.lock().unwrap().clone();
+    let observed: Vec<_> = runs
+        .iter()
+        .map(|r| (r.kind, r.load, r.duration.as_secs()))
+        .collect();
+    // The half hour until the consultation is shared between the patterns.
+    assert_eq!(
+        observed,
+        [
+            (PatternKind::Idle, false, 900),
+            (PatternKind::CpuAllCoreHeavy, false, 900),
+        ]
+    );
+    assert!(rig.clock.now_unix_ms() >= START_MS + 30 * 60_000);
+}
+
+/// The failures are needed to judge the decision, so a question that could
+/// not be judged is not paid for.
+#[tokio::test]
+async fn unreadable_failures_are_noticed_before_the_model_is_asked() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    let session = Session {
+        pending_reasons: vec![ConsultReason::PhaseStart],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute(
+            "INSERT INTO trials (at_ms, goal, knob, value, outcome) VALUES (0, 'x', 'x', 0, 'x')",
+            [],
+        )
+        .unwrap();
+    assert!(rig.store().failure_points().is_err());
+    let mut h = rig.spawn(rig.parts(&hwd));
+
+    until_waiting(&mut h, WaitReason::BenchFailed).await;
+
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn refusal_the_status_does_not_show_is_waited_out() {
+    for (error, why) in [
+        (ApiError::MonitorOnly, WaitReason::HwdMonitorOnly),
+        (ApiError::GuardTripped, WaitReason::HwdGuardTripped),
+    ] {
+        let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+        hwd_calls.set_refusing("apply_candidate", error);
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let (list, clock) = (times.clone(), rig.clock.clone());
+        hwd_calls.on_call(
+            "apply_candidate",
+            Box::new(move || list.lock().unwrap().push(clock.now_unix_ms())),
+        );
+        let mut h = rig.spawn(Parts {
+            hwd: hwd_calls.clone(),
+            ..rig.parts(&hwd)
+        });
+        until(&mut h, |_| times.lock().unwrap().len() >= 3).await;
+        until_waiting(&mut h, why).await;
+
+        let times = times.lock().unwrap().clone();
+        assert!(times[1] - times[0] >= 30_000, "{times:?}");
+        assert!(times[2] - times[1] >= 30_000, "{times:?}");
+        assert!(rig.session().trial.is_some());
+        assert_eq!(rig.requests(), 0);
+    }
+}
+
+#[tokio::test]
+async fn repeated_take_backs_stop_consulting_at_once() {
+    let answers = std::iter::repeat_with(|| act(-5)).take(5).collect();
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(answers)).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let core = hwd.hwd.clone();
+    bench.on_run(Box::new(move |_| {
+        let mut core = core.try_lock().expect("the daemon is free");
+        // An observation has no candidate to take back.
+        let _ = core.revert_to_lkg(RevertReason::HeartbeatLost);
+    }));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until(&mut h, |_| rig.consults().len() >= 3).await;
+
+    let consults = rig.consults();
+    assert_eq!(consults[0].reasons, [ConsultReason::Interrupted]);
+    assert_eq!(consults[1].reasons, [ConsultReason::Interrupted]);
+    assert_eq!(consults[2].reasons, [ConsultReason::Scheduled]);
+    assert!(consults[2].minutes_since_last_consult >= 30);
 }

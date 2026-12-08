@@ -15,7 +15,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{BrainConfig, ConfigError, Env, LangSelect, PlatformSelect, ProviderSelect};
 pub use executor::{
     Command, ExecConfig, ExecOutcome, Executor, ExecutorParts, ProviderLookup, ProviderSource,
-    watch_revert,
+    expand, watch_revert,
 };
 pub use hwd_client::{
     HelloInfo, HwdClient, HwdError, SOCKET_READ_TIMEOUT, SocketHwdClient, spawn_heartbeat,

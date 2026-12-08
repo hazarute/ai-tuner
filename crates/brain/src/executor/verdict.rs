@@ -31,14 +31,14 @@ impl Executor {
         self.fail_trial(trial, knobs, seen).await;
     }
 
-    /// Judges a run that saw no error of its own: keeps the candidate if
-    /// nothing else speaks against it.
+    /// Judges a run that saw no error of its own. `true` if nothing else
+    /// speaks against the candidate and no command waits.
     pub(super) async fn judge(
         &mut self,
-        trial: PendingTrial,
+        trial: &PendingTrial,
         knobs: &[KnobState],
         seen: Observation,
-    ) {
+    ) -> bool {
         self.record_window(&seen.window);
         let since = self.session.as_ref().and_then(|s| s.last_event_seq);
         // The status first: the events behind what it shows are logged then.
@@ -56,11 +56,11 @@ impl Executor {
             // The trial stays for the reconciliation to deal with.
             Err(e) => {
                 self.wait(self.hwd_blocked(&e)).await;
-                return;
+                return false;
             }
         };
-        if !self.note_events_of_trial(&trial, &events) {
-            return;
+        if !self.note_events_of_trial(trial, &events) {
+            return false;
         }
 
         if seen.interrupted == Some(Interrupt::HwdReverted) || !status.candidate_active {
@@ -72,20 +72,24 @@ impl Executor {
                 self.end_trial(ConsultReason::Thermal);
             } else {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
-                self.end_trial(ConsultReason::Interrupted);
+                // A daemon that keeps taking the candidate back would have
+                // the model asked about every trial.
+                self.break_trial(ConsultReason::Interrupted);
             }
-            return;
+            return false;
         }
         let demanding = events.iter().any(|e| {
             e.kind.is_mandatory_consult() && !matches!(e.kind, EventKind::GoalChanged { .. })
         });
         if demanding {
-            self.fail_trial(&trial, knobs, &seen).await;
+            self.fail_trial(trial, knobs, &seen).await;
+            false
         } else if self.inbox.is_pending() {
             // The command comes first; the trial is begun again after it.
             self.revert_candidate().await;
+            false
         } else {
-            self.keep(trial).await;
+            true
         }
     }
 
@@ -159,7 +163,7 @@ impl Executor {
     }
 
     /// Makes the candidate that passed the last-known-good setting.
-    async fn keep(&mut self, trial: PendingTrial) {
+    pub(super) async fn keep(&mut self, trial: PendingTrial) {
         let error = match self.hwd.promote().await {
             Ok(()) => return self.pass(&trial),
             Err(error) => error,
@@ -186,7 +190,7 @@ impl Executor {
                 {
                     self.pass(&trial);
                 } else {
-                    self.break_trial();
+                    self.break_trial(ConsultReason::ErrorEvent);
                 }
             }
         }

@@ -295,7 +295,7 @@ fn is_single_core(kind: PatternKind) -> bool {
 }
 
 /// Number of CPU cores, taken from the `cpu.co.coreN` knobs.
-fn core_count(knobs: &[KnobState]) -> u32 {
+pub fn core_count(knobs: &[KnobState]) -> u32 {
     let cores = knobs
         .iter()
         .filter(|k| {

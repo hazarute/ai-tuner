@@ -1,5 +1,6 @@
 //! Consulting the model about the next step and taking up its decision.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
@@ -8,7 +9,6 @@ use aituner_ai::{
 };
 use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Stage};
 
-use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::{Executor, add_reason};
 use crate::store::{PendingTrial, Session};
@@ -25,6 +25,15 @@ impl Executor {
             Ok(knobs) => knobs,
             Err(e) => {
                 self.wait(self.hwd_blocked(&e)).await;
+                return;
+            }
+        };
+        // Needed to judge the answer, so read before paying for one.
+        let failures = match self.store.failure_points() {
+            Ok(failures) => failures,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                self.wait(self.bench_blocked()).await;
                 return;
             }
         };
@@ -50,13 +59,11 @@ impl Executor {
         self.record_calls(provider.name(), &outcome.calls);
 
         let blocked = match outcome.result {
-            Ok(decision) => match self.take_decision(&decision, &context) {
-                Ok(()) => {
-                    self.publish(Stage::Consulting, None);
-                    return;
-                }
-                Err(blocked) => blocked,
-            },
+            Ok(decision) => {
+                self.take_decision(&decision, &context, &failures);
+                self.publish(Stage::Consulting, None);
+                return;
+            }
             Err(failure) => {
                 self.revert_candidate().await;
                 match failure {
@@ -120,24 +127,20 @@ impl Executor {
         })
     }
 
-    /// Takes up what passes the checks. Nothing changes if the failures seen
-    /// so far cannot be read.
+    /// Takes up what passes the checks.
     fn take_decision(
         &mut self,
         decision: &Decision,
         context: &ConsultContext,
-    ) -> Result<(), Blocked> {
-        let failures = self.store.failure_points().map_err(|e| {
-            eprintln!("brain: {e}");
-            self.bench_blocked()
-        })?;
+        failures: &BTreeMap<KnobId, Vec<i32>>,
+    ) {
         let review = check_decision(
             decision,
             &context.knobs,
             context.goal,
             &context.allowed_knobs,
             &context.done_knobs,
-            &failures,
+            failures,
         );
         let now = self.clock.now_unix_ms();
         if let Err(e) = self.store.save_decision(decision, &review, now) {
@@ -164,7 +167,7 @@ impl Executor {
         }
 
         let Some(session) = &mut self.session else {
-            return Ok(());
+            return;
         };
         session.invalid_answers = 0;
         session.pending_reasons.clear();
@@ -224,7 +227,6 @@ impl Executor {
                 count_rejected(session);
             }
         }
-        Ok(())
     }
 }
 

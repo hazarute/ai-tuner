@@ -8,7 +8,7 @@ use aituner_ai::BoxFuture;
 use aituner_brain::{
     Clock, Command, ExecOutcome, Executor, HelloInfo, HwdClient, HwdError, ManualClock,
 };
-use aituner_schema::{BrainStatus, Event, Goal, KnobChange, KnobState, Sample, Status};
+use aituner_schema::{ApiError, BrainStatus, Event, Goal, KnobChange, KnobState, Sample, Status};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -92,6 +92,7 @@ pub struct CountingHwd {
     inner: Arc<dyn HwdClient>,
     counts: Mutex<BTreeMap<&'static str, usize>>,
     failing: Mutex<BTreeSet<&'static str>>,
+    refusing: Mutex<BTreeMap<&'static str, ApiError>>,
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
 }
 
@@ -101,6 +102,7 @@ impl CountingHwd {
             inner,
             counts: Mutex::default(),
             failing: Mutex::default(),
+            refusing: Mutex::default(),
             hooks: Mutex::default(),
         }
     }
@@ -125,6 +127,11 @@ impl CountingHwd {
         }
     }
 
+    /// Makes the daemon answer every call of `method` with `error`.
+    pub fn set_refusing(&self, method: &'static str, error: ApiError) {
+        self.refusing.lock().unwrap().insert(method, error);
+    }
+
     /// Calls `hook` on every call of `method`, before it reaches the daemon.
     pub fn on_call(&self, method: &'static str, hook: Hook) {
         self.hooks.lock().unwrap().insert(method, hook);
@@ -142,6 +149,10 @@ impl CountingHwd {
             }
             if self.failing.lock().unwrap().contains(method) {
                 return Err(HwdError::Unavailable("made to fail".into()));
+            }
+            let refusal = self.refusing.lock().unwrap().get(method).cloned();
+            if let Some(error) = refusal {
+                return Err(HwdError::Api(error));
             }
             inner.await
         })

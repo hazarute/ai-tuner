@@ -51,7 +51,7 @@ impl Executor {
 
     /// Waits for the user to be away and keeps the computer awake. `None`
     /// means there is nothing to hold: a command came or the lock failed.
-    async fn wait_for_idle(&mut self, why: &str) -> Option<IdleHold> {
+    pub(super) async fn wait_for_idle(&mut self, why: &str) -> Option<IdleHold> {
         let gate = self.gate.clone()?;
         self.publish(Stage::Waiting, Some(WaitReason::NotIdle));
         self.inbox.unless_command(gate.wait_idle()).await?;

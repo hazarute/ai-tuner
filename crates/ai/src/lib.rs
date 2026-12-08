@@ -14,7 +14,9 @@ pub mod qualify;
 pub mod testing;
 
 pub use ask::{AskFailure, AskOutcome, CallFailure, CallRecord, ask};
-pub use check::{DecisionReview, PlanIssue, RejectReason, Rejected, check_decision, check_plan};
+pub use check::{
+    DecisionReview, PlanIssue, RejectReason, Rejected, check_decision, check_plan, core_count,
+};
 pub use context::{
     ConsultContext, ConsultReason, EventBrief, KernelErrorBrief, MetricSummary, PlanContext,
     TrialOutcome, TrialRecord, WindowSummary,

@@ -81,8 +81,23 @@ impl Executor {
             .session
             .as_ref()
             .is_some_and(|s| s.test_mode == TestMode::NormalUse);
-        if observe && let Some(mut run) = self.phase_run(&[]) {
-            run.duration = left;
+        let runs = match observe {
+            true => match self.hwd.knobs().await {
+                Ok(knobs) => self.phase_runs(&[], &knobs),
+                Err(e) => {
+                    eprintln!("brain: cannot observe: {e}");
+                    Vec::new()
+                }
+            },
+            false => Vec::new(),
+        };
+        // The patterns share the time there is.
+        let share = u32::try_from(runs.len())
+            .ok()
+            .and_then(|count| left.checked_div(count));
+        for mut run in runs {
+            let Some(share) = share else { break };
+            run.duration = share;
             run.load = false;
             // Nothing is under test, so any command may cut it short.
             let seen = self
@@ -94,9 +109,12 @@ impl Executor {
                 Some(Ok(seen)) => match seen.interrupted {
                     None => self.record_window(&seen.window),
                     Some(Interrupt::Crashed) => return Err(MachineCrashed),
-                    Some(_) => {}
+                    Some(_) => break,
                 },
-                Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
+                Some(Err(e)) => {
+                    eprintln!("brain: observation failed: {e}");
+                    break;
+                }
             }
         }
         // A bench that came back early leaves the rest to be waited out.
