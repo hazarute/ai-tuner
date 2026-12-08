@@ -17,4 +17,8 @@ tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+aituner-ai = { path = "../ai", features = ["testing"] }
+aituner-hw-sim = { path = "../hw-sim" }
+aituner-hwd = { path = "../hwd" }
+aituner-platform = { path = "../platform" }
 tempfile.workspace = true

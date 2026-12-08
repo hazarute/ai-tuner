@@ -61,6 +61,9 @@ name = "aituner-brain"
 version = "0.1.0"
 dependencies = [
  "aituner-ai",
+ "aituner-hw-sim",
+ "aituner-hwd",
+ "aituner-platform",
  "aituner-schema",
  "rusqlite",
  "serde",
