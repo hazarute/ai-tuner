@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::extract::extract_json_object;
+use crate::extract::{MAX_ANSWER_BYTES, Scan, scan};
 
 /// Why a model answer could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -46,16 +46,37 @@ impl AnswerError {
 
 /// Extracts the object for `expected`, checks its schema and deserializes it.
 fn parse_typed<T: DeserializeOwned>(text: &str, expected: &'static str) -> Result<T, AnswerError> {
-    let value = extract_json_object(text, Some(expected)).ok_or(AnswerError::NoJson)?;
-    match value.get("schema").and_then(Value::as_str) {
-        Some(found) if found == expected => {}
-        found => {
-            return Err(AnswerError::WrongSchema {
-                expected,
-                found: found.map(str::to_owned),
-            });
-        }
+    if text.len() > MAX_ANSWER_BYTES {
+        return Err(AnswerError::Invalid {
+            message: "answer is larger than 256 KiB".to_string(),
+        });
     }
+    let Scan {
+        candidates,
+        problem,
+    } = scan(text);
+    let matching = candidates
+        .iter()
+        .position(|v| v.get("schema").and_then(Value::as_str) == Some(expected));
+    let Some(index) = matching else {
+        if let Some(message) = problem {
+            return Err(AnswerError::Invalid { message });
+        }
+        return match candidates.first() {
+            None => Err(AnswerError::NoJson),
+            Some(first) => Err(AnswerError::WrongSchema {
+                expected,
+                found: first
+                    .get("schema")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }),
+        };
+    };
+    let value = candidates
+        .into_iter()
+        .nth(index)
+        .expect("index is in range");
     serde_json::from_value(value).map_err(|e| {
         let message = e.to_string();
         match missing_field_name(&message) {
@@ -113,7 +134,40 @@ mod tests {
     #[test]
     fn no_json_is_error() {
         assert_eq!(parse_plan("nothing here"), Err(AnswerError::NoJson));
-        assert_eq!(parse_decision("{ broken"), Err(AnswerError::NoJson));
+    }
+
+    #[test]
+    fn trailing_comma_is_syntax_error_not_missing_schema() {
+        let text = r#"{"schema":"aituner.plan/1","goal":"cool_performance","phases":[{"id":"p","knobs":[],"test":{"mode":"idle_only","patterns":[{"kind":"idle","minutes":5},]}}]}"#;
+        match parse_plan(text) {
+            Err(AnswerError::Invalid { message }) => {
+                assert!(message.contains("syntax"), "{message}")
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_answer_is_reported_as_truncated() {
+        let text =
+            r#"Here: {"schema":"aituner.plan/1","goal":"cool_performance","phases":[{"id":"p""#;
+        match parse_plan(text) {
+            Err(AnswerError::Invalid { message }) => {
+                assert!(message.contains("truncated"), "{message}")
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_answer_is_invalid() {
+        let text = " ".repeat(MAX_ANSWER_BYTES + 1);
+        assert_eq!(
+            parse_plan(&text),
+            Err(AnswerError::Invalid {
+                message: "answer is larger than 256 KiB".into()
+            })
+        );
     }
 
     #[test]
