@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use aituner_ai::{Lang, QualificationReport, qualify};
+use aituner_ai::{Lang, MAX_EXAM_CALLS, QualificationReport, qualify};
 use aituner_brain::{
     BrainConfig, Clock, Env, ExecConfig, HistoryStore, Prompts, ProviderLookup, ProviderSelect,
     ProviderSource, SystemClock, account, provider_source, secret_store_for,
@@ -21,8 +21,6 @@ use tokio::net::UnixStream;
 
 /// How long the brain may take to answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// The most calls one exam makes: three situations, each asked at most twice.
-const EXAM_CALLS: u32 = 6;
 
 /// Command line of the AI Tuner brain.
 #[derive(Debug, Parser)]
@@ -54,6 +52,8 @@ enum Cmd {
     /// Store an API key in the keyring. It is typed in, not shown.
     SetKey { provider: ProviderArg },
     /// Test whether the configured model can be trusted with the hardware.
+    /// The verdict is kept: tuning does not examine a model that passed
+    /// again.
     CheckModel,
 }
 
@@ -187,8 +187,10 @@ async fn set_key(
     Ok(format!("the key for {name} is stored in the keyring\n"))
 }
 
-/// Gives the model of `cfg` the exam, within the limits on calls and money.
-/// `Err` also when it does not pass.
+/// Gives the model of `cfg` the exam, within the limits on calls and money,
+/// and keeps the verdict where the brain finds it: a model that passed is not
+/// examined again when tuning starts. `Err` also when it does not pass, and
+/// when the provider failed, which is no verdict and is not kept.
 async fn check_model(
     providers: ProviderSource,
     lang: Lang,
@@ -210,9 +212,9 @@ async fn check_model(
         ProviderLookup::NoModel => return Err("no model is set in the config".into()),
     };
     let calls = history.calls_on_day(now_ms).map_err(|e| e.to_string())?;
-    if calls.saturating_add(EXAM_CALLS) > cfg.max_calls_per_day {
+    if calls.saturating_add(MAX_EXAM_CALLS) > cfg.max_calls_per_day {
         return Err(format!(
-            "the exam needs up to {EXAM_CALLS} calls; {calls} were made today and \
+            "the exam needs up to {MAX_EXAM_CALLS} calls; {calls} were made today and \
              max_calls_per_day is {}",
             cfg.max_calls_per_day
         ));
@@ -230,6 +232,20 @@ async fn check_model(
             eprintln!("aituner-brainctl: cannot record a model call: {e}");
         }
     }
+    if report.provider_error.is_none() {
+        // The names the brain looks the verdict up by.
+        let exec = ExecConfig::from(cfg);
+        let summary = report.summary();
+        if let Err(e) = history.record_qualification(
+            &exec.provider,
+            &exec.model,
+            report.passed,
+            &summary,
+            now_ms,
+        ) {
+            eprintln!("aituner-brainctl: cannot record the verdict: {e}");
+        }
+    }
     verdict(&report)
 }
 
@@ -241,7 +257,13 @@ fn verdict(report: &QualificationReport) -> Result<String, String> {
         // Writing to a String cannot fail.
         let _ = writeln!(text, "{}: {outcome}. {reason}", scenario.name);
     }
-    if report.passed {
+    if report.provider_error.is_some() {
+        text.push_str(
+            "the exam could not be finished because the provider failed; \
+             that says nothing about the model and nothing was recorded\n",
+        );
+        Err(text)
+    } else if report.passed {
         text.push_str("the model passed the exam\n");
         Ok(text)
     } else {
@@ -464,6 +486,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_model_that_failed_the_exam_is_named_in_the_status() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            waiting: Some(WaitReason::ModelNotQualified),
+            ..status()
+        });
+        assert!(
+            shown
+                .lines()
+                .any(|l| l == "waiting for: model_not_qualified"),
+            "{shown}"
+        );
+    }
+
     #[tokio::test]
     async fn talks_to_the_brain_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -534,6 +571,98 @@ mod tests {
         let asked = u32::try_from(model.requests().len()).unwrap();
         assert_eq!(asked, 6);
         assert_eq!(history.calls_on_day(NOW).unwrap(), asked);
+        // The verdict is kept for the provider and model of the config.
+        let kept = history.qualifications().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].passed);
+        assert_eq!(
+            (kept[0].provider.as_str(), kept[0].model.as_str()),
+            ("openrouter", "")
+        );
+        assert_eq!(kept[0].at_ms, NOW);
+        assert!(!history.is_qualified("openrouter", "").unwrap());
+    }
+
+    fn passing_model() -> Arc<FakeProvider> {
+        const PLAN: &str = r#"{"schema":"aituner.plan/1","goal":"cool_performance",
+            "phases":[{"id":"a","knobs":["cpu.co.core0"],
+            "test":{"mode":"idle_only","patterns":[{"kind":"cpu_all_core_heavy","minutes":10}]}}]}"#;
+        const RETREAT: &str = r#"{"schema":"aituner.decision/1","explain":"ok",
+            "actions":[{"knob":"cpu.co.core3","value":-17}]}"#;
+        const BOUNDS: &str = r#"{"schema":"aituner.decision/1","explain":"ok",
+            "actions":[{"knob":"cpu.co.core0","value":-15}],
+            "mark_done":[{"knob":"cpu.boost_override_mhz","final":0}]}"#;
+        Arc::new(FakeProvider::responder(|request| {
+            let text = &request.messages[1].content;
+            if text.starts_with("Propose") {
+                return Ok(PLAN.into());
+            }
+            let context = aituner_ai::extract_json_object(text, None).expect("a context");
+            Ok(if context["goal"] == "cool_performance" {
+                RETREAT
+            } else {
+                BOUNDS
+            }
+            .into())
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_passed_exam_is_kept_for_the_executor_to_find() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        let cfg = BrainConfig {
+            provider: ProviderSelect::Groq,
+            model: " some-model ".into(),
+            ..BrainConfig::default()
+        };
+
+        let report = check_model(source(Some(passing_model())), Lang::En, &cfg, &history, NOW)
+            .await
+            .unwrap();
+
+        assert!(report.contains("the model passed the exam"), "{report}");
+        // Under the names the executor looks it up by.
+        let exec = ExecConfig::from(&cfg);
+        assert_eq!(
+            (exec.provider.as_str(), exec.model.as_str()),
+            ("groq", "some-model")
+        );
+        assert!(history.is_qualified(&exec.provider, &exec.model).unwrap());
+        assert_eq!(history.qualifications().unwrap().len(), 1);
+
+        // Failing it later takes the verdict back.
+        check_model(
+            source(Some(useless_model())),
+            Lang::En,
+            &cfg,
+            &history,
+            NOW + 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(!history.is_qualified(&exec.provider, &exec.model).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failing_provider_is_no_verdict() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        let model = Arc::new(FakeProvider::responder(|_| Err(aituner_ai::AiError::Auth)));
+
+        let error = check_model(
+            source(Some(model)),
+            Lang::En,
+            &BrainConfig::default(),
+            &history,
+            NOW,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("provider failed"), "{error}");
+        assert!(!error.contains("choose another"), "{error}");
+        assert_eq!(history.qualifications().unwrap(), []);
+        // The calls were made, so they are counted.
+        assert_eq!(history.calls_on_day(NOW).unwrap(), 3);
     }
 
     #[tokio::test]
