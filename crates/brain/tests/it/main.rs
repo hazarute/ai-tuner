@@ -3,6 +3,7 @@
 
 mod bench;
 mod consult;
+mod e2e;
 mod executor;
 mod hwd_client;
 mod idle_gate;

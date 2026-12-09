@@ -2,8 +2,12 @@
 //! process, a scripted test bench and a controllable user.
 
 mod exec;
+mod sim_bench;
+mod strategy;
 
 pub use exec::{CountingHwd, ExecHarness, run_until, spawn_executor};
+pub use sim_bench::SimBench;
+pub use strategy::strategy_bot;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

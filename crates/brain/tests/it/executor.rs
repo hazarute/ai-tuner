@@ -145,8 +145,16 @@ pub(crate) struct Parts {
 
 impl Rig {
     pub(crate) async fn new(model: FakeProvider) -> (Self, SimHwd) {
+        Self::with_hardware(model, SimHwdOptions::default()).await
+    }
+
+    /// Like [`Rig::new`], on hardware set up by `options`.
+    pub(crate) async fn with_hardware(
+        model: FakeProvider,
+        options: SimHwdOptions,
+    ) -> (Self, SimHwd) {
         let dir = tempfile::tempdir().unwrap();
-        let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+        let hwd = start_sim_hwd(dir.path(), options).await;
         let rig = Self {
             dir,
             clock: Arc::new(ManualClock::new(START_MS)),
