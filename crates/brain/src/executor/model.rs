@@ -142,10 +142,10 @@ impl Executor {
     pub(super) fn provider_failed(&mut self, error: &AiError) -> Blocked {
         eprintln!("brain: {error}");
         let refused = match error {
-            AiError::BadResponse(_) => return self.invalid_answer(),
+            AiError::BadResponse(_) | AiError::EmptyAnswer { .. } => return self.invalid_answer(),
             AiError::Auth => true,
             AiError::Http { status, .. } => (400..500).contains(status) && *status != 429,
-            AiError::Unreachable(_) | AiError::RateLimited => false,
+            AiError::Unreachable(_) | AiError::Timeout(_) | AiError::RateLimited => false,
         };
         if refused {
             self.provider = None;

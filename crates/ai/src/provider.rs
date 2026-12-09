@@ -57,10 +57,16 @@ pub struct Completion {
 }
 
 /// Why a provider call produced no answer. No variant may carry the API key.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum AiError {
+    /// The connection could not be opened at all: the provider never saw the
+    /// request.
     #[error("the provider is unreachable: {0}")]
     Unreachable(String),
+    /// The request may have reached the provider, but no complete answer came
+    /// back in time. It counts as a call, because it may have been charged.
+    #[error("the provider did not finish answering: {0}")]
+    Timeout(String),
     #[error("the provider refused the API key")]
     Auth,
     #[error("the provider is rate limiting requests")]
@@ -69,6 +75,20 @@ pub enum AiError {
     Http { status: u16, body: String },
     #[error("unusable provider response: {0}")]
     BadResponse(String),
+    /// A complete answer arrived with nothing to use in it. The call was paid
+    /// for, so what it used is kept.
+    #[error("the answer has no content")]
+    EmptyAnswer { usage: Usage, model: String },
+}
+
+impl AiError {
+    /// What a failed call used up, when the provider reported it.
+    pub fn paid(&self) -> Option<(Usage, &str)> {
+        match self {
+            Self::EmptyAnswer { usage, model } => Some((*usage, model)),
+            _ => None,
+        }
+    }
 }
 
 pub trait Provider: Send + Sync {

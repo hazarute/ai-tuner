@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::parse::AnswerError;
 use crate::provider::{AiError, ChatMessage, CompletionRequest, Provider, Purpose, Role, Usage};
 
+/// Most of a rejected answer that is sent back with the reason, in bytes. The
+/// reason is what the model needs; the rest would be paid for as input again
+/// and stored a second time.
+pub const ECHO_BYTES: usize = 4 * 1024;
+
 /// One provider call, as it will be stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallRecord {
@@ -23,10 +28,16 @@ pub struct CallRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CallFailure {
+    /// The connection never opened; the provider saw nothing.
     Unreachable,
+    /// The request may have been taken and charged, but no complete answer
+    /// arrived.
+    Timeout,
     RateLimited,
     Auth,
-    Http { status: u16 },
+    Http {
+        status: u16,
+    },
     BadResponse,
 }
 
@@ -34,15 +45,16 @@ impl From<&AiError> for CallFailure {
     fn from(error: &AiError) -> Self {
         match error {
             AiError::Unreachable(_) => Self::Unreachable,
+            AiError::Timeout(_) => Self::Timeout,
             AiError::RateLimited => Self::RateLimited,
             AiError::Auth => Self::Auth,
             AiError::Http { status, .. } => Self::Http { status: *status },
-            AiError::BadResponse(_) => Self::BadResponse,
+            AiError::BadResponse(_) | AiError::EmptyAnswer { .. } => Self::BadResponse,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AskFailure {
     Provider(AiError),
     Answer(AnswerError),
@@ -77,7 +89,7 @@ pub async fn ask<T>(
             Err(error) => {
                 request.messages.push(ChatMessage {
                     role: Role::Assistant,
-                    content: answer,
+                    content: echo(&answer),
                 });
                 request.messages.push(ChatMessage {
                     role: Role::User,
@@ -103,7 +115,14 @@ async fn call(
             Some(done.usage),
             Some(done.model.clone()),
         ),
-        Err(error) => (Err(error.to_string()), None, None),
+        Err(error) => {
+            let paid = error.paid();
+            (
+                Err(error.to_string()),
+                paid.map(|(usage, _)| usage),
+                paid.map(|(_, model)| model.to_owned()),
+            )
+        }
     };
     calls.push(CallRecord {
         purpose: request.purpose,
@@ -114,6 +133,18 @@ async fn call(
         failure: outcome.as_ref().err().map(CallFailure::from),
     });
     outcome.map(|done| done.text)
+}
+
+/// The part of a rejected answer that goes back to the model.
+fn echo(answer: &str) -> String {
+    if answer.len() <= ECHO_BYTES {
+        return answer.to_owned();
+    }
+    let mut end = ECHO_BYTES;
+    while !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [cut: the answer was longer]", &answer[..end])
 }
 
 fn ask_again_text(error: &AnswerError) -> String {
@@ -224,6 +255,7 @@ mod tests {
                 AiError::Unreachable("down".into()),
                 CallFailure::Unreachable,
             ),
+            (AiError::Timeout("slow".into()), CallFailure::Timeout),
             (AiError::RateLimited, CallFailure::RateLimited),
             (AiError::Auth, CallFailure::Auth),
             (http, CallFailure::Http { status: 503 }),
@@ -236,6 +268,48 @@ mod tests {
         let provider = FakeProvider::scripted(vec![text(GOOD)]);
         let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
         assert_eq!(outcome.calls[0].failure, None);
+    }
+
+    #[tokio::test]
+    async fn long_rejected_answer_is_cut_in_the_reask() {
+        let long = format!("{}é", "x".repeat(ECHO_BYTES * 3));
+        let provider = FakeProvider::scripted(vec![text(&long), text(GOOD)]);
+        let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
+        assert!(outcome.result.is_ok());
+        let echoed = &provider.requests()[1].messages[1].content;
+        assert!(echoed.len() <= ECHO_BYTES + 64, "{}", echoed.len());
+        assert!(echoed.starts_with("xxxx"));
+        // The record of the first call keeps the whole answer.
+        assert_eq!(outcome.calls[0].response, Ok(long));
+        // The stored second request holds the cut echo, not the whole answer.
+        assert_eq!(&outcome.calls[1].request[1].content, echoed);
+    }
+
+    #[tokio::test]
+    async fn short_rejected_answer_is_echoed_whole() {
+        let provider = FakeProvider::scripted(vec![text("nope"), text(GOOD)]);
+        ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
+        assert_eq!(provider.requests()[1].messages[1].content, "nope");
+    }
+
+    #[tokio::test]
+    async fn empty_answer_keeps_what_the_call_used() {
+        let usage = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 7,
+            cost_usd: Some(0.02),
+        };
+        let error = AiError::EmptyAnswer {
+            usage,
+            model: "served".into(),
+        };
+        let provider = FakeProvider::scripted(vec![Err(error.clone())]);
+        let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
+        assert_eq!(outcome.result, Err(AskFailure::Provider(error)));
+        let record = &outcome.calls[0];
+        assert_eq!(record.usage, Some(usage));
+        assert_eq!(record.model.as_deref(), Some("served"));
+        assert_eq!(record.failure, Some(CallFailure::BadResponse));
     }
 
     #[tokio::test]

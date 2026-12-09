@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
     AiError, BoxFuture, CompletionRequest, ConsultContext, ConsultReason, EventBrief, PlanContext,
-    Provider, Purpose, TrialOutcome,
+    Provider, Purpose, TrialOutcome, Usage,
 };
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
@@ -579,12 +579,24 @@ async fn provider_errors_wait_by_kind() {
             AiError::Unreachable("down".into()),
             WaitReason::NoConnection,
         ),
+        (AiError::Timeout("slow".into()), WaitReason::NoConnection),
         (AiError::RateLimited, WaitReason::NoConnection),
         (http(503), WaitReason::NoConnection),
         (http(429), WaitReason::NoConnection),
         (AiError::Auth, WaitReason::ProviderRefused),
         (http(402), WaitReason::ProviderRefused),
         (AiError::BadResponse("x".into()), WaitReason::InvalidAnswer),
+        (
+            AiError::EmptyAnswer {
+                usage: Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 0,
+                    cost_usd: None,
+                },
+                model: "m".into(),
+            },
+            WaitReason::InvalidAnswer,
+        ),
     ] {
         let (rig, hwd) = Rig::new(first_then_good(vec![Err(error.clone())])).await;
         let mut h = rig.spawn(rig.parts(&hwd));

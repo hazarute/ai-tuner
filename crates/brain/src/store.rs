@@ -805,6 +805,7 @@ mod tests {
         let store = store();
         let kinds = [
             CallFailure::Unreachable,
+            CallFailure::Timeout,
             CallFailure::RateLimited,
             CallFailure::Auth,
             CallFailure::Http { status: 503 },
@@ -830,6 +831,7 @@ mod tests {
         assert_eq!(store.month_cost(DEC_8).unwrap().unknown_calls, 0);
 
         for kind in [
+            CallFailure::Timeout,
             CallFailure::RateLimited,
             CallFailure::Auth,
             CallFailure::Http { status: 400 },
@@ -841,9 +843,23 @@ mod tests {
         }
         store.record_call("fake", &call(Some(0.5)), DEC_8).unwrap();
 
-        assert_eq!(store.calls_on_day(DEC_8).unwrap(), 5);
+        assert_eq!(store.calls_on_day(DEC_8).unwrap(), 6);
         let cost = store.month_cost(DEC_8).unwrap();
-        assert_eq!((cost.usd, cost.unknown_calls), (0.5, 4));
+        assert_eq!((cost.usd, cost.unknown_calls), (0.5, 5));
+    }
+
+    #[test]
+    fn a_paid_failed_call_counts_toward_the_month() {
+        let store = store();
+        let mut paid = failed_call(CallFailure::BadResponse);
+        paid.usage = Some(Usage {
+            prompt_tokens: 10,
+            completion_tokens: 0,
+            cost_usd: Some(0.25),
+        });
+        store.record_call("fake", &paid, DEC_8).unwrap();
+        let cost = store.month_cost(DEC_8).unwrap();
+        assert_eq!((cost.usd, cost.unknown_calls), (0.25, 0));
     }
 
     #[test]

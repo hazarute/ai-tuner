@@ -7,12 +7,17 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 
+use crate::extract::MAX_ANSWER_BYTES;
 use crate::provider::{AiError, BoxFuture, Completion, CompletionRequest, Provider, Usage};
 
 /// Longest a whole HTTP exchange may take.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest the connection may take to open.
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Most of a response body that is read, in bytes: room for an answer at its
+/// largest plus the envelope around it. A longer body is a bad response.
+pub const MAX_BODY_BYTES: usize = 4 * MAX_ANSWER_BYTES;
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const TEMPERATURE: f64 = 0.2;
@@ -32,6 +37,8 @@ pub struct OpenAiCompatible {
     pub extra_headers: Vec<(String, String)>,
     /// Pause before the single retry of a rate-limited or failed request.
     pub retry_delay: Duration,
+    /// Longest a whole HTTP exchange may take.
+    pub timeout: Duration,
     reports_cost: bool,
 }
 
@@ -49,6 +56,7 @@ impl OpenAiCompatible {
             name,
             extra_headers: Vec::new(),
             retry_delay: RETRY_DELAY,
+            timeout: HTTP_TIMEOUT,
             reports_cost: true,
         }
     }
@@ -82,7 +90,10 @@ impl OpenAiCompatible {
         }
     }
 
-    fn unreachable(&self, error: reqwest::Error) -> AiError {
+    /// Classifies a transport error. Only a connection that never opened
+    /// means the provider saw nothing; a timeout or a cut body may have been
+    /// charged.
+    fn transport_error(&self, error: reqwest::Error) -> AiError {
         // `reqwest` keeps the actual cause in the source chain.
         let mut why = error.to_string();
         let mut source = std::error::Error::source(&error);
@@ -90,7 +101,12 @@ impl OpenAiCompatible {
             why = format!("{why}: {cause}");
             source = cause.source();
         }
-        AiError::Unreachable(self.redact(&why))
+        let why = self.redact(&why);
+        if error.is_connect() {
+            AiError::Unreachable(why)
+        } else {
+            AiError::Timeout(why)
+        }
     }
 
     /// Makes one HTTP exchange and returns the status with the whole body.
@@ -103,20 +119,32 @@ impl OpenAiCompatible {
         for (name, value) in &self.extra_headers {
             request = request.header(name, value);
         }
-        let response = request.send().await.map_err(|e| self.unreachable(e))?;
+        let mut response = request.send().await.map_err(|e| self.transport_error(e))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| self.unreachable(e))?;
-        Ok((status, text))
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| self.transport_error(e))?
+        {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(AiError::BadResponse(format!(
+                    "the body is longer than {MAX_BODY_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
     async fn send(&self, req: &CompletionRequest) -> Result<Completion, AiError> {
         // Built per call so that a TLS setup failure is an error, not a panic;
         // calls are far too rare for connection reuse to matter.
         let client = Client::builder()
-            .timeout(HTTP_TIMEOUT)
+            .timeout(self.timeout)
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
-            .map_err(|e| self.unreachable(e))?;
+            .map_err(|e| AiError::Unreachable(self.redact(&e.to_string())))?;
         let body = json!({
             "model": self.model,
             "messages": req.messages,
@@ -143,25 +171,30 @@ impl OpenAiCompatible {
     fn read_completion(&self, body: &str) -> Result<Completion, AiError> {
         let body: Value = serde_json::from_str(body)
             .map_err(|_| AiError::BadResponse("the body is not JSON".into()))?;
-        let content = body["choices"][0]["message"]["content"]
-            .as_str()
-            .filter(|content| !content.is_empty())
-            .ok_or_else(|| AiError::BadResponse("the answer has no content".into()))?;
+        // Read first: an answer without content may still have been charged.
         let usage = &body["usage"];
         let tokens = |field: &str| {
             usage[field]
                 .as_u64()
                 .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
         };
-        Ok(Completion {
-            text: self.redact(content),
-            usage: Usage {
-                prompt_tokens: tokens("prompt_tokens"),
-                completion_tokens: tokens("completion_tokens"),
-                cost_usd: usage["cost"].as_f64().filter(|_| self.reports_cost),
-            },
-            model: self.redact(body["model"].as_str().unwrap_or(&self.model)),
-        })
+        let usage = Usage {
+            prompt_tokens: tokens("prompt_tokens"),
+            completion_tokens: tokens("completion_tokens"),
+            cost_usd: usage["cost"].as_f64().filter(|_| self.reports_cost),
+        };
+        let model = self.redact(body["model"].as_str().unwrap_or(&self.model));
+        match body["choices"][0]["message"]["content"]
+            .as_str()
+            .filter(|content| !content.is_empty())
+        {
+            Some(content) => Ok(Completion {
+                text: self.redact(content),
+                usage,
+                model,
+            }),
+            None => Err(AiError::EmptyAnswer { usage, model }),
+        }
     }
 }
 
@@ -174,6 +207,7 @@ impl fmt::Debug for OpenAiCompatible {
             .field("model", &self.model)
             .field("extra_headers", &self.extra_headers)
             .field("retry_delay", &self.retry_delay)
+            .field("timeout", &self.timeout)
             .field("reports_cost", &self.reports_cost)
             .finish()
     }
@@ -354,7 +388,10 @@ mod tests {
         for body in bodies {
             let result = ask(ResponseTemplate::new(200).set_body_string(body), 1).await;
             assert!(
-                matches!(result, Err(AiError::BadResponse(_))),
+                matches!(
+                    result,
+                    Err(AiError::BadResponse(_) | AiError::EmptyAnswer { .. })
+                ),
                 "{body}: {result:?}"
             );
         }
@@ -473,6 +510,79 @@ mod tests {
             other => panic!("expected Unreachable, got {other:?}"),
         }
         drop(socket);
+    }
+
+    #[tokio::test]
+    async fn slow_answer_is_a_timeout_not_unreachable() {
+        let server = server(ready().set_delay(Duration::from_millis(1500)), 1).await;
+        let mut client = client(server.uri());
+        client.timeout = Duration::from_millis(100);
+        match client.complete(&request()).await {
+            Err(AiError::Timeout(why)) => assert!(!why.contains(KEY), "{why}"),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn body_cut_short_is_a_timeout_not_unreachable() {
+        // Promises 1000 bytes, sends three and hangs up.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let result = client(format!("http://{address}"))
+            .complete(&request())
+            .await;
+        assert!(matches!(result, Err(AiError::Timeout(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_a_bad_response() {
+        // Valid JSON that would be read without the cap.
+        let mut body = br#"{"choices": [{"message": {"content": "ready"}}]}"#.to_vec();
+        body.resize(MAX_BODY_BYTES + 1, b' ');
+        let result = ask(ResponseTemplate::new(200).set_body_bytes(body), 1).await;
+        assert!(matches!(result, Err(AiError::BadResponse(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn body_at_the_cap_is_still_read() {
+        let mut body = br#"{"choices": [{"message": {"content": "ready"}}]}"#.to_vec();
+        body.resize(MAX_BODY_BYTES, b' ');
+        let completion = ask(ResponseTemplate::new(200).set_body_bytes(body), 1).await;
+        assert_eq!(completion.unwrap().text, "ready");
+    }
+
+    #[tokio::test]
+    async fn empty_answer_keeps_the_reported_usage() {
+        let result = ask(
+            answer(json!({
+                "model": "served-model",
+                "choices": [{"message": {"content": ""}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 34, "cost": 0.0012}
+            })),
+            1,
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(AiError::EmptyAnswer {
+                usage: Usage {
+                    prompt_tokens: 12,
+                    completion_tokens: 34,
+                    cost_usd: Some(0.0012),
+                },
+                model: "served-model".into(),
+            })
+        );
     }
 
     #[test]
