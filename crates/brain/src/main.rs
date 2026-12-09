@@ -90,15 +90,20 @@ async fn run(args: Args) -> Result<(), String> {
     // ends the service cleanly.
     let mut stops = signals()?;
 
-    let cfg = BrainConfig::load(args.config.as_deref(), &Env::from_process())
-        .map_err(|e| e.to_string())?;
+    let env = Env::from_process();
+    let cfg = BrainConfig::load(args.config.as_deref(), &env).map_err(|e| e.to_string())?;
     // Claimed before anything else: a second instance fails here, before it
     // can disturb the trial of the first.
     let Claim {
         lock,
         listener,
         socket,
-    } = claim(&cfg.data_dir, &cfg.socket)?;
+    } = claim(
+        &cfg.data_dir,
+        &cfg.socket,
+        &cfg.hwd_socket,
+        env.runtime_dir.as_deref(),
+    )?;
     // Never given up by this process: it ends with it.
     std::mem::forget(lock);
     let store = match HistoryStore::open_in(&cfg.data_dir) {

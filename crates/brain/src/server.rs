@@ -99,49 +99,109 @@ impl BoundSocket {
     }
 }
 
-/// What makes this process the one brain of its history and its socket.
+/// What makes this process the one brain of its history, its socket and the
+/// hardware service it drives.
 pub struct Claim {
     pub lock: InstanceLock,
     pub listener: UnixListener,
     pub socket: BoundSocket,
 }
 
-/// An exclusive lock on the data directory. It must be held for as long as
-/// the process may touch the history or the hardware; the system frees it
-/// when the process is gone, however it ended.
+/// Exclusive locks on the data directory and on the hardware service. They
+/// must be held for as long as the process may touch the history or the
+/// hardware; the system frees them when the process is gone, however it
+/// ended.
 #[derive(Debug)]
 pub struct InstanceLock {
-    /// The lock lasts as long as this file is open.
-    _file: File,
+    /// A lock lasts as long as its file is open.
+    _files: Vec<File>,
 }
 
-impl InstanceLock {
-    fn acquire(data_dir: &Path) -> Result<Self, String> {
-        let failed = |e: io::Error| format!("cannot lock {}: {e}", data_dir.display());
-        std::fs::create_dir_all(data_dir).map_err(failed)?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(SOCKET_MODE)
-            .open(data_dir.join(LOCK_FILE))
-            .map_err(failed)?;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(Errno::WOULDBLOCK) => Err(format!(
-                "another aituner-brain is already using {}",
-                data_dir.display()
-            )),
-            Err(e) => Err(failed(e.into())),
-        }
+/// Takes an exclusive lock on the file at `path`, creating it if need be.
+/// `Ok(None)` means somebody else holds it.
+fn lock_file(path: &Path) -> io::Result<Option<File>> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(SOCKET_MODE)
+        .open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Locks `data_dir` and only then binds the socket at `socket`: a second
-/// brain is refused before it touches either, also while the first one is no
-/// longer listening because it is shutting down.
-pub fn claim(data_dir: &Path, socket: &Path) -> Result<Claim, String> {
-    let lock = InstanceLock::acquire(data_dir)?;
+/// Name of the lock file of the brain that drives the hardware service at
+/// `hwd_socket`. Spelled out here, not hashed with the standard library's
+/// hasher, whose result is free to change between versions of Rust.
+fn hwd_lock_name(hwd_socket: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in hwd_socket.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("aituner-brain-{hash:016x}.lock")
+}
+
+impl InstanceLock {
+    /// Locks `data_dir`, and the hardware service at `hwd_socket` for this
+    /// user when there is a `runtime_dir` to keep that lock in. Without one
+    /// a second brain with another data directory cannot be told apart.
+    fn acquire(
+        data_dir: &Path,
+        hwd_socket: &Path,
+        runtime_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let failed = |path: &Path, e: io::Error| format!("cannot lock {}: {e}", path.display());
+        std::fs::create_dir_all(data_dir).map_err(|e| failed(data_dir, e))?;
+        let mut files = Vec::new();
+        match lock_file(&data_dir.join(LOCK_FILE)) {
+            Ok(Some(file)) => files.push(file),
+            Ok(None) => {
+                return Err(format!(
+                    "another aituner-brain is already using {}",
+                    data_dir.display()
+                ));
+            }
+            Err(e) => return Err(failed(data_dir, e)),
+        }
+        match runtime_dir {
+            Some(dir) => {
+                let path = dir.join(hwd_lock_name(hwd_socket));
+                match lock_file(&path) {
+                    Ok(Some(file)) => files.push(file),
+                    Ok(None) => {
+                        return Err(format!(
+                            "another aituner-brain is already driving the hardware service at {}",
+                            hwd_socket.display()
+                        ));
+                    }
+                    Err(e) => return Err(failed(&path, e)),
+                }
+            }
+            None => eprintln!(
+                "aituner-brain: XDG_RUNTIME_DIR is not set, so a second brain with another \
+                 data directory cannot be kept from driving the hardware service at {}",
+                hwd_socket.display()
+            ),
+        }
+        Ok(Self { _files: files })
+    }
+}
+
+/// Locks `data_dir` and the hardware service at `hwd_socket`, and only then
+/// binds the socket at `socket`: a second brain is refused before it touches
+/// either, also while the first one is no longer listening because it is
+/// shutting down.
+pub fn claim(
+    data_dir: &Path,
+    socket: &Path,
+    hwd_socket: &Path,
+    runtime_dir: Option<&Path>,
+) -> Result<Claim, String> {
+    let lock = InstanceLock::acquire(data_dir, hwd_socket, runtime_dir)?;
     let (listener, bound) =
         bind(socket).map_err(|e| format!("cannot open socket {}: {e}", socket.display()))?;
     Ok(Claim {
@@ -472,23 +532,111 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let socket = dir.path().join("brain.sock");
-        let first = claim(&data, &socket).unwrap();
+        let hwd = dir.path().join("hwd.sock");
+        let first = claim(&data, &socket, &hwd, Some(dir.path())).unwrap();
         // Shutting down: nobody listens, but the executor still works.
         let Claim { lock, listener, .. } = first;
         drop(listener);
         let made = std::fs::metadata(&socket).unwrap().modified().unwrap();
 
-        let refused = claim(&data, &socket).err().expect("refused");
+        let refused = claim(&data, &socket, &hwd, Some(dir.path()))
+            .err()
+            .expect("refused");
 
         assert!(refused.contains("already"), "{refused}");
         assert!(refused.contains(data.to_str().unwrap()), "{refused}");
         let now = std::fs::metadata(&socket).unwrap().modified().unwrap();
         assert_eq!(now, made, "the socket was replaced");
         // Another socket does not make the same history free.
-        assert!(claim(&data, &dir.path().join("other.sock")).is_err());
+        let other = dir.path().join("other.sock");
+        assert!(claim(&data, &other, &hwd, Some(dir.path())).is_err());
         assert!(!dir.path().join("other.sock").exists());
 
         drop(lock);
-        claim(&data, &socket).unwrap();
+        claim(&data, &socket, &hwd, Some(dir.path())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_brain_is_refused_for_the_same_hardware_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        let hwd = dir.path().join("hwd.sock");
+        let first = claim(
+            &dir.path().join("data-a"),
+            &dir.path().join("a.sock"),
+            &hwd,
+            Some(&runtime),
+        )
+        .unwrap();
+
+        // Another data directory and socket do not make it another brain.
+        let refused = claim(
+            &dir.path().join("data-b"),
+            &dir.path().join("b.sock"),
+            &hwd,
+            Some(&runtime),
+        )
+        .err()
+        .expect("refused");
+        assert!(refused.contains("hardware service"), "{refused}");
+        assert!(refused.contains(hwd.to_str().unwrap()), "{refused}");
+        assert!(!dir.path().join("b.sock").exists());
+
+        // A brain for another hardware service is a different matter.
+        let elsewhere = dir.path().join("other-hwd.sock");
+        claim(
+            &dir.path().join("data-c"),
+            &dir.path().join("c.sock"),
+            &elsewhere,
+            Some(&runtime),
+        )
+        .unwrap();
+
+        // Gone with its holder.
+        drop(first);
+        claim(
+            &dir.path().join("data-b"),
+            &dir.path().join("b.sock"),
+            &hwd,
+            Some(&runtime),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_runtime_directory_only_the_data_directory_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let hwd = dir.path().join("hwd.sock");
+        let _first = claim(
+            &dir.path().join("data-a"),
+            &dir.path().join("a.sock"),
+            &hwd,
+            None,
+        )
+        .unwrap();
+        claim(
+            &dir.path().join("data-b"),
+            &dir.path().join("b.sock"),
+            &hwd,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_hardware_lock_is_private_and_named_after_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Path::new("/run/aituner/hwd.sock");
+        let b = Path::new("/run/aituner/other.sock");
+        assert_ne!(hwd_lock_name(a), hwd_lock_name(b));
+        assert_eq!(hwd_lock_name(a), hwd_lock_name(a));
+
+        let _lock = InstanceLock::acquire(&dir.path().join("data"), a, Some(dir.path())).unwrap();
+        let mode = std::fs::metadata(dir.path().join(hwd_lock_name(a)))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
