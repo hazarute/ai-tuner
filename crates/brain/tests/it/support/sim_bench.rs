@@ -33,6 +33,8 @@ struct State {
     log: Vec<KernelError>,
     crash_when: Option<(KnobId, i32)>,
     runs: Vec<BenchRun>,
+    /// Counts the boots of the machine; the first is 0.
+    boot: u32,
 }
 
 impl SimBench {
@@ -53,6 +55,7 @@ impl SimBench {
                 log: Vec::new(),
                 crash_when: None,
                 runs: Vec::new(),
+                boot: 0,
             }),
         }))
     }
@@ -70,6 +73,7 @@ impl SimBench {
         state.sim = sim;
         state.lived_to_ms = self.0.clock.now_unix_ms();
         state.log.clear();
+        state.boot += 1;
     }
 
     /// Every run made so far.
@@ -82,7 +86,7 @@ impl SimBench {
     }
 
     /// The load of the machine during `run`, as the simulator knows it.
-    fn load_of(&self, run: &BenchRun) -> SimLoad {
+    pub fn load_of(&self, run: &BenchRun) -> SimLoad {
         let host = |cpu: u32| {
             let found = self
                 .0
@@ -94,9 +98,15 @@ impl SimBench {
         };
         match (run.load, run.kind, run.cpu) {
             (false, ..) | (_, PatternKind::Idle, _) => SimLoad::Idle,
-            (_, PatternKind::CpuSingleCoreLight, Some(cpu)) => {
-                SimLoad::SingleCoreLight { core: host(cpu) }
-            }
+            // The simulator knows one single-core load; a heavy one or a
+            // transitions one on one core stresses that core as well.
+            (
+                _,
+                PatternKind::CpuSingleCoreLight
+                | PatternKind::CpuSingleCoreHeavy
+                | PatternKind::CpuTransitions,
+                Some(cpu),
+            ) => SimLoad::SingleCoreLight { core: host(cpu) },
             _ => SimLoad::AllCoreHeavy,
         }
     }
@@ -211,6 +221,10 @@ impl TestBench for SimBench {
         Box::pin(self.observe(run))
     }
 
+    fn boot_id(&self) -> Option<String> {
+        Some(format!("sim-boot-{}", self.state().boot))
+    }
+
     fn errors_since<'a>(
         &'a mut self,
         since_unix_ms: u64,
@@ -223,5 +237,83 @@ impl TestBench for SimBench {
                 .filter(|e| e.at_unix_ms >= since_unix_ms)
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_brain::SocketHwdClient;
+
+    use super::*;
+    use crate::executor::{START_MS, cores};
+    use crate::support::{SimHwdOptions, start_sim_hwd};
+
+    fn run(kind: PatternKind, cpu: Option<u32>, load: bool) -> BenchRun {
+        BenchRun {
+            phase_id: "p".into(),
+            kind,
+            cpu,
+            period_ms: Some(1000),
+            duration: Duration::from_secs(60),
+            sampling: Duration::from_secs(1),
+            metrics: Vec::new(),
+            load,
+        }
+    }
+
+    async fn bench() -> (tempfile::TempDir, crate::support::SimHwd, SimBench) {
+        let dir = tempfile::tempdir().unwrap();
+        let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+        let bench = SimBench::new(
+            hwd.sim.clone(),
+            Arc::new(SocketHwdClient::new(&hwd.socket)),
+            cores(),
+            Arc::new(ManualClock::new(START_MS)),
+        );
+        (dir, hwd, bench)
+    }
+
+    /// The simulator has one single-core load; every pattern on one core
+    /// that is not the light one must still land on that core.
+    #[tokio::test]
+    async fn every_single_core_pattern_loads_its_core() {
+        let (_dir, _hwd, bench) = bench().await;
+        // Logical CPU 10 is the second thread of core 2.
+        for kind in [
+            PatternKind::CpuSingleCoreLight,
+            PatternKind::CpuSingleCoreHeavy,
+            PatternKind::CpuTransitions,
+        ] {
+            assert_eq!(
+                bench.load_of(&run(kind, Some(10), true)),
+                SimLoad::SingleCoreLight { core: 2 },
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            bench.load_of(&run(PatternKind::CpuAllCoreHeavy, None, true)),
+            SimLoad::AllCoreHeavy
+        );
+        assert_eq!(
+            bench.load_of(&run(PatternKind::CpuSingleCoreHeavy, Some(10), false)),
+            SimLoad::Idle
+        );
+        assert_eq!(
+            bench.load_of(&run(PatternKind::Idle, None, true)),
+            SimLoad::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_handle_is_a_new_boot() {
+        let (dir, hwd, bench) = bench().await;
+        let first = bench.boot_id().expect("a boot id");
+        assert_eq!(bench.boot_id().as_deref(), Some(first.as_str()));
+
+        let hwd = crate::support::restart_sim_hwd(hwd, dir.path(), SimHwdOptions::default()).await;
+        bench.set_handle(hwd.sim.clone());
+
+        let second = bench.boot_id().expect("a boot id");
+        assert_ne!(first, second);
     }
 }
