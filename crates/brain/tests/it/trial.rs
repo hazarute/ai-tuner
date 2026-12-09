@@ -1680,3 +1680,16 @@ async fn cores_that_are_there_are_still_tried() {
     assert_eq!(hwd_calls.count("promote"), 1);
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Passed)]);
 }
+
+/// What the log held before the candidate went on says nothing about it.
+#[tokio::test]
+async fn error_from_before_the_apply_is_not_held_against_the_candidate() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    away.rig.clock.advance(Duration::from_secs(60));
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(logged_at(START_MS + 1));
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Passed)]);
+}
