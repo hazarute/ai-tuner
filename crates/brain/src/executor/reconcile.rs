@@ -38,6 +38,11 @@ impl Executor {
             }
             self.goal_unsent = false;
         }
+        if status.stopped
+            && let Err(blocked) = self.judge_unfinished().await
+        {
+            return Reconciled::Blocked(blocked);
+        }
         let Some(session) = &mut self.session else {
             return Reconciled::Stopped;
         };
@@ -70,6 +75,17 @@ impl Executor {
             Ok(events) => events,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
+        // After a crash the candidate was not on the hardware of this boot,
+        // and the daemon's event says what there is to say.
+        let rebooted = events.iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
+            )
+        });
+        if !rebooted && let Err(blocked) = self.judge_unfinished().await {
+            return Reconciled::Blocked(blocked);
+        }
         for event in &events {
             self.take_event(event);
         }
@@ -88,6 +104,28 @@ impl Executor {
             }
         }
         Reconciled::Ready
+    }
+
+    /// Reads the log for an attempt that nobody judged to its end, because
+    /// the brain ended or the daemon could not be asked. This comes before
+    /// the trial is dropped or taken up again.
+    async fn judge_unfinished(&mut self) -> Result<(), Blocked> {
+        let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
+            return Ok(());
+        };
+        let Some(applied_ms) = trial.applied_ms else {
+            return Ok(());
+        };
+        match self.bench.errors_since(applied_ms).await {
+            Ok(errors) if errors.is_empty() => self.forget_apply(),
+            Ok(errors) => {
+                let knobs = self.hwd.knobs().await;
+                let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
+                self.fail_trial(&trial, &knobs, 0, &errors).await;
+            }
+            Err(e) => eprintln!("brain: cannot look for hardware errors: {e}"),
+        }
+        Ok(())
     }
 
     pub(super) fn hwd_blocked(&self, error: &HwdError) -> Blocked {

@@ -54,7 +54,7 @@ impl Executor {
         };
         let reason = match errors {
             Ok(errors) => {
-                session.last_check_ms = now;
+                session.last_check_ms = now.saturating_add(1);
                 if errors.is_empty() {
                     ConsultReason::Scheduled
                 } else {

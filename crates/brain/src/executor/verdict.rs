@@ -23,9 +23,7 @@ impl Executor {
         self.record_window(&seen.window);
         // A stop that is waiting must be stored before the daemon is asked.
         let stopping = self.inbox.stop_queued();
-        let now = self.clock.now_unix_ms();
         if let Some(session) = &mut self.session {
-            session.last_check_ms = now;
             session.user_stopped |= stopping;
         }
         self.fail_trial(trial, knobs, seen.mismatches, &seen.kernel_errors)
@@ -136,7 +134,6 @@ impl Executor {
         for event in events {
             self.take_event(event);
         }
-        let now = self.clock.now_unix_ms();
         let crashed = events.iter().any(|e| {
             matches!(
                 e.kind,
@@ -146,7 +143,6 @@ impl Executor {
         let Some(session) = &mut self.session else {
             return false;
         };
-        session.last_check_ms = now;
         let goes_on = !crashed && session.plan.is_some();
         if goes_on {
             session.trial = Some(trial.clone());
@@ -157,7 +153,7 @@ impl Executor {
 
     /// Ends the trial as failed and marks a candidate still on the hardware.
     /// Only a value that moved away from stability can be blamed.
-    async fn fail_trial(
+    pub(super) async fn fail_trial(
         &mut self,
         trial: &PendingTrial,
         knobs: &[KnobState],
@@ -185,6 +181,7 @@ impl Executor {
         self.record_trials(&others, TrialOutcome::Interrupted);
         self.record_trials(&blamed, outcome);
         self.broken_trials = 0;
+        self.checked_up_to_now();
         self.end_trial(ConsultReason::ErrorEvent);
         self.save();
         // The daemon may have taken it back already.

@@ -260,7 +260,15 @@ impl Executor {
             return Ok(());
         }
         self.publish(Stage::Testing, None);
+        // Taken before the look at the log, so that no time falls between.
         let applied_ms = self.clock.now_unix_ms();
+        if !self.clear_to_apply().await {
+            return Ok(());
+        }
+        let trial = PendingTrial {
+            applied_ms: Some(applied_ms),
+            ..trial
+        };
         if let Err(not_applied) = self.apply(&trial).await {
             drop(hold);
             match not_applied {
@@ -305,11 +313,39 @@ impl Executor {
         Ok(())
     }
 
+    /// Looks at the log since the last look, before anything goes on the
+    /// hardware. `false` means nothing is applied: a command came, the trial
+    /// is over because of an error, or the log cannot be read.
+    async fn clear_to_apply(&mut self) -> bool {
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return false;
+        };
+        let read = self.bench.errors_since(since);
+        match self.inbox.unless_command(read).await {
+            None => false,
+            Some(Ok(errors)) if errors.is_empty() => true,
+            // Not the doing of values that were never applied.
+            Some(Ok(_)) => {
+                self.checked_up_to_now();
+                self.end_trial(ConsultReason::ErrorEvent);
+                false
+            }
+            Some(Err(e)) => {
+                eprintln!("brain: cannot look for hardware errors: {e}");
+                self.break_trial(ConsultReason::ErrorEvent);
+                false
+            }
+        }
+    }
+
     /// A command comes first: the candidate goes and the trial is begun again
     /// after it. A stop takes the candidate back itself.
     pub(super) async fn give_way(&mut self, on: Attempt<'_>) {
-        if self.clear_of_errors(on).await && !self.inbox.stop_requested() {
-            self.revert_candidate().await;
+        if self.clear_of_errors(on).await
+            && !self.inbox.stop_queued()
+            && self.revert_candidate().await
+        {
+            self.forget_apply();
         }
     }
 
@@ -373,6 +409,11 @@ impl Executor {
 
     /// Puts the changes on the hardware.
     async fn apply(&mut self, trial: &PendingTrial) -> Result<(), NotApplied> {
+        // Saved first: the brain may end while the daemon is applying.
+        if let Some(session) = &mut self.session {
+            session.trial = Some(trial.clone());
+        }
+        self.save();
         let applied = self.hwd.apply_candidate(trial.changes.clone()).await;
         let Err(error) = applied else {
             if let Some(session) = &mut self.session {
@@ -382,6 +423,7 @@ impl Executor {
             return Ok(());
         };
         eprintln!("brain: the candidate was not applied: {error}");
+        self.forget_apply();
         // The status may not show it, so the next try must not follow at
         // once.
         let unusable = |reason| {
@@ -477,7 +519,9 @@ impl Executor {
         if !self.clear_of_errors(on).await {
             return;
         }
-        self.revert_candidate().await;
+        if self.revert_candidate().await {
+            self.forget_apply();
+        }
         self.record_trials(&on.trial.changes, TrialOutcome::Interrupted);
         let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
             return;

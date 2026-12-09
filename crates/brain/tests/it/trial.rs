@@ -27,7 +27,8 @@ use crate::executor::{
     until_stopped, until_waiting,
 };
 use crate::support::{
-    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
+    clean_observation, restart_sim_hwd,
 };
 
 const C1: &str = "cpu.co.core1";
@@ -96,6 +97,7 @@ fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             done_after: Vec::new(),
             base: values.iter().map(|v| (id(v.0), 0)).collect(),
             interruptions: 0,
+            applied_ms: None,
         }),
         ..planned(seq, &knobs)
     }
@@ -1523,6 +1525,9 @@ async fn error_between_two_runs_prevents_promotion() {
     until_planned(&mut h).await;
 
     assert_condemned(&away.rig, &away.calls);
+    // The error was logged when the first run ended, and must not be found
+    // again by whoever looks next.
+    assert!(away.rig.session().last_check_ms > START_MS + 60_000);
     assert_eq!(away.calls.count("mark_failed"), 1);
     assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Mce)]);
     assert!(
@@ -1552,6 +1557,8 @@ async fn error_between_two_runs_condemns_when_the_user_returns() {
 async fn unreadable_log_never_promotes() {
     let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
     let mut bench = ScriptedBench::new(Vec::new());
+    // Readable before the apply, not after the runs.
+    bench.push_errors_since(Ok(Vec::new()));
     bench.push_errors_since(Err(BenchError::NeedsPeriod));
     let mut h = away.spawn(bench);
     until_planned(&mut h).await;
@@ -1681,9 +1688,33 @@ async fn cores_that_are_there_are_still_tried() {
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Passed)]);
 }
 
-/// What the log held before the candidate went on says nothing about it.
+/// What the log held up to the last look says nothing about the candidate.
 #[tokio::test]
-async fn error_from_before_the_apply_is_not_held_against_the_candidate() {
+async fn error_already_looked_at_is_not_held_against_the_candidate() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    away.rig.clock.advance(Duration::from_secs(60));
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(logged_at(START_MS - 1));
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Passed)]);
+}
+
+/// Nothing is applied, nothing is blamed and the model hears of it.
+fn assert_not_applied(away: &Away) {
+    assert_eq!(away.calls.count("apply_candidate"), 0);
+    assert!(outcomes(&away.rig).is_empty());
+    assert_eq!(away.rig.session().trial, None);
+    assert!(
+        away.rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn error_since_the_last_look_keeps_the_candidate_off() {
     let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
     away.rig.clock.advance(Duration::from_secs(60));
     let bench = ScriptedBench::new(Vec::new());
@@ -1691,5 +1722,101 @@ async fn error_from_before_the_apply_is_not_held_against_the_candidate() {
     let mut h = away.spawn(bench);
     until_planned(&mut h).await;
 
-    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Passed)]);
+    assert_not_applied(&away);
+    assert!(away.rig.session().last_check_ms > START_MS + 1);
+}
+
+#[tokio::test]
+async fn unreadable_log_before_the_apply_keeps_the_candidate_off() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.push_errors_since(Err(BenchError::NeedsPeriod));
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_not_applied(&away);
+}
+
+/// A brain that ended while -5 was on the hardware, with a machine check
+/// logged since. `on_hardware` says whether the daemon still has it.
+async fn left_in_mid_trial(on_hardware: bool) -> (Rig, SimHwd, Arc<CountingHwd>, ScriptedBench) {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    if on_hardware {
+        hwd.hwd
+            .lock()
+            .await
+            .apply_candidate(&change(-5), Instant::now())
+            .unwrap();
+    }
+    let mut session = with_trial(seq, &[(C0, -5)]);
+    session.trial.as_mut().unwrap().applied_ms = Some(START_MS);
+    rig.store().save_session(&session).unwrap();
+    rig.clock.advance(Duration::from_secs(60));
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(logged_at(START_MS + 1));
+    let calls = counting(&hwd);
+    (rig, hwd, calls, bench)
+}
+
+#[tokio::test]
+async fn errors_of_an_unjudged_attempt_condemn_it_after_a_restart() {
+    for on_hardware in [true, false] {
+        let (rig, hwd, calls, bench) = left_in_mid_trial(on_hardware).await;
+        let mut h = rig.spawn(Parts {
+            hwd: calls.clone(),
+            bench: Box::new(bench),
+            ..rig.parts(&hwd)
+        });
+        until_planned(&mut h).await;
+
+        assert_eq!(
+            outcomes(&rig),
+            [(-5, TrialOutcome::Mce)],
+            "on hardware: {on_hardware}"
+        );
+        assert_eq!(calls.count("mark_failed"), usize::from(on_hardware));
+        assert_eq!(calls.count("apply_candidate"), 0);
+        assert!(!hwd.hwd.lock().await.status().candidate_active);
+        assert!(
+            rig.consults()[0]
+                .reasons
+                .contains(&ConsultReason::ErrorEvent)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_crash_stays_the_only_record_of_its_trial() {
+    let (rig, hwd, _, bench) = left_in_mid_trial(true).await;
+    let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Crashed)]);
+}
+
+/// A candidate taken back clean leaves nothing to look up later.
+#[tokio::test]
+async fn closing_forgets_when_the_candidate_was_applied() {
+    let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let slot: StopSlot = Arc::default();
+    let sender = slot.clone();
+    bench.on_run(Box::new(move |_| drop(sender.lock().unwrap().take())));
+    let mut h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    let spare = tokio::sync::mpsc::channel(1).0;
+    *slot.lock().unwrap() = Some(std::mem::replace(&mut h.commands, spare));
+    let ended = tokio::time::timeout(Duration::from_secs(20), &mut h.task);
+    ended.await.expect("the executor ends").unwrap();
+
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(rig.session().trial.unwrap().applied_ms, None);
 }

@@ -175,6 +175,11 @@ pub struct PendingTrial {
     /// Values from before the changes.
     pub base: BTreeMap<KnobId, i32>,
     pub interruptions: u32,
+    /// When the changes were last put on the hardware, as long as that
+    /// attempt has not been judged. The log from then on still speaks about
+    /// them.
+    #[serde(default)]
+    pub applied_ms: Option<u64>,
 }
 
 /// The history database.
@@ -637,6 +642,7 @@ mod tests {
                 done_after: vec![knob(0)],
                 base: BTreeMap::from([(knob(0), -5)]),
                 interruptions: 1,
+                applied_ms: None,
             }),
             invalid_answers: 2,
             rejected_only_consults: 1,

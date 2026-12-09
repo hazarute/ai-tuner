@@ -340,6 +340,23 @@ impl Executor {
         });
     }
 
+    /// The kernel log has been looked at up to now: nothing in it is to be
+    /// found a second time.
+    fn checked_up_to_now(&mut self) {
+        let now = self.clock.now_unix_ms();
+        if let Some(session) = &mut self.session {
+            // The log is asked for entries at or after this.
+            session.last_check_ms = now.saturating_add(1);
+        }
+    }
+
+    /// The candidate of the pending trial is off the hardware again.
+    fn forget_apply(&mut self) {
+        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+            trial.applied_ms = None;
+        }
+    }
+
     fn record_window(&self, window: &WindowSummary) {
         if let Err(e) = self.store.record_window(window, self.clock.now_unix_ms()) {
             eprintln!("brain: cannot record a window: {e}");

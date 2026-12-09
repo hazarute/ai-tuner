@@ -300,6 +300,7 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             done_after: Vec::new(),
             base: [(knob(), 0)].into(),
             interruptions: 0,
+            applied_ms: None,
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }
@@ -1180,7 +1181,8 @@ async fn crash_returns_without_hwd_calls() {
     assert!(hwd.hwd.lock().await.status().candidate_active);
     assert!(outcomes(&rig).is_empty());
     assert!(rig.store().windows_since(0, 10).unwrap().is_empty());
-    assert!(rig.session().trial.is_some());
+    // Kept so that the log can be read for it after the reboot.
+    assert_eq!(rig.session().trial.unwrap().applied_ms, Some(START_MS));
 }
 
 #[tokio::test]

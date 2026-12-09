@@ -213,6 +213,7 @@ impl Executor {
                 done_after,
                 base,
                 interruptions: 0,
+                applied_ms: None,
             });
         }
 
