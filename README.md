@@ -12,15 +12,26 @@ Early development. Nothing here is ready for end users yet.
 
 What exists today:
 
-- Seven Rust crates: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator, the operating-system contract (`aituner-platform`) with its Linux implementation (`aituner-platform-linux`), and the verified CPU loads (`aituner-stress`).
+- Seven Rust crates for the hardware side: shared types and messages (`aituner-schema`), the hardware module contract (`aituner-hw-api`), a simulated CPU and GPU (`aituner-hw-sim`), the hardware service (`aituner-hwd`) with its limit checks, candidate and last known good settings, crash and boot-loop protection, temperature and heartbeat watchdogs, and a local control socket, all tested against the simulator, the operating-system contract (`aituner-platform`) with its Linux implementation (`aituner-platform-linux`), and the verified CPU loads (`aituner-stress`).
 - Linux platform support for the hardware service. It mostly reads the system; the only exceptions are a temporary sleep lock and the optional watchdog switch described below:
   - At start-up it scans the previous boot's kernel log for CPU machine-check and NVIDIA GPU errors and reports each previous boot at most once. These events are marked as requiring a consultation; there is no tuning loop yet that acts on this.
   - While the service runs it holds a temporary sleep lock that briefly delays sleep. Before the computer sleeps, a setting under test is taken back to the last known good one. No change is accepted while the computer sleeps, and after waking the settings are written and verified again (or only observed, in monitor-only mode).
   - A hardware watchdog switch, off by default. It only changes when requested with `aituner-hwctl watchdog on` or `off`, and it never edits files under `/etc`, never removes the driver and never changes the watchdog's no-way-out setting. While the switch is on, the service arms the watchdog again at every start.
-- Building blocks for the upcoming AI layer, not used by the hardware service yet: idle detection from the desktop session's idle state, and a lock that keeps the computer awake during a test.
+- The brain, a user service (`aituner-brain`, never root) built from five more crates: the model contract with the shared HTTP client (`aituner-ai`), one thin crate each for OpenRouter and Groq (`aituner-ai-openrouter`, `aituner-ai-groq`), the keyring (`aituner-platform-linux-secret`) and the service itself (`aituner-brain`). It reaches hardware only through the hardware service's socket, and the hardware service links none of the network or keyring code. What it does today:
+  - Tuning loop: you pick a goal (`cool-quiet`, `cool-performance` or `push-limits`) and a test mode (`idle-only` or `normal-use`). The brain measures a baseline, asks the model for a monitoring plan, runs each phase of the plan as a test with the verified CPU loads, and consults the model again when the plan says so, or at once after a crash on the previous boot, a machine-check or GPU error, a failed load check, a thermal trip, or when you change the goal. The goal and the test mode are always the ones you chose; a plan that contradicts them is rejected. `idle-only` runs tests only while the desktop session is idle and holds the sleep lock during a test.
+  - Providers: OpenRouter and Groq, with your own API key and a model you name in the config. Only a short, summarised view goes to the model: minimum, mean, maximum and 95th percentile of the measurements, short event summaries, the history of settings tried, the setting definitions and the core count. Raw samples, the computer's or your user name, home directory, hardware identifier, kernel log text and the API key are never sent.
+  - Checking what the model says: plans and decisions are read tolerantly (the JSON is picked out of the answer, unknown fields are ignored), but every number is checked against the same fixed limits the hardware service applies. A value out of range is rejected, never clipped, and the reason is given to the model on the next consultation. A bad answer is asked about once more; if it is still unusable, nothing changes that round and the settings stay at the last known good ones. After `max_invalid_answers` unusable answers in a row (3 by default) the brain waits until you say `start` again.
+  - Qualification exam: `check-model` puts the configured model through three fixed situations and reports whether it can be trusted with the hardware. It uses up to six model calls, counted like any other call.
+  - Spending limits: `max_calls_per_day` (default 48) always applies, whatever the provider charges. `monthly_budget_usd` is optional and only counts calls whose price is known (OpenRouter reports it; Groq does not). Both are counted per UTC day or month from the history. When a limit is reached the brain waits instead of calling the model.
+  - API key: it lives only in the system keyring (Secret Service, which GNOME Keyring and KDE's KWallet provide). It is never written to the history database, to a file, to the log, to a prompt or to an error message, and it is hidden when printed. `aituner-brainctl set-key` asks for it with the typing hidden. The running brain never opens a keyring prompt; if the keyring is locked or cannot be reached, it says so and waits.
+  - History: model calls, plans, decisions and trial results are kept in a SQLite file in the brain's data directory. The goal, mode and progress are saved, so the brain carries on after a restart.
+  - One brain at a time: it locks its data directory, so a second `aituner-brain` refuses to start instead of fighting over the history or the hardware.
+  - Shutdown: on Ctrl+C or SIGTERM a running trial is judged, its candidate setting is taken off, the socket file is removed and the process exits with 0. A second signal, or 45 seconds without finishing, ends it at once with exit code 1; the hardware service then takes the candidate off by itself when the brain's heartbeat stops.
+  - Idle detection from the desktop session's idle state and a lock that keeps the computer awake during a test, used by the brain.
+- `aituner-brainctl`, the brain's command-line client: `status` shows the stage (`stopped`, `baseline`, `planning`, `testing`, `consulting`, `monitoring` or `waiting`) and, while waiting, why: `no_api_key`, `keyring_unavailable` (the keyring is locked or cannot be reached), `no_model`, `no_connection`, `provider_refused`, `budget_exhausted`, `call_limit`, `not_idle`, `idle_unsupported`, `hwd_unavailable`, `hwd_monitor_only`, `hwd_guard_tripped`, `invalid_answer` or `bench_failed`. The other commands are `start --goal <goal> --mode <mode>`, `stop`, `set-key <openrouter|groq>` and `check-model`.
 - Verified CPU loads (`aituner-stress`): light, heavy, all-core and alternating load/rest patterns, each pinned to chosen CPUs. Every iteration's result is compared with a precomputed reference, so a wrong result is counted as a mismatch.
-- Three programs: the hardware service `aituner-hwd`, a small command-line client `aituner-hwctl`, and the load tool `aituner-stress`. The service and client run against the built-in simulator.
-- No tuning setting is written to real hardware yet.
+- Five programs: the hardware service `aituner-hwd`, its command-line client `aituner-hwctl`, the brain `aituner-brain` with its client `aituner-brainctl`, and the load tool `aituner-stress`. The hardware service runs against the built-in simulator.
+- No tuning setting is written to real hardware yet. Not done yet: the Ryzen and NVIDIA hardware modules, a systemd unit for the brain or the hardware service, an installer, and the panel. The tests do not call a real provider or the real keyring; the brain has not yet been tried against a real provider.
 
 ## Safety notice
 
@@ -64,7 +75,7 @@ AI Tuner is designed to hand this trial-and-error loop to a language model while
 - **Every official adjustment:** the AI is meant to work with every adjustment the manufacturer officially allows: power limits, clock limits, voltage/frequency curve offsets and fan control. Every goal may lower settings below factory values; only *Push the limits* may raise them above factory, and only within the officially allowed ranges. — Planned
 - **Two test schedules:** during normal use, or only while the computer is idle. — Planned
 - **LLM-driven decisions:** the model writes and updates its own monitoring plan in a fixed JSON format; every number it produces is checked before reaching hardware. — Planned
-- **Bring your own model:** connect through OpenRouter or Groq with your own API key. — Planned
+- **Bring your own model:** connect through OpenRouter or Groq with your own API key. — Brain side works (against the simulator); not tried with a real provider
 - **Stability in every goal:** the target is always a setting that does not crash; each limit found is backed off by a margin. — Planned
 - **Per-core CPU testing** with alternating heavy, light and idle load. — Planned
 - **Persistence:** the best setting found is reapplied at every boot. — Planned
@@ -76,7 +87,7 @@ AI Tuner is designed to hand this trial-and-error loop to a language model while
 AI Tuner is planned as three processes:
 
 - **Hardware service** (`aituner-hwd`): a root system service with no network access that will read and write hardware settings and enforce all safety limits.
-- **Brain** (`aituner-brain`): a user service that will collect measurements, run stress tests and talk to the language model.
+- **Brain** (`aituner-brain`): a user service that collects measurements, runs stress tests and talks to the language model. It exists and runs against the simulator.
 - **Panel** (`aituner-panel`): a desktop app with a tray icon for choosing goals, following progress and returning to factory settings.
 
 ## Supported hardware
@@ -100,7 +111,7 @@ cargo build
 cargo test
 ```
 
-The build produces three programs, `aituner-hwd`, `aituner-hwctl` and `aituner-stress`, in `target/debug/`. See [Usage](#usage) to run them against the simulator.
+The build produces five programs, `aituner-hwd`, `aituner-hwctl`, `aituner-brain`, `aituner-brainctl` and `aituner-stress`, in `target/debug/`. See [Usage](#usage) to run them against the simulator.
 
 ## Usage
 
@@ -124,6 +135,26 @@ cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.so
 
 Each command prints the answer as one line of JSON and exits with code 1 if the service refuses the request. `--help` lists every command. Stop the service with Ctrl+C. Delete `/tmp/aituner-sim` to start again from factory values.
 
+### Running the brain with the simulator
+
+Use three terminals. In the first, start the hardware service as above. In the second, start the brain with its example configuration, which points at that service's socket and keeps its own socket and history under `/tmp/aituner-sim`:
+
+```sh
+cargo run -p aituner-brain -- --config examples/brain-sim.toml
+```
+
+In the third, talk to it with `aituner-brainctl`:
+
+```sh
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock status
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock start --goal cool-quiet --mode normal-use
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock status
+```
+
+The first `status` shows `stage: stopped`. After `start`, the example run shows `stage: waiting` and `waiting for: no_api_key`: the example sets `platform = "none"`, which turns the keyring off, so the brain has no key to use and no model is called. To go further you need the real platform (`platform = "auto"`, which needs a desktop session with a keyring), your own API key stored with `set-key`, and a `model` in the configuration. Be aware that once the brain does run tests, they put real load on this computer's processor even though the hardware settings are simulated. The example never reaches a real provider.
+
+Stop the brain with Ctrl+C: it removes its socket file and exits with code 0. Then stop the hardware service the same way. A brain started with another configuration but the same data directory refuses to start while the first one is running.
+
 ### Running a CPU load
 
 `aituner-stress` runs one verified load for a number of seconds and prints a one-line JSON report with the iteration count and any mismatches. Its loads are `single-core-light`, `single-core-heavy`, `all-core-heavy` (one CPU with `--cpu`, otherwise all), `transitions` (needs `--period-ms`) and `idle`:
@@ -143,7 +174,7 @@ This version never writes tuning settings to real hardware: tuning settings only
 |---|---|
 | Foundation and hardware service | In progress |
 | Linux platform support and stress tests | Done |
-| AI layer and brain | Planned |
+| AI layer and brain | Built and tested against the simulator; not tried with a real provider |
 | Ryzen module | Planned |
 | NVIDIA module | Planned |
 | Panel | Planned |

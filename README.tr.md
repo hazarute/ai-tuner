@@ -12,15 +12,26 @@ Erken geliştirme aşamasında. Henüz son kullanıcıya hazır bir şey yok.
 
 Bugün var olanlar:
 
-- Yedi Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`), donanım servisi (`aituner-hwd`; sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir, hepsi benzetim üzerinde test edilmiştir), işletim sistemi sözleşmesi (`aituner-platform`) ile Linux uygulaması (`aituner-platform-linux`) ve doğrulamalı işlemci yükleri (`aituner-stress`).
+- Donanım tarafı için yedi Rust paketi (crate): ortak tipler ve mesajlar (`aituner-schema`), donanım modülü sözleşmesi (`aituner-hw-api`), benzetim işlemci ve ekran kartı (`aituner-hw-sim`), donanım servisi (`aituner-hwd`; sınır denetimini, aday ve bilinen son güvenli ayarları, çökme ve açılış döngüsü korumasını, sıcaklık ve kalp atışı bekçilerini ve yerel bir denetim soketini içerir, hepsi benzetim üzerinde test edilmiştir), işletim sistemi sözleşmesi (`aituner-platform`) ile Linux uygulaması (`aituner-platform-linux`) ve doğrulamalı işlemci yükleri (`aituner-stress`).
 - Donanım servisi için Linux platform desteği. Sistemi çoğunlukla yalnızca okur; tek istisnalar geçici bir uyku kilidi ve aşağıda anlatılan isteğe bağlı bekçi anahtarıdır:
   - Başlangıçta önceki açılışın çekirdek günlüğünü işlemci makine kontrolü ve NVIDIA ekran kartı hataları için tarar; her önceki açılışı en fazla bir kez bildirir. Bu olaylar danışma gerektiren olay olarak işaretlenir; bunu değerlendiren bir ayar döngüsü henüz yoktur.
   - Servis çalıştığı sürece uykuyu kısa süre geciktiren geçici bir uyku kilidi tutar. Bilgisayar uykuya girmeden önce test edilen ayar bilinen son güvenli ayara geri alınır. Bilgisayar uyurken hiçbir değişiklik kabul edilmez; uyanınca ayarlar yeniden yazılıp doğrulanır (yalnız izleme kipinde sadece gözlenir).
   - Varsayılan olarak kapalı bir donanım bekçisi (watchdog) anahtarı. Yalnızca `aituner-hwctl watchdog on` ya da `off` ile istenince değişir ve `/etc` altındaki hiçbir dosyayı düzenlemez, sürücüyü kaldırmaz, bekçinin geri dönüşsüz (nowayout) ayarını değiştirmez. Anahtar açıkken servis her başlangıçta bekçiyi yeniden kurar.
-- Yaklaşan yapay zekâ katmanı için yapı taşları, donanım servisi bunları henüz kullanmaz: masaüstü oturumunun boşta durumundan boşta algılama ve test sırasında bilgisayarı uyanık tutan bir kilit.
+- Beyin: bir kullanıcı servisi (`aituner-brain`, root değil). Beş ek paketten oluşur: model sözleşmesi ve ortak HTTP istemcisi (`aituner-ai`), OpenRouter ve Groq için birer ince paket (`aituner-ai-openrouter`, `aituner-ai-groq`), anahtarlık (`aituner-platform-linux-secret`) ve servisin kendisi (`aituner-brain`). Donanıma yalnızca donanım servisinin soketi üzerinden ulaşır; donanım servisi ağ ya da anahtarlık koduna hiç bağlanmaz. Bugün yaptıkları:
+  - Ayar döngüsü: bir hedef (`cool-quiet`, `cool-performance` ya da `push-limits`) ve bir test kipi (`idle-only` ya da `normal-use`) seçersiniz. Beyin önce bir başlangıç ölçümü alır, modelden bir izleme planı ister, planın her evresini doğrulamalı işlemci yükleriyle sınar ve plan söylediğinde modele yeniden danışır. Bir önceki açılışta çökme olduysa, işlemci makine kontrolü ya da ekran kartı hatası görüldüyse, yük doğrulaması başarısız olduysa, sıcaklık koruması devreye girdiyse ya da hedefi değiştirdiyseniz plan ne derse desin hemen danışır. Hedef ve test kipi her zaman sizin seçtiğiniz olur; bunlarla çelişen bir plan reddedilir. `idle-only` kipinde testler yalnızca masaüstü oturumu boştayken çalışır ve test süresince bilgisayar uykuya girmez.
+  - Sağlayıcılar: OpenRouter ve Groq; kendi API anahtarınızla ve ayar dosyasında adını yazdığınız bir modelle. Modele yalnızca özetlenmiş bir görünüm gider: ölçümlerin en küçük, ortalama, en büyük ve yüzde 95'lik değeri, kısa olay özetleri, denenen ayarların geçmişi, ayar tanımları ve çekirdek sayısı. Ham örnekler, bilgisayarın ya da kullanıcının adı, ev dizini, donanım kimliği, çekirdek günlüğünün metni ve API anahtarı hiçbir zaman gönderilmez.
+  - Modelin söylediğinin denetimi: planlar ve kararlar toleransla okunur (cevabın içinden JSON ayıklanır, bilinmeyen alanlar yok sayılır), ama her sayı donanım servisinin uyguladığı aynı sabit sınırlara karşı denetlenir. Sınır dışı bir değer kırpılmaz, reddedilir ve nedeni bir sonraki danışmada modele söylenir. Kullanılamayan bir cevap için bir kez daha sorulur; yine olmazsa o tur hiçbir şey değişmez ve ayarlar bilinen son güvenli değerlerde kalır. Üst üste `max_invalid_answers` kadar (varsayılan 3) kullanılamayan cevaptan sonra beyin, siz yeniden `start` diyene kadar bekler.
+  - Yeterlilik sınavı: `check-model`, ayarlı modeli üç sabit durumdan geçirir ve donanıma güvenilip güvenilemeyeceğini bildirir. En fazla altı model çağrısı yapar; bunlar da diğer çağrılar gibi sayılır.
+  - Harcama sınırları: `max_calls_per_day` (varsayılan 48) sağlayıcı ücret alsa da almasa da her zaman geçerlidir. `monthly_budget_usd` isteğe bağlıdır ve yalnızca ücreti bilinen çağrıları sayar (OpenRouter ücreti bildirir, Groq bildirmez). İkisi de geçmiş kaydından UTC gününe ya da ayına göre hesaplanır. Bir sınıra ulaşılınca beyin modele çağrı yapmaz, bekler.
+  - API anahtarı: yalnızca sistem anahtarlığında (Secret Service; GNOME Keyring ve KDE'nin KWallet'ı bunu sağlar) durur. Geçmiş veritabanına, bir dosyaya, günlüğe, isteme ya da hata iletisine yazılmaz; ekrana basılırken gizlenir. `aituner-brainctl set-key` anahtarı, yazdıkça görünmeyecek biçimde sorar. Çalışan beyin hiçbir zaman anahtarlık parolası penceresi açmaz; anahtarlık kilitliyse ya da ulaşılamıyorsa bunu söyler ve bekler.
+  - Geçmiş: model çağrıları, planlar, kararlar ve deneme sonuçları, beynin veri dizinindeki bir SQLite dosyasında tutulur. Hedef, kip ve ilerleme kaydedilir; beyin yeniden başlatılınca kaldığı yerden sürer.
+  - Aynı anda tek beyin: veri dizinini kilitler; ikinci bir `aituner-brain` geçmişle ya da donanımla çekişmek yerine başlamayı reddeder.
+  - Kapanış: Ctrl+C ya da SIGTERM gelince çalışan deneme değerlendirilir, aday ayar geri alınır, soket dosyası silinir ve süreç 0 koduyla çıkar. İkinci bir sinyal ya da 45 saniye içinde bitirememe, süreci hemen 1 koduyla sonlandırır; bu durumda beynin kalp atışı kesildiği için donanım servisi aday ayarı kendisi geri alır.
+  - Boşta algılama ve test sırasında bilgisayarı uyanık tutan kilit beyin tarafından kullanılır.
+- `aituner-brainctl`, beynin komut satırı istemcisi: `status` aşamayı (`stopped`, `baseline`, `planning`, `testing`, `consulting`, `monitoring` ya da `waiting`) ve beklerken nedenini gösterir: `no_api_key`, `keyring_unavailable` (anahtarlık kilitli ya da ulaşılamıyor), `no_model`, `no_connection`, `provider_refused`, `budget_exhausted`, `call_limit`, `not_idle`, `idle_unsupported`, `hwd_unavailable`, `hwd_monitor_only`, `hwd_guard_tripped`, `invalid_answer` ya da `bench_failed`. Diğer komutlar: `start --goal <hedef> --mode <kip>`, `stop`, `set-key <openrouter|groq>` ve `check-model`.
 - Doğrulamalı işlemci yükleri (`aituner-stress`): hafif, ağır, tüm çekirdek ve dönüşümlü yük/dinlenme desenleri; her biri seçilen işlemci çekirdeklerine sabitlenir. Her turun sonucu önceden hesaplanmış bir referansla karşılaştırılır, yanlış sonuç uyuşmazlık olarak sayılır.
-- Üç program: donanım servisi `aituner-hwd`, küçük bir komut satırı istemcisi `aituner-hwctl` ve yük aracı `aituner-stress`. Servis ve istemci yerleşik benzetim donanımıyla çalışır.
-- Henüz gerçek donanıma hiçbir ayar yazılmaz.
+- Beş program: donanım servisi `aituner-hwd` ve komut satırı istemcisi `aituner-hwctl`, beyin `aituner-brain` ve istemcisi `aituner-brainctl`, bir de yük aracı `aituner-stress`. Donanım servisi yerleşik benzetim donanımıyla çalışır.
+- Henüz gerçek donanıma hiçbir ayar yazılmaz. Henüz yapılmayanlar: Ryzen ve NVIDIA donanım modülleri, beyin ya da donanım servisi için systemd birimi, kurulum aracı ve panel. Testler gerçek bir sağlayıcıyı ya da gerçek anahtarlığı çağırmaz; beyin henüz gerçek bir sağlayıcıyla denenmemiştir.
 
 ## Güvenlik uyarısı
 
@@ -64,7 +75,7 @@ AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım 
 - **Resmî olarak izin verilen her ayar:** yapay zekânın, üreticinin resmî olarak izin verdiği her ayarla çalışması amaçlanır: güç sınırları, hız sınırları, voltaj/frekans eğrisi kaydırmaları ve fan denetimi. Her hedef ayarları fabrika değerlerinin altına indirebilir; fabrika değerlerinin üstüne yalnızca *Sınırları zorla* çıkabilir, o da yalnızca resmî olarak izin verilen aralıklar içinde. — Planlandı
 - **İki test zamanı:** normal kullanım sırasında ya da yalnızca bilgisayar boştayken. — Planlandı
 - **Dil modelinin verdiği kararlar:** model kendi takip planını sabit bir JSON biçiminde yazar ve günceller; ürettiği her sayı donanıma ulaşmadan önce denetlenir. — Planlandı
-- **Kendi modelinizi kullanın:** kendi API anahtarınızla OpenRouter ya da Groq üzerinden bağlanın. — Planlandı
+- **Kendi modelinizi kullanın:** kendi API anahtarınızla OpenRouter ya da Groq üzerinden bağlanın. — Beyin tarafı çalışıyor (benzetimle); gerçek bir sağlayıcıyla denenmedi
 - **Her hedefte kararlılık:** amaç her zaman çökmeyen bir ayardır; bulunan her sınırdan bir pay bırakılarak geri çekilinir. — Planlandı
 - **Çekirdek başına işlemci testi:** ağır yük, hafif yük ve boşta bekleme dönüşümlü uygulanır. — Planlandı
 - **Kalıcılık:** bulunan en iyi ayar her açılışta yeniden uygulanır. — Planlandı
@@ -76,7 +87,7 @@ AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım 
 AI Tuner'ın üç süreçten oluşması planlanıyor:
 
 - **Donanım servisi** (`aituner-hwd`): ağ erişimi olmayan, root yetkisiyle çalışacak bir sistem servisi; donanım ayarlarını okuyup yazacak ve bütün güvenlik sınırlarını uygulayacak.
-- **Beyin** (`aituner-brain`): ölçümleri toplayacak, yük testlerini çalıştıracak ve dil modeliyle konuşacak bir kullanıcı servisi.
+- **Beyin** (`aituner-brain`): ölçümleri toplayan, yük testlerini çalıştıran ve dil modeliyle konuşan bir kullanıcı servisi. Var ve benzetimle çalışıyor.
 - **Panel** (`aituner-panel`): hedef seçmek, ilerlemeyi izlemek ve fabrika ayarlarına dönmek için görev çubuğu simgeli bir masaüstü uygulaması.
 
 ## Desteklenen donanım
@@ -100,7 +111,7 @@ cargo build
 cargo test
 ```
 
-Derleme `target/debug/` altında üç program üretir: `aituner-hwd`, `aituner-hwctl` ve `aituner-stress`. Bunları benzetimle çalıştırmak için [Kullanım](#kullanım) bölümüne bakın.
+Derleme `target/debug/` altında beş program üretir: `aituner-hwd`, `aituner-hwctl`, `aituner-brain`, `aituner-brainctl` ve `aituner-stress`. Bunları benzetimle çalıştırmak için [Kullanım](#kullanım) bölümüne bakın.
 
 ## Kullanım
 
@@ -124,6 +135,26 @@ cargo run -p aituner-hwd --bin aituner-hwctl -- --socket /tmp/aituner-sim/hwd.so
 
 Her komut yanıtı tek satırlık JSON olarak yazar; servis isteği reddederse çıkış kodu 1 olur. `--help` bütün komutları listeler. Servisi Ctrl+C ile durdurun. Fabrika değerlerinden yeniden başlamak için `/tmp/aituner-sim` dizinini silin.
 
+### Beyni benzetimle çalıştırma
+
+Üç terminal kullanın. Birincisinde donanım servisini yukarıdaki gibi başlatın. İkincisinde beyni, o servisin soketini gösteren örnek yapılandırmayla başlatın; beyin kendi soketini ve geçmişini yine `/tmp/aituner-sim` altında tutar:
+
+```sh
+cargo run -p aituner-brain -- --config examples/brain-sim.toml
+```
+
+Üçüncüsünde `aituner-brainctl` ile konuşun:
+
+```sh
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock status
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock start --goal cool-quiet --mode normal-use
+cargo run -p aituner-brain --bin aituner-brainctl -- --socket /tmp/aituner-sim/brain.sock status
+```
+
+İlk `status` `stage: stopped` gösterir. `start` sonrasında örnek çalışma `stage: waiting` ve `waiting for: no_api_key` gösterir: örnek `platform = "none"` ile anahtarlığı kapatır, dolayısıyla beynin kullanacağı bir anahtar yoktur ve hiçbir modele çağrı yapılmaz. Daha ileri gitmek için gerçek platform (`platform = "auto"`; anahtarlıklı bir masaüstü oturumu gerekir), `set-key` ile kaydettiğiniz kendi API anahtarınız ve yapılandırmada bir `model` gerekir. Beyin testleri çalıştırmaya başladığında, donanım ayarları benzetim olsa bile, bu testler bilgisayarınızın işlemcisine gerçek yük bindirir. Örnek hiçbir zaman gerçek bir sağlayıcıya ulaşmaz.
+
+Beyni Ctrl+C ile durdurun: soket dosyasını siler ve 0 koduyla çıkar. Sonra donanım servisini de aynı şekilde durdurun. Aynı veri dizinini kullanan ikinci bir beyin, ilki çalışırken başlamayı reddeder.
+
 ### İşlemci yükü çalıştırma
 
 `aituner-stress`, doğrulamalı bir yükü belirtilen saniye boyunca çalıştırır ve tur sayısı ile varsa uyuşmazlıkları içeren tek satırlık JSON rapor yazar. Yükler: `single-core-light`, `single-core-heavy`, `all-core-heavy` (`--cpu` ile tek çekirdek, yoksa hepsi), `transitions` (`--period-ms` ister) ve `idle`:
@@ -143,7 +174,7 @@ Bu sürüm gerçek donanıma hiçbir zaman ayar yazmaz: ayarlar yalnızca benzet
 |---|---|
 | Temel ve donanım servisi | Sürüyor |
 | Linux platform desteği ve yük testleri | Tamamlandı |
-| Yapay zekâ katmanı ve beyin | Planlandı |
+| Yapay zekâ katmanı ve beyin | Yazıldı ve benzetimle test edildi; gerçek sağlayıcıyla denenmedi |
 | Ryzen modülü | Planlandı |
 | NVIDIA modülü | Planlandı |
 | Panel | Planlandı |
