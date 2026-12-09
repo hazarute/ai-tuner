@@ -8,6 +8,7 @@ mod commands;
 mod consult;
 mod inbox;
 mod model;
+mod monitor;
 mod plan;
 mod reconcile;
 mod schedule;
@@ -144,6 +145,9 @@ pub struct Executor {
     goal_unsent: bool,
     /// A candidate may be on the hardware although tuning is stopped.
     revert_owed: bool,
+    /// The wait a failed call to the model asked for, and when it began.
+    /// While monitoring the loop goes on and must not ask again before.
+    model_wait: Option<(Blocked, u64)>,
     /// Trials in a row that could not be carried out.
     broken_trials: u32,
     /// What the model said about its last decision.
@@ -184,6 +188,7 @@ impl Executor {
             provider: None,
             inbox: Inbox::default(),
             goal_unsent: false,
+            model_wait: None,
             broken_trials: 0,
             last_explain: None,
         };
@@ -262,11 +267,15 @@ impl Executor {
             return self.run_trial().await;
         }
         if planless || reasons {
+            if monitoring && let Some(blocked) = self.model_still_blocked() {
+                self.hold_back(blocked).await;
+                return Ok(());
+            }
             let provider = match self.gates().await {
                 Ok(Some(provider)) => provider,
                 Ok(None) => return Ok(()),
                 Err(blocked) => {
-                    self.wait(blocked).await;
+                    self.hold_back(blocked).await;
                     return Ok(());
                 }
             };
@@ -274,10 +283,10 @@ impl Executor {
                 return self.make_plan(provider).await;
             }
             self.consult(provider).await;
+        } else if monitoring {
+            self.monitor().await;
         } else if self.consult_due() {
             self.check_for_errors().await;
-        } else if monitoring {
-            self.rest_while_monitoring().await;
         } else {
             return self.wait_until_consult().await;
         }

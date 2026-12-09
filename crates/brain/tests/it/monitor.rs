@@ -1,0 +1,474 @@
+//! Watching the computer once every phase of the plan is done, and carrying
+//! on after the brain was stopped.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_ai::testing::FakeProvider;
+use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, TrialOutcome};
+use aituner_brain::{Clock, IdleGate, PendingTrial, Session, SocketHwdClient};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{KnobChange, KnobId, Stage, TestMode, WaitReason};
+
+use crate::executor::{
+    Parts, Rig, START, START_MS, good_model, outcomes, until, until_planned, until_waiting,
+};
+use crate::support::{
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
+    restart_sim_hwd,
+};
+use crate::trial::{act, consulting, goal_set, planned};
+
+const C0: &str = "cpu.co.core0";
+const C1: &str = "cpu.co.core1";
+const C2: &str = "cpu.co.core2";
+
+fn id(name: &str) -> KnobId {
+    name.parse().unwrap()
+}
+
+fn mce_at(cpu: u32, at_unix_ms: u64) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms,
+        line: "mce".into(),
+        cpu: Some(cpu),
+    }
+}
+
+fn mce(cpu: u32) -> KernelError {
+    mce_at(cpu, START_MS)
+}
+
+async fn lkg(hwd: &SimHwd, name: &str) -> i32 {
+    let knobs = hwd.hwd.lock().await.knobs();
+    knobs.iter().find(|k| k.spec.id == id(name)).unwrap().lkg
+}
+
+/// The knob, value and outcome of every trial record.
+fn records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
+    let trials = rig.store().trials().unwrap();
+    trials
+        .iter()
+        .map(|t| (t.knob.to_string(), t.value, t.outcome))
+        .collect()
+}
+
+/// A daemon whose `lowered` knobs are kept at -10, and a plan over `knobs`
+/// whose phase is done.
+struct Watched {
+    rig: Rig,
+    hwd: SimHwd,
+    calls: Arc<CountingHwd>,
+    session: Session,
+}
+
+impl Watched {
+    async fn new(model: FakeProvider, knobs: &[&str], lowered: &[&str]) -> Self {
+        let (rig, hwd) = Rig::new(model).await;
+        goal_set(&hwd).await;
+        let seq = {
+            let mut core = hwd.hwd.lock().await;
+            for knob in lowered {
+                for value in [-5, -10] {
+                    let change = KnobChange {
+                        knob: id(knob),
+                        value,
+                    };
+                    core.apply_candidate(&[change], Instant::now()).unwrap();
+                    core.promote_candidate(Instant::now()).unwrap();
+                }
+            }
+            core.status().last_event_seq
+        };
+        let session = Session {
+            phase_index: 1,
+            stage: Stage::Monitoring,
+            ..planned(seq, knobs)
+        };
+        let calls = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+            &hwd.socket,
+        ))));
+        Self {
+            rig,
+            hwd,
+            calls,
+            session,
+        }
+    }
+
+    fn parts(&self, bench: ScriptedBench) -> Parts {
+        Parts {
+            hwd: self.calls.clone(),
+            bench: Box::new(bench),
+            ..self.rig.parts(&self.hwd)
+        }
+    }
+
+    fn spawn_parts(&self, parts: Parts) -> ExecHarness {
+        self.rig.store().save_session(&self.session).unwrap();
+        self.rig.spawn(parts)
+    }
+
+    fn spawn(&self, bench: ScriptedBench) -> ExecHarness {
+        self.spawn_parts(self.parts(bench))
+    }
+}
+
+/// A bench whose log answers the next looks with `answers`.
+fn finding(answers: Vec<Vec<KernelError>>) -> ScriptedBench {
+    let mut bench = ScriptedBench::new(Vec::new());
+    for found in answers {
+        bench.push_errors_since(Ok(found));
+    }
+    bench
+}
+
+#[tokio::test]
+async fn monitoring_mce_steps_back_then_consults() {
+    let w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+    // Logical CPU 10 is the second thread of core 2.
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |s| {
+        s.stage == Stage::Monitoring && !w.rig.consults().is_empty()
+    })
+    .await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(
+        records(&w.rig),
+        [
+            (C2.to_string(), -10, TrialOutcome::Mce),
+            (C2.to_string(), -9, TrialOutcome::SteppedBack),
+        ]
+    );
+    let consult = &w.rig.consults()[0];
+    assert_eq!(consult.reasons, [ConsultReason::Monitoring]);
+    assert!(consult.phase.is_none() && consult.monitoring);
+    assert_eq!(consult.allowed_knobs, [id(C0), id(C2)]);
+}
+
+#[tokio::test]
+async fn monitoring_step_back_works_without_llm() {
+    let w = Watched::new(consulting(Vec::new()), &[C1, C2], &[C1, C2]).await;
+    let mut parts = w.parts(finding(vec![vec![mce(1)], vec![mce(2)]]));
+    parts.cfg.monthly_budget_usd = Some(0.0);
+    let mut h = w.spawn_parts(parts);
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::BudgetExhausted) && outcomes(&w.rig).len() == 4
+    })
+    .await;
+
+    assert_eq!((lkg(&w.hwd, C1).await, lkg(&w.hwd, C2).await), (-9, -9));
+    assert_eq!(w.rig.requests(), 0);
+    assert_eq!(w.rig.session().pending_reasons, [ConsultReason::Monitoring]);
+}
+
+#[tokio::test]
+async fn step_back_only_below_factory_and_once_per_check() {
+    let w = Watched::new(consulting(Vec::new()), &[C0], &[]).await;
+    let mut h = w.spawn(finding(vec![vec![mce(0)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Monitoring]);
+    assert_eq!(w.calls.count("apply_candidate"), 0);
+    assert!(outcomes(&w.rig).is_empty());
+    h.close().await;
+
+    let w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
+    // Three lines of the log, from both threads of one core.
+    let mut h = w.spawn(finding(vec![vec![mce(0), mce(8), mce(0)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    assert_eq!(w.calls.count("apply_candidate"), 1);
+    assert_eq!(lkg(&w.hwd, C0).await, -9);
+}
+
+#[tokio::test]
+async fn a_step_back_that_cannot_be_kept_is_taken_back() {
+    let w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
+    w.calls.set_failing("promote", true);
+    let mut h = w.spawn(finding(vec![vec![mce(0)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert!(!w.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(lkg(&w.hwd, C0).await, -10);
+    assert_eq!(outcomes(&w.rig), [(-10, TrialOutcome::Mce)]);
+}
+
+#[tokio::test]
+async fn monitoring_consult_trial_runs() {
+    let w = Watched::new(consulting(vec![act(-5)]), &[C0], &[C0]).await;
+    let mut h = w.spawn(finding(vec![vec![mce(0)]]));
+    until(&mut h, |_| w.rig.consults().len() >= 2).await;
+
+    assert_eq!(lkg(&w.hwd, C0).await, -5);
+    assert_eq!(
+        outcomes(&w.rig),
+        [
+            (-10, TrialOutcome::Mce),
+            (-9, TrialOutcome::SteppedBack),
+            (-5, TrialOutcome::Passed),
+        ]
+    );
+    assert_eq!(w.rig.consults()[1].reasons, [ConsultReason::TrialPassed]);
+}
+
+#[tokio::test]
+async fn unclean_boot_at_lkg_consults_in_monitoring() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+    let before = rig.consults().len();
+
+    let _hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+    until(&mut h, |_| rig.consults().len() > before).await;
+
+    let consult = &rig.consults()[before];
+    assert!(consult.reasons.contains(&ConsultReason::Crash));
+    assert!(consult.monitoring);
+}
+
+#[tokio::test]
+async fn a_time_the_model_asked_for_is_a_reason_while_monitoring() {
+    for errors in [false, true] {
+        let mut w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
+        w.session.next_consult_minutes = Some(5);
+        let found = if errors { vec![mce(0)] } else { Vec::new() };
+        let mut h = w.spawn(finding(vec![found]));
+        until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+        let consult = &w.rig.consults()[0];
+        let (reason, value) = match errors {
+            true => (ConsultReason::Monitoring, -9),
+            false => (ConsultReason::Scheduled, -10),
+        };
+        assert_eq!(consult.reasons, [reason]);
+        assert_eq!(consult.minutes_since_last_consult, 5);
+        assert_eq!(lkg(&w.hwd, C0).await, value);
+    }
+}
+
+/// A model that cannot be reached for a decision while `down`, and the times
+/// it was asked for one.
+fn unreachable_while(
+    down: Arc<AtomicBool>,
+    error: AiError,
+    clock: Arc<Mutex<Option<Arc<aituner_brain::ManualClock>>>>,
+    asked: Arc<Mutex<Vec<u64>>>,
+) -> FakeProvider {
+    FakeProvider::responder(move |request: &CompletionRequest| {
+        if request.purpose == Purpose::Decision && down.load(Ordering::SeqCst) {
+            if let Some(clock) = &*clock.lock().unwrap() {
+                asked.lock().unwrap().push(clock.now_unix_ms());
+            }
+            return Err(error.clone());
+        }
+        good_model(request)
+    })
+}
+
+#[tokio::test]
+async fn a_failing_model_is_not_asked_at_every_check() {
+    let clock = Arc::new(Mutex::new(None));
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let model = unreachable_while(
+        Arc::new(AtomicBool::new(true)),
+        AiError::Unreachable("down".into()),
+        clock.clone(),
+        asked.clone(),
+    );
+    let mut w = Watched::new(model, &[C0], &[C0]).await;
+    w.session.pending_reasons = vec![ConsultReason::Scheduled];
+    *clock.lock().unwrap() = Some(w.rig.clock.clone());
+    let mut parts = w.parts(finding(vec![Vec::new(), vec![mce(0)]]));
+    parts.cfg.no_connection_retry = Duration::from_secs(5 * 3600);
+    let mut h = w.spawn_parts(parts);
+    until(&mut h, |_| asked.lock().unwrap().len() >= 2).await;
+
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked[1] - asked[0] >= 5 * 3_600_000, "{asked:?}");
+    // The checks went on in between.
+    assert_eq!(lkg(&w.hwd, C0).await, -9);
+}
+
+#[tokio::test]
+async fn a_refusing_provider_is_left_alone_while_monitoring_goes_on() {
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let refused = AiError::Http {
+        status: 402,
+        body: "pay".into(),
+    };
+    let model = unreachable_while(
+        Arc::new(AtomicBool::new(true)),
+        refused,
+        Arc::default(),
+        asked,
+    );
+    let mut w = Watched::new(model, &[C0], &[C0]).await;
+    w.session.pending_reasons = vec![ConsultReason::Scheduled];
+    let looks = vec![Vec::new(), Vec::new(), Vec::new(), vec![mce(0)]];
+    let mut h = w.spawn(finding(looks));
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ProviderRefused) && outcomes(&w.rig).len() == 2
+    })
+    .await;
+    assert_eq!(w.rig.requests(), 1);
+
+    h.send(START).await;
+
+    until(&mut h, |_| w.rig.requests() == 2).await;
+}
+
+/// `session` of a user who is only tested on while away, with -5 on `core0`
+/// waiting.
+fn waiting_for_idle(session: &mut Session) {
+    session.test_mode = TestMode::IdleOnly;
+    session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::IdleOnly;
+    session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C0),
+            value: -5,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C0), 0)].into(),
+        interruptions: 0,
+        applied_ms: None,
+    });
+}
+
+fn gated(w: &Watched, bench: ScriptedBench, user: &Arc<FakeActivity>) -> Parts {
+    Parts {
+        gate: Some(IdleGate::new(user.clone(), Arc::new(FakeAwake::default()))),
+        ..w.parts(bench)
+    }
+}
+
+#[tokio::test]
+async fn a_long_wait_for_idle_does_not_stop_monitoring() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C1]).await;
+    waiting_for_idle(&mut w.session);
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    let bench = ScriptedBench::new(Vec::new());
+    let log = bench.log();
+    let mut h = w.spawn_parts(gated(&w, bench, &user));
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > START_MS + 3 * 3_600_000
+    })
+    .await;
+    // Nothing was found, so the trial is still waiting.
+    assert!(w.rig.session().trial.is_some());
+    assert_eq!(w.calls.count("apply_candidate"), 0);
+
+    log.lock()
+        .unwrap()
+        .push(mce_at(1, w.rig.clock.now_unix_ms() + 1));
+    until(&mut h, |_| outcomes(&w.rig).len() == 2).await;
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    // Only the step back: what waited is not applied over an error unasked.
+    assert_eq!(w.calls.count("apply_candidate"), 1);
+    assert_eq!(lkg(&w.hwd, C1).await, -9);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Monitoring]);
+    assert_eq!(w.rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn an_error_before_the_apply_steps_back_while_monitoring() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C1]).await;
+    waiting_for_idle(&mut w.session);
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    let mut h = w.spawn_parts(gated(&w, finding(vec![vec![mce(1)]]), &user));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.calls.count("apply_candidate"), 1);
+    assert_eq!(lkg(&w.hwd, C1).await, -9);
+    assert_eq!(
+        outcomes(&w.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+}
+
+#[tokio::test]
+async fn an_error_blamed_on_a_candidate_is_not_blamed_on_what_is_kept() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
+    w.session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C0),
+            value: -15,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C0), -10)].into(),
+        interruptions: 0,
+        applied_ms: None,
+    });
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (log, clock) = (bench.log(), w.rig.clock.clone());
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            log.lock().unwrap().push(mce_at(0, clock.now_unix_ms()));
+        }
+    }));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > START_MS + 5 * 3_600_000
+    })
+    .await;
+
+    assert_eq!(outcomes(&w.rig), [(-15, TrialOutcome::Mce)]);
+    assert_eq!(lkg(&w.hwd, C0).await, -10);
+}
+
+#[tokio::test]
+async fn resume_continues_phase_and_pending_reasons() {
+    let down = Arc::new(AtomicBool::new(true));
+    let model = unreachable_while(
+        down.clone(),
+        AiError::Unreachable("down".into()),
+        Arc::default(),
+        Arc::default(),
+    );
+    let (rig, hwd) = Rig::new(model).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::NoConnection).await;
+    h.close().await;
+    assert_eq!(rig.session().pending_reasons, [ConsultReason::PhaseStart]);
+    let asked = rig.consults().len();
+    down.store(false, Ordering::SeqCst);
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+
+    assert_eq!(rig.plans(), 1);
+    let consult = &rig.consults()[asked];
+    assert_eq!(consult.reasons, [ConsultReason::PhaseStart]);
+    assert_eq!(consult.phase.as_ref().unwrap().id, "co");
+}
+
+#[tokio::test]
+async fn pending_events_keep_the_newest() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0], &[]).await;
+    let old = aituner_ai::EventBrief::from(&aituner_schema::EventKind::FactoryReset);
+    w.session.pending_events = vec![old.clone(); 60];
+    w.session.pending_reasons = vec![ConsultReason::Scheduled];
+    // Something new for the daemon's log.
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        let change = KnobChange {
+            knob: id(C0),
+            value: -5,
+        };
+        core.apply_candidate(&[change], Instant::now()).unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    let mut h = w.spawn(ScriptedBench::new(Vec::new()));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    let events = &w.rig.consults()[0].events;
+    assert_eq!(events.len(), 50);
+    assert_ne!(events.last(), Some(&old));
+}

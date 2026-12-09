@@ -7,6 +7,9 @@ use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
 use crate::hwd_client::HwdError;
 
+/// Most events kept for the next consultation, the newest ones.
+const MAX_PENDING_EVENTS: usize = 50;
+
 pub(super) enum Reconciled {
     /// Work may go on.
     Ready,
@@ -185,6 +188,11 @@ impl Executor {
                 add_reason(&mut session.pending_reasons, reason);
             }
             session.pending_events.push(EventBrief::from(&event.kind));
+            let over = session
+                .pending_events
+                .len()
+                .saturating_sub(MAX_PENDING_EVENTS);
+            session.pending_events.drain(..over);
         }
     }
 

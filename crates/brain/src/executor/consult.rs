@@ -75,7 +75,8 @@ impl Executor {
                 }
             }
         };
-        self.wait(blocked).await;
+        self.model_wait = Some((blocked, self.clock.now_unix_ms()));
+        self.hold_back(blocked).await;
     }
 
     /// What the model is told. `None` without a plan.
@@ -175,7 +176,7 @@ impl Executor {
         session.last_consult_ms = now;
         session.next_consult_minutes = review.next_consult_minutes;
 
-        let revised = revision.is_some();
+        let phase_before = phase_id(session);
         if let Some(plan) = revision {
             session.phase_index = plan
                 .phases
@@ -217,14 +218,19 @@ impl Executor {
             });
         }
 
-        let advanced = advance_phase(session);
+        advance_phase(session);
+        // Also when a revision put another phase where the session stands.
+        let moved = phase_id(session) != phase_before;
+        if moved {
+            add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
+        }
         let refused = !rejected.is_empty();
         session.pending_rejections = rejected;
         // With a trial it is the daemon's answer to it that counts.
         if session.trial.is_none() {
             if !refused {
                 session.rejected_only_consults = 0;
-            } else if !advanced && !revised {
+            } else if !moved {
                 count_rejected(session);
             }
         }
@@ -250,13 +256,18 @@ fn is_finished(phase: &Phase, done: &[KnobId]) -> bool {
     phase.knobs.iter().all(|knob| done.contains(knob))
 }
 
+/// The id of the current phase; `None` while monitoring.
+fn phase_id(session: &Session) -> Option<String> {
+    let phase = session.plan.as_ref()?.phases.get(session.phase_index)?;
+    Some(phase.id.clone())
+}
+
 /// Moves past every phase whose knobs are all finished. Past the last one
 /// the plan is only monitored.
-fn advance_phase(session: &mut Session) -> bool {
+fn advance_phase(session: &mut Session) {
     let Some(plan) = &session.plan else {
-        return false;
+        return;
     };
-    let before = session.phase_index;
     while plan
         .phases
         .get(session.phase_index)
@@ -264,9 +275,4 @@ fn advance_phase(session: &mut Session) -> bool {
     {
         session.phase_index += 1;
     }
-    let advanced = session.phase_index != before;
-    if advanced {
-        add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
-    }
-    advanced
 }

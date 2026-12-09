@@ -15,6 +15,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::consult::count_rejected;
 use super::model::{Blocked, Hold};
+use super::plan::IdleWait;
 use super::reconcile::Reconciled;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
@@ -178,8 +179,9 @@ impl Executor {
             return Ok(());
         };
         let idle_only = session.test_mode == TestMode::IdleOnly;
+        let monitoring = self.is_monitoring();
         if idle_only && self.gate.is_none() {
-            self.wait(Blocked::until_command(WaitReason::IdleUnsupported))
+            self.hold_back(Blocked::until_command(WaitReason::IdleUnsupported))
                 .await;
             return Ok(());
         }
@@ -230,8 +232,15 @@ impl Executor {
         }
         // Held until the candidate is kept or taken back.
         let hold = if idle_only {
-            let Some(hold) = self.wait_for_idle("testing a candidate").await else {
-                return Ok(());
+            // While monitoring a long wait must not keep the checks off.
+            let limit = monitoring.then_some(self.cfg.monitor_interval);
+            let hold = match self.wait_for_idle("testing a candidate", limit).await {
+                IdleWait::Held(hold) => hold,
+                IdleWait::Nothing => return Ok(()),
+                IdleWait::TooLong => {
+                    self.monitor_check().await;
+                    return Ok(());
+                }
             };
             // The wait can take long: what happened meanwhile comes first.
             match self.reconcile().await {
@@ -325,8 +334,11 @@ impl Executor {
             None => false,
             Some(Ok(errors)) if errors.is_empty() => true,
             // Not the doing of values that were never applied.
-            Some(Ok(_)) => {
+            Some(Ok(errors)) => {
                 self.checked_up_to_now();
+                if self.is_monitoring() {
+                    self.step_back(&errors).await;
+                }
                 self.end_trial(ConsultReason::ErrorEvent);
                 false
             }

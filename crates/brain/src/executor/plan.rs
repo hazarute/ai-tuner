@@ -19,6 +19,15 @@ pub(super) const HISTORY_LIMIT: usize = 200;
 /// The `phase_id` of the baseline runs.
 const BASELINE_ID: &str = "baseline";
 
+/// How a wait for the user to be away ended.
+pub(super) enum IdleWait {
+    Held(IdleHold),
+    /// A command came, or the computer cannot be kept awake.
+    Nothing,
+    /// The user stayed longer than the limit given.
+    TooLong,
+}
+
 impl Executor {
     /// Takes one step toward a plan: measures the baseline if there is none,
     /// otherwise asks for the plan.
@@ -49,18 +58,37 @@ impl Executor {
         }
     }
 
-    /// Waits for the user to be away and keeps the computer awake. `None`
-    /// means there is nothing to hold: a command came or the lock failed.
-    pub(super) async fn wait_for_idle(&mut self, why: &str) -> Option<IdleHold> {
-        let gate = self.gate.clone()?;
+    /// Waits for the user to be away, at most for `limit`, and keeps the
+    /// computer awake.
+    pub(super) async fn wait_for_idle(&mut self, why: &str, limit: Option<Duration>) -> IdleWait {
+        let Some(gate) = self.gate.clone() else {
+            return IdleWait::Nothing;
+        };
         self.publish(Stage::Waiting, Some(WaitReason::NotIdle));
-        self.inbox.unless_command(gate.wait_idle()).await?;
-        match self.inbox.unless_command(gate.hold(why)).await? {
-            Ok(hold) => Some(hold),
-            Err(e) => {
+        let clock = self.clock.clone();
+        let idle = async {
+            let Some(limit) = limit else {
+                gate.wait_idle().await;
+                return true;
+            };
+            tokio::select! {
+                biased;
+                () = gate.wait_idle() => true,
+                () = clock.sleep(limit) => false,
+            }
+        };
+        match self.inbox.unless_command(idle).await {
+            None => return IdleWait::Nothing,
+            Some(false) => return IdleWait::TooLong,
+            Some(true) => {}
+        }
+        match self.inbox.unless_command(gate.hold(why)).await {
+            None => IdleWait::Nothing,
+            Some(Ok(hold)) => IdleWait::Held(hold),
+            Some(Err(e)) => {
                 eprintln!("brain: cannot keep the computer awake: {e}");
                 self.wait(self.bench_blocked()).await;
-                None
+                IdleWait::Nothing
             }
         }
     }
@@ -74,9 +102,9 @@ impl Executor {
         // A synthetic load only while the user is away.
         let load = mode == TestMode::IdleOnly;
         let hold = if load {
-            match self.wait_for_idle("measuring the baseline").await {
-                Some(hold) => Some(hold),
-                None => return Ok(()),
+            match self.wait_for_idle("measuring the baseline", None).await {
+                IdleWait::Held(hold) => Some(hold),
+                IdleWait::Nothing | IdleWait::TooLong => return Ok(()),
             }
         } else {
             None

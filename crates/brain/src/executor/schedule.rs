@@ -29,7 +29,7 @@ impl Executor {
             .is_some_and(|at| at <= self.clock.now_unix_ms())
     }
 
-    fn until_consult(&self) -> Option<Duration> {
+    pub(super) fn until_consult(&self) -> Option<Duration> {
         let at = self.consult_at()?;
         Some(Duration::from_millis(
             at.saturating_sub(self.clock.now_unix_ms()),
@@ -122,15 +122,5 @@ impl Executor {
             self.sleep(left).await;
         }
         Ok(())
-    }
-
-    /// Every phase has been gone through. Only a consultation the model
-    /// asked for, or a command, ends the wait.
-    pub(super) async fn rest_while_monitoring(&mut self) {
-        self.publish(Stage::Monitoring, None);
-        match self.until_consult() {
-            Some(left) => self.sleep(left).await,
-            None => self.inbox.wait().await,
-        }
     }
 }

@@ -122,6 +122,21 @@ impl Executor {
         Blocked::after(WaitReason::InvalidAnswer, self.cfg.invalid_answer_retry)
     }
 
+    /// What is left of the wait the last failed call asked for.
+    pub(super) fn model_still_blocked(&mut self) -> Option<Blocked> {
+        let (blocked, since) = self.model_wait?;
+        let Hold::For(delay) = blocked.hold else {
+            return Some(blocked);
+        };
+        let passed = self.clock.now_unix_ms().saturating_sub(since);
+        let left = delay.saturating_sub(Duration::from_millis(passed));
+        if left.is_zero() {
+            self.model_wait = None;
+            return None;
+        }
+        Some(Blocked::after(blocked.reason, left))
+    }
+
     /// What a failed call means for the work.
     pub(super) fn provider_failed(&mut self, error: &AiError) -> Blocked {
         eprintln!("brain: {error}");

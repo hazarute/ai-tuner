@@ -146,7 +146,7 @@ async fn kernel_errors_during_a_wait_are_a_reason() {
 }
 
 #[tokio::test]
-async fn finished_knobs_end_the_phase() {
+async fn mark_done_at_lkg_completes_phase() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -167,7 +167,7 @@ async fn finished_knobs_end_the_phase() {
 }
 
 #[tokio::test]
-async fn finishing_at_another_value_is_tried_first() {
+async fn mark_done_new_value_tested_then_done() {
     let finish = Ok(decision(
         "[]",
         &format!(r#","mark_done":[{{"knob":"{C0}","final":-5}}]"#),
@@ -181,10 +181,74 @@ async fn finishing_at_another_value_is_tried_first() {
     let consults = rig.consults();
     assert_eq!(consults[1].reasons, [ConsultReason::TrialPassed]);
     assert_eq!(consults[1].done_knobs, [knob()]);
+    assert_eq!(consults[2].reasons, [ConsultReason::PhaseStart]);
+    assert!(consults[2].monitoring);
 }
 
 #[tokio::test]
-async fn invalid_plan_revision_is_rejected() {
+async fn last_phase_done_enters_monitoring() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    let mut plan = plan_over(&[C0]);
+    let mut second = plan.phases[0].clone();
+    second.id = "next".into();
+    second.knobs = vec!["cpu.co.core1".parse().unwrap()];
+    plan.phases.push(second);
+    let session = Session {
+        plan: Some(plan),
+        pending_reasons: vec![ConsultReason::PhaseStart],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    let mut h = rig.spawn(rig.parts(&hwd));
+    let status = until_planned(&mut h).await;
+
+    assert_eq!(status.phase_id, None);
+    let consults = rig.consults();
+    assert_eq!(consults[1].phase.as_ref().unwrap().id, "next");
+    assert!(consults[2].monitoring);
+    assert!(rig.session().is_monitoring());
+}
+
+/// A revision of the one-phase plan whose phase is called `id`.
+fn renamed(id: &str) -> String {
+    let mut plan = plan_over(&[C0]);
+    plan.phases[0].id = id.into();
+    serde_json::to_string(&plan).unwrap()
+}
+
+#[tokio::test]
+async fn a_revision_into_another_phase_announces_it() {
+    let revise = Ok(decision(
+        "[]",
+        &format!(r#","plan_revision":{}"#, renamed("other")),
+    ));
+    let (rig, hwd) = Rig::new(consulting(vec![revise])).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    let next = &rig.consults()[1];
+    assert_eq!(next.reasons, [ConsultReason::PhaseStart]);
+    assert_eq!(next.phase.as_ref().unwrap().id, "other");
+}
+
+#[tokio::test]
+async fn a_refusal_next_to_a_revision_of_the_same_phase_counts() {
+    let revise = Ok(decision(
+        &format!("[{}]", set(C0, -41)),
+        &format!(r#","plan_revision":{}"#, renamed("co")),
+    ));
+    let (rig, hwd) = Rig::new(consulting(vec![revise])).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    assert_eq!(rig.consults()[1].reasons, [ConsultReason::Rejected]);
+}
+
+#[tokio::test]
+async fn invalid_plan_revision_reported() {
     let bad = plan_json(Goal::CoolQuiet, TestMode::IdleOnly, 30);
     let revise = Ok(decision("[]", &format!(r#","plan_revision":{bad}"#)));
     let (rig, hwd) = Rig::new(consulting(vec![revise])).await;
@@ -205,7 +269,7 @@ async fn invalid_plan_revision_is_rejected() {
 }
 
 #[tokio::test]
-async fn plan_revision_goes_to_the_first_unfinished_phase() {
+async fn plan_revision_replaces_plan_and_keeps_done() {
     let mut revised = plan_over(&[C0]);
     let mut second = revised.phases[0].clone();
     second.id = "next".into();

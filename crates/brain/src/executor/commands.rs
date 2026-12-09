@@ -34,6 +34,7 @@ impl Executor {
     async fn start(&mut self, goal: Goal, test_mode: TestMode) {
         // The key or the model may have changed.
         self.provider = None;
+        self.model_wait = None;
         self.revert_owed = false;
         self.broken_trials = 0;
         let previous = self.session.take();
