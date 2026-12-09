@@ -33,5 +33,7 @@ pub use server::{
     BoundSocket, BrainControl, Claim, InstanceLock, MAX_LINE_BYTES, SHUTDOWN_DEADLINE, Service,
     bind, claim, run_service, serve, with_heartbeat,
 };
-pub use store::{HistoryStore, MonthCost, PendingTrial, Qualification, Session, StoreError};
+pub use store::{
+    HistoryStore, MonthCost, PendingTrial, Qualification, Session, StoreError, Verdict,
+};
 pub use summary::summarize;

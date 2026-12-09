@@ -120,6 +120,16 @@ pub struct MonthCost {
     pub unknown_calls: u32,
 }
 
+/// Where a model stands with the exam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Never examined, so the exam is due.
+    Unexamined,
+    Passed,
+    /// The latest exam was failed: no new one is given unless the user asks.
+    Failed,
+}
+
 /// The verdict of one exam of a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qualification {
@@ -150,6 +160,10 @@ pub struct Session {
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
+    /// The user started again after the model failed its exam, which allows
+    /// one more exam. Cleared when a verdict is recorded.
+    #[serde(default)]
+    pub retry_exam: bool,
     pub stage: Stage,
     pub waiting: Option<WaitReason>,
 }
@@ -175,6 +189,7 @@ impl Session {
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
+            retry_exam: false,
             stage: Stage::Stopped,
             waiting: None,
         }
@@ -303,26 +318,34 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Whether the latest exam of `model` of `provider` was passed. A model
-    /// that was never examined is not.
-    pub fn is_qualified(&self, provider: &str, model: &str) -> Result<bool, StoreError> {
+    /// What the latest exam of `model` of `provider` found.
+    pub fn verdict(&self, provider: &str, model: &str) -> Result<Verdict, StoreError> {
         let latest: Option<bool> = self
             .conn
             .query_row(
                 "SELECT passed FROM qualifications WHERE provider = ?1 AND model = ?2
-                 ORDER BY at_ms DESC, id DESC LIMIT 1",
+                 ORDER BY id DESC LIMIT 1",
                 params![provider, model],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(latest.unwrap_or(false))
+        Ok(match latest {
+            None => Verdict::Unexamined,
+            Some(true) => Verdict::Passed,
+            Some(false) => Verdict::Failed,
+        })
     }
 
-    /// Every exam verdict, oldest first.
+    /// Whether the latest exam of `model` of `provider` was passed.
+    pub fn is_qualified(&self, provider: &str, model: &str) -> Result<bool, StoreError> {
+        Ok(self.verdict(provider, model)? == Verdict::Passed)
+    }
+
+    /// Every exam verdict, oldest written first.
     pub fn qualifications(&self) -> Result<Vec<Qualification>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT at_ms, provider, model, passed, summary FROM qualifications
-             ORDER BY at_ms, id",
+             ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(Qualification {
@@ -790,6 +813,7 @@ mod tests {
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,
+            retry_exam: true,
             stage: Stage::Waiting,
             waiting: Some(WaitReason::CallLimit),
         }
@@ -1351,6 +1375,33 @@ mod tests {
         assert_eq!(all[1].provider, "openrouter");
         assert_eq!(all[1].model, "m");
         assert_eq!(all[1].summary, "failed: retreat_after_mce");
+    }
+
+    #[test]
+    fn a_session_saved_before_the_retry_flag_is_read_with_it_off() {
+        let mut json = serde_json::to_value(session()).unwrap();
+        json.as_object_mut().unwrap().remove("retry_exam");
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert!(!old.retry_exam);
+    }
+
+    #[test]
+    fn the_order_of_writing_decides_not_the_clock() {
+        // Two processes write with their own clocks.
+        let store = store();
+        assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Unexamined);
+        store
+            .record_qualification("groq", "m", true, "all 3 situations passed", NOW + 500)
+            .unwrap();
+        store
+            .record_qualification("groq", "m", false, "failed: retreat_after_mce", NOW)
+            .unwrap();
+        assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Failed);
+        assert!(!store.is_qualified("groq", "m").unwrap());
+        store
+            .record_qualification("groq", "m", true, "all 3 situations passed", NOW - 500)
+            .unwrap();
+        assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Passed);
     }
 
     #[test]
