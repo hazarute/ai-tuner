@@ -8,6 +8,7 @@ use aituner_ai::{AiError, CallRecord, MAX_CALLS_PER_ASK, MAX_EXAM_CALLS, Provide
 use aituner_schema::{TestMode, WaitReason};
 
 use super::{Executor, ProviderLookup};
+use crate::store::Verdict;
 
 /// A question may be asked a second time, so that many calls must be left.
 const CALLS_PER_QUESTION: u32 = MAX_CALLS_PER_ASK;
@@ -67,9 +68,18 @@ impl Executor {
             };
             return Err(Blocked::after(reason, self.cfg.no_key_retry));
         };
-        if self.is_qualified()? {
-            self.check_limits(CALLS_PER_QUESTION)?;
-            return Ok(Some(provider));
+        self.keep_unsaved_pass()?;
+        match self.verdict()? {
+            Verdict::Passed => {
+                self.check_limits(CALLS_PER_QUESTION)?;
+                return Ok(Some(provider));
+            }
+            // Only the user's start gives a failed model another exam, so
+            // neither a restart nor a verdict written meanwhile does.
+            Verdict::Failed if !self.retry_exam() => {
+                return Err(Blocked::until_command(WaitReason::ModelNotQualified));
+            }
+            Verdict::Failed | Verdict::Unexamined => {}
         }
         // The exam is paid for like any question, so it needs the room for
         // all of it before it is begun.
@@ -82,15 +92,45 @@ impl Executor {
         Ok(Some(provider))
     }
 
-    /// Whether the exam has been passed by the model that is asked. A history
-    /// that cannot be read closes the gate.
-    fn is_qualified(&self) -> Result<bool, Blocked> {
+    /// What the history says of the exam of the model that is asked. A
+    /// history that cannot be read closes the gate.
+    fn verdict(&self) -> Result<Verdict, Blocked> {
         self.store
-            .is_qualified(&self.cfg.provider, &self.cfg.model)
+            .verdict(&self.cfg.provider, &self.cfg.model)
             .map_err(|e| {
                 eprintln!("brain: {e}");
                 Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
             })
+    }
+
+    fn retry_exam(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.retry_exam)
+    }
+
+    /// Keeps a passed verdict that could not be written before. The exam is
+    /// not given again for it; the gate stays closed until it is written.
+    fn keep_unsaved_pass(&mut self) -> Result<(), Blocked> {
+        let Some(summary) = self.unsaved_pass.take() else {
+            return Ok(());
+        };
+        self.record_verdict(true, &summary).inspect_err(|_| {
+            self.unsaved_pass = Some(summary);
+        })
+    }
+
+    /// Writes the verdict and ends the permission to give the exam again.
+    fn record_verdict(&mut self, passed: bool, summary: &str) -> Result<(), Blocked> {
+        let now = self.clock.now_unix_ms();
+        self.store
+            .record_qualification(&self.cfg.provider, &self.cfg.model, passed, summary, now)
+            .map_err(|e| {
+                eprintln!("brain: cannot record the exam: {e}");
+                Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
+            })?;
+        if let Some(session) = &mut self.session {
+            session.retry_exam = false;
+        }
+        Ok(())
     }
 
     /// Gives the model the exam. `Ok` when it passed. Not abandoned for a
@@ -105,21 +145,17 @@ impl Executor {
         let blocked = match &report.provider_error {
             Some(error) => self.provider_failed(error),
             None => {
-                let now = self.clock.now_unix_ms();
                 let summary = report.summary();
-                let kept = self.store.record_qualification(
-                    &self.cfg.provider,
-                    &self.cfg.model,
-                    report.passed,
-                    &summary,
-                    now,
-                );
-                if let Err(e) = kept {
-                    eprintln!("brain: cannot record the exam: {e}");
-                }
                 if report.passed {
+                    if let Err(blocked) = self.record_verdict(true, &summary) {
+                        self.unsaved_pass = Some(summary);
+                        return Err(blocked);
+                    }
                     return Ok(());
                 }
+                // A verdict that is not kept leaves the user's start to try
+                // again, as a kept one does.
+                let _ = self.record_verdict(false, &summary);
                 eprintln!("brain: the model did not pass the exam ({summary})");
                 Blocked::until_command(WaitReason::ModelNotQualified)
             }

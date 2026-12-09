@@ -162,6 +162,8 @@ pub struct Executor {
     broken_trials: u32,
     /// What the model said about its last decision.
     last_explain: Option<String>,
+    /// A passed exam whose verdict could not be written yet.
+    unsaved_pass: Option<String>,
 }
 
 impl Executor {
@@ -201,6 +203,7 @@ impl Executor {
             model_wait: None,
             broken_trials: 0,
             last_explain: None,
+            unsaved_pass: None,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),

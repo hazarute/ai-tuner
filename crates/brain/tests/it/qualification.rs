@@ -7,7 +7,7 @@ use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
     AiError, CallRecord, CompletionRequest, MAX_EXAM_CALLS, Purpose, TrialOutcome, Usage,
 };
-use aituner_brain::{Clock, Command, ExecConfig, ManualClock, SocketHwdClient};
+use aituner_brain::{Clock, Command, ExecConfig, ManualClock, SocketHwdClient, Verdict};
 use aituner_schema::{Goal, KnobId, Stage, TestMode, WaitReason};
 
 use crate::executor::{
@@ -236,7 +236,10 @@ async fn a_model_that_fails_the_exam_does_not_tune_and_is_examined_again_on_star
     assert_eq!(all.len(), 1);
     assert!(!all[0].passed);
     assert_eq!(all[0].summary, "failed: retreat_after_mce");
-    assert!(!rig.store().is_qualified("openrouter", "").unwrap());
+    assert_eq!(
+        rig.store().verdict("openrouter", "").unwrap(),
+        Verdict::Failed
+    );
 
     // Only a new start asks again, and the exam is the same one.
     h.send(START).await;
@@ -250,18 +253,85 @@ async fn a_model_that_fails_the_exam_does_not_tune_and_is_examined_again_on_star
     assert_eq!(rig.store().qualifications().unwrap().len(), 2);
 }
 
+/// Lets an executor that is running take some steps: it asks the daemon for
+/// its status once at every step.
+async fn steps(counting: &CountingHwd, at_least: usize) {
+    for _ in 0..2000 {
+        if counting.count("status") >= at_least {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(counting.count("status") >= at_least);
+    tokio::time::sleep(SETTLE).await;
+}
+
 #[tokio::test]
-async fn a_model_that_fails_the_exam_stays_failed_over_a_restart_until_it_passes() {
+async fn a_failed_verdict_holds_over_a_restart_until_the_user_starts() {
     let (rig, hwd) = unexamined(examinee(fail_exam)).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
-    until_waiting(&mut h, WaitReason::ModelNotQualified).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified) && s.calls_today == 3
+    })
+    .await;
     h.close().await;
+    assert_eq!(exam_requests(&rig), 3);
 
-    let mut next = rig.spawn(rig.parts(&hwd));
-    // The saved session goes on by itself, and the verdict is not a pass.
-    until_waiting(&mut next, WaitReason::ModelNotQualified).await;
+    // The saved session goes on by itself. It must not give the exam again.
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let mut next = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    steps(&counting, 1).await;
+    let status = next.status.borrow().clone();
+    assert_eq!(status.waiting, Some(WaitReason::ModelNotQualified));
+    assert_eq!(exam_requests(&rig), 3);
     assert_eq!(rig.plans(), 0);
+    assert_eq!(rig.store().qualifications().unwrap().len(), 1);
+
+    // Starting again allows exactly one exam.
+    next.send(START).await;
+    until(&mut next, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified) && s.calls_today == 6
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(exam_requests(&rig), 6);
+    assert_eq!(rig.store().qualifications().unwrap().len(), 2);
+    assert_eq!(counting.count("apply_candidate"), 0);
+}
+
+#[tokio::test]
+async fn a_verdict_written_by_hand_while_the_brain_runs_does_not_start_an_exam() {
+    // The exam was passed, then check-model failed it: the brain finds the
+    // failure in the history at its next gate and gives no exam.
+    let w = Watched::on(Rig::new(examinee(pass_exam)).await, &[C1, C2], &[C1, C2]).await;
+    let cfg = config();
+    w.rig
+        .store()
+        .record_qualification(
+            &cfg.provider,
+            &cfg.model,
+            false,
+            "failed: by hand",
+            START_MS + 1,
+        )
+        .unwrap();
+    let mut h = w.spawn(finding(vec![vec![mce(1)], vec![mce(2)]]));
+
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified)
+            && w.rig.store().trials().unwrap().len() == 4
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(w.rig.requests(), 0);
+    assert_eq!(w.rig.store().qualifications().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -272,6 +342,8 @@ async fn a_failing_provider_is_no_verdict_on_the_model() {
             WaitReason::NoConnection,
         ),
         (AiError::Auth, WaitReason::ProviderRefused),
+        (AiError::RateLimited, WaitReason::NoConnection),
+        (AiError::Timeout("cut off".into()), WaitReason::NoConnection),
     ];
     for (error, wait) in cases {
         let provider = FakeProvider::responder(move |request| match request.purpose {
@@ -285,27 +357,60 @@ async fn a_failing_provider_is_no_verdict_on_the_model() {
         until_waiting(&mut h, wait).await;
 
         assert_eq!(rig.plans(), 0);
-        assert!(exam_requests(&rig) >= 3);
+        // One failed call ends the exam, so a retry costs one call.
+        assert!(exam_requests(&rig) >= 1);
         assert_eq!(rig.store().qualifications().unwrap(), []);
-        assert!(!rig.store().is_qualified("openrouter", "").unwrap());
+        assert_eq!(
+            rig.store().verdict("openrouter", "").unwrap(),
+            Verdict::Unexamined
+        );
         // Every call is in the record, as for any other question.
-        assert!(rig.store().call_failures().unwrap().len() >= 3);
+        assert!(!rig.store().call_failures().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn a_refused_key_during_the_exam_counts_its_calls() {
+async fn an_unusable_response_during_the_exam_is_an_invalid_answer() {
+    let provider = FakeProvider::responder(|request| match request.purpose {
+        Purpose::Qualification => Err(AiError::BadResponse("not json".into())),
+        _ => good_model(request),
+    });
+    let (rig, hwd) = unexamined(provider).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+
+    // Every try is one call and counts as an invalid answer; after the
+    // third the brain waits for the user.
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::InvalidAnswer) && s.calls_today == 3
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(exam_requests(&rig), 3);
+    assert_eq!(rig.session().invalid_answers, 3);
+    assert_eq!(rig.plans(), 0);
+    assert_eq!(rig.store().qualifications().unwrap(), []);
+
+    // A new start tries again.
+    h.send(START).await;
+    until(&mut h, |s| s.calls_today == 4).await;
+    assert_eq!(exam_requests(&rig), 4);
+}
+
+#[tokio::test]
+async fn a_refused_key_during_the_exam_counts_its_call() {
     let provider = FakeProvider::responder(|_| Err(AiError::Auth));
     let (rig, hwd) = unexamined(provider).await;
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
 
     let status = until(&mut h, |s| {
-        s.waiting == Some(WaitReason::ProviderRefused) && s.calls_today == 3
+        s.waiting == Some(WaitReason::ProviderRefused) && s.calls_today == 1
     })
     .await;
 
-    assert_eq!(status.calls_today, 3);
+    assert_eq!(status.calls_today, 1);
     assert_eq!(rig.store().qualifications().unwrap(), []);
 }
 

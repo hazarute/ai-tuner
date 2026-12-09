@@ -662,7 +662,7 @@ mod tests {
         assert!(!error.contains("choose another"), "{error}");
         assert_eq!(history.qualifications().unwrap(), []);
         // The calls were made, so they are counted.
-        assert_eq!(history.calls_on_day(NOW).unwrap(), 3);
+        assert_eq!(history.calls_on_day(NOW).unwrap(), 1);
     }
 
     #[tokio::test]
