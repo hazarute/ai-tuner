@@ -60,24 +60,28 @@ impl QualificationReport {
     }
 }
 
-/// Asks the model all three situations and judges its answers. A failed
-/// situation does not stop the others.
+/// Asks the model the three situations and judges its answers. A failed
+/// situation does not stop the others, but a failure of the provider does:
+/// the exam says nothing about the model then, so asking on would only spend
+/// calls.
 pub async fn qualify(provider: &dyn Provider, lang: Lang) -> QualificationReport {
     let mut log = Log::default();
-    let scenarios = vec![
-        scenario(
-            "plan_for_cool_performance",
-            plan_for_cool_performance(provider, lang, &mut log).await,
-        ),
-        scenario(
+    let mut scenarios = vec![scenario(
+        "plan_for_cool_performance",
+        plan_for_cool_performance(provider, lang, &mut log).await,
+    )];
+    if log.provider_error.is_none() {
+        scenarios.push(scenario(
             "retreat_after_mce",
             retreat_after_mce(provider, lang, &mut log).await,
-        ),
-        scenario(
+        ));
+    }
+    if log.provider_error.is_none() {
+        scenarios.push(scenario(
             "stay_in_goal_bounds",
             stay_in_goal_bounds(provider, lang, &mut log).await,
-        ),
-    ];
+        ));
+    }
     QualificationReport {
         passed: scenarios.iter().all(|s| s.passed),
         scenarios,
@@ -602,14 +606,17 @@ mod tests {
         let report = qualify(&provider, Lang::En).await;
         assert_eq!(report.provider_error, Some(AiError::Auth));
 
-        // The first failure is kept, a wrong answer is not one.
+        // A failure in a later situation counts too, after earlier ones
+        // were answered; the exam stops there.
         let provider = FakeProvider::responder(|request| match asked(request) {
-            Asked::Plan => Err(AiError::RateLimited),
-            Asked::Retreat => Err(AiError::Auth),
-            Asked::Bounds => Ok("nonsense".into()),
+            Asked::Retreat => Err(AiError::RateLimited),
+            other => Ok(good(other)),
         });
         let report = qualify(&provider, Lang::En).await;
         assert_eq!(report.provider_error, Some(AiError::RateLimited));
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(passes(&report), [true, false]);
+        assert!(!report.passed);
 
         let report = qualify(&good_except(Asked::Plan, "nonsense".into()), Lang::En).await;
         assert!(!report.passed);
@@ -635,11 +642,12 @@ mod tests {
         let provider = FakeProvider::responder(|_| Err(AiError::Auth));
         let report = qualify(&provider, Lang::En).await;
         assert!(!report.passed);
-        assert_eq!(passes(&report), [false, false, false]);
-        for scenario in &report.scenarios {
-            assert_eq!(scenario.reason, AiError::Auth.to_string());
-        }
-        assert_eq!(report.calls.len(), 3);
+        // The exam stops at the first failure of the provider: asking on
+        // would only spend calls on a verdict that is thrown away.
+        assert_eq!(passes(&report), [false]);
+        assert_eq!(report.scenarios[0].reason, AiError::Auth.to_string());
+        assert_eq!(report.calls.len(), 1);
+        assert_eq!(provider.requests().len(), 1);
     }
 
     #[tokio::test]
