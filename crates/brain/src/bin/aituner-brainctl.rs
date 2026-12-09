@@ -303,8 +303,10 @@ mod tests {
 
     use aituner_ai::testing::FakeProvider;
     use aituner_ai::{CallRecord, Provider};
-    use aituner_brain::{BrainControl, Command, MAX_LINE_BYTES, ProviderLookup, bind, serve};
-    use aituner_platform::{MemorySecretStore, NoSecretStore};
+    use aituner_brain::{
+        BrainControl, Command, MAX_LINE_BYTES, PlatformSelect, ProviderLookup, bind, serve,
+    };
+    use aituner_platform::MemorySecretStore;
     use aituner_schema::{Stage, WaitReason};
     use tokio::sync::{mpsc, watch};
 
@@ -404,7 +406,8 @@ mod tests {
 
     #[tokio::test]
     async fn set_key_fails_without_keyring() {
-        let error = set_key(&NoSecretStore, ProviderSelect::Openrouter, |_| {
+        let none = secret_store_for(PlatformSelect::None).await;
+        let error = set_key(none.as_ref(), ProviderSelect::Openrouter, |_| {
             Ok("test-key-not-real".into())
         })
         .await
