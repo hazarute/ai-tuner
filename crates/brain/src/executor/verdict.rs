@@ -93,7 +93,7 @@ impl Executor {
                 return false;
             }
         };
-        if !self.note_events_of_trial(trial, &events) {
+        if !self.note_events_of_trial(trial, on.knobs, &events).await {
             // A factory reset or a crash took the trial with it.
             self.clear_of_errors(on).await;
             return false;
@@ -137,13 +137,18 @@ impl Executor {
 
     /// Notes what the daemon logged during the run. `false` means the trial
     /// is gone with it, as after a factory reset.
-    fn note_events_of_trial(&mut self, trial: &PendingTrial, events: &[Event]) -> bool {
+    async fn note_events_of_trial(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        events: &[Event],
+    ) -> bool {
         // Out of the way, so that the events do not record it as well.
         if let Some(session) = &mut self.session {
             session.trial = None;
         }
         for event in events {
-            self.take_event(event);
+            self.take_event(event, knobs, Some(trial));
         }
         let crashed = events.iter().any(|e| {
             matches!(

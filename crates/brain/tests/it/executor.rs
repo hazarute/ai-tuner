@@ -774,6 +774,101 @@ async fn crashed_candidate_is_recorded_once() {
     assert_eq!(rig.session().trial, None);
 }
 
+/// A daemon with core 1 kept at -10 and a candidate that moves core 0 away
+/// from stability (0 to -5) and core 1 toward it (-10 to -8), which then
+/// crashes the machine. Returns the daemon's event number before the apply.
+async fn crash_with_one_value_toward_stability(rig: &Rig, hwd: SimHwd) -> (SimHwd, u64) {
+    let c1: KnobId = "cpu.co.core1".parse().unwrap();
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        for value in [-5, -10] {
+            let change = KnobChange {
+                knob: c1.clone(),
+                value,
+            };
+            core.apply_candidate(&[change], Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }
+        let seq = core.status().last_event_seq;
+        let both = [
+            KnobChange {
+                knob: knob(),
+                value: -5,
+            },
+            KnobChange {
+                knob: c1,
+                value: -8,
+            },
+        ];
+        core.apply_candidate(&both, Instant::now()).unwrap();
+        seq
+    };
+    (
+        restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await,
+        seq,
+    )
+}
+
+fn records_by_knob(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
+    let trials = rig.store().trials().unwrap();
+    trials
+        .iter()
+        .map(|t| (t.knob.to_string(), t.value, t.outcome))
+        .collect()
+}
+
+/// Only the value that moved away from stability can have crashed the
+/// machine; the one that moved toward it is not blamed.
+#[tokio::test]
+async fn a_crash_blames_only_what_moved_away_from_stability() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let (hwd, seq) = crash_with_one_value_toward_stability(&rig, hwd).await;
+    let mut session = session_with_trial(seq);
+    let trial = session.trial.as_mut().unwrap();
+    trial.changes.push(KnobChange {
+        knob: "cpu.co.core1".parse().unwrap(),
+        value: -8,
+    });
+    trial.base.insert("cpu.co.core1".parse().unwrap(), -10);
+    rig.store().save_session(&session).unwrap();
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+
+    assert_eq!(
+        records_by_knob(&rig),
+        [
+            (C0.to_string(), -5, TrialOutcome::Crashed),
+            ("cpu.co.core1".to_string(), -8, TrialOutcome::Interrupted),
+        ]
+    );
+    assert_eq!(rig.session().trial, None);
+}
+
+/// Without the session's trial the kept values are the base.
+#[tokio::test]
+async fn a_crash_without_a_trial_is_blamed_against_what_is_kept() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let (hwd, seq) = crash_with_one_value_toward_stability(&rig, hwd).await;
+    let session = Session {
+        trial: None,
+        ..session_with_trial(seq)
+    };
+    rig.store().save_session(&session).unwrap();
+
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+
+    assert_eq!(
+        records_by_knob(&rig),
+        [
+            (C0.to_string(), -5, TrialOutcome::Crashed),
+            ("cpu.co.core1".to_string(), -8, TrialOutcome::Interrupted),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn hwd_factory_reset_stops_and_start_resumes() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;

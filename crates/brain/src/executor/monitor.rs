@@ -67,7 +67,7 @@ impl Executor {
         let since = session.last_check_ms;
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
-                Ok(events) => events.iter().for_each(|event| self.take_event(event)),
+                Ok(events) => self.take_events(&events).await,
                 // They stay in the log for the next look.
                 Err(e) => eprintln!("brain: {e}"),
             }

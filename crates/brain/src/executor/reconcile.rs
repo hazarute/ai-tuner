@@ -1,7 +1,10 @@
 //! Bringing the session in line with what the daemon says before any work.
 
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
-use aituner_schema::{ApiError, Event, EventKind, KnobChange, WaitReason};
+use aituner_schema::limits::moved_away;
+use aituner_schema::{ApiError, Event, EventKind, KnobChange, KnobState, WaitReason};
+
+use crate::store::PendingTrial;
 
 use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
@@ -89,9 +92,7 @@ impl Executor {
         if !rebooted && let Err(blocked) = self.judge_unfinished().await {
             return Reconciled::Blocked(blocked);
         }
-        for event in &events {
-            self.take_event(event);
-        }
+        self.take_events(&events).await;
         // Before anything else is awaited: trials recorded for these events
         // must not be recorded again if the brain ends here.
         self.save();
@@ -150,9 +151,44 @@ impl Executor {
         }
     }
 
+    /// Notes events of the daemon, in order. The trial of the session, which
+    /// the events may end, is what a crash is blamed against.
+    pub(super) async fn take_events(&mut self, events: &[Event]) {
+        let trial = self.session.as_ref().and_then(|s| s.trial.clone());
+        let knobs = self.knobs_for_crash(events).await;
+        for event in events {
+            self.take_event(event, &knobs, trial.as_ref());
+        }
+    }
+
+    /// The knobs, when `events` hold a crash that has to be blamed on values.
+    pub(super) async fn knobs_for_crash(&mut self, events: &[Event]) -> Vec<KnobState> {
+        if !events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::CandidateCrashed { .. }))
+        {
+            return Vec::new();
+        }
+        match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                eprintln!("brain: cannot tell what a crash is to blame on: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Notes one event of the daemon. After one that demands a consultation
-    /// no trial goes on without it.
-    pub(super) fn take_event(&mut self, event: &Event) {
+    /// no trial goes on without it. A crash blames the values that moved
+    /// away from stability from where `trial` began (or from what is kept,
+    /// without a trial); the rest are recorded as interrupted. Values of a
+    /// knob that cannot be looked up are all blamed.
+    pub(super) fn take_event(
+        &mut self,
+        event: &Event,
+        knobs: &[KnobState],
+        trial: Option<&PendingTrial>,
+    ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
         }
@@ -166,7 +202,17 @@ impl Executor {
                         value,
                     })
                     .collect();
-                self.record_trials(&changes, TrialOutcome::Crashed);
+                let (blamed, others): (Vec<_>, Vec<_>) = changes.into_iter().partition(|c| {
+                    let Some(state) = knobs.iter().find(|k| k.spec.id == c.knob) else {
+                        return true;
+                    };
+                    let base = trial
+                        .and_then(|t| t.base.get(&c.knob))
+                        .unwrap_or(&state.lkg);
+                    moved_away(&state.spec, *base, c.value)
+                });
+                self.record_trials(&blamed, TrialOutcome::Crashed);
+                self.record_trials(&others, TrialOutcome::Interrupted);
                 self.forget_trial();
                 Some(ConsultReason::Crash)
             }
