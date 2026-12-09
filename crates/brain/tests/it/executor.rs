@@ -182,6 +182,12 @@ impl Rig {
     }
 
     pub(crate) fn spawn(&self, parts: Parts) -> ExecHarness {
+        let providers = self.providers();
+        spawn_executor(self.executor(parts, providers), self.clock.clone())
+    }
+
+    /// The scripted model, behind whatever [`Rig::set_key`] says.
+    pub(crate) fn providers(&self) -> ProviderSource {
         let (key, model) = (self.key.clone(), self.model.clone());
         let providers: ProviderSource = Arc::new(move || {
             let lookup = match *key.lock().unwrap() {
@@ -191,6 +197,11 @@ impl Rig {
             };
             Box::pin(async move { lookup })
         });
+        providers
+    }
+
+    /// An executor that is not running yet.
+    pub(crate) fn executor(&self, parts: Parts, providers: ProviderSource) -> Executor {
         let (status, _) = watch::channel(BrainStatus {
             stage: Stage::Stopped,
             goal: None,
@@ -202,7 +213,7 @@ impl Rig {
             calls_today: 0,
             waiting: None,
         });
-        let exec = Executor::new(ExecutorParts {
+        Executor::new(ExecutorParts {
             hwd: parts.hwd,
             providers,
             bench: parts.bench,
@@ -212,8 +223,7 @@ impl Rig {
             cfg: parts.cfg,
             status,
             cores: parts.cores,
-        });
-        spawn_executor(exec, self.clock.clone())
+        })
     }
 
     pub(crate) fn requests(&self) -> usize {

@@ -89,7 +89,7 @@ pub(crate) fn planned(seq: u64, knobs: &[&str]) -> Session {
 }
 
 /// [`planned`] with `values` waiting to be tried.
-fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
+pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
     let knobs: Vec<&str> = values.iter().map(|v| v.0).collect();
     Session {
         trial: Some(PendingTrial {

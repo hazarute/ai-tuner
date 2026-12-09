@@ -79,9 +79,11 @@ pub enum PlatformSelect {
 pub enum ConfigError {
     #[error("cannot read config file {}: {source}", path.display())]
     Read { path: PathBuf, source: io::Error },
-    /// Not valid TOML, an unknown key or a value of the wrong type.
+    /// Not valid TOML, an unknown key or a value of the wrong type. Holds
+    /// where and why, but nothing the file says: an API key typed into it by
+    /// mistake must not reach the log.
     #[error("invalid config: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(String),
     #[error("invalid config: {field} must be greater than 0")]
     Zero { field: &'static str },
     #[error("invalid config: monthly_budget_usd must be a number greater than 0")]
@@ -162,7 +164,8 @@ impl BrainConfig {
             Some(path) => read(path)?,
             None => read_default(env)?,
         };
-        let mut config: Self = toml::from_str(&text)?;
+        let mut config: Self =
+            toml::from_str(&text).map_err(|e| ConfigError::Parse(without_source(&e, &text)))?;
         config.fill_paths(env)?;
         config.validate()?;
         Ok(config)
@@ -210,6 +213,34 @@ impl BrainConfig {
             Some(budget) if !(budget.is_finite() && budget > 0.0) => Err(ConfigError::Budget),
             _ => Ok(()),
         }
+    }
+}
+
+/// The position and the reason of `error`, found in `text`, without what the
+/// file says there.
+fn without_source(error: &toml::de::Error, text: &str) -> String {
+    let reason = without_quotes(error.message());
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return reason;
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+    format!("line {line}, column {column}: {reason}")
+}
+
+/// Hides what a message quotes. Only the part after its last ", expected "
+/// comes from the settings themselves; everything quoted before that may come
+/// from the file.
+fn without_quotes(message: &str) -> String {
+    let split = message.rfind(", expected ").unwrap_or(message.len());
+    let (found, wanted) = message.split_at(split);
+    let quote = |c| c == '`' || c == '"';
+    match (found.find(quote), found.rfind(quote)) {
+        (Some(first), Some(last)) => {
+            let end = if first == last { "" } else { &found[last..] };
+            format!("{}***{end}{wanted}", &found[..=first])
+        }
+        _ => message.to_owned(),
     }
 }
 
@@ -387,6 +418,31 @@ mod tests {
                 "{budget}"
             );
         }
+    }
+
+    /// A key typed into the file by mistake must not reach the log.
+    #[test]
+    fn parse_errors_do_not_echo_the_file() {
+        for text in [
+            "model = \"m\"\ntest-key-not-real",
+            "model = \"m\"\napi_key = test-key-not-real",
+            "model = \"m\"\nmax_calls_per_day = \"test-key-not-real\"",
+            "model = \"m\"\nprovider = \"test-key-not-real\"",
+            "model = \"m\"\ntest-key-not-real = 1",
+            "model = \"m\"\nmodel = \"test-key-not-real\"",
+        ] {
+            let error = load_text(text).unwrap_err();
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(!shown.contains("test-key-not-real"), "{text:?}: {shown}");
+            }
+            let shown = error.to_string();
+            assert!(shown.contains("line 2, column "), "{text:?}: {shown}");
+        }
+        // What was wanted is still told.
+        let shown = load_text("max_calls_per_day = \"many\"")
+            .unwrap_err()
+            .to_string();
+        assert!(shown.contains("expected u32"), "{shown}");
     }
 
     #[test]

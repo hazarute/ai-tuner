@@ -7,6 +7,9 @@ pub mod config;
 pub mod executor;
 pub mod hwd_client;
 pub mod idle_gate;
+pub mod platform_registry;
+pub mod provider_registry;
+pub mod server;
 pub mod store;
 pub mod summary;
 
@@ -21,5 +24,10 @@ pub use hwd_client::{
     HelloInfo, HwdClient, HwdError, SOCKET_READ_TIMEOUT, SocketHwdClient, spawn_heartbeat,
 };
 pub use idle_gate::{ActivitySource, AwakeLock, IdleGate, IdleHold};
+pub use platform_registry::{
+    BrainPlatform, KEYRING_TIMEOUT, TimedSecretStore, platform_for, secret_store_for,
+};
+pub use provider_registry::{account, provider_source};
+pub use server::{BrainControl, MAX_LINE_BYTES, Service, bind, run_service, serve, with_heartbeat};
 pub use store::{HistoryStore, MonthCost, PendingTrial, Session, StoreError};
 pub use summary::summarize;

@@ -1,0 +1,20 @@
+# aituner-brain next to a daemon running against the built-in simulator
+# (examples/hwd-sim.toml). Socket and history live in a temporary directory.
+#
+#   cargo run -p aituner-brain -- --config examples/brain-sim.toml
+#   cargo run -p aituner-brain --bin aituner-brainctl -- \
+#       --config examples/brain-sim.toml status
+#
+# The tests the brain runs put real load on this computer's processor even
+# though the hardware settings are simulated.
+
+hwd_socket = "/tmp/aituner-sim/hwd.sock"
+socket = "/tmp/aituner-sim/brain.sock"
+data_dir = "/tmp/aituner-sim/brain"
+
+# "auto" turns on the real Linux platform (journal, keyring, idle detection).
+# With "none" there is no keyring: no API key can be stored or read, so the
+# brain reports that it has none.
+platform = "none"
+
+model = "openrouter/auto"

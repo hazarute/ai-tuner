@@ -8,5 +8,6 @@ mod hwd_client;
 mod idle_gate;
 mod monitor;
 mod scripted_bench;
+mod server;
 mod support;
 mod trial;

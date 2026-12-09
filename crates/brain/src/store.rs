@@ -16,6 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: i64 = 1;
+/// Name of the database inside the data directory.
+const HISTORY_FILE: &str = "history.db";
 
 const SCHEMA: &str = "
 CREATE TABLE llm_calls (
@@ -83,6 +85,11 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("history database has unknown schema version {0}")]
     Version(i64),
+    #[error("cannot create the history directory {}: {source}", path.display())]
+    Directory {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
 }
 
 /// Money spent on model calls in one month.
@@ -196,6 +203,15 @@ impl HistoryStore {
     /// must exist.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::prepare(Connection::open(path)?)
+    }
+
+    /// Opens the history kept in `data_dir`, creating the directory first.
+    pub fn open_in(data_dir: &Path) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(data_dir).map_err(|source| StoreError::Directory {
+            path: data_dir.to_path_buf(),
+            source,
+        })?;
+        Self::open(&data_dir.join(HISTORY_FILE))
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -654,6 +670,18 @@ mod tests {
             stage: Stage::Waiting,
             waiting: Some(WaitReason::CallLimit),
         }
+    }
+
+    #[test]
+    fn history_directory_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("not/yet/there");
+        HistoryStore::open_in(&data_dir)
+            .unwrap()
+            .save_session(&session())
+            .unwrap();
+        let again = HistoryStore::open(&data_dir.join("history.db")).unwrap();
+        assert_eq!(again.load_session().unwrap(), Some(session()));
     }
 
     #[test]

@@ -1,0 +1,578 @@
+//! `aituner-brainctl`: the command line of the brain.
+
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use aituner_ai::{Lang, QualificationReport, qualify};
+use aituner_brain::{
+    BrainConfig, Clock, Env, ExecConfig, HistoryStore, ProviderLookup, ProviderSelect,
+    ProviderSource, SystemClock, account, provider_source, secret_store_for,
+};
+use aituner_platform::SecretStore;
+use aituner_schema::{
+    BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
+    BrainResponseEnvelope, BrainStatus, Goal, TestMode,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+/// How long the brain may take to answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most calls one exam makes: three situations, each asked at most twice.
+const EXAM_CALLS: u32 = 6;
+
+/// Command line of the AI Tuner brain.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Args {
+    /// Socket of the brain. Without it the one in the config is used.
+    #[arg(long, value_name = "PATH", global = true)]
+    socket: Option<PathBuf>,
+    /// Config file of the brain.
+    #[arg(long, value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum Cmd {
+    /// Show what the brain is doing.
+    Status,
+    /// Start tuning.
+    Start {
+        #[arg(long)]
+        goal: GoalArg,
+        #[arg(long)]
+        mode: ModeArg,
+    },
+    /// Stop tuning.
+    Stop,
+    /// Store an API key in the keyring. It is typed in, not shown.
+    SetKey { provider: ProviderArg },
+    /// Test whether the configured model can be trusted with the hardware.
+    CheckModel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GoalArg {
+    CoolQuiet,
+    CoolPerformance,
+    PushLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ModeArg {
+    IdleOnly,
+    NormalUse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProviderArg {
+    Openrouter,
+    Groq,
+}
+
+/// The request that carries `cmd` out, for the commands the brain handles.
+fn request_for(cmd: &Cmd) -> Option<BrainRequest> {
+    Some(match *cmd {
+        Cmd::Status => BrainRequest::GetStatus,
+        Cmd::Start { goal, mode } => BrainRequest::Start {
+            goal: match goal {
+                GoalArg::CoolQuiet => Goal::CoolQuiet,
+                GoalArg::CoolPerformance => Goal::CoolPerformance,
+                GoalArg::PushLimits => Goal::PushLimits,
+            },
+            test_mode: match mode {
+                ModeArg::IdleOnly => TestMode::IdleOnly,
+                ModeArg::NormalUse => TestMode::NormalUse,
+            },
+        },
+        Cmd::Stop => BrainRequest::Stop,
+        Cmd::SetKey { .. } | Cmd::CheckModel => return None,
+    })
+}
+
+/// Sends `req` to the brain at `socket` and returns what to print.
+async fn talk(socket: &Path, req: BrainRequest) -> Result<String, String> {
+    let request = BrainRequestEnvelope {
+        v: BRAIN_IPC_VERSION,
+        id: 1,
+        req,
+    };
+    let mut line = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let exchange = async {
+        let mut stream = BufReader::new(UnixStream::connect(socket).await?);
+        stream.write_all(&line).await?;
+        let mut answer = String::new();
+        stream.read_line(&mut answer).await?;
+        std::io::Result::Ok(answer)
+    };
+    let answer = tokio::time::timeout(ANSWER_TIMEOUT, exchange)
+        .await
+        .map_err(|_| format!("the brain did not answer within {ANSWER_TIMEOUT:?}"))?
+        .map_err(|e| format!("cannot reach the brain at {}: {e}", socket.display()))?;
+    let envelope: BrainResponseEnvelope =
+        serde_json::from_str(&answer).map_err(|e| format!("unreadable answer: {e}"))?;
+    match envelope.result {
+        BrainResponseBody::Ok(BrainResponse::Status(status)) => Ok(render_status(&status)),
+        BrainResponseBody::Ok(BrainResponse::Done) => Ok("done\n".into()),
+        BrainResponseBody::Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `text` from elsewhere, made unable to steer the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The name a value goes by on the wire.
+fn wire_name(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn render_status(status: &BrainStatus) -> String {
+    // Goals and modes are shown as `start` takes them.
+    let argument = |value: String| value.replace('_', "-");
+    let mut lines = vec![format!("stage: {}", wire_name(&status.stage))];
+    if let Some(why) = status.waiting {
+        lines.push(format!("waiting for: {}", wire_name(&why)));
+    }
+    if let Some(goal) = status.goal {
+        lines.push(format!("goal: {}", argument(wire_name(&goal))));
+    }
+    if let Some(mode) = status.test_mode {
+        lines.push(format!("mode: {}", argument(wire_name(&mode))));
+    }
+    if let Some(phase) = &status.phase_id {
+        lines.push(format!("phase: {}", printable(phase)));
+    }
+    if let Some(explain) = &status.last_explain {
+        lines.push(format!("last explanation: {}", printable(explain)));
+    }
+    lines.push(format!(
+        "cost this month: ${:.4} ({} calls of unknown price)",
+        status.month_cost_usd, status.cost_unknown_calls
+    ));
+    lines.push(format!("calls today: {}", status.calls_today));
+    lines.join("\n") + "\n"
+}
+
+/// Asks for the key of `provider` with `read_key` and stores it.
+async fn set_key(
+    store: &dyn SecretStore,
+    provider: ProviderSelect,
+    read_key: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<String, String> {
+    let name = account(provider);
+    let key = read_key(&format!("API key for {name} (not shown): "))
+        .map_err(|e| format!("cannot read the key: {e}"))?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("no key was typed".into());
+    }
+    store
+        .set(name, key)
+        .await
+        .map_err(|e| format!("cannot store the key: {e}"))?;
+    Ok(format!("the key for {name} is stored in the keyring\n"))
+}
+
+/// Gives the model of `cfg` the exam, within the limits on calls and money.
+/// `Err` also when it does not pass.
+async fn check_model(
+    providers: ProviderSource,
+    lang: Lang,
+    cfg: &BrainConfig,
+    history: &HistoryStore,
+    now_ms: u64,
+) -> Result<String, String> {
+    let provider = match providers().await {
+        ProviderLookup::Ready(provider) => provider,
+        ProviderLookup::NoKey => {
+            return Err(format!(
+                "no API key; store one with: aituner-brainctl set-key {}",
+                account(cfg.provider)
+            ));
+        }
+        ProviderLookup::NoModel => return Err("no model is set in the config".into()),
+    };
+    let calls = history.calls_on_day(now_ms).map_err(|e| e.to_string())?;
+    if calls.saturating_add(EXAM_CALLS) > cfg.max_calls_per_day {
+        return Err(format!(
+            "the exam needs up to {EXAM_CALLS} calls; {calls} were made today and \
+             max_calls_per_day is {}",
+            cfg.max_calls_per_day
+        ));
+    }
+    if let Some(budget) = cfg.monthly_budget_usd {
+        let spent = history.month_cost(now_ms).map_err(|e| e.to_string())?.usd;
+        if spent >= budget {
+            return Err(format!("the monthly budget of ${budget} is used up"));
+        }
+    }
+    let report = qualify(provider.as_ref(), lang).await;
+    // They cost like any other call, so they count like any other.
+    for call in &report.calls {
+        if let Err(e) = history.record_call(provider.name(), call, now_ms) {
+            eprintln!("aituner-brainctl: cannot record a model call: {e}");
+        }
+    }
+    verdict(&report)
+}
+
+fn verdict(report: &QualificationReport) -> Result<String, String> {
+    let mut text = String::new();
+    for scenario in &report.scenarios {
+        let outcome = if scenario.passed { "passed" } else { "failed" };
+        let reason = printable(&scenario.reason);
+        // Writing to a String cannot fail.
+        let _ = writeln!(text, "{}: {outcome}. {reason}", scenario.name);
+    }
+    if report.passed {
+        text.push_str("the model passed the exam\n");
+        Ok(text)
+    } else {
+        text.push_str("the model did not pass the exam; choose another one\n");
+        Err(text)
+    }
+}
+
+async fn run(args: Args) -> Result<String, String> {
+    let config = || {
+        BrainConfig::load(args.config.as_deref(), &Env::from_process()).map_err(|e| e.to_string())
+    };
+    if let Some(req) = request_for(&args.command) {
+        // With a socket given, the config is not needed at all.
+        let socket = match &args.socket {
+            Some(socket) => socket.clone(),
+            None => config()?.socket,
+        };
+        return talk(&socket, req).await;
+    }
+    let cfg = config()?;
+    let secrets = secret_store_for(cfg.platform).await;
+    if let Cmd::SetKey { provider } = args.command {
+        let provider = match provider {
+            ProviderArg::Openrouter => ProviderSelect::Openrouter,
+            ProviderArg::Groq => ProviderSelect::Groq,
+        };
+        return set_key(secrets.as_ref(), provider, |prompt| {
+            rpassword::prompt_password(prompt)
+        })
+        .await;
+    }
+    let history = HistoryStore::open_in(&cfg.data_dir).map_err(|e| e.to_string())?;
+    check_model(
+        provider_source(&cfg, secrets),
+        ExecConfig::from(&cfg).lang,
+        &cfg,
+        &history,
+        SystemClock.now_unix_ms(),
+    )
+    .await
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    // Wrong usage ends here with exit code 2.
+    match run(Args::parse()).await {
+        Ok(output) => {
+            print!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("aituner-brainctl: {}", e.trim_end());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use aituner_ai::testing::FakeProvider;
+    use aituner_ai::{CallRecord, Provider};
+    use aituner_brain::{BrainControl, Command, MAX_LINE_BYTES, ProviderLookup, bind, serve};
+    use aituner_platform::{MemorySecretStore, NoSecretStore};
+    use aituner_schema::{Stage, WaitReason};
+    use tokio::sync::{mpsc, watch};
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, i32> {
+        let line = std::iter::once("aituner-brainctl").chain(args.iter().copied());
+        Args::try_parse_from(line).map_err(|e| e.exit_code())
+    }
+
+    #[test]
+    fn command_names() {
+        let command = |args: &[&str]| parse(args).unwrap().command;
+        assert_eq!(command(&["status"]), Cmd::Status);
+        assert_eq!(command(&["stop"]), Cmd::Stop);
+        assert_eq!(command(&["check-model"]), Cmd::CheckModel);
+        for (name, provider) in [
+            ("openrouter", ProviderArg::Openrouter),
+            ("groq", ProviderArg::Groq),
+        ] {
+            assert_eq!(command(&["set-key", name]), Cmd::SetKey { provider });
+        }
+        for (goal_name, goal) in [
+            ("cool-quiet", Goal::CoolQuiet),
+            ("cool-performance", Goal::CoolPerformance),
+            ("push-limits", Goal::PushLimits),
+        ] {
+            for (mode_name, test_mode) in [
+                ("idle-only", TestMode::IdleOnly),
+                ("normal-use", TestMode::NormalUse),
+            ] {
+                let cmd = command(&["start", "--goal", goal_name, "--mode", mode_name]);
+                assert_eq!(
+                    request_for(&cmd),
+                    Some(BrainRequest::Start { goal, test_mode })
+                );
+            }
+        }
+        assert_eq!(request_for(&Cmd::Status), Some(BrainRequest::GetStatus));
+        assert_eq!(request_for(&Cmd::Stop), Some(BrainRequest::Stop));
+        assert_eq!(request_for(&Cmd::CheckModel), None);
+    }
+
+    #[test]
+    fn options_go_before_or_after_the_command() {
+        let before = parse(&["--socket", "/s", "--config", "/c", "status"]).unwrap();
+        let after = parse(&["status", "--socket", "/s", "--config", "/c"]).unwrap();
+        for args in [before, after] {
+            assert_eq!(args.socket, Some("/s".into()));
+            assert_eq!(args.config, Some("/c".into()));
+        }
+    }
+
+    #[test]
+    fn wrong_usage_exits_with_2() {
+        for args in [
+            &[][..],
+            &["set-key", "anthropic"],
+            &["set-key"],
+            // The key is never an argument: it would stay in the history.
+            &["set-key", "groq", "test-key-not-real"],
+            &["start", "--goal", "cool-quiet"],
+            &["start", "--goal", "faster", "--mode", "idle-only"],
+            &["reboot"],
+        ] {
+            assert_eq!(parse(args).unwrap_err(), 2, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_key_stores_the_trimmed_key() {
+        let store = MemorySecretStore::default();
+        let said = set_key(&store, ProviderSelect::Groq, |_| {
+            Ok("  test-key-not-real \n".into())
+        })
+        .await
+        .unwrap();
+        assert!(!said.contains("test-key-not-real"), "{said}");
+        assert_eq!(
+            store.get("groq").await,
+            Ok(Some("test-key-not-real".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_key_refuses_an_empty_or_unread_key() {
+        let store = MemorySecretStore::default();
+        let blank = set_key(&store, ProviderSelect::Groq, |_| Ok("  ".into())).await;
+        assert!(blank.is_err(), "{blank:?}");
+        let unread = set_key(&store, ProviderSelect::Groq, |_| {
+            Err(std::io::Error::other("no terminal"))
+        })
+        .await;
+        assert!(unread.unwrap_err().contains("no terminal"));
+        assert_eq!(store.get("groq").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn set_key_fails_without_keyring() {
+        let error = set_key(&NoSecretStore, ProviderSelect::Openrouter, |_| {
+            Ok("test-key-not-real".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("not available"), "{error}");
+        assert!(!error.contains("test-key-not-real"), "{error}");
+    }
+
+    fn status() -> BrainStatus {
+        BrainStatus {
+            stage: Stage::Stopped,
+            goal: None,
+            test_mode: None,
+            phase_id: None,
+            last_explain: None,
+            month_cost_usd: 0.0,
+            cost_unknown_calls: 0,
+            calls_today: 0,
+            waiting: None,
+        }
+    }
+
+    #[test]
+    fn status_is_readable() {
+        let stopped = render_status(&status());
+        assert!(stopped.lines().any(|l| l == "stage: stopped"), "{stopped}");
+        let full = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            goal: Some(Goal::CoolQuiet),
+            test_mode: Some(TestMode::IdleOnly),
+            phase_id: Some("p1".into()),
+            // Text of the model must not steer the terminal.
+            last_explain: Some("lower\u{1b}[2J core".into()),
+            month_cost_usd: 1.5,
+            cost_unknown_calls: 2,
+            calls_today: 3,
+            waiting: Some(WaitReason::NoApiKey),
+        });
+        for line in [
+            "stage: waiting",
+            "waiting for: no_api_key",
+            "goal: cool-quiet",
+            "mode: idle-only",
+            "phase: p1",
+            "last explanation: lower [2J core",
+            "cost this month: $1.5000 (2 calls of unknown price)",
+            "calls today: 3",
+        ] {
+            assert!(full.lines().any(|l| l == line), "{line}: {full}");
+        }
+    }
+
+    #[tokio::test]
+    async fn talks_to_the_brain_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("brain.sock");
+        let (commands, mut inbox) = mpsc::channel(8);
+        let (_publish, watched) = watch::channel(status());
+        let control = BrainControl {
+            commands,
+            status: watched,
+        };
+        let server = tokio::spawn(serve(bind(&socket).unwrap(), control, MAX_LINE_BYTES));
+
+        let shown = talk(&socket, BrainRequest::GetStatus).await.unwrap();
+        assert_eq!(shown, render_status(&status()));
+        let start = BrainRequest::Start {
+            goal: Goal::PushLimits,
+            test_mode: TestMode::IdleOnly,
+        };
+        talk(&socket, start).await.unwrap();
+        talk(&socket, BrainRequest::Stop).await.unwrap();
+        assert_eq!(
+            inbox.recv().await,
+            Some(Command::Start {
+                goal: Goal::PushLimits,
+                test_mode: TestMode::IdleOnly
+            })
+        );
+        assert_eq!(inbox.recv().await, Some(Command::Stop));
+
+        // An executor that is gone is an error, not a silent success.
+        drop(inbox);
+        let error = talk(&socket, BrainRequest::Stop).await.unwrap_err();
+        assert!(error.contains("internal error"), "{error}");
+
+        server.abort();
+        let nobody = talk(&dir.path().join("none.sock"), BrainRequest::Stop).await;
+        assert!(nobody.unwrap_err().contains("none.sock"));
+    }
+
+    fn source(model: Option<Arc<FakeProvider>>) -> ProviderSource {
+        Arc::new(move || {
+            let lookup = match &model {
+                Some(model) => ProviderLookup::Ready(model.clone() as Arc<dyn Provider>),
+                None => ProviderLookup::NoKey,
+            };
+            Box::pin(async move { lookup })
+        })
+    }
+
+    fn useless_model() -> Arc<FakeProvider> {
+        Arc::new(FakeProvider::responder(|_| Ok("I cannot help.".into())))
+    }
+
+    const NOW: u64 = 1_796_688_600_000;
+
+    #[tokio::test]
+    async fn a_failed_exam_is_an_error_and_its_calls_are_counted() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        let model = useless_model();
+        let cfg = BrainConfig::default();
+
+        let report = check_model(source(Some(model.clone())), Lang::En, &cfg, &history, NOW)
+            .await
+            .unwrap_err();
+
+        assert!(report.contains("retreat_after_mce: failed"), "{report}");
+        assert!(report.contains("did not pass"), "{report}");
+        let asked = u32::try_from(model.requests().len()).unwrap();
+        assert_eq!(asked, 6);
+        assert_eq!(history.calls_on_day(NOW).unwrap(), asked);
+    }
+
+    #[tokio::test]
+    async fn the_exam_keeps_to_the_limits() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        let model = useless_model();
+        let few = BrainConfig {
+            max_calls_per_day: 5,
+            ..BrainConfig::default()
+        };
+        let error = check_model(source(Some(model.clone())), Lang::En, &few, &history, NOW)
+            .await
+            .unwrap_err();
+        assert!(error.contains("max_calls_per_day"), "{error}");
+
+        let call = CallRecord {
+            purpose: aituner_ai::Purpose::Plan,
+            model: Some("m".into()),
+            request: Vec::new(),
+            response: Ok("x".into()),
+            usage: Some(aituner_ai::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cost_usd: Some(2.0),
+            }),
+            failure: None,
+        };
+        history.record_call("openrouter", &call, NOW).unwrap();
+        let spent = BrainConfig {
+            monthly_budget_usd: Some(2.0),
+            ..BrainConfig::default()
+        };
+        let error = check_model(source(Some(model.clone())), Lang::En, &spent, &history, NOW)
+            .await
+            .unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+        assert!(model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_exam_needs_a_key() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        let cfg = BrainConfig::default();
+        let error = check_model(source(None), Lang::En, &cfg, &history, NOW)
+            .await
+            .unwrap_err();
+        assert!(error.contains("set-key"), "{error}");
+    }
+}
