@@ -155,7 +155,11 @@ impl InstanceLock {
         runtime_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let failed = |path: &Path, e: io::Error| format!("cannot lock {}: {e}", path.display());
-        std::fs::create_dir_all(data_dir).map_err(|e| failed(data_dir, e))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(DIRECTORY_MODE)
+            .create(data_dir)
+            .map_err(|e| failed(data_dir, e))?;
         let mut files = Vec::new();
         match lock_file(&data_dir.join(LOCK_FILE)) {
             Ok(Some(file)) => files.push(file),
@@ -602,6 +606,22 @@ mod tests {
             Some(&runtime),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_data_directory_is_made_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a/data");
+        let _claim = claim(
+            &data,
+            &dir.path().join("a.sock"),
+            &dir.path().join("h"),
+            None,
+        )
+        .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&data.join(LOCK_FILE)), 0o600);
     }
 
     #[tokio::test]

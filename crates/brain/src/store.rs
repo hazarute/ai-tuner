@@ -5,6 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use aituner_ai::check::{DecisionReview, Rejected};
@@ -18,6 +19,9 @@ use serde::{Deserialize, Serialize};
 const SCHEMA_VERSION: i64 = 1;
 /// Name of the database inside the data directory.
 const HISTORY_FILE: &str = "history.db";
+/// The history and its directory are for the user alone.
+const FILE_MODE: u32 = 0o600;
+const DIRECTORY_MODE: u32 = 0o700;
 
 const SCHEMA: &str = "
 CREATE TABLE llm_calls (
@@ -202,15 +206,33 @@ impl HistoryStore {
     /// Opens the database at `path`, creating it if needed. Its directory
     /// must exist.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        // Made private before SQLite makes it: its journal files take the
+        // mode of the database.
+        let private = || -> std::io::Result<()> {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(FILE_MODE)
+                .open(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
+        };
+        private().map_err(|source| StoreError::Directory {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Self::prepare(Connection::open(path)?)
     }
 
     /// Opens the history kept in `data_dir`, creating the directory first.
     pub fn open_in(data_dir: &Path) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(data_dir).map_err(|source| StoreError::Directory {
-            path: data_dir.to_path_buf(),
-            source,
-        })?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(DIRECTORY_MODE)
+            .create(data_dir)
+            .map_err(|source| StoreError::Directory {
+                path: data_dir.to_path_buf(),
+                source,
+            })?;
         Self::open(&data_dir.join(HISTORY_FILE))
     }
 
@@ -670,6 +692,32 @@ mod tests {
             stage: Stage::Waiting,
             waiting: Some(WaitReason::CallLimit),
         }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The database holds every prompt and answer: nobody else reads it.
+    #[test]
+    fn history_is_private_to_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("not/yet/there");
+        let store = HistoryStore::open_in(&data_dir).unwrap();
+        store.save_session(&session()).unwrap();
+        assert_eq!(mode(&data_dir), 0o700);
+        assert_eq!(mode(&data_dir.join("history.db")), 0o600);
+        drop(store);
+
+        // One made by an earlier version, readable by others, is closed.
+        std::fs::set_permissions(
+            data_dir.join("history.db"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        HistoryStore::open_in(&data_dir).unwrap();
+        assert_eq!(mode(&data_dir.join("history.db")), 0o600);
     }
 
     #[test]
