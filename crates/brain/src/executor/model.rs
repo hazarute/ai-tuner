@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{AiError, CallRecord, Provider};
+use aituner_ai::{AiError, CallRecord, MAX_CALLS_PER_ASK, MAX_EXAM_CALLS, Provider, qualify};
 use aituner_schema::{TestMode, WaitReason};
 
 use super::{Executor, ProviderLookup};
 
-/// A question may be asked a second time, so two calls must be left.
-const CALLS_PER_QUESTION: u32 = 2;
+/// A question may be asked a second time, so that many calls must be left.
+const CALLS_PER_QUESTION: u32 = MAX_CALLS_PER_ASK;
 const DAY_MS: u64 = 86_400_000;
 
 /// How long to wait.
@@ -45,8 +45,10 @@ impl Blocked {
 }
 
 impl Executor {
-    /// What must hold before the model is asked. `None` means a command came
-    /// while the provider was being looked up.
+    /// What must hold before the model is asked: a provider, room under the
+    /// limits and a passed exam, which is given first if the model has not
+    /// had one. `None` means a command came while the provider was being
+    /// looked up or the exam was taken.
     pub(super) async fn gates(&mut self) -> Result<Option<Arc<dyn Provider>>, Blocked> {
         let provider = 'provider: {
             if let Some(provider) = self.provider.clone() {
@@ -65,18 +67,78 @@ impl Executor {
             };
             return Err(Blocked::after(reason, self.cfg.no_key_retry));
         };
-        self.check_limits()?;
+        if self.is_qualified()? {
+            self.check_limits(CALLS_PER_QUESTION)?;
+            return Ok(Some(provider));
+        }
+        // The exam is paid for like any question, so it needs the room for
+        // all of it before it is begun.
+        self.check_limits(MAX_EXAM_CALLS)?;
+        self.take_exam(provider.as_ref()).await?;
+        if self.inbox.is_pending() {
+            return Ok(None);
+        }
+        self.check_limits(CALLS_PER_QUESTION)?;
         Ok(Some(provider))
     }
 
-    /// The limits on asking. A history that cannot be read closes them.
-    fn check_limits(&self) -> Result<(), Blocked> {
+    /// Whether the exam has been passed by the model that is asked. A history
+    /// that cannot be read closes the gate.
+    fn is_qualified(&self) -> Result<bool, Blocked> {
+        self.store
+            .is_qualified(&self.cfg.provider, &self.cfg.model)
+            .map_err(|e| {
+                eprintln!("brain: {e}");
+                Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
+            })
+    }
+
+    /// Gives the model the exam. `Ok` when it passed. Not abandoned for a
+    /// command: its calls are paid for and recorded.
+    ///
+    /// A failure of the provider says nothing about the model, so no verdict
+    /// is kept and the wait is the one any failed call asks for. A model that
+    /// failed is not asked anything until the user starts again.
+    async fn take_exam(&mut self, provider: &dyn Provider) -> Result<(), Blocked> {
+        let report = qualify(provider, self.cfg.lang).await;
+        self.record_calls(provider.name(), &report.calls);
+        let blocked = match &report.provider_error {
+            Some(error) => self.provider_failed(error),
+            None => {
+                let now = self.clock.now_unix_ms();
+                let summary = report.summary();
+                let kept = self.store.record_qualification(
+                    &self.cfg.provider,
+                    &self.cfg.model,
+                    report.passed,
+                    &summary,
+                    now,
+                );
+                if let Err(e) = kept {
+                    eprintln!("brain: cannot record the exam: {e}");
+                }
+                if report.passed {
+                    return Ok(());
+                }
+                eprintln!("brain: the model did not pass the exam ({summary})");
+                Blocked::until_command(WaitReason::ModelNotQualified)
+            }
+        };
+        // While monitoring, the loop must not give the exam again before the
+        // wait is over.
+        self.model_wait = Some((blocked, self.clock.now_unix_ms()));
+        Err(blocked)
+    }
+
+    /// The limits on asking, with room for `needed` calls. A history that
+    /// cannot be read closes them.
+    fn check_limits(&self, needed: u32) -> Result<(), Blocked> {
         let now = self.clock.now_unix_ms();
         let calls = self.store.calls_on_day(now).map_err(|e| {
             eprintln!("brain: {e}");
             Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
         })?;
-        if calls.saturating_add(CALLS_PER_QUESTION) > self.cfg.max_calls_per_day {
+        if calls.saturating_add(needed) > self.cfg.max_calls_per_day {
             // Until the next UTC day, looking now and then in case the
             // computer slept through part of the wait.
             let left = Duration::from_millis(DAY_MS - now % DAY_MS);

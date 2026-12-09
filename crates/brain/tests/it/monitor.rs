@@ -39,7 +39,7 @@ fn mce_at(cpu: u32, at_unix_ms: u64) -> KernelError {
     }
 }
 
-fn mce(cpu: u32) -> KernelError {
+pub(crate) fn mce(cpu: u32) -> KernelError {
     mce_at(cpu, START_MS)
 }
 
@@ -59,16 +59,19 @@ fn records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
 
 /// A daemon whose `lowered` knobs are kept at -10, and a plan over `knobs`
 /// whose phase is done.
-struct Watched {
-    rig: Rig,
-    hwd: SimHwd,
-    calls: Arc<CountingHwd>,
+pub(crate) struct Watched {
+    pub(crate) rig: Rig,
+    pub(crate) hwd: SimHwd,
+    pub(crate) calls: Arc<CountingHwd>,
     session: Session,
 }
 
 impl Watched {
     async fn new(model: FakeProvider, knobs: &[&str], lowered: &[&str]) -> Self {
-        let (rig, hwd) = Rig::new(model).await;
+        Self::on(Rig::new(model).await, knobs, lowered).await
+    }
+
+    pub(crate) async fn on((rig, hwd): (Rig, SimHwd), knobs: &[&str], lowered: &[&str]) -> Self {
         goal_set(&hwd).await;
         let seq = {
             let mut core = hwd.hwd.lock().await;
@@ -113,13 +116,13 @@ impl Watched {
         self.rig.spawn(parts)
     }
 
-    fn spawn(&self, bench: ScriptedBench) -> ExecHarness {
+    pub(crate) fn spawn(&self, bench: ScriptedBench) -> ExecHarness {
         self.spawn_parts(self.parts(bench))
     }
 }
 
 /// A bench whose log answers the next looks with `answers`.
-fn finding(answers: Vec<Vec<KernelError>>) -> ScriptedBench {
+pub(crate) fn finding(answers: Vec<Vec<KernelError>>) -> ScriptedBench {
     let mut bench = ScriptedBench::new(Vec::new());
     for found in answers {
         bench.push_errors_since(Ok(found));

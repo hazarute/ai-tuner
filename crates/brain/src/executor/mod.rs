@@ -30,6 +30,7 @@ use crate::clock::Clock;
 use crate::config::{BrainConfig, LangSelect};
 use crate::hwd_client::HwdClient;
 use crate::idle_gate::IdleGate;
+use crate::provider_registry::account;
 use crate::store::{HistoryStore, MonthCost, Session};
 use inbox::Inbox;
 use model::{Blocked, Hold};
@@ -41,6 +42,11 @@ pub use trial::{expand, watch_revert};
 pub struct ExecConfig {
     /// Language of the texts the model writes for the user.
     pub lang: Lang,
+    /// The provider the model is asked at, by the name its key is stored
+    /// under. Together with `model` it is what an exam verdict is kept for.
+    pub provider: String,
+    /// The model asked, as the provider is told it.
+    pub model: String,
     pub monthly_budget_usd: Option<f64>,
     pub max_calls_per_day: u32,
     pub max_invalid_answers: u32,
@@ -65,6 +71,8 @@ impl From<&BrainConfig> for ExecConfig {
                 LangSelect::Tr => Lang::Tr,
                 LangSelect::En => Lang::En,
             },
+            provider: account(config.provider).to_owned(),
+            model: config.model.trim().to_owned(),
             monthly_budget_usd: config.monthly_budget_usd,
             max_calls_per_day: config.max_calls_per_day,
             max_invalid_answers: config.max_invalid_answers,

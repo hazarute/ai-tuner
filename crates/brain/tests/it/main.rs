@@ -8,6 +8,7 @@ mod executor;
 mod hwd_client;
 mod idle_gate;
 mod monitor;
+mod qualification;
 mod scripted_bench;
 mod server;
 mod support;

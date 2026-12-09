@@ -122,7 +122,7 @@ pub(crate) fn cores() -> Vec<PhysicalCore> {
         .collect()
 }
 
-fn config() -> ExecConfig {
+pub(crate) fn config() -> ExecConfig {
     ExecConfig::from(&BrainConfig::default())
 }
 
@@ -148,11 +148,29 @@ impl Rig {
         Self::with_hardware(model, SimHwdOptions::default()).await
     }
 
-    /// Like [`Rig::new`], on hardware set up by `options`.
+    /// Like [`Rig::new`], on hardware set up by `options`. The model has
+    /// passed its exam, so that what a test counts is what it is about.
     pub(crate) async fn with_hardware(
         model: FakeProvider,
         options: SimHwdOptions,
     ) -> (Self, SimHwd) {
+        let (rig, hwd) = Self::unexamined(model, options).await;
+        let cfg = config();
+        rig.store()
+            .record_qualification(
+                &cfg.provider,
+                &cfg.model,
+                true,
+                "kept for the test",
+                START_MS,
+            )
+            .unwrap();
+        (rig, hwd)
+    }
+
+    /// Like [`Rig::with_hardware`], but nothing is known of the model yet:
+    /// the executor gives it the exam first.
+    pub(crate) async fn unexamined(model: FakeProvider, options: SimHwdOptions) -> (Self, SimHwd) {
         let dir = tempfile::tempdir().unwrap();
         let hwd = start_sim_hwd(dir.path(), options).await;
         let rig = Self {
