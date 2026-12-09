@@ -513,6 +513,23 @@ impl Executor {
         }
     }
 
+    /// Gives up the pending trial because the model that is asked has failed
+    /// its exam: nothing is applied, and a candidate left on the hardware is
+    /// taken off. Whoever asks next is told it did not happen.
+    pub(super) async fn drop_trial_of_failed_model(&mut self) {
+        self.revert_candidate().await;
+        let applied = self
+            .session
+            .as_ref()
+            .and_then(|s| s.trial.as_ref())
+            .filter(|t| t.applied_ms.is_some())
+            .map(|t| t.changes.clone());
+        if let Some(changes) = applied {
+            self.record_trials(&changes, TrialOutcome::Interrupted);
+        }
+        self.end_trial(ConsultReason::ErrorEvent);
+    }
+
     pub(super) fn end_trial(&mut self, reason: ConsultReason) {
         if let Some(session) = &mut self.session {
             session.trial = None;

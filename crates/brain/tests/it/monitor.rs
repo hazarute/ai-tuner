@@ -63,7 +63,7 @@ pub(crate) struct Watched {
     pub(crate) rig: Rig,
     pub(crate) hwd: SimHwd,
     pub(crate) calls: Arc<CountingHwd>,
-    session: Session,
+    pub(crate) session: Session,
 }
 
 impl Watched {

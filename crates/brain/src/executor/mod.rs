@@ -163,7 +163,7 @@ pub struct Executor {
     /// What the model said about its last decision.
     last_explain: Option<String>,
     /// A passed exam whose verdict could not be written yet.
-    unsaved_pass: Option<String>,
+    unsaved_pass: Option<(String, Option<i64>)>,
 }
 
 impl Executor {
@@ -277,6 +277,11 @@ impl Executor {
             return Ok(());
         }
         if !planless && trial {
+            // What a model that failed its exam decided is not carried out.
+            if self.has_failed_exam() {
+                self.drop_trial_of_failed_model().await;
+                return Ok(());
+            }
             return self.run_trial().await;
         }
         if planless || reasons {

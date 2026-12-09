@@ -1,6 +1,6 @@
 //! The exam a model has to pass before it is asked about the hardware.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use aituner_ai::testing::FakeProvider;
@@ -552,4 +552,230 @@ async fn a_session_that_cannot_ask_is_not_given_the_exam_either() {
     .await;
     until_waiting(&mut h, WaitReason::IdleUnsupported).await;
     assert_eq!(rig.requests(), 0);
+}
+
+/// Makes the history refuse the verdicts that `when` describes, through a
+/// second connection on the file the executor uses.
+fn refuse_verdicts(rig: &Rig, when: &str) {
+    // Makes the file and its tables.
+    drop(rig.store());
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON qualifications WHEN {when}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+}
+
+fn accept_verdicts(rig: &Rig) {
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse")
+        .unwrap();
+}
+
+fn keep(rig: &Rig, passed: bool, at: u64) {
+    let cfg = config();
+    rig.store()
+        .record_qualification(&cfg.provider, &cfg.model, passed, "by hand", at)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_permission_of_a_start_does_not_outlive_the_verdict_it_was_given_over() {
+    // Failed; start again; the provider is down during the exam, so there is
+    // no verdict; by hand it passes and then fails again.
+    let down = Arc::new(AtomicBool::new(false));
+    let seen = down.clone();
+    let provider = FakeProvider::responder(move |request| match request.purpose {
+        Purpose::Qualification if seen.load(Ordering::SeqCst) => {
+            Err(AiError::Unreachable("down".into()))
+        }
+        Purpose::Qualification => fail_exam(request),
+        _ => good_model(request),
+    });
+    let (rig, hwd) = unexamined(provider).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified) && s.calls_today == 3
+    })
+    .await;
+    down.store(true, Ordering::SeqCst);
+    h.send(START).await;
+    until(&mut h, |s| s.waiting == Some(WaitReason::NoConnection)).await;
+    h.close().await;
+    assert_eq!(rig.store().qualifications().unwrap().len(), 1);
+
+    keep(&rig, true, START_MS + 10);
+    keep(&rig, false, START_MS + 20);
+    let asked = rig.requests();
+
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let next = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    steps(&counting, 1).await;
+
+    assert_eq!(rig.requests(), asked);
+    let status = next.status.borrow().clone();
+    assert_eq!(status.waiting, Some(WaitReason::ModelNotQualified));
+}
+
+#[tokio::test]
+async fn watching_goes_on_while_a_failed_model_waits_and_the_start_flag_is_stale() {
+    let w = Watched::on(Rig::new(examinee(pass_exam)).await, &[C1, C2], &[C1, C2]).await;
+    // The user started over the failure in row 2; since then it passed by
+    // hand and failed by hand again.
+    let mut w = w;
+    keep(&w.rig, false, START_MS + 1);
+    w.session.retry_exam = Some(2);
+    keep(&w.rig, true, START_MS + 2);
+    keep(&w.rig, false, START_MS + 3);
+    let mut h = w.spawn(finding(vec![vec![mce(1)], vec![mce(2)]]));
+
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified)
+            && w.rig.store().trials().unwrap().len() == 4
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(w.rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_model_with_nothing_to_ask_stays_in_monitoring() {
+    let w = Watched::on(Rig::new(examinee(pass_exam)).await, &[C1], &[C1]).await;
+    keep(&w.rig, false, START_MS + 1);
+    let mut h = w.spawn(finding(Vec::new()));
+
+    let status = until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(status.waiting, None);
+    assert_eq!(w.rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_pending_trial_is_not_applied_for_a_failed_model() {
+    let (rig, hwd) = Rig::new(examinee(pass_exam)).await;
+    let seq = crate::trial::goal_set(&hwd).await;
+    keep(&rig, false, START_MS + 1);
+    rig.store()
+        .save_session(&crate::trial::with_trial(seq, &[("cpu.co.core0", -5)]))
+        .unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+
+    until_waiting(&mut h, WaitReason::ModelNotQualified).await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(rig.session().trial.is_none());
+    assert_eq!(rig.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_pending_trial_of_a_model_not_examined_yet_still_runs() {
+    let (rig, hwd) = unexamined(examinee(pass_exam)).await;
+    let seq = crate::trial::goal_set(&hwd).await;
+    rig.store()
+        .save_session(&crate::trial::with_trial(seq, &[("cpu.co.core0", -5)]))
+        .unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+
+    until_planned(&mut h).await;
+
+    assert_eq!(counting.count("apply_candidate"), 1);
+}
+
+#[tokio::test]
+async fn a_passed_verdict_that_cannot_be_kept_is_kept_when_it_can_and_the_exam_is_not_repeated() {
+    let (rig, hwd) = unexamined(examinee(pass_exam)).await;
+    refuse_verdicts(&rig, "NEW.passed = 1");
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::CallLimit) && s.calls_today == 3
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(exam_requests(&rig), 3);
+    assert_eq!(rig.plans(), 0);
+    assert_eq!(rig.store().qualifications().unwrap(), []);
+
+    accept_verdicts(&rig);
+    until_planned(&mut h).await;
+    assert_eq!(exam_requests(&rig), 3);
+    assert_eq!(verdicts(&rig).len(), 1);
+    assert!(verdicts(&rig)[0].2);
+}
+
+#[tokio::test]
+async fn a_held_back_pass_does_not_override_a_newer_failure() {
+    let (rig, hwd) = unexamined(examinee(pass_exam)).await;
+    refuse_verdicts(&rig, "NEW.passed = 1");
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::CallLimit) && s.calls_today == 3
+    })
+    .await;
+
+    // By hand it failed meanwhile.
+    keep(&rig, false, START_MS + 5);
+    accept_verdicts(&rig);
+    until_waiting(&mut h, WaitReason::ModelNotQualified).await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(verdicts(&rig).len(), 1);
+    assert!(!verdicts(&rig)[0].2);
+    assert_eq!(exam_requests(&rig), 3);
+    assert_eq!(rig.plans(), 0);
+}
+
+#[tokio::test]
+async fn a_failure_that_cannot_be_kept_leaves_no_permission_behind() {
+    let (rig, hwd) = unexamined(examinee(fail_exam)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified) && s.calls_today == 3
+    })
+    .await;
+    refuse_verdicts(&rig, "NEW.passed = 0");
+    h.send(START).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::ModelNotQualified) && s.calls_today == 6
+    })
+    .await;
+    h.close().await;
+    assert_eq!(rig.session().retry_exam, None);
+
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let _next = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    steps(&counting, 1).await;
+    assert_eq!(exam_requests(&rig), 6);
 }

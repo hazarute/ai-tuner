@@ -160,10 +160,10 @@ pub struct Session {
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
-    /// The user started again after the model failed its exam, which allows
-    /// one more exam. Cleared when a verdict is recorded.
+    /// The failed verdict (its row) the user started again over, which allows
+    /// one more exam while that verdict is still the latest of the pair.
     #[serde(default)]
-    pub retry_exam: bool,
+    pub retry_exam: Option<i64>,
     pub stage: Stage,
     pub waiting: Option<WaitReason>,
 }
@@ -189,7 +189,7 @@ impl Session {
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
-            retry_exam: false,
+            retry_exam: None,
             stage: Stage::Stopped,
             waiting: None,
         }
@@ -318,21 +318,30 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// What the latest exam of `model` of `provider` found.
-    pub fn verdict(&self, provider: &str, model: &str) -> Result<Verdict, StoreError> {
-        let latest: Option<bool> = self
+    /// The latest verdict of `model` of `provider`: the row it was written
+    /// in, and whether it was a pass.
+    pub fn latest_verdict(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<(i64, bool)>, StoreError> {
+        Ok(self
             .conn
             .query_row(
-                "SELECT passed FROM qualifications WHERE provider = ?1 AND model = ?2
+                "SELECT id, passed FROM qualifications WHERE provider = ?1 AND model = ?2
                  ORDER BY id DESC LIMIT 1",
                 params![provider, model],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?;
-        Ok(match latest {
+            .optional()?)
+    }
+
+    /// What the latest exam of `model` of `provider` found.
+    pub fn verdict(&self, provider: &str, model: &str) -> Result<Verdict, StoreError> {
+        Ok(match self.latest_verdict(provider, model)? {
             None => Verdict::Unexamined,
-            Some(true) => Verdict::Passed,
-            Some(false) => Verdict::Failed,
+            Some((_, true)) => Verdict::Passed,
+            Some((_, false)) => Verdict::Failed,
         })
     }
 
@@ -813,7 +822,7 @@ mod tests {
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,
-            retry_exam: true,
+            retry_exam: Some(7),
             stage: Stage::Waiting,
             waiting: Some(WaitReason::CallLimit),
         }
@@ -1382,7 +1391,7 @@ mod tests {
         let mut json = serde_json::to_value(session()).unwrap();
         json.as_object_mut().unwrap().remove("retry_exam");
         let old: Session = serde_json::from_value(json).unwrap();
-        assert!(!old.retry_exam);
+        assert_eq!(old.retry_exam, None);
     }
 
     #[test]

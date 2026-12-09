@@ -5,7 +5,7 @@ use aituner_schema::{ApiError, Goal, Stage, TestMode};
 
 use super::{Command, Executor, add_reason};
 use crate::hwd_client::HwdError;
-use crate::store::{Session, Verdict};
+use crate::store::Session;
 
 impl Executor {
     pub(super) async fn handle(&mut self, command: Command) {
@@ -49,10 +49,13 @@ impl Executor {
         session.rejected_only_consults = 0;
         session.waiting = None;
         // A model that failed its exam gets one more, because the user asked.
-        session.retry_exam = matches!(
-            self.store.verdict(&self.cfg.provider, &self.cfg.model),
-            Ok(Verdict::Failed)
-        );
+        session.retry_exam = match self
+            .store
+            .latest_verdict(&self.cfg.provider, &self.cfg.model)
+        {
+            Ok(Some((row, false))) => Some(row),
+            _ => None,
+        };
 
         // Also lets a stopped daemon go on.
         self.goal_unsent = match self.hwd.set_goal(goal).await {
