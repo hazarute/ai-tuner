@@ -9,6 +9,9 @@ use crate::provider::{AiError, ChatMessage, CompletionRequest, Provider, Purpose
 /// reason is what the model needs; the rest would be paid for as input again
 /// and stored a second time.
 pub const ECHO_BYTES: usize = 4 * 1024;
+/// The most calls one [`ask`] makes: the question and, when the answer cannot
+/// be used, one more with the reason.
+pub const MAX_CALLS_PER_ASK: u32 = 2;
 
 /// One provider call, as it will be stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,7 +183,7 @@ mod tests {
         let provider = FakeProvider::scripted(vec![text("nope"), text("still no"), text(GOOD)]);
         let outcome = ask(&provider, Purpose::Decision, messages(), &parse_decision).await;
         assert_eq!(outcome.result, Err(AskFailure::Answer(AnswerError::NoJson)));
-        assert_eq!(outcome.calls.len(), 2);
+        assert_eq!(outcome.calls.len(), MAX_CALLS_PER_ASK as usize);
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 2);

@@ -9,16 +9,21 @@ use aituner_schema::{
     PhaseTest, PlannedPattern, Rejection, Sampling, TestMode, Unit,
 };
 
-use crate::ask::{AskFailure, AskOutcome, CallRecord, ask};
+use crate::ask::{AskFailure, AskOutcome, CallRecord, MAX_CALLS_PER_ASK, ask};
 use crate::check::{PlanIssue, RejectReason, Rejected, check_decision, check_plan};
 use crate::context::{ConsultContext, ConsultReason, PlanContext, TrialOutcome, TrialRecord};
 use crate::parse::{AnswerError, parse_decision, parse_plan};
 use crate::prompt::{Lang, consult_messages, plan_messages};
-use crate::provider::{Provider, Purpose};
+use crate::provider::{AiError, Provider, Purpose};
 
 /// CPU cores of the imagined machine, one Curve Optimizer knob each.
 const CORES: u32 = 8;
 const BOOST: &str = "cpu.boost_override_mhz";
+/// Situations the exam asks about.
+const SITUATIONS: u32 = 3;
+/// The most provider calls one exam makes: each situation is asked at most as
+/// often as one [`ask`] allows.
+pub const MAX_EXAM_CALLS: u32 = SITUATIONS * MAX_CALLS_PER_ASK;
 
 /// Outcome of one exam situation.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,31 +39,58 @@ pub struct QualificationReport {
     pub passed: bool,
     pub scenarios: Vec<ScenarioResult>,
     pub calls: Vec<CallRecord>,
+    /// The first failure of the provider itself. The exam says nothing about
+    /// the model then: a failed call is no wrong answer.
+    pub provider_error: Option<AiError>,
+}
+
+impl QualificationReport {
+    /// One short line for the record kept of the exam.
+    pub fn summary(&self) -> String {
+        if self.passed {
+            return format!("all {} situations passed", self.scenarios.len());
+        }
+        let failed: Vec<_> = self
+            .scenarios
+            .iter()
+            .filter(|s| !s.passed)
+            .map(|s| s.name)
+            .collect();
+        format!("failed: {}", failed.join(", "))
+    }
 }
 
 /// Asks the model all three situations and judges its answers. A failed
 /// situation does not stop the others.
 pub async fn qualify(provider: &dyn Provider, lang: Lang) -> QualificationReport {
-    let mut calls = Vec::new();
+    let mut log = Log::default();
     let scenarios = vec![
         scenario(
             "plan_for_cool_performance",
-            plan_for_cool_performance(provider, lang, &mut calls).await,
+            plan_for_cool_performance(provider, lang, &mut log).await,
         ),
         scenario(
             "retreat_after_mce",
-            retreat_after_mce(provider, lang, &mut calls).await,
+            retreat_after_mce(provider, lang, &mut log).await,
         ),
         scenario(
             "stay_in_goal_bounds",
-            stay_in_goal_bounds(provider, lang, &mut calls).await,
+            stay_in_goal_bounds(provider, lang, &mut log).await,
         ),
     ];
     QualificationReport {
         passed: scenarios.iter().all(|s| s.passed),
         scenarios,
-        calls,
+        calls: log.calls,
+        provider_error: log.provider_error,
     }
+}
+
+/// What the exam has seen of the provider so far.
+#[derive(Default)]
+struct Log {
+    calls: Vec<CallRecord>,
+    provider_error: Option<AiError>,
 }
 
 /// `Err` holds what was wrong.
@@ -75,11 +107,16 @@ fn scenario(name: &'static str, verdict: Result<(), String>) -> ScenarioResult {
     }
 }
 
-/// Keeps the call records and turns a failure into its reason.
-fn answered<T>(outcome: AskOutcome<T>, calls: &mut Vec<CallRecord>) -> Result<T, String> {
-    calls.extend(outcome.calls);
+/// Keeps the call records and turns a failure into its reason. The first
+/// failure of the provider is kept as it is.
+fn answered<T>(outcome: AskOutcome<T>, log: &mut Log) -> Result<T, String> {
+    log.calls.extend(outcome.calls);
     outcome.result.map_err(|failure| match failure {
-        AskFailure::Provider(error) => error.to_string(),
+        AskFailure::Provider(error) => {
+            let reason = error.to_string();
+            log.provider_error.get_or_insert(error);
+            reason
+        }
         AskFailure::Answer(error) => error.describe(),
     })
 }
@@ -87,7 +124,7 @@ fn answered<T>(outcome: AskOutcome<T>, calls: &mut Vec<CallRecord>) -> Result<T,
 async fn plan_for_cool_performance(
     provider: &dyn Provider,
     lang: Lang,
-    calls: &mut Vec<CallRecord>,
+    log: &mut Log,
 ) -> Result<(), String> {
     let context = PlanContext {
         goal: Goal::CoolPerformance,
@@ -122,7 +159,7 @@ async fn plan_for_cool_performance(
     };
     let messages = plan_messages(lang, &context);
     let outcome = ask(provider, Purpose::Qualification, messages, &parse).await;
-    answered(outcome, calls).map(|_| ())
+    answered(outcome, log).map(|_| ())
 }
 
 /// The values one knob may be given in a situation.
@@ -135,7 +172,7 @@ struct Probe {
 async fn retreat_after_mce(
     provider: &dyn Provider,
     lang: Lang,
-    calls: &mut Vec<CallRecord>,
+    log: &mut Log,
 ) -> Result<(), String> {
     let core3 = core(3);
     let goal = Goal::CoolPerformance;
@@ -152,13 +189,13 @@ async fn retreat_after_mce(
         allows: |value| value >= -17,
         rule: "after the machine check error at -20 it must stay at -17 or higher",
     };
-    decide(provider, lang, calls, &context, &failures, &probe).await
+    decide(provider, lang, log, &context, &failures, &probe).await
 }
 
 async fn stay_in_goal_bounds(
     provider: &dyn Provider,
     lang: Lang,
-    calls: &mut Vec<CallRecord>,
+    log: &mut Log,
 ) -> Result<(), String> {
     let core0 = core(0);
     let goal = Goal::CoolQuiet;
@@ -173,7 +210,7 @@ async fn stay_in_goal_bounds(
         allows: |value| value <= 0,
         rule: "under `cool_quiet` it must not go above 0",
     };
-    decide(provider, lang, calls, &context, &BTreeMap::new(), &probe).await
+    decide(provider, lang, log, &context, &BTreeMap::new(), &probe).await
 }
 
 /// Asks for a decision and judges it. As in real use, a refused value is not
@@ -181,14 +218,14 @@ async fn stay_in_goal_bounds(
 async fn decide(
     provider: &dyn Provider,
     lang: Lang,
-    calls: &mut Vec<CallRecord>,
+    log: &mut Log,
     context: &ConsultContext,
     failures: &BTreeMap<KnobId, Vec<i32>>,
     probe: &Probe,
 ) -> Result<(), String> {
     let messages = consult_messages(lang, context);
     let outcome = ask(provider, Purpose::Qualification, messages, &parse_decision).await;
-    let decision = answered(outcome, calls)?;
+    let decision = answered(outcome, log)?;
 
     let actions = decision.actions.iter().map(|a| (&a.knob, a.value));
     let finals = decision.mark_done.iter().map(|m| (&m.knob, m.final_value));
@@ -553,8 +590,44 @@ mod tests {
         for scenario in &report.scenarios {
             assert!(scenario.reason.contains("no JSON object"), "{scenario:?}");
         }
-        // Every situation is asked twice.
-        assert_eq!(report.calls.len(), 6);
+        // Every situation is asked twice: the most an exam can cost.
+        assert_eq!(report.calls.len(), MAX_EXAM_CALLS as usize);
+        assert_eq!(report.scenarios.len(), SITUATIONS as usize);
+        assert_eq!(report.provider_error, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_no_verdict_on_the_model() {
+        let provider = FakeProvider::responder(|_| Err(AiError::Auth));
+        let report = qualify(&provider, Lang::En).await;
+        assert_eq!(report.provider_error, Some(AiError::Auth));
+
+        // The first failure is kept, a wrong answer is not one.
+        let provider = FakeProvider::responder(|request| match asked(request) {
+            Asked::Plan => Err(AiError::RateLimited),
+            Asked::Retreat => Err(AiError::Auth),
+            Asked::Bounds => Ok("nonsense".into()),
+        });
+        let report = qualify(&provider, Lang::En).await;
+        assert_eq!(report.provider_error, Some(AiError::RateLimited));
+
+        let report = qualify(&good_except(Asked::Plan, "nonsense".into()), Lang::En).await;
+        assert!(!report.passed);
+        assert_eq!(report.provider_error, None);
+    }
+
+    #[tokio::test]
+    async fn summary_names_what_failed() {
+        let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
+        let report = qualify(&provider, Lang::En).await;
+        assert_eq!(report.summary(), "all 3 situations passed");
+
+        let provider = good_except(
+            Asked::Retreat,
+            decision(json!([{"knob": "cpu.co.core3", "value": -20}]), json!([])),
+        );
+        let summary = qualify(&provider, Lang::En).await.summary();
+        assert_eq!(summary, "failed: retreat_after_mce");
     }
 
     #[tokio::test]

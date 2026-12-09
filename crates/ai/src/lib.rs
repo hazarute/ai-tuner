@@ -13,7 +13,7 @@ pub mod qualify;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use ask::{AskFailure, AskOutcome, CallFailure, CallRecord, ask};
+pub use ask::{AskFailure, AskOutcome, CallFailure, CallRecord, MAX_CALLS_PER_ASK, ask};
 pub use check::{
     DecisionReview, PlanIssue, RejectReason, Rejected, check_decision, check_plan, core_count,
 };
@@ -27,4 +27,4 @@ pub use prompt::{Lang, consult_messages, plan_messages, system_prompt};
 pub use provider::{
     AiError, BoxFuture, ChatMessage, Completion, CompletionRequest, Provider, Purpose, Role, Usage,
 };
-pub use qualify::{QualificationReport, ScenarioResult, qualify};
+pub use qualify::{MAX_EXAM_CALLS, QualificationReport, ScenarioResult, qualify};
