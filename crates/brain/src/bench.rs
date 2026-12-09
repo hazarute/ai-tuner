@@ -18,6 +18,11 @@ use crate::summary::summarize;
 /// How often a running test looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// Longest a look at the kernel log may take. A candidate may be on the
+/// hardware meanwhile, and the heartbeat of the brain keeps the daemon from
+/// taking it back, so a log that never answers must not hold the brain.
+pub const KERNEL_LOG_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// One run of a load pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchRun {
@@ -143,6 +148,8 @@ pub struct LocalBench {
     hwd: Arc<dyn HwdClient>,
     kernel_log: Arc<dyn KernelLog>,
     load: Arc<LoadFn>,
+    /// How long a look at the kernel log may take.
+    pub kernel_log_timeout: Duration,
 }
 
 impl LocalBench {
@@ -151,6 +158,7 @@ impl LocalBench {
             hwd,
             kernel_log,
             load: Arc::new(aituner_stress::run),
+            kernel_log_timeout: KERNEL_LOG_TIMEOUT,
         }
     }
 }
@@ -366,8 +374,16 @@ impl LocalBench {
 
     async fn read_kernel_log(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, BenchError> {
         let log = self.kernel_log.clone();
-        tokio::task::spawn_blocking(move || log.errors_since(since_unix_ms))
+        let look = tokio::task::spawn_blocking(move || log.errors_since(since_unix_ms));
+        // The blocking call itself cannot be stopped; it is only left behind.
+        tokio::time::timeout(self.kernel_log_timeout, look)
             .await
+            .map_err(|_| {
+                BenchError::KernelLog(PlatformError::Io(format!(
+                    "the kernel log did not answer within {} s",
+                    self.kernel_log_timeout.as_secs_f32()
+                )))
+            })?
             .map_err(|e| BenchError::Task(e.to_string()))?
             .map_err(BenchError::from)
     }
@@ -825,6 +841,45 @@ mod tests {
         });
         let seen = b.run(&a_run(true), token).await.unwrap();
         assert_eq!(seen.mismatches, 1);
+    }
+
+    /// A log that does not answer until its sender is dropped.
+    struct HungLog(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl KernelLog for HungLog {
+        fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
+            Ok(None)
+        }
+        fn errors_since(&self, _since: u64) -> Result<Vec<KernelError>, PlatformError> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(Vec::new())
+        }
+        fn boot_id(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_that_never_answers_is_unreadable_not_awaited_forever() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut b = bench(hwd(), Arc::new(HungLog(Mutex::new(wait))), |p, _, _| {
+            Ok(report(p, 100, 1, 0))
+        });
+        b.kernel_log_timeout = Duration::from_millis(100);
+
+        let looked = tokio::time::timeout(Duration::from_secs(10), b.errors_since(0)).await;
+        let look = looked.expect("the look gives up by itself");
+        assert!(matches!(look, Err(BenchError::KernelLog(_))), "{look:?}");
+
+        // A run that saw nothing wrong is not passed on a log nobody read.
+        let ran = tokio::time::timeout(
+            Duration::from_secs(10),
+            b.run(&a_run(true), CancelToken::new()),
+        )
+        .await
+        .expect("the run gives up by itself");
+        assert!(matches!(ran, Err(BenchError::KernelLog(_))), "{ran:?}");
+        drop(release);
     }
 
     #[tokio::test]
