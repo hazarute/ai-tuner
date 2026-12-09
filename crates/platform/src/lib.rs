@@ -40,6 +40,12 @@ pub trait KernelLog: Send + Sync {
 
     /// Hardware errors of the current boot logged at or after `since_unix_ms`.
     fn errors_since(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError>;
+
+    /// Names the current boot: the same until the computer restarts, and
+    /// different after it. `None` means it cannot be told.
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One physical CPU core and the logical CPUs (SMT threads) it holds.
@@ -216,6 +222,7 @@ mod tests {
     fn no_platform_types_behave() {
         assert_eq!(NoKernelLog.scan_previous_boot(), Ok(None));
         assert_eq!(NoKernelLog.errors_since(0), Ok(vec![]));
+        assert_eq!(NoKernelLog.boot_id(), None);
         assert!(matches!(
             NoWatchdog.status(),
             Err(PlatformError::Unsupported(_))

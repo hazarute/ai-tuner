@@ -19,6 +19,7 @@ impl Executor {
         trial: &PendingTrial,
         knobs: &[KnobState],
         seen: &Observation,
+        run_began_ms: u64,
     ) {
         self.record_window(&seen.window);
         // A stop that is waiting must be stored before the daemon is asked.
@@ -26,8 +27,14 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.user_stopped |= stopping;
         }
-        self.fail_trial(trial, knobs, seen.mismatches, &seen.kernel_errors)
-            .await;
+        self.fail_trial(
+            trial,
+            knobs,
+            seen.mismatches,
+            &seen.kernel_errors,
+            run_began_ms,
+        )
+        .await;
     }
 
     /// Looks for hardware errors logged since the candidate went on, which
@@ -35,6 +42,7 @@ impl Executor {
     /// else is made of the end of an attempt. `false` means the log spoke
     /// against the candidate or could not be read, and the trial is over.
     pub(super) async fn clear_of_errors(&mut self, on: Attempt<'_>) -> bool {
+        let began = self.clock.now_unix_ms();
         let read = self.bench.errors_since(on.applied_ms).await;
         if matches!(&read, Ok(errors) if errors.is_empty()) {
             return true;
@@ -45,7 +53,9 @@ impl Executor {
             session.user_stopped |= stopping;
         }
         match read {
-            Ok(errors) => self.fail_trial(on.trial, on.knobs, 0, &errors).await,
+            Ok(errors) => {
+                self.fail_trial(on.trial, on.knobs, 0, &errors, began).await;
+            }
             // As little a verdict as a run that could not be made.
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
@@ -111,8 +121,9 @@ impl Executor {
             e.kind.is_mandatory_consult() && !matches!(e.kind, EventKind::GoalChanged { .. })
         });
         if demanding {
+            let began = self.clock.now_unix_ms();
             if self.clear_of_errors(on).await {
-                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors)
+                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors, began)
                     .await;
             }
             false
@@ -159,6 +170,7 @@ impl Executor {
         knobs: &[KnobState],
         mismatches: u64,
         errors: &[KernelError],
+        look_began_ms: u64,
     ) {
         let kind = |wanted: fn(&KernelErrorKind) -> bool| errors.iter().any(|e| wanted(&e.kind));
         let (outcome, note) = if mismatches > 0 {
@@ -181,7 +193,7 @@ impl Executor {
         self.record_trials(&others, TrialOutcome::Interrupted);
         self.record_trials(&blamed, outcome);
         self.broken_trials = 0;
-        self.checked_up_to_now();
+        self.checked_log(look_began_ms, errors);
         self.end_trial(ConsultReason::ErrorEvent);
         self.save();
         // The daemon may have taken it back already.

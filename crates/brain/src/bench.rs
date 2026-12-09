@@ -126,6 +126,12 @@ pub trait TestBench: Send {
         &'a mut self,
         since_unix_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>>;
+
+    /// Names the current boot, whose errors are the only ones
+    /// [`TestBench::errors_since`] finds. `None` means it cannot be told.
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The signature of [`aituner_stress::run`].
@@ -163,6 +169,10 @@ impl TestBench for LocalBench {
         since_unix_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
         Box::pin(self.read_kernel_log(since_unix_ms))
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        self.kernel_log.boot_id()
     }
 }
 
@@ -472,6 +482,9 @@ mod tests {
             self.since.lock().unwrap().push(since);
             self.answer.clone()
         }
+        fn boot_id(&self) -> Option<String> {
+            Some("boot-of-the-log".into())
+        }
     }
 
     fn log(answer: Result<Vec<KernelError>, PlatformError>) -> Arc<StubLog> {
@@ -517,6 +530,12 @@ mod tests {
             mismatch_count: bad,
             mismatches: Vec::<Mismatch>::new(),
         }
+    }
+
+    #[test]
+    fn boot_is_the_one_of_the_kernel_log() {
+        let bench = LocalBench::new(hwd(), log(Ok(Vec::new())));
+        assert_eq!(bench.boot_id().as_deref(), Some("boot-of-the-log"));
     }
 
     /// A bench whose load generator is `load`.

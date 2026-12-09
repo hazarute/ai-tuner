@@ -1,7 +1,12 @@
 //! Reading the previous boot's kernel log through journalctl.
 
+use std::path::PathBuf;
+
 use crate::command::CommandRunner;
 use aituner_platform::{BootScan, KernelError, KernelErrorKind, KernelLog, PlatformError};
+
+/// Where the kernel says which boot this is.
+const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 
 /// Decides whether a kernel log line is a hardware error worth reporting.
 pub fn classify(message: &str) -> Option<KernelErrorKind> {
@@ -99,11 +104,21 @@ pub fn previous_boot_id(list_boots_json: &str) -> Option<String> {
 /// Kernel log source backed by `journalctl`.
 pub struct JournalKernelLog<R: CommandRunner> {
     runner: R,
+    boot_id_file: PathBuf,
 }
 
 impl<R: CommandRunner> JournalKernelLog<R> {
     pub fn new(runner: R) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            boot_id_file: BOOT_ID_FILE.into(),
+        }
+    }
+
+    /// Reads the id of the current boot from `path` instead of the kernel.
+    pub fn with_boot_id_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.boot_id_file = path.into();
+        self
     }
 
     fn journalctl(&self, args: &[&str]) -> Result<String, PlatformError> {
@@ -156,6 +171,12 @@ impl<R: CommandRunner> KernelLog for JournalKernelLog<R> {
         let mut errors = parse_journal_json(&log);
         errors.retain(|e| e.at_unix_ms >= since_unix_ms);
         Ok(errors)
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        let text = std::fs::read_to_string(&self.boot_id_file).ok()?;
+        let id = text.trim();
+        (!id.is_empty()).then(|| id.to_owned())
     }
 }
 
@@ -416,5 +437,17 @@ mod tests {
             }
             None => println!("no previous boot"),
         }
+    }
+
+    #[test]
+    fn boot_id_is_what_the_kernel_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("boot_id");
+        let log = JournalKernelLog::new(FakeRunner::default()).with_boot_id_file(&file);
+        assert_eq!(log.boot_id(), None);
+        std::fs::write(&file, "\n").unwrap();
+        assert_eq!(log.boot_id(), None);
+        std::fs::write(&file, "0f6c2a9e-boot\n").unwrap();
+        assert_eq!(log.boot_id().as_deref(), Some("0f6c2a9e-boot"));
     }
 }

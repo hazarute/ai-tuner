@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, TrialOutcome};
-use aituner_brain::{Clock, IdleGate, PendingTrial, Session, SocketHwdClient};
+use aituner_brain::{Clock, HistoryStore, IdleGate, PendingTrial, Session, SocketHwdClient};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{KnobChange, KnobId, Stage, TestMode, WaitReason};
 
@@ -334,6 +334,7 @@ fn waiting_for_idle(session: &mut Session) {
         base: [(id(C0), 0)].into(),
         interruptions: 0,
         applied_ms: None,
+        applied_boot: None,
     });
 }
 
@@ -403,6 +404,7 @@ async fn an_error_blamed_on_a_candidate_is_not_blamed_on_what_is_kept() {
         base: [(id(C0), -10)].into(),
         interruptions: 0,
         applied_ms: None,
+        applied_boot: None,
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -471,4 +473,176 @@ async fn pending_events_keep_the_newest() {
     let events = &w.rig.consults()[0].events;
     assert_eq!(events.len(), 50);
     assert_ne!(events.last(), Some(&old));
+}
+
+/// Monitoring with -15 on `core0` left unjudged by a brain that ran in the
+/// boot `a`, and a machine check on that core logged since. The computer is
+/// in the boot `now`.
+async fn unjudged_from_boot_a(now: &str) -> (Watched, ExecHarness) {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
+    w.session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C0),
+            value: -15,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C0), -10)].into(),
+        interruptions: 0,
+        applied_ms: Some(START_MS),
+        applied_boot: Some("a".into()),
+    });
+    w.rig.clock.advance(Duration::from_secs(60));
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot(now);
+    bench.log().lock().unwrap().push(mce_at(0, START_MS + 1));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    (w, h)
+}
+
+#[tokio::test]
+async fn errors_of_another_boot_are_not_blamed_on_the_candidate() {
+    let (w, _h) = unjudged_from_boot_a("b").await;
+
+    // They were raised by what is kept, and monitoring still sees them.
+    assert_eq!(
+        outcomes(&w.rig),
+        [
+            (-15, TrialOutcome::Interrupted),
+            (-10, TrialOutcome::Mce),
+            (-9, TrialOutcome::SteppedBack),
+        ]
+    );
+    assert_eq!(w.calls.count("mark_failed"), 0);
+    assert_eq!(w.rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn errors_of_the_same_boot_are_blamed_on_the_candidate() {
+    let (w, _h) = unjudged_from_boot_a("a").await;
+
+    assert_eq!(outcomes(&w.rig), [(-15, TrialOutcome::Mce)]);
+    assert_eq!(lkg(&w.hwd, C0).await, -10);
+}
+
+#[tokio::test]
+async fn the_boot_is_saved_with_the_apply_time() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0], &[]).await;
+    w.session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C0),
+            value: -5,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C0), 0)].into(),
+        interruptions: 0,
+        applied_ms: None,
+        applied_boot: None,
+    });
+    let saved = saved_at(&w, "apply_candidate");
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("a");
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| outcomes(&w.rig).len() == 1).await;
+
+    let trial = saved.lock().unwrap().clone().unwrap().trial.unwrap();
+    assert_eq!(trial.applied_boot.as_deref(), Some("a"));
+    assert!(trial.applied_ms.is_some());
+}
+
+/// The session as stored when `method` of the daemon is first called.
+fn saved_at(w: &Watched, method: &'static str) -> Arc<Mutex<Option<Session>>> {
+    let saved: Arc<Mutex<Option<Session>>> = Arc::default();
+    let (slot, db) = (saved.clone(), w.rig.db());
+    w.calls.on_call(
+        method,
+        Box::new(move || {
+            let store = HistoryStore::open(&db).unwrap();
+            let session = store.load_session().unwrap();
+            let mut slot = slot.lock().unwrap();
+            if slot.is_none() {
+                *slot = session;
+            }
+        }),
+    );
+    saved
+}
+
+/// A brain that ends in the middle of a step back must not take it again.
+#[tokio::test]
+async fn the_look_is_saved_before_the_step_back() {
+    for before_apply in [false, true] {
+        let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C1]).await;
+        let mut parts_user = None;
+        if before_apply {
+            waiting_for_idle(&mut w.session);
+            parts_user = Some(Arc::new(FakeActivity::new(Activity::Idle {
+                since_unix_ms: 1,
+            })));
+        }
+        let saved = saved_at(&w, "apply_candidate");
+        let bench = finding(vec![vec![mce(1)]]);
+        let mut h = match &parts_user {
+            Some(user) => w.spawn_parts(gated(&w, bench, user)),
+            None => w.spawn(bench),
+        };
+        until(&mut h, |_| outcomes(&w.rig).len() == 2).await;
+
+        let saved = saved.lock().unwrap().clone().unwrap();
+        assert!(saved.last_check_ms > START_MS, "{before_apply}");
+        assert_eq!(saved.trial, None, "{before_apply}");
+        let reason = if before_apply {
+            ConsultReason::ErrorEvent
+        } else {
+            ConsultReason::Monitoring
+        };
+        assert_eq!(saved.pending_reasons, [reason], "{before_apply}");
+    }
+}
+
+/// An error logged while the log is being read is left for the next look,
+/// whether the read was before an apply or at the end of an attempt.
+#[tokio::test]
+async fn an_error_logged_during_a_read_is_not_skipped() {
+    for before_apply in [true, false] {
+        let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C0, C1]).await;
+        w.session.trial = Some(PendingTrial {
+            changes: vec![KnobChange {
+                knob: id(C0),
+                value: -15,
+            }],
+            done_after: Vec::new(),
+            base: [(id(C0), -10)].into(),
+            interruptions: 0,
+            applied_ms: None,
+            applied_boot: None,
+        });
+        let mut bench = ScriptedBench::new(Vec::new());
+        let (log, clock) = (bench.log(), w.rig.clock.clone());
+        if before_apply {
+            log.lock().unwrap().push(mce(0));
+        } else {
+            let (log, clock) = (log.clone(), clock.clone());
+            let once = AtomicBool::new(false);
+            bench.on_run(Box::new(move |_| {
+                if !once.swap(true, Ordering::SeqCst) {
+                    log.lock().unwrap().push(mce_at(0, clock.now_unix_ms()));
+                }
+            }));
+        }
+        let once = AtomicBool::new(false);
+        bench.on_look(Box::new(move |found| {
+            if !found.is_empty() && !once.swap(true, Ordering::SeqCst) {
+                log.lock().unwrap().push(mce_at(1, clock.now_unix_ms() + 1));
+                clock.advance(Duration::from_secs(10));
+            }
+        }));
+        let mut h = w.spawn(bench);
+        until(&mut h, |_| {
+            w.rig.clock.now_unix_ms() > START_MS + 5 * 3_600_000
+        })
+        .await;
+
+        assert_eq!(lkg(&w.hwd, C1).await, -9, "before apply: {before_apply}");
+    }
 }

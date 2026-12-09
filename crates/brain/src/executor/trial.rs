@@ -276,6 +276,7 @@ impl Executor {
         }
         let trial = PendingTrial {
             applied_ms: Some(applied_ms),
+            applied_boot: self.bench.boot_id(),
             ..trial
         };
         if let Err(not_applied) = self.apply(&trial).await {
@@ -329,17 +330,20 @@ impl Executor {
         let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
             return false;
         };
+        let began = self.clock.now_unix_ms();
         let read = self.bench.errors_since(since);
         match self.inbox.unless_command(read).await {
             None => false,
             Some(Ok(errors)) if errors.is_empty() => true,
             // Not the doing of values that were never applied.
             Some(Ok(errors)) => {
-                self.checked_up_to_now();
+                self.checked_log(began, &errors);
+                self.end_trial(ConsultReason::ErrorEvent);
                 if self.is_monitoring() {
+                    // Stored first, as in a round of monitoring.
+                    self.save();
                     self.step_back(&errors).await;
                 }
-                self.end_trial(ConsultReason::ErrorEvent);
                 false
             }
             Some(Err(e)) => {
@@ -381,6 +385,8 @@ impl Executor {
                 }
             }
         };
+        // The bench reads the log during the run, so after this.
+        let began = self.clock.now_unix_ms();
         let result = self.inbox.during_run(token, watched).await;
 
         let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
@@ -393,7 +399,7 @@ impl Executor {
         if let Ok(seen) = &result
             && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
         {
-            self.condemn(on.trial, on.knobs, seen).await;
+            self.condemn(on.trial, on.knobs, seen, began).await;
             return Ok(false);
         }
         if interrupted == Some(Interrupt::UserReturned) {

@@ -215,6 +215,7 @@ impl Executor {
                 base,
                 interruptions: 0,
                 applied_ms: None,
+                applied_boot: None,
             });
         }
 

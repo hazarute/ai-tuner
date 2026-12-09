@@ -21,7 +21,7 @@ use std::time::Duration;
 use aituner_ai::{
     BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord, WindowSummary,
 };
-use aituner_platform::PhysicalCore;
+use aituner_platform::{KernelError, PhysicalCore};
 use aituner_schema::{BrainStatus, Goal, KnobChange, Stage, TestMode, WaitReason};
 use tokio::sync::{mpsc, watch};
 
@@ -349,13 +349,14 @@ impl Executor {
         });
     }
 
-    /// The kernel log has been looked at up to now: nothing in it is to be
-    /// found a second time.
-    fn checked_up_to_now(&mut self) {
-        let now = self.clock.now_unix_ms();
+    /// Notes how far the kernel log has been looked at: to when the look
+    /// began, so that nothing logged during it is skipped, and past what it
+    /// found, so that nothing is found a second time.
+    fn checked_log(&mut self, began_ms: u64, found: &[KernelError]) {
+        let newest = found.iter().map(|e| e.at_unix_ms).max().unwrap_or(0);
         if let Some(session) = &mut self.session {
             // The log is asked for entries at or after this.
-            session.last_check_ms = now.saturating_add(1);
+            session.last_check_ms = newest.max(began_ms).saturating_add(1);
         }
     }
 
@@ -363,6 +364,7 @@ impl Executor {
     fn forget_apply(&mut self) {
         if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
             trial.applied_ms = None;
+            trial.applied_boot = None;
         }
     }
 

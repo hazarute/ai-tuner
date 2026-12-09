@@ -180,6 +180,9 @@ pub struct PendingTrial {
     /// them.
     #[serde(default)]
     pub applied_ms: Option<u64>,
+    /// The boot of `applied_ms`, where it can be told.
+    #[serde(default)]
+    pub applied_boot: Option<String>,
 }
 
 /// The history database.
@@ -643,6 +646,7 @@ mod tests {
                 base: BTreeMap::from([(knob(0), -5)]),
                 interruptions: 1,
                 applied_ms: None,
+                applied_boot: None,
             }),
             invalid_answers: 2,
             rejected_only_consults: 1,

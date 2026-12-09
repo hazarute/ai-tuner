@@ -98,6 +98,7 @@ fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             base: values.iter().map(|v| (id(v.0), 0)).collect(),
             interruptions: 0,
             applied_ms: None,
+            applied_boot: None,
         }),
         ..planned(seq, &knobs)
     }

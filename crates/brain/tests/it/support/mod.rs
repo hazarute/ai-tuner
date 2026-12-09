@@ -107,6 +107,7 @@ pub async fn restart_sim_hwd(old: SimHwd, dir: &Path, opts: SimHwdOptions) -> Si
 }
 
 type RunHook = Box<dyn FnMut(&BenchRun) + Send>;
+type LookHook = Box<dyn FnMut(&[KernelError]) + Send>;
 
 /// A test bench that answers from a script and records what it was asked.
 ///
@@ -119,6 +120,8 @@ pub struct ScriptedBench {
     log: Arc<std::sync::Mutex<Vec<KernelError>>>,
     runs: Arc<std::sync::Mutex<Vec<BenchRun>>>,
     hook: Option<RunHook>,
+    look_hook: Option<LookHook>,
+    boot: Option<String>,
 }
 
 impl ScriptedBench {
@@ -143,6 +146,17 @@ impl ScriptedBench {
     /// Queues an answer for `errors_since`.
     pub fn push_errors_since(&mut self, answer: Result<Vec<KernelError>, BenchError>) {
         self.errors.push_back(answer);
+    }
+
+    /// Says the computer is in the boot called `id`.
+    pub fn set_boot(&mut self, id: &str) {
+        self.boot = Some(id.into());
+    }
+
+    /// Calls `hook` on every look at the log, with what it found, before that
+    /// is returned: what the hook logs, this look misses.
+    pub fn on_look(&mut self, hook: LookHook) {
+        self.look_hook = Some(hook);
     }
 
     /// Calls `hook` during every run, before its result is returned.
@@ -198,12 +212,20 @@ impl TestBench for ScriptedBench {
         since_unix_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
         Box::pin(async move {
-            self.errors.pop_front().unwrap_or_else(|| {
+            let answer = self.errors.pop_front().unwrap_or_else(|| {
                 let mut found = self.log.lock().unwrap().clone();
                 found.retain(|e| e.at_unix_ms >= since_unix_ms);
                 Ok(found)
-            })
+            });
+            if let (Some(hook), Ok(found)) = (&mut self.look_hook, &answer) {
+                hook(found);
+            }
+            answer
         })
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        self.boot.clone()
     }
 }
 

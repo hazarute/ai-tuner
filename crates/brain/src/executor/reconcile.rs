@@ -119,12 +119,23 @@ impl Executor {
         let Some(applied_ms) = trial.applied_ms else {
             return Ok(());
         };
+        // The log only has this boot's errors. After a restart they were
+        // raised by what is kept, not by the candidate.
+        let boot = self.bench.boot_id();
+        if let (Some(then), Some(now)) = (&trial.applied_boot, &boot)
+            && then != now
+        {
+            self.drop_trial(TrialOutcome::Interrupted);
+            self.save();
+            return Ok(());
+        }
+        let began = self.clock.now_unix_ms();
         match self.bench.errors_since(applied_ms).await {
             Ok(errors) if errors.is_empty() => self.forget_apply(),
             Ok(errors) => {
                 let knobs = self.hwd.knobs().await;
                 let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
-                self.fail_trial(&trial, &knobs, 0, &errors).await;
+                self.fail_trial(&trial, &knobs, 0, &errors, began).await;
             }
             Err(e) => eprintln!("brain: cannot look for hardware errors: {e}"),
         }

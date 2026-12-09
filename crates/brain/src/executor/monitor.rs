@@ -82,23 +82,20 @@ impl Executor {
                 return;
             }
         };
-        // Nothing found here may be found again, or a core would be stepped
-        // back twice for one error.
-        let newest = errors.iter().map(|e| e.at_unix_ms).max().unwrap_or(0);
-        if let Some(session) = &mut self.session {
-            session.last_check_ms = newest.max(started).saturating_add(1);
-        }
+        self.checked_log(started, &errors);
         if errors.is_empty() {
             return;
         }
-        self.step_back(&errors).await;
         if let Some(session) = &mut self.session {
             // A trial still waiting is not applied over an error before the
             // model has heard of it.
             session.trial = None;
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);
         }
+        // Stored first: a brain that ends after a step back must not find the
+        // same error and step back again.
         self.save();
+        self.step_back(&errors).await;
     }
 
     /// Takes every core that raised a machine check, and whose kept value is
