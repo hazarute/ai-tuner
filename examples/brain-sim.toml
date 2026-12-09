@@ -17,4 +17,7 @@ data_dir = "/tmp/aituner-sim/brain"
 # brain reports that it has none.
 platform = "none"
 
+# Placeholder. With platform = "auto" and a key stored by set-key this becomes
+# a real, paid call to the provider; set monthly_budget_usd first and pick a
+# model yourself.
 model = "openrouter/auto"
