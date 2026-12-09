@@ -51,14 +51,15 @@ impl IdleGate {
         let token = CancelToken::new();
         let mut activity = self.activity.subscribe();
         // A user who is already back must not wait for the watcher to run.
-        if *activity.borrow() == Activity::Active {
+        if !is_away(&activity.borrow()) {
             token.cancel(Interrupt::UserReturned);
         }
         let cancel = token.clone();
         let watcher = tokio::spawn(async move {
             // This also ends when the source goes away. Nobody could tell
-            // then when the user returns, so that cancels too.
-            let _ = activity.wait_for(|now| *now == Activity::Active).await;
+            // then when the user returns, so that cancels too. So does a
+            // state that is no longer known to be away.
+            let _ = activity.wait_for(|now| !is_away(now)).await;
             cancel.cancel(Interrupt::UserReturned);
         });
         Ok(IdleHold {
@@ -67,6 +68,11 @@ impl IdleGate {
             _awake: awake,
         })
     }
+}
+
+/// Only a known idle state says the user is away.
+fn is_away(activity: &Activity) -> bool {
+    matches!(activity, Activity::Idle { .. })
 }
 
 /// A period of testing while the user is away. Dropping it lets the computer

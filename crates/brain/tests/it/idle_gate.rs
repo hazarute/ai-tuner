@@ -94,3 +94,28 @@ async fn hold_while_user_is_active_is_cancelled_at_once() {
 
     assert_eq!(hold.cancel_token().reason(), Some(Interrupt::UserReturned));
 }
+
+/// A source that lost track of the user (its state became unknown) cannot
+/// vouch that the user is away: the testing stops as if they had come back.
+#[tokio::test]
+async fn hold_is_cancelled_when_the_activity_becomes_unknown() {
+    let (user, _, gate) = gate(IDLE);
+    let hold = gate.hold("test").await.unwrap();
+    assert_eq!(hold.cancel_token().reason(), None);
+
+    user.set(Activity::Unknown);
+
+    assert_eq!(
+        cancelled(&hold.cancel_token()).await,
+        Some(Interrupt::UserReturned)
+    );
+}
+
+#[tokio::test]
+async fn hold_while_activity_is_unknown_is_cancelled_at_once() {
+    let (_user, _, gate) = gate(Activity::Unknown);
+
+    let hold = gate.hold("test").await.unwrap();
+
+    assert_eq!(hold.cancel_token().reason(), Some(Interrupt::UserReturned));
+}

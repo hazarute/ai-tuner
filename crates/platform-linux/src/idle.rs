@@ -44,7 +44,7 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    fn new() -> (Self, watch::Receiver<Activity>) {
+    pub(crate) fn new() -> (Self, watch::Receiver<Activity>) {
         let (tx, rx) = watch::channel(Activity::Unknown);
         let publisher = Publisher {
             sources: Arc::new(Mutex::new(Sources::default())),
