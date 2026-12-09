@@ -139,6 +139,7 @@ pub(crate) struct Parts {
     pub(crate) bench: Box<dyn TestBench>,
     pub(crate) gate: Option<IdleGate>,
     pub(crate) hwd: Arc<dyn HwdClient>,
+    pub(crate) cores: Vec<PhysicalCore>,
 }
 
 impl Rig {
@@ -176,6 +177,7 @@ impl Rig {
             bench: Box::new(ScriptedBench::new(Vec::new())),
             gate: None,
             hwd: Arc::new(SocketHwdClient::new(&hwd.socket)),
+            cores: cores(),
         }
     }
 
@@ -209,7 +211,7 @@ impl Rig {
             gate: parts.gate,
             cfg: parts.cfg,
             status,
-            cores: cores(),
+            cores: parts.cores,
         });
         spawn_executor(exec, self.clock.clone())
     }

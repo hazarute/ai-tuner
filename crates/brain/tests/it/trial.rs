@@ -22,9 +22,9 @@ use aituner_schema::{
 use tokio::sync::Semaphore;
 
 use crate::executor::{
-    Answer, C0, EndlessBench, Parts, Rig, SETTLE, START, START_MS, change, decision, finish_all,
-    good_model, knob, outcomes, plan_json, plan_over, until, until_planned, until_stopped,
-    until_waiting,
+    Answer, C0, EndlessBench, Parts, Rig, SETTLE, START, START_MS, change, cores, decision,
+    finish_all, good_model, knob, outcomes, plan_json, plan_over, until, until_planned,
+    until_stopped, until_waiting,
 };
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
@@ -1476,4 +1476,207 @@ async fn repeated_take_backs_stop_consulting_at_once() {
     assert_eq!(consults[1].reasons, [ConsultReason::Interrupted]);
     assert_eq!(consults[2].reasons, [ConsultReason::Scheduled]);
     assert!(consults[2].minutes_since_last_consult >= 30);
+}
+
+/// A bench whose log gets a machine check between the first run of a trial
+/// and the second, where no run can see it. Every run takes a minute.
+fn error_between_runs(
+    rig: &Rig,
+    hwd_calls: &CountingHwd,
+    results: Vec<Result<Observation, BenchError>>,
+) -> ScriptedBench {
+    let mut bench = ScriptedBench::new(results);
+    let log = bench.log();
+    let ran = Arc::new(AtomicBool::new(false));
+    let first = AtomicBool::new(true);
+    let (flag, clock) = (ran.clone(), rig.clock.clone());
+    bench.on_run(Box::new(move |_| {
+        clock.advance(Duration::from_secs(60));
+        flag.store(first.swap(false, Ordering::SeqCst), Ordering::SeqCst);
+    }));
+    let clock = rig.clock.clone();
+    hwd_calls.on_call(
+        "events_since",
+        Box::new(move || {
+            if ran.swap(false, Ordering::SeqCst) {
+                log.lock().unwrap().push(logged_at(clock.now_unix_ms()));
+            }
+        }),
+    );
+    bench
+}
+
+fn logged_at(at_unix_ms: u64) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms,
+        line: "mce".into(),
+        cpu: Some(0),
+    }
+}
+
+#[tokio::test]
+async fn error_between_two_runs_prevents_promotion() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    let bench = error_between_runs(&away.rig, &away.calls, Vec::new());
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_condemned(&away.rig, &away.calls);
+    assert_eq!(away.calls.count("mark_failed"), 1);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Mce)]);
+    assert!(
+        away.rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn error_between_two_runs_condemns_when_the_user_returns() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    let back = Observation {
+        interrupted: Some(Interrupt::UserReturned),
+        ..clean_observation(&any_run())
+    };
+    let clean = clean_observation(&any_run());
+    let bench = error_between_runs(&away.rig, &away.calls, vec![Ok(clean), Ok(back)]);
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert_condemned(&away.rig, &away.calls);
+    assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Mce)]);
+}
+
+#[tokio::test]
+async fn unreadable_log_never_promotes() {
+    let away = Away::new(AWAY, TestMode::NormalUse, two_patterns()).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.push_errors_since(Err(BenchError::NeedsPeriod));
+    let mut h = away.spawn(bench);
+    until_planned(&mut h).await;
+
+    assert!(!away.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(away.calls.count("apply_candidate"), 1);
+    assert_eq!(away.calls.count("promote"), 0);
+    assert!(outcomes(&away.rig).is_empty());
+    assert_eq!(away.rig.session().trial, None);
+    assert!(
+        away.rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+/// An error no run reported, found as the attempt ends.
+#[tokio::test]
+async fn error_in_the_log_condemns_however_the_attempt_ends() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Stop,
+        Close,
+        TakenBack,
+        BenchError,
+    }
+    for end in [End::Stop, End::Close, End::TakenBack, End::BenchError] {
+        let (rig, hwd, hwd_calls) = trial_to_run(consulting(Vec::new())).await;
+        let results = match end {
+            End::BenchError => vec![Err(BenchError::NeedsPeriod)],
+            _ => Vec::new(),
+        };
+        let mut bench = ScriptedBench::new(results);
+        let log = bench.log();
+        let (core, clock) = (hwd.hwd.clone(), rig.clock.clone());
+        let slot: StopSlot = Arc::default();
+        let sender = slot.clone();
+        let once = AtomicBool::new(false);
+        bench.on_run(Box::new(move |_| {
+            if once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            log.lock().unwrap().push(logged_at(clock.now_unix_ms()));
+            match end {
+                End::Stop => {
+                    let sender = sender.lock().unwrap();
+                    sender.as_ref().unwrap().try_send(Command::Stop).unwrap();
+                }
+                // Dropping the only sender closes the channel.
+                End::Close => drop(sender.lock().unwrap().take()),
+                End::TakenBack => {
+                    let mut core = core.try_lock().expect("the daemon is free");
+                    core.revert_to_lkg(RevertReason::HeartbeatLost).unwrap();
+                }
+                End::BenchError => {}
+            }
+        }));
+        let mut h = rig.spawn(Parts {
+            hwd: hwd_calls.clone(),
+            bench: Box::new(bench),
+            ..rig.parts(&hwd)
+        });
+        // The hook holds the only sender, so that it can close the channel.
+        let spare = tokio::sync::mpsc::channel(1).0;
+        *slot.lock().unwrap() = Some(std::mem::replace(&mut h.commands, spare));
+        match end {
+            End::Close => {
+                let ended = tokio::time::timeout(Duration::from_secs(20), &mut h.task);
+                ended.await.expect("the executor ends").unwrap();
+            }
+            End::Stop => {
+                until_stopped(&mut h).await;
+            }
+            End::TakenBack | End::BenchError => {
+                until_planned(&mut h).await;
+            }
+        }
+
+        assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)], "ending: {end:?}");
+        assert_condemned(&rig, &hwd_calls);
+        assert!(!hwd.hwd.lock().await.status().candidate_active);
+        slot.lock().unwrap().take();
+    }
+}
+
+/// The first four cores of a computer whose daemon has eight core knobs.
+async fn trial_with_four_cores(knob: &str) -> (Rig, Arc<CountingHwd>, ExecHarness, SimHwd) {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    let mut session = with_trial(seq, &[(knob, -5)]);
+    session.plan.as_mut().unwrap().phases[0].test.patterns = vec![pattern(
+        PatternKind::CpuSingleCoreLight,
+        CoreSelector::Each,
+        1,
+    )];
+    rig.store().save_session(&session).unwrap();
+    let hwd_calls = counting(&hwd);
+    let h = rig.spawn(Parts {
+        hwd: hwd_calls.clone(),
+        cores: cores().into_iter().take(4).collect(),
+        ..rig.parts(&hwd)
+    });
+    (rig, hwd_calls, h, hwd)
+}
+
+#[tokio::test]
+async fn a_core_that_gets_no_run_is_not_promoted() {
+    let (rig, hwd_calls, mut h, _hwd) = trial_with_four_cores("cpu.co.core5").await;
+    until_planned(&mut h).await;
+
+    assert_eq!(hwd_calls.count("apply_candidate"), 0);
+    assert_eq!(hwd_calls.count("promote"), 0);
+    assert!(outcomes(&rig).is_empty());
+    assert!(
+        rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+}
+
+#[tokio::test]
+async fn cores_that_are_there_are_still_tried() {
+    let (rig, hwd_calls, mut h, _hwd) = trial_with_four_cores(C1).await;
+    until_planned(&mut h).await;
+
+    assert_eq!(hwd_calls.count("promote"), 1);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Passed)]);
 }

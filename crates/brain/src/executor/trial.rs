@@ -8,8 +8,8 @@ use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome, core_count
 use aituner_platform::PhysicalCore;
 use aituner_schema::limits::check_margin;
 use aituner_schema::{
-    ApiError, CoreSelector, KnobChange, KnobId, KnobState, PatternKind, PhaseTest, Rejection,
-    Sampling, Stage, TestMode, WaitReason,
+    ApiError, CoreSelector, KnobChange, KnobId, KnobState, PatternKind, Phase, PhaseTest,
+    Rejection, Sampling, Stage, TestMode, WaitReason,
 };
 use tokio::time::MissedTickBehavior;
 
@@ -61,8 +61,7 @@ pub fn expand(
     load: bool,
 ) -> Vec<BenchRun> {
     let cpu_of = |n: u32| {
-        let core = usize::try_from(n).ok().and_then(|n| cores.get(n));
-        let cpu = core.and_then(|core| core.logical_cpus.first().copied());
+        let cpu = first_cpu(cores, n);
         if cpu.is_none() {
             eprintln!("brain: phase {phase_id:?}: there is no core {n} to test");
         }
@@ -91,6 +90,42 @@ pub fn expand(
     runs
 }
 
+/// The first logical CPU of core `n`, if there is such a core.
+fn first_cpu(cores: &[PhysicalCore], n: u32) -> Option<u32> {
+    let core = usize::try_from(n).ok().and_then(|n| cores.get(n));
+    core.and_then(|core| core.logical_cpus.first().copied())
+}
+
+/// Whether `changes` touches the knob of a core that a single-core pattern of
+/// `test` is meant for and none of `runs` is on. Its value would be kept
+/// without ever having been tried.
+fn misses_a_core(
+    test: &PhaseTest,
+    runs: &[BenchRun],
+    cores: &[PhysicalCore],
+    changes: &[KnobChange],
+) -> bool {
+    let knob_core = |c: &KnobChange| c.knob.as_str().strip_prefix("cpu.co.core")?.parse().ok();
+    changes.iter().filter_map(knob_core).any(|n: u32| {
+        let meant = test.patterns.iter().any(|p| {
+            let single = !matches!(p.kind, PatternKind::CpuAllCoreHeavy | PatternKind::Idle);
+            single && !matches!(p.core, CoreSelector::One(other) if other != n)
+        });
+        let cpu = first_cpu(cores, n);
+        meant && !runs.iter().any(|r| r.cpu.is_some() && r.cpu == cpu)
+    })
+}
+
+/// A candidate on the hardware.
+#[derive(Clone, Copy)]
+pub(super) struct Attempt<'a> {
+    pub(super) trial: &'a PendingTrial,
+    /// The knobs as they were before it was applied.
+    pub(super) knobs: &'a [KnobState],
+    /// The time just before it was applied.
+    pub(super) applied_ms: u64,
+}
+
 /// Why the changes are not on the hardware, as far as there is something
 /// left to wait for.
 enum NotApplied {
@@ -102,21 +137,24 @@ enum NotApplied {
 }
 
 impl Executor {
-    /// The runs of the current phase. While monitoring they are those of the
-    /// last phase with one of `changes`' knobs.
+    /// The current phase. While monitoring it is the last one with one of
+    /// `changes`' knobs.
+    fn phase_for(&self, changes: &[KnobChange]) -> Option<&Phase> {
+        let session = self.session.as_ref()?;
+        let plan = session.plan.as_ref()?;
+        plan.phases.get(session.phase_index).or_else(|| {
+            let touches = |of: &[KnobId]| changes.iter().any(|c| of.contains(&c.knob));
+            let found = plan.phases.iter().rev().find(|p| touches(&p.knobs));
+            found.or(plan.phases.last())
+        })
+    }
+
+    /// The runs of the phase that `changes` belong to.
     pub(super) fn phase_runs(&self, changes: &[KnobChange], knobs: &[KnobState]) -> Vec<BenchRun> {
         let Some(session) = &self.session else {
             return Vec::new();
         };
-        let Some(plan) = &session.plan else {
-            return Vec::new();
-        };
-        let phase = plan.phases.get(session.phase_index).or_else(|| {
-            let touches = |of: &[KnobId]| changes.iter().any(|c| of.contains(&c.knob));
-            let found = plan.phases.iter().rev().find(|p| touches(&p.knobs));
-            found.or(plan.phases.last())
-        });
-        let Some(phase) = phase else {
+        let Some(phase) = self.phase_for(changes) else {
             return Vec::new();
         };
         expand(
@@ -181,9 +219,12 @@ impl Executor {
             return Ok(());
         }
         let runs = self.phase_runs(&trial.changes, &knobs);
-        if runs.is_empty() {
-            // Nothing would be tested, so nothing may pass.
-            eprintln!("brain: the plan has no test to run");
+        let untested = self
+            .phase_for(&trial.changes)
+            .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &trial.changes));
+        if runs.is_empty() || untested {
+            // What would not be tested may not pass.
+            eprintln!("brain: the plan has no test for these changes");
             self.break_trial(ConsultReason::ErrorEvent);
             return Ok(());
         }
@@ -219,6 +260,7 @@ impl Executor {
             return Ok(());
         }
         self.publish(Stage::Testing, None);
+        let applied_ms = self.clock.now_unix_ms();
         if let Err(not_applied) = self.apply(&trial).await {
             drop(hold);
             match not_applied {
@@ -233,33 +275,49 @@ impl Executor {
             .as_ref()
             .map(IdleHold::cancel_token)
             .unwrap_or_default();
+        let on = Attempt {
+            trial: &trial,
+            knobs: &knobs,
+            applied_ms,
+        };
         for run in &runs {
             // The user may have come back between two runs.
             if token.reason() == Some(Interrupt::UserReturned) {
-                self.interrupt_trial(&trial).await;
+                self.interrupt_trial(on).await;
                 return Ok(());
             }
-            // A command comes first; a stop takes the candidate back itself.
             if self.inbox.is_pending() {
-                if !self.inbox.stop_requested() {
-                    self.revert_candidate().await;
-                }
+                self.give_way(on).await;
                 return Ok(());
             }
-            if !self.run_pattern(&trial, &knobs, run, &token).await? {
+            if !self.run_pattern(on, run, &token).await? {
                 return Ok(());
             }
         }
-        self.keep(trial).await;
+        if self.clear_of_errors(on).await {
+            // A command may have come while the log was read.
+            if self.inbox.is_pending() {
+                self.give_way(on).await;
+            } else {
+                self.keep(trial).await;
+            }
+        }
         Ok(())
+    }
+
+    /// A command comes first: the candidate goes and the trial is begun again
+    /// after it. A stop takes the candidate back itself.
+    pub(super) async fn give_way(&mut self, on: Attempt<'_>) {
+        if self.clear_of_errors(on).await && !self.inbox.stop_requested() {
+            self.revert_candidate().await;
+        }
     }
 
     /// One run on the candidate. `false` means the trial does not go on, and
     /// what the run showed has been dealt with.
     async fn run_pattern(
         &mut self,
-        trial: &PendingTrial,
-        knobs: &[KnobState],
+        on: Attempt<'_>,
         run: &BenchRun,
         token: &CancelToken,
     ) -> Result<bool, MachineCrashed> {
@@ -287,24 +345,27 @@ impl Executor {
         if let Ok(seen) = &result
             && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
         {
-            self.condemn(trial, knobs, seen).await;
+            self.condemn(on.trial, on.knobs, seen).await;
             return Ok(false);
         }
         if interrupted == Some(Interrupt::UserReturned) {
-            self.interrupt_trial(trial).await;
+            self.interrupt_trial(on).await;
             return Ok(false);
         }
         // The command takes the candidate back.
         if self.inbox.stop_requested() {
+            self.give_way(on).await;
             return Ok(false);
         }
         match result {
-            Ok(seen) => Ok(self.judge(trial, knobs, seen).await),
+            Ok(seen) => Ok(self.judge(on, seen).await),
             // Says nothing about the values.
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
-                self.revert_candidate().await;
-                self.break_trial(ConsultReason::ErrorEvent);
+                if self.clear_of_errors(on).await {
+                    self.revert_candidate().await;
+                    self.break_trial(ConsultReason::ErrorEvent);
+                }
                 Ok(false)
             }
         }
@@ -412,9 +473,12 @@ impl Executor {
     }
 
     /// The user came back: the trial is begun again later, a few times.
-    async fn interrupt_trial(&mut self, trial: &PendingTrial) {
+    async fn interrupt_trial(&mut self, on: Attempt<'_>) {
+        if !self.clear_of_errors(on).await {
+            return;
+        }
         self.revert_candidate().await;
-        self.record_trials(&trial.changes, TrialOutcome::Interrupted);
+        self.record_trials(&on.trial.changes, TrialOutcome::Interrupted);
         let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
             return;
         };

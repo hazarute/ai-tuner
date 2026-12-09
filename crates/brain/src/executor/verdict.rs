@@ -1,12 +1,12 @@
 //! What a finished test run says about the candidate.
 
 use aituner_ai::{ConsultReason, TrialOutcome};
-use aituner_platform::KernelErrorKind;
+use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobState, Rejection};
 
 use super::consult::finish;
-use super::trial::all_kept;
+use super::trial::{Attempt, all_kept};
 use super::{Executor, add_reason};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
@@ -28,17 +28,41 @@ impl Executor {
             session.last_check_ms = now;
             session.user_stopped |= stopping;
         }
-        self.fail_trial(trial, knobs, seen).await;
+        self.fail_trial(trial, knobs, seen.mismatches, &seen.kernel_errors)
+            .await;
+    }
+
+    /// Looks for hardware errors logged since the candidate went on, which
+    /// also covers the time between and after the runs. Asked before anything
+    /// else is made of the end of an attempt. `false` means the log spoke
+    /// against the candidate or could not be read, and the trial is over.
+    pub(super) async fn clear_of_errors(&mut self, on: Attempt<'_>) -> bool {
+        let read = self.bench.errors_since(on.applied_ms).await;
+        if matches!(&read, Ok(errors) if errors.is_empty()) {
+            return true;
+        }
+        // A stop that is waiting must be stored before the daemon is asked.
+        let stopping = self.inbox.stop_queued();
+        if let Some(session) = &mut self.session {
+            session.user_stopped |= stopping;
+        }
+        match read {
+            Ok(errors) => self.fail_trial(on.trial, on.knobs, 0, &errors).await,
+            // As little a verdict as a run that could not be made.
+            Err(e) => {
+                eprintln!("brain: cannot look for hardware errors: {e}");
+                self.break_trial(ConsultReason::ErrorEvent);
+                self.save();
+                self.revert_candidate().await;
+            }
+        }
+        false
     }
 
     /// Judges a run that saw no error of its own. `true` if nothing else
     /// speaks against the candidate and no command waits.
-    pub(super) async fn judge(
-        &mut self,
-        trial: &PendingTrial,
-        knobs: &[KnobState],
-        seen: Observation,
-    ) -> bool {
+    pub(super) async fn judge(&mut self, on: Attempt<'_>, seen: Observation) -> bool {
+        let trial = on.trial;
         self.record_window(&seen.window);
         let since = self.session.as_ref().and_then(|s| s.last_event_seq);
         // The status first: the events behind what it shows are logged then.
@@ -55,15 +79,22 @@ impl Executor {
             Ok(looked) => looked,
             // The trial stays for the reconciliation to deal with.
             Err(e) => {
-                self.wait(self.hwd_blocked(&e)).await;
+                if self.clear_of_errors(on).await {
+                    self.wait(self.hwd_blocked(&e)).await;
+                }
                 return false;
             }
         };
         if !self.note_events_of_trial(trial, &events) {
+            // A factory reset or a crash took the trial with it.
+            self.clear_of_errors(on).await;
             return false;
         }
 
         if seen.interrupted == Some(Interrupt::HwdReverted) || !status.candidate_active {
+            if !self.clear_of_errors(on).await {
+                return false;
+            }
             let thermal = events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
@@ -82,11 +113,13 @@ impl Executor {
             e.kind.is_mandatory_consult() && !matches!(e.kind, EventKind::GoalChanged { .. })
         });
         if demanding {
-            self.fail_trial(trial, knobs, &seen).await;
+            if self.clear_of_errors(on).await {
+                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors)
+                    .await;
+            }
             false
         } else if self.inbox.is_pending() {
-            // The command comes first; the trial is begun again after it.
-            self.revert_candidate().await;
+            self.give_way(on).await;
             false
         } else {
             true
@@ -124,11 +157,15 @@ impl Executor {
 
     /// Ends the trial as failed and marks a candidate still on the hardware.
     /// Only a value that moved away from stability can be blamed.
-    async fn fail_trial(&mut self, trial: &PendingTrial, knobs: &[KnobState], seen: &Observation) {
-        let kind = |wanted: fn(&KernelErrorKind) -> bool| {
-            seen.kernel_errors.iter().any(|e| wanted(&e.kind))
-        };
-        let (outcome, note) = if seen.mismatches > 0 {
+    async fn fail_trial(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        mismatches: u64,
+        errors: &[KernelError],
+    ) {
+        let kind = |wanted: fn(&KernelErrorKind) -> bool| errors.iter().any(|e| wanted(&e.kind));
+        let (outcome, note) = if mismatches > 0 {
             (TrialOutcome::ComputeMismatch, "wrong computation")
         } else if kind(|k| matches!(k, KernelErrorKind::Mce)) {
             (TrialOutcome::Mce, "machine check")

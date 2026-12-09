@@ -116,6 +116,7 @@ type RunHook = Box<dyn FnMut(&BenchRun) + Send>;
 pub struct ScriptedBench {
     results: VecDeque<Result<Observation, BenchError>>,
     errors: VecDeque<Result<Vec<KernelError>, BenchError>>,
+    log: Arc<std::sync::Mutex<Vec<KernelError>>>,
     runs: Arc<std::sync::Mutex<Vec<BenchRun>>>,
     hook: Option<RunHook>,
 }
@@ -134,7 +135,12 @@ impl ScriptedBench {
         self.runs.clone()
     }
 
-    /// Queues an answer for `errors_since`; without one there are no errors.
+    /// The kernel log: what `errors_since` finds when no answer is queued.
+    pub fn log(&self) -> Arc<std::sync::Mutex<Vec<KernelError>>> {
+        self.log.clone()
+    }
+
+    /// Queues an answer for `errors_since`.
     pub fn push_errors_since(&mut self, answer: Result<Vec<KernelError>, BenchError>) {
         self.errors.push_back(answer);
     }
@@ -189,9 +195,15 @@ impl TestBench for ScriptedBench {
 
     fn errors_since<'a>(
         &'a mut self,
-        _since_unix_ms: u64,
+        since_unix_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
-        Box::pin(async move { self.errors.pop_front().unwrap_or_else(|| Ok(Vec::new())) })
+        Box::pin(async move {
+            self.errors.pop_front().unwrap_or_else(|| {
+                let mut found = self.log.lock().unwrap().clone();
+                found.retain(|e| e.at_unix_ms >= since_unix_ms);
+                Ok(found)
+            })
+        })
     }
 }
 
