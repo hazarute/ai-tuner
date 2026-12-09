@@ -215,7 +215,7 @@ async fn passing_trial_promotes_records_and_consults() {
 }
 
 #[tokio::test]
-async fn single_core_pattern_runs_on_the_first_core() {
+async fn single_core_pattern_runs_on_every_core_in_turn() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
     let seq = goal_set(&hwd).await;
     let mut session = with_trial(seq, &[(C0, -5)]);
@@ -231,8 +231,12 @@ async fn single_core_pattern_runs_on_the_first_core() {
     });
     until_planned(&mut h).await;
 
-    let runs = runs.lock().unwrap().clone();
-    assert_eq!((runs[0].cpu, runs[0].period_ms), (Some(0), Some(500)));
+    let mut runs = runs.lock().unwrap().clone();
+    runs.retain(|r| r.kind == PatternKind::CpuTransitions);
+    // The observation before the end of the plan is not part of the trial.
+    runs.truncate(8);
+    assert_eq!(cpus(&runs), (0..8).map(Some).collect::<Vec<_>>());
+    assert!(runs.iter().all(|r| r.period_ms == Some(500)));
 }
 
 #[tokio::test]
@@ -1304,6 +1308,8 @@ async fn three_interruptions_drop_trial_and_consult() {
     assert_eq!(outcomes(&away.rig), [(-5, TrialOutcome::Interrupted); 3]);
     assert_eq!(away.rig.consults()[0].reasons, [ConsultReason::Interrupted]);
     assert_eq!(away.rig.session().trial, None);
+    // One hold for each attempt, none of them left over.
+    assert_eq!((away.awake.taken(), away.awake.held()), (3, 0));
 }
 
 #[tokio::test]
