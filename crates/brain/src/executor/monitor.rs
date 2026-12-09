@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{Direction, KnobChange, KnobState, Stage};
+use aituner_schema::{ApiError, Direction, KnobChange, KnobState, Rejection, Stage};
+
+use crate::hwd_client::HwdError;
 
 use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
@@ -145,19 +147,36 @@ impl Executor {
             }]
         };
         self.record_trials(&change(knob.lkg), TrialOutcome::Mce);
-        let step = knob.spec.step;
-        let value = match knob.spec.stable_direction {
-            Direction::Increase => knob.lkg.saturating_add(step).min(knob.factory),
-            Direction::Decrease => knob.lkg.saturating_sub(step).max(knob.factory),
+        let spec = &knob.spec;
+        let value = match spec.stable_direction {
+            Direction::Increase => knob.lkg.saturating_add(spec.step).min(knob.factory),
+            Direction::Decrease => knob.lkg.saturating_sub(spec.step).max(knob.factory),
         };
         // Whatever else is on the hardware would be kept along with the step.
         if !self.revert_candidate().await {
             return;
         }
-        let stepped = match self.hwd.apply_candidate(change(value)).await {
-            Ok(()) => self.hwd.promote().await,
-            Err(e) => Err(e),
-        };
+        let mut stepped = self.apply_and_keep(change(value)).await;
+        // The daemon keeps its own distance from values that failed on it.
+        // A step inside that distance is refused; the nearest value outside
+        // it is tried once, if it is within reach of one change.
+        if let Err(HwdError::Api(ApiError::KnobRejected {
+            rejection:
+                Rejection::MarginTooSmall {
+                    failed_at,
+                    min_margin_steps,
+                },
+            ..
+        })) = &stepped
+            && let Some(edge) = margin_edge(knob, *failed_at, *min_margin_steps)
+            && edge != value
+        {
+            self.revert_candidate().await;
+            stepped = self.apply_and_keep(change(edge)).await;
+            if stepped.is_ok() {
+                return self.record_trials(&change(edge), TrialOutcome::SteppedBack);
+            }
+        }
         match stepped {
             Ok(()) => self.record_trials(&change(value), TrialOutcome::SteppedBack),
             Err(e) => {
@@ -166,4 +185,28 @@ impl Executor {
             }
         }
     }
+
+    async fn apply_and_keep(&mut self, changes: Vec<KnobChange>) -> Result<(), HwdError> {
+        self.hwd.apply_candidate(changes).await?;
+        self.hwd.promote().await
+    }
+}
+
+/// The value nearest the kept one that stays `min_margin_steps` clear of a
+/// failure at `failed_at` on the stable side, if it is no further than factory
+/// and one change may reach it from the kept value.
+fn margin_edge(knob: &KnobState, failed_at: i32, min_margin_steps: u32) -> Option<i32> {
+    let spec = &knob.spec;
+    let gap = i64::from(min_margin_steps) * i64::from(spec.step);
+    let edge = match spec.stable_direction {
+        Direction::Increase => i64::from(failed_at) + gap,
+        Direction::Decrease => i64::from(failed_at) - gap,
+    };
+    let edge = match spec.stable_direction {
+        Direction::Increase => edge.min(i64::from(knob.factory)),
+        Direction::Decrease => edge.max(i64::from(knob.factory)),
+    };
+    let edge = i32::try_from(edge).ok()?;
+    let reach = i64::from(spec.max_delta_per_change);
+    ((i64::from(edge) - i64::from(knob.lkg)).abs() <= reach).then_some(edge)
 }

@@ -183,6 +183,48 @@ async fn step_back_only_below_factory_and_once_per_check() {
     assert_eq!(lkg(&w.hwd, C0).await, -9);
 }
 
+impl Watched {
+    /// Makes the daemon remember `value` of `knob` as a failure, as an
+    /// earlier candidate that failed would have.
+    async fn daemon_remembers_failure(&mut self, knob: &str, value: i32) {
+        let mut core = self.hwd.hwd.lock().await;
+        let change = KnobChange {
+            knob: id(knob),
+            value,
+        };
+        core.apply_candidate(&[change], Instant::now()).unwrap();
+        core.mark_candidate_failed(String::new()).unwrap();
+        self.session.last_event_seq = Some(core.status().last_event_seq);
+    }
+}
+
+#[tokio::test]
+async fn a_step_back_inside_the_daemons_margin_goes_to_the_edge_of_it() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    // The kept -10 sits next to a failure at -11: the daemon wants three
+    // steps from it, so -9 is refused and -8 is the nearest it accepts.
+    w.daemon_remembers_failure(C2, -11).await;
+    let mut parts = w.parts(finding(vec![vec![mce(10)]]));
+    parts.cfg.monthly_budget_usd = Some(0.0);
+    let mut h = w.spawn_parts(parts);
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::BudgetExhausted) && outcomes(&w.rig).len() == 2
+    })
+    .await;
+
+    assert_eq!(w.rig.requests(), 0);
+    assert_eq!(lkg(&w.hwd, C2).await, -8);
+    assert!(!w.hwd.hwd.lock().await.status().candidate_active);
+    // The kept value is recorded as failed once, however many tries it took.
+    assert_eq!(
+        records(&w.rig),
+        [
+            (C2.to_string(), -10, TrialOutcome::Mce),
+            (C2.to_string(), -8, TrialOutcome::SteppedBack),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_step_back_that_cannot_be_kept_is_taken_back() {
     let w = Watched::new(consulting(Vec::new()), &[C0], &[C0]).await;
