@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aituner_ai::{Lang, QualificationReport, qualify};
 use aituner_brain::{
-    BrainConfig, Clock, Env, ExecConfig, HistoryStore, ProviderLookup, ProviderSelect,
+    BrainConfig, Clock, Env, ExecConfig, HistoryStore, Prompts, ProviderLookup, ProviderSelect,
     ProviderSource, SystemClock, account, provider_source, secret_store_for,
 };
 use aituner_platform::SecretStore;
@@ -204,6 +204,9 @@ async fn check_model(
                 account(cfg.provider)
             ));
         }
+        ProviderLookup::KeyringUnavailable => {
+            return Err("the keyring is locked or cannot be reached".into());
+        }
         ProviderLookup::NoModel => return Err("no model is set in the config".into()),
     };
     let calls = history.calls_on_day(now_ms).map_err(|e| e.to_string())?;
@@ -260,7 +263,8 @@ async fn run(args: Args) -> Result<String, String> {
         return talk(&socket, req).await;
     }
     let cfg = config()?;
-    let secrets = secret_store_for(cfg.platform).await;
+    // The user is at the terminal and can answer a prompt.
+    let secrets = secret_store_for(cfg.platform, Prompts::Allowed);
     if let Cmd::SetKey { provider } = args.command {
         let provider = match provider {
             ProviderArg::Openrouter => ProviderSelect::Openrouter,
@@ -406,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_key_fails_without_keyring() {
-        let none = secret_store_for(PlatformSelect::None).await;
+        let none = secret_store_for(PlatformSelect::None, Prompts::Allowed);
         let error = set_key(none.as_ref(), ProviderSelect::Openrouter, |_| {
             Ok("test-key-not-real".into())
         })
@@ -470,7 +474,7 @@ mod tests {
             commands,
             status: watched,
         };
-        let server = tokio::spawn(serve(bind(&socket).unwrap(), control, MAX_LINE_BYTES));
+        let server = tokio::spawn(serve(bind(&socket).unwrap().0, control, MAX_LINE_BYTES));
 
         let shown = talk(&socket, BrainRequest::GetStatus).await.unwrap();
         assert_eq!(shown, render_status(&status()));

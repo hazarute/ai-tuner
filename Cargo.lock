@@ -73,6 +73,7 @@ dependencies = [
  "clap",
  "rpassword",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

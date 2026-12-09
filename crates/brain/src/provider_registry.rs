@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aituner_ai::Provider;
 use aituner_ai_groq::groq;
 use aituner_ai_openrouter::openrouter;
-use aituner_platform::SecretStore;
+use aituner_platform::{PlatformError, SecretStore};
 
 use crate::config::{BrainConfig, ProviderSelect};
 use crate::executor::{ProviderLookup, ProviderSource};
@@ -20,7 +20,7 @@ pub fn account(provider: ProviderSelect) -> &'static str {
 }
 
 /// Looks the provider of `cfg` up with the key that is in `secrets` at the
-/// time of the call. A keyring that cannot be read counts as holding no key.
+/// time of the call.
 pub fn provider_source(cfg: &BrainConfig, secrets: Arc<dyn SecretStore>) -> ProviderSource {
     let provider = cfg.provider;
     let model = cfg.model.trim().to_owned();
@@ -29,9 +29,14 @@ pub fn provider_source(cfg: &BrainConfig, secrets: Arc<dyn SecretStore>) -> Prov
         Box::pin(async move {
             let key = match secrets.get(account(provider)).await {
                 Ok(key) => key.unwrap_or_default(),
-                Err(e) => {
-                    eprintln!("brain: cannot read the API key: {e}");
+                // The keyring answered with something that is not a key.
+                Err(e @ PlatformError::Parse(_)) => {
+                    eprintln!("brain: cannot use the stored API key: {e}");
                     String::new()
+                }
+                Err(e) => {
+                    eprintln!("brain: cannot read the keyring: {e}");
+                    return ProviderLookup::KeyringUnavailable;
                 }
             };
             let key = key.trim();
@@ -53,7 +58,7 @@ pub fn provider_source(cfg: &BrainConfig, secrets: Arc<dyn SecretStore>) -> Prov
 #[cfg(test)]
 mod tests {
     use aituner_ai::BoxFuture;
-    use aituner_platform::{MemorySecretStore, PlatformError};
+    use aituner_platform::MemorySecretStore;
 
     use super::*;
 
@@ -72,6 +77,7 @@ mod tests {
         match provider_source(cfg, secrets)().await {
             ProviderLookup::Ready(provider) => Ok(provider.name().to_owned()),
             ProviderLookup::NoKey => Err("no key"),
+            ProviderLookup::KeyringUnavailable => Err("keyring unavailable"),
             ProviderLookup::NoModel => Err("no model"),
         }
     }
@@ -107,14 +113,15 @@ mod tests {
     }
 
     /// A keyring that cannot be read.
-    struct Broken;
+    struct Broken(PlatformError);
 
     impl SecretStore for Broken {
         fn get<'a>(
             &'a self,
             _account: &'a str,
         ) -> BoxFuture<'a, Result<Option<String>, PlatformError>> {
-            Box::pin(async { Err(PlatformError::Io("locked".into())) })
+            let error = self.0.clone();
+            Box::pin(async move { Err(error) })
         }
         fn set<'a>(
             &'a self,
@@ -129,8 +136,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_keyring_counts_as_no_key() {
+    async fn an_unreadable_keyring_is_not_taken_for_a_missing_key() {
         let cfg = cfg(ProviderSelect::Openrouter, "m");
-        assert_eq!(lookup(&cfg, Arc::new(Broken)).await, Err("no key"));
+        let locked = Broken(PlatformError::Io("locked".into()));
+        assert_eq!(
+            lookup(&cfg, Arc::new(locked)).await,
+            Err("keyring unavailable")
+        );
+        // The keyring answered; what it holds is no key.
+        let garbled = Broken(PlatformError::Parse("not text".into()));
+        assert_eq!(lookup(&cfg, Arc::new(garbled)).await, Err("no key"));
     }
 }

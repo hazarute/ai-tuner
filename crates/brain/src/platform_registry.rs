@@ -3,7 +3,7 @@
 //! particular operating system.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aituner_ai::BoxFuture;
@@ -28,6 +28,89 @@ pub struct BrainPlatform {
     pub awake: Option<Arc<dyn AwakeLock>>,
     /// Never empty.
     pub cores: Vec<PhysicalCore>,
+}
+
+/// Whether the user may be asked to unlock or create the keyring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompts {
+    /// For who sits in front of the computer.
+    Allowed,
+    /// For the service in the background: a locked keyring is an error.
+    Never,
+}
+
+/// Opens a connection to a secret store.
+pub type Connect =
+    Box<dyn Fn() -> BoxFuture<'static, Result<Arc<dyn SecretStore>, PlatformError>> + Send + Sync>;
+
+/// A secret store that connects when first used, and anew after a call that
+/// failed or was given up.
+pub struct LazySecretStore {
+    connect: Connect,
+    connected: Mutex<Option<Arc<dyn SecretStore>>>,
+}
+
+impl LazySecretStore {
+    pub fn new(connect: Connect) -> Self {
+        Self {
+            connect,
+            connected: Mutex::new(None),
+        }
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<Arc<dyn SecretStore>>> {
+        self.connected.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The connection is taken out for the length of a call and put back by
+    /// [`LazySecretStore::keep`], so that one whose call never came back is
+    /// not used again.
+    async fn take(&self) -> Result<Arc<dyn SecretStore>, PlatformError> {
+        let kept = self.slot().take();
+        match kept {
+            Some(store) => Ok(store),
+            None => (self.connect)().await,
+        }
+    }
+
+    fn keep<T>(
+        &self,
+        store: Arc<dyn SecretStore>,
+        result: Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        if result.is_ok() {
+            *self.slot() = Some(store);
+        }
+        result
+    }
+}
+
+impl SecretStore for LazySecretStore {
+    fn get<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<Option<String>, PlatformError>> {
+        Box::pin(async move {
+            let store = self.take().await?;
+            let result = store.get(account).await;
+            self.keep(store, result)
+        })
+    }
+    fn set<'a>(
+        &'a self,
+        account: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async move {
+            let store = self.take().await?;
+            let result = store.set(account, secret).await;
+            self.keep(store, result)
+        })
+    }
+    fn delete<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<(), PlatformError>> {
+        Box::pin(async move {
+            let store = self.take().await?;
+            let result = store.delete(account).await;
+            self.keep(store, result)
+        })
+    }
 }
 
 /// A secret store whose every call is given up after a time limit.
@@ -92,12 +175,13 @@ pub async fn platform_for(sel: PlatformSelect, idle_threshold: Duration) -> Brai
     }
 }
 
-/// Only the keyring of [`platform_for`], for who needs nothing else. Every
-/// call to it is given up after [`KEYRING_TIMEOUT`].
-pub async fn secret_store_for(sel: PlatformSelect) -> Arc<dyn SecretStore> {
+/// Only the keyring of [`platform_for`], for who needs nothing else. It is
+/// connected when first used, and every call is given up after
+/// [`KEYRING_TIMEOUT`].
+pub fn secret_store_for(sel: PlatformSelect, prompts: Prompts) -> Arc<dyn SecretStore> {
     let store = match sel {
         PlatformSelect::None => Arc::new(NoSecretStore),
-        PlatformSelect::Auto => keyring().await,
+        PlatformSelect::Auto => keyring(prompts),
     };
     Arc::new(TimedSecretStore::new(store, KEYRING_TIMEOUT))
 }
@@ -172,14 +256,16 @@ mod linux {
         }
     }
 
-    pub(super) async fn keyring() -> Arc<dyn SecretStore> {
-        match within(KEYRING_TIMEOUT, SecretServiceStore::connect()).await {
-            Ok(store) => Arc::new(store),
-            Err(e) => {
-                eprintln!("brain: no keyring, no API key can be used: {e}");
-                Arc::new(NoSecretStore)
-            }
-        }
+    pub(super) fn keyring(prompts: Prompts) -> Arc<dyn SecretStore> {
+        Arc::new(LazySecretStore::new(Box::new(move || {
+            Box::pin(async move {
+                let store = match prompts {
+                    Prompts::Allowed => SecretServiceStore::connect().await?,
+                    Prompts::Never => SecretServiceStore::connect_without_prompts().await?,
+                };
+                Ok(Arc::new(store) as Arc<dyn SecretStore>)
+            })
+        })))
     }
 
     pub(super) async fn auto(idle_threshold: Duration) -> BrainPlatform {
@@ -197,7 +283,8 @@ mod linux {
             };
         BrainPlatform {
             kernel_log: Arc::new(JournalKernelLog::new(RealRunner)),
-            secrets: secret_store_for(PlatformSelect::Auto).await,
+            // Nobody is there to answer a prompt of the service.
+            secrets: secret_store_for(PlatformSelect::Auto, Prompts::Never),
             activity,
             awake: Some(Arc::new(Awake)),
             cores: cores_or_fallback(SysfsTopology::default().physical_cores(), parallelism()),
@@ -214,7 +301,7 @@ async fn auto(_idle_threshold: Duration) -> BrainPlatform {
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn keyring() -> Arc<dyn SecretStore> {
+fn keyring(_prompts: Prompts) -> Arc<dyn SecretStore> {
     Arc::new(NoSecretStore)
 }
 
@@ -306,5 +393,64 @@ mod tests {
         let unreadable = Err(PlatformError::Unsupported("no sysfs".into()));
         assert_eq!(cores_or_fallback(unreadable, 2), fallback);
         assert_eq!(cores_or_fallback(Ok(Vec::new()), 0), [own(0, 0)]);
+    }
+
+    /// A keyring daemon that can be down or stop answering.
+    #[derive(Default)]
+    struct Daemon {
+        connects: std::sync::atomic::AtomicUsize,
+        down: std::sync::atomic::AtomicBool,
+        hang: std::sync::atomic::AtomicBool,
+    }
+
+    fn lazy(daemon: &Arc<Daemon>) -> LazySecretStore {
+        use std::sync::atomic::Ordering::SeqCst;
+        let daemon = daemon.clone();
+        LazySecretStore::new(Box::new(move || {
+            let daemon = daemon.clone();
+            Box::pin(async move {
+                daemon.connects.fetch_add(1, SeqCst);
+                if daemon.down.load(SeqCst) {
+                    return Err(PlatformError::Io("not running".into()));
+                }
+                let store: Arc<dyn SecretStore> = if daemon.hang.load(SeqCst) {
+                    Arc::new(Hanging)
+                } else {
+                    Arc::new(aituner_platform::MemorySecretStore::default())
+                };
+                Ok(store)
+            })
+        }))
+    }
+
+    #[tokio::test]
+    async fn the_keyring_is_connected_when_used_and_again_after_a_failure() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let daemon = Arc::new(Daemon::default());
+        daemon.down.store(true, SeqCst);
+        let store = TimedSecretStore::new(Arc::new(lazy(&daemon)), Duration::from_millis(50));
+        assert_eq!(daemon.connects.load(SeqCst), 0);
+        assert!(store.get("a").await.is_err());
+
+        // Up later, as at login: no restart of the service is needed.
+        daemon.down.store(false, SeqCst);
+        assert_eq!(store.get("a").await, Ok(None));
+        store.set("a", "test-key-not-real").await.unwrap();
+        // The connection that works is kept.
+        assert_eq!(store.get("a").await, Ok(Some("test-key-not-real".into())));
+        assert_eq!(daemon.connects.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stops_answering_is_given_up() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let daemon = Arc::new(Daemon::default());
+        daemon.hang.store(true, SeqCst);
+        let store = TimedSecretStore::new(Arc::new(lazy(&daemon)), Duration::from_millis(50));
+        assert!(store.get("a").await.is_err());
+
+        daemon.hang.store(false, SeqCst);
+        assert_eq!(store.get("a").await, Ok(None));
+        assert_eq!(daemon.connects.load(SeqCst), 2);
     }
 }

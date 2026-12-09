@@ -9,8 +9,8 @@ use aituner_ai::BoxFuture;
 use aituner_ai::testing::FakeProvider;
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Env, HwdClient, Interrupt, MAX_LINE_BYTES,
-    Observation, ProviderSource, Service, SocketHwdClient, TestBench, bind, provider_source,
-    run_service, spawn_heartbeat, with_heartbeat,
+    Observation, ProviderSource, SHUTDOWN_DEADLINE, Service, SocketHwdClient, TestBench, bind,
+    provider_source, run_service, spawn_heartbeat, with_heartbeat,
 };
 use aituner_platform::{KernelError, MemorySecretStore};
 use aituner_schema::{
@@ -19,11 +19,11 @@ use aituner_schema::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::executor::{C0, EndlessBench, Parts, Rig, good_model};
-use crate::support::{CountingHwd, SimHwd, clean_observation};
+use crate::support::{CountingHwd, SimHwd, SimHwdOptions, clean_observation, start_sim_hwd};
 use crate::trial::{goal_set, with_trial};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -34,13 +34,13 @@ const SOME_BEATS: Duration = Duration::from_millis(150);
 /// A running service and the way to tell it to end.
 struct Running {
     socket: PathBuf,
-    shutdown: oneshot::Sender<()>,
+    stops: mpsc::Sender<()>,
     task: JoinHandle<Result<(), String>>,
 }
 
 impl Running {
     async fn end(self) -> Result<(), String> {
-        self.shutdown.send(()).expect("the service runs");
+        self.stops.send(()).await.expect("the service runs");
         tokio::time::timeout(LIMIT, self.task)
             .await
             .expect("the service ends")
@@ -49,22 +49,31 @@ impl Running {
 }
 
 fn start(rig: &Rig, parts: Parts, providers: ProviderSource) -> Running {
+    start_with(rig, parts, providers, SHUTDOWN_DEADLINE)
+}
+
+fn start_with(
+    rig: &Rig,
+    parts: Parts,
+    providers: ProviderSource,
+    shutdown_deadline: Duration,
+) -> Running {
     let socket = rig.dir.path().join("brain/brain.sock");
     let hwd = parts.hwd.clone();
+    let (listener, bound) = bind(&socket).unwrap();
     let service = Service {
         executor: rig.executor(parts, providers),
         hwd,
         heartbeat_interval: HEARTBEAT,
-        listener: bind(&socket).unwrap(),
-        socket: socket.clone(),
+        listener,
+        socket: bound,
+        shutdown_deadline,
     };
-    let (shutdown, told) = oneshot::channel::<()>();
-    let task = tokio::spawn(run_service(service, async {
-        let _ = told.await;
-    }));
+    let (stops, told) = mpsc::channel(2);
+    let task = tokio::spawn(run_service(service, told));
     Running {
         socket,
-        shutdown,
+        stops,
         task,
     }
 }
@@ -395,13 +404,155 @@ async fn a_dead_executor_ends_the_service() {
     let socket = service.socket.clone();
     ask(&socket, START).await;
 
-    let ended = tokio::time::timeout(LIMIT, service.task)
+    let mut service = service;
+    let ended = tokio::time::timeout(LIMIT, &mut service.task)
         .await
         .expect("the service ends")
         .unwrap();
 
     assert!(ended.is_err());
     assert!(!socket.exists());
+}
+
+/// A bench whose reading of the kernel log never returns once the run was
+/// cancelled.
+struct StuckJudging(EndlessBench);
+
+impl TestBench for StuckJudging {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        self.0.run(run, cancel)
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        _since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        Box::pin(async move {
+            if self.0.cancelled.lock().unwrap().is_some() {
+                std::future::pending::<()>().await;
+            }
+            Ok(Vec::new())
+        })
+    }
+}
+
+/// A service in the middle of a trial it will never finish judging.
+struct Stuck {
+    // Keeps the history, the daemon's directory and the daemon.
+    _rig: Rig,
+    _daemon_dir: tempfile::TempDir,
+    hwd: SimHwd,
+    calls: Arc<CountingHwd>,
+    service: Running,
+}
+
+async fn stuck(shutdown_deadline: Duration) -> Stuck {
+    let (rig, _unused) = Rig::new(FakeProvider::responder(good_model)).await;
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hwd = start_sim_hwd(
+        daemon_dir.path(),
+        SimHwdOptions {
+            heartbeat_timeout_s: 1,
+            ..SimHwdOptions::default()
+        },
+    )
+    .await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let calls = counting(&hwd);
+    let started = Arc::new(AtomicBool::new(false));
+    let bench = StuckJudging(EndlessBench {
+        started: started.clone(),
+        cancelled: Arc::default(),
+    });
+    let parts = Parts {
+        hwd: calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    };
+    let service = start_with(&rig, parts, rig.providers(), shutdown_deadline);
+    tokio::time::timeout(LIMIT, async {
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the trial runs");
+    Stuck {
+        _rig: rig,
+        _daemon_dir: daemon_dir,
+        hwd,
+        calls,
+        service,
+    }
+}
+
+/// The service gave up: it said so, its socket is gone and, with no more
+/// heartbeats, the daemon takes the candidate off.
+async fn assert_gave_up(stuck: Stuck, ended: Result<(), String>) {
+    let error = ended.unwrap_err();
+    assert!(error.contains("candidate"), "{error}");
+    assert!(!stuck.service.socket.exists());
+    let beats = stuck.calls.count("heartbeat");
+    tokio::time::timeout(LIMIT, async {
+        while stuck.hwd.hwd.lock().await.status().candidate_active {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the daemon takes the candidate off");
+    assert_eq!(stuck.calls.count("heartbeat"), beats);
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_at_its_deadline() {
+    let mut stuck = stuck(Duration::from_millis(300)).await;
+    stuck.service.stops.send(()).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), &mut stuck.service.task)
+        .await
+        .expect("the service ends at its deadline")
+        .unwrap();
+    assert_gave_up(stuck, ended).await;
+}
+
+#[tokio::test]
+async fn a_second_signal_ends_the_service_at_once() {
+    let mut stuck = stuck(Duration::from_secs(600)).await;
+    stuck.service.stops.send(()).await.unwrap();
+    let early = tokio::time::timeout(SOME_BEATS, &mut stuck.service.task).await;
+    assert!(
+        early.is_err(),
+        "one signal waits for the executor: {early:?}"
+    );
+
+    stuck.service.stops.send(()).await.unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), &mut stuck.service.task)
+        .await
+        .expect("the service ends at once")
+        .unwrap();
+    assert_gave_up(stuck, ended).await;
+}
+
+/// Whatever replaced the socket while the service was ending is not its own.
+#[tokio::test]
+async fn shutdown_leaves_a_socket_it_did_not_make() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let service = start(&rig, rig.parts(&hwd), rig.providers());
+    let socket = service.socket.clone();
+    status(&socket).await;
+    std::fs::remove_file(&socket).unwrap();
+    let _theirs = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    service.end().await.unwrap();
+
+    assert!(socket.exists());
 }
 
 #[test]

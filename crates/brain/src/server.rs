@@ -1,9 +1,9 @@
 //! The service around the executor: the brain's local socket, the heartbeat
 //! to the hardware daemon and the order in which everything ends.
 
-use std::future::Future;
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,8 @@ use aituner_schema::{
     BRAIN_IPC_VERSION, BrainError, BrainRequest, BrainRequestEnvelope, BrainResponse,
     BrainResponseBody, BrainResponseEnvelope, BrainStatus,
 };
+use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -50,14 +52,110 @@ pub struct Service {
     pub heartbeat_interval: Duration,
     /// Bound with [`bind`] at `socket`.
     pub listener: UnixListener,
-    pub socket: PathBuf,
+    pub socket: BoundSocket,
+    /// Usually [`SHUTDOWN_DEADLINE`].
+    pub shutdown_deadline: Duration,
+}
+
+/// Longest the executor may take to finish when the service is told to end.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
+
+/// Name of the lock file inside the data directory.
+const LOCK_FILE: &str = "brain.lock";
+
+/// What tells one file from whatever may later be at the same path. The time
+/// is part of it because a freed inode number can be given out again.
+type Identity = (u64, u64, i64, i64);
+
+fn identity(path: &Path) -> io::Result<Identity> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// The socket file this process made.
+#[derive(Debug)]
+pub struct BoundSocket {
+    path: PathBuf,
+    identity: Identity,
+}
+
+impl BoundSocket {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the file, unless something else is at its path by now.
+    pub fn remove(&self) {
+        let removed = match identity(&self.path) {
+            Ok(now) if now == self.identity => std::fs::remove_file(&self.path),
+            Ok(_) => return,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("brain: cannot remove {}: {e}", self.path.display());
+        }
+    }
+}
+
+/// What makes this process the one brain of its history and its socket.
+pub struct Claim {
+    pub lock: InstanceLock,
+    pub listener: UnixListener,
+    pub socket: BoundSocket,
+}
+
+/// An exclusive lock on the data directory. It must be held for as long as
+/// the process may touch the history or the hardware; the system frees it
+/// when the process is gone, however it ended.
+#[derive(Debug)]
+pub struct InstanceLock {
+    /// The lock lasts as long as this file is open.
+    _file: File,
+}
+
+impl InstanceLock {
+    fn acquire(data_dir: &Path) -> Result<Self, String> {
+        let failed = |e: io::Error| format!("cannot lock {}: {e}", data_dir.display());
+        std::fs::create_dir_all(data_dir).map_err(failed)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(SOCKET_MODE)
+            .open(data_dir.join(LOCK_FILE))
+            .map_err(failed)?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(Errno::WOULDBLOCK) => Err(format!(
+                "another aituner-brain is already using {}",
+                data_dir.display()
+            )),
+            Err(e) => Err(failed(e.into())),
+        }
+    }
+}
+
+/// Locks `data_dir` and only then binds the socket at `socket`: a second
+/// brain is refused before it touches either, also while the first one is no
+/// longer listening because it is shutting down.
+pub fn claim(data_dir: &Path, socket: &Path) -> Result<Claim, String> {
+    let lock = InstanceLock::acquire(data_dir)?;
+    let (listener, bound) =
+        bind(socket).map_err(|e| format!("cannot open socket {}: {e}", socket.display()))?;
+    Ok(Claim {
+        lock,
+        listener,
+        socket: bound,
+    })
 }
 
 /// Creates the brain's socket at `path`. Missing directories are created and a
 /// socket file nobody listens on any more is replaced. A socket another
 /// instance is listening on fails with `AddrInUse`; anything else at `path`
 /// fails too and is left alone. Must run inside a tokio runtime.
-pub fn bind(path: &Path) -> io::Result<UnixListener> {
+pub fn bind(path: &Path) -> io::Result<(UnixListener, BoundSocket)> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -92,7 +190,11 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))?;
-    Ok(listener)
+    let socket = BoundSocket {
+        path: path.to_path_buf(),
+        identity: identity(path)?,
+    };
+    Ok((listener, socket))
 }
 
 /// Answers one request line per response line on every connection, forever.
@@ -242,22 +344,22 @@ async fn drain<R: AsyncRead + Unpin>(reader: &mut R) {
     .await;
 }
 
-/// Runs the executor behind the socket until `shutdown` resolves.
+/// Runs the executor behind the socket until a message arrives on `stops`.
 ///
 /// Then the command channel is closed, which makes the executor judge a
 /// running trial and take its candidate off; the heartbeat goes on until it
-/// has done so, and the socket is removed last. `Err` means the service ended
-/// by itself.
-pub async fn run_service(
-    service: Service,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), String> {
+/// has done so, and the socket is removed last. A second message, or the
+/// shutdown deadline, gives the executor up: the heartbeat stops and the
+/// daemon takes the candidate off by itself. `Err` means that, or that the
+/// service ended without being asked to.
+pub async fn run_service(service: Service, mut stops: mpsc::Receiver<()>) -> Result<(), String> {
     let Service {
         mut executor,
         hwd,
         heartbeat_interval,
         listener,
         socket,
+        shutdown_deadline,
     } = service;
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     // The server holds the only sender: ending it closes the channel.
@@ -268,30 +370,41 @@ pub async fn run_service(
     let mut server = tokio::spawn(serve(listener, control, MAX_LINE_BYTES));
     let task = tokio::spawn(async move { executor.run(inbox).await });
     let heartbeat = spawn_heartbeat(hwd, heartbeat_interval);
+    let (executor_abort, heartbeat_abort) = (task.abort_handle(), heartbeat.abort_handle());
     let ended = with_heartbeat(task, heartbeat);
     tokio::pin!(ended);
 
     let (outcome, asked) = tokio::select! {
-        () = shutdown => {
-            server.abort();
-            (ended.await, true)
-        }
-        outcome = &mut ended => (outcome, false),
+        _ = stops.recv() => (None, true),
+        outcome = &mut ended => (Some(outcome), false),
         // Only a panic ends the server; the executor then sees the channel
         // close and ends too.
-        _ = &mut server => (ended.await, false),
+        _ = &mut server => (None, false),
     };
     server.abort();
-    if let Err(e) = std::fs::remove_file(&socket)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        eprintln!("brain: cannot remove {}: {e}", socket.display());
+    let outcome = match outcome {
+        Some(outcome) => Ok(outcome),
+        None => tokio::select! {
+            outcome = &mut ended => Ok(outcome),
+            Some(()) = stops.recv() => Err("told a second time to end"),
+            () = tokio::time::sleep(shutdown_deadline) => Err("the executor did not finish in time"),
+        },
+    };
+    if outcome.is_err() {
+        heartbeat_abort.abort();
+        executor_abort.abort();
     }
+    socket.remove();
     match outcome {
-        Ok(ExecOutcome::Stopped) if asked => Ok(()),
-        Ok(ExecOutcome::Stopped) => Err("the socket server stopped".into()),
-        Ok(ExecOutcome::MachineCrashed) => Err("the computer is going down under a test".into()),
-        Err(e) => Err(format!("the executor failed: {e}")),
+        Ok(Ok(ExecOutcome::Stopped)) if asked => Ok(()),
+        Ok(Ok(ExecOutcome::Stopped)) => Err("the socket server stopped".into()),
+        Ok(Ok(ExecOutcome::MachineCrashed)) => {
+            Err("the computer is going down under a test".into())
+        }
+        Ok(Err(e)) => Err(format!("the executor failed: {e}")),
+        Err(why) => Err(format!(
+            "{why}; the daemon takes the candidate off once the heartbeat is missed"
+        )),
     }
 }
 
@@ -337,5 +450,45 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn only_the_socket_this_process_made_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brain.sock");
+        let (first, old) = bind(&path).unwrap();
+        drop(first);
+        let (_second, new) = bind(&path).unwrap();
+
+        old.remove();
+        assert!(path.exists());
+        new.remove();
+        assert!(!path.exists());
+        new.remove();
+    }
+
+    #[tokio::test]
+    async fn a_second_brain_is_refused_while_the_first_one_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let socket = dir.path().join("brain.sock");
+        let first = claim(&data, &socket).unwrap();
+        // Shutting down: nobody listens, but the executor still works.
+        let Claim { lock, listener, .. } = first;
+        drop(listener);
+        let made = std::fs::metadata(&socket).unwrap().modified().unwrap();
+
+        let refused = claim(&data, &socket).err().expect("refused");
+
+        assert!(refused.contains("already"), "{refused}");
+        assert!(refused.contains(data.to_str().unwrap()), "{refused}");
+        let now = std::fs::metadata(&socket).unwrap().modified().unwrap();
+        assert_eq!(now, made, "the socket was replaced");
+        // Another socket does not make the same history free.
+        assert!(claim(&data, &dir.path().join("other.sock")).is_err());
+        assert!(!dir.path().join("other.sock").exists());
+
+        drop(lock);
+        claim(&data, &socket).unwrap();
     }
 }

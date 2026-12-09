@@ -100,6 +100,8 @@ pub enum ExecOutcome {
 pub enum ProviderLookup {
     Ready(Arc<dyn Provider>),
     NoKey,
+    /// The keyring is locked or cannot be reached.
+    KeyringUnavailable,
     NoModel,
 }
 

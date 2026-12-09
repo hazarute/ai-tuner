@@ -38,6 +38,7 @@ pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 pub(crate) enum Key {
     Ready,
     Missing,
+    Locked,
     NoModel,
 }
 
@@ -193,6 +194,7 @@ impl Rig {
             let lookup = match *key.lock().unwrap() {
                 Key::Ready => ProviderLookup::Ready(model.clone() as Arc<dyn Provider>),
                 Key::Missing => ProviderLookup::NoKey,
+                Key::Locked => ProviderLookup::KeyringUnavailable,
                 Key::NoModel => ProviderLookup::NoModel,
             };
             Box::pin(async move { lookup })
@@ -320,6 +322,20 @@ fn session_with_trial(last_event_seq: u64) -> Session {
 pub(crate) fn outcomes(rig: &Rig) -> Vec<(i32, TrialOutcome)> {
     let trials = rig.store().trials().unwrap();
     trials.iter().map(|t| (t.value, t.outcome)).collect()
+}
+
+#[tokio::test]
+async fn a_locked_keyring_is_waited_for_and_tried_again() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    rig.set_key(Key::Locked);
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_waiting(&mut h, WaitReason::KeyringUnavailable).await;
+    assert_eq!(rig.requests(), 0);
+
+    // Unlocked by the user at some point: no new start is needed.
+    rig.set_key(Key::Ready);
+    until_planned(&mut h).await;
 }
 
 #[tokio::test]

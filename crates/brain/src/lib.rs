@@ -25,9 +25,13 @@ pub use hwd_client::{
 };
 pub use idle_gate::{ActivitySource, AwakeLock, IdleGate, IdleHold};
 pub use platform_registry::{
-    BrainPlatform, KEYRING_TIMEOUT, TimedSecretStore, platform_for, secret_store_for,
+    BrainPlatform, Connect, KEYRING_TIMEOUT, LazySecretStore, Prompts, TimedSecretStore,
+    platform_for, secret_store_for,
 };
 pub use provider_registry::{account, provider_source};
-pub use server::{BrainControl, MAX_LINE_BYTES, Service, bind, run_service, serve, with_heartbeat};
+pub use server::{
+    BoundSocket, BrainControl, Claim, InstanceLock, MAX_LINE_BYTES, SHUTDOWN_DEADLINE, Service,
+    bind, claim, run_service, serve, with_heartbeat,
+};
 pub use store::{HistoryStore, MonthCost, PendingTrial, Session, StoreError};
 pub use summary::summarize;

@@ -1,9 +1,10 @@
 //! `aituner-brain`: the user service that tunes the hardware.
 //!
-//! Loads the config, opens its socket, builds the executor on the platform of
-//! this computer and runs it until SIGTERM or SIGINT. On a signal a running
-//! trial is judged and its candidate taken off before the process exits 0. If
-//! the service ends by itself it exits 1.
+//! Loads the config, claims its data directory and socket, builds the executor
+//! on the platform of this computer and runs it until SIGTERM or SIGINT. On a
+//! signal a running trial is judged and its candidate taken off before the
+//! process exits 0. A second signal, or the shutdown deadline, ends it without
+//! that; then, and when the service ends by itself, it exits 1.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -12,14 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_brain::{
-    BrainConfig, Env, ExecConfig, Executor, ExecutorParts, HistoryStore, HwdClient, IdleGate,
-    LocalBench, Service, SocketHwdClient, SystemClock, bind, platform_for, provider_source,
-    run_service,
+    BrainConfig, Claim, Env, ExecConfig, Executor, ExecutorParts, HistoryStore, HwdClient,
+    IdleGate, LocalBench, SHUTDOWN_DEADLINE, Service, SocketHwdClient, SystemClock, claim,
+    platform_for, provider_source, run_service,
 };
 use aituner_schema::{BrainStatus, Stage};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// The tuning service of AI Tuner. Runs as the user, never as root.
 #[derive(Debug, Parser)]
@@ -38,16 +39,44 @@ fn refuse_root(uid: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Runs `work` on a new runtime and does not wait for what it left behind. A
+/// blocking call that hangs, such as a read of the journal, would otherwise
+/// keep the process from ending.
+fn run_to_end<T>(work: impl Future<Output = T>) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_background();
+    Ok(result)
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
-    match run(args).await {
+    match run_to_end(run(args)).unwrap_or_else(|e| Err(e.to_string())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("aituner-brain: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// One message for every SIGTERM or SIGINT from now on.
+fn signals() -> Result<mpsc::Receiver<()>, String> {
+    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM handler: {e}"))?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT handler: {e}"))?;
+    let (tell, told) = mpsc::channel(2);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            if tell.send(()).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok(told)
 }
 
 async fn run(args: Args) -> Result<(), String> {
@@ -59,24 +88,34 @@ async fn run(args: Args) -> Result<(), String> {
 
     // Installed first, so that a signal that arrives during startup still
     // ends the service cleanly.
-    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM handler: {e}"))?;
-    let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT handler: {e}"))?;
+    let mut stops = signals()?;
 
     let cfg = BrainConfig::load(args.config.as_deref(), &Env::from_process())
         .map_err(|e| e.to_string())?;
-    // Bound before anything else: a second instance fails here, before it
+    // Claimed before anything else: a second instance fails here, before it
     // can disturb the trial of the first.
-    let listener = bind(&cfg.socket)
-        .map_err(|e| format!("cannot open socket {}: {e}", cfg.socket.display()))?;
+    let Claim {
+        lock,
+        listener,
+        socket,
+    } = claim(&cfg.data_dir, &cfg.socket)?;
+    // Never given up by this process: it ends with it.
+    std::mem::forget(lock);
     let store = match HistoryStore::open_in(&cfg.data_dir) {
         Ok(store) => store,
         Err(e) => {
-            let _ = std::fs::remove_file(&cfg.socket);
+            socket.remove();
             return Err(e.to_string());
         }
     };
 
-    let platform = platform_for(cfg.platform, Duration::from_secs(cfg.idle_threshold_s)).await;
+    let platform = tokio::select! {
+        platform = platform_for(cfg.platform, Duration::from_secs(cfg.idle_threshold_s)) => platform,
+        _ = stops.recv() => {
+            socket.remove();
+            return Ok(());
+        }
+    };
     let hwd: Arc<dyn HwdClient> = Arc::new(SocketHwdClient::new(&cfg.hwd_socket));
     let gate = platform
         .activity
@@ -112,20 +151,33 @@ async fn run(args: Args) -> Result<(), String> {
         hwd,
         heartbeat_interval: Duration::from_secs(cfg.heartbeat_interval_s),
         listener,
-        socket: cfg.socket,
+        socket,
+        shutdown_deadline: SHUTDOWN_DEADLINE,
     };
-    run_service(service, async move {
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-        }
-    })
-    .await
+    run_service(service, stops).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A journal read that hangs must not keep the process from ending.
+    #[test]
+    fn a_blocking_call_left_behind_does_not_delay_the_exit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        run_to_end(async {
+            let (running, started) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                let _ = held.recv_timeout(Duration::from_secs(8));
+            });
+            started.await.unwrap();
+        })
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(4));
+        drop(release);
+    }
 
     #[test]
     fn refuse_root_pure() {

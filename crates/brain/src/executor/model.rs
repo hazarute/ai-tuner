@@ -60,6 +60,7 @@ impl Executor {
                     break 'provider provider;
                 }
                 Some(ProviderLookup::NoKey) => WaitReason::NoApiKey,
+                Some(ProviderLookup::KeyringUnavailable) => WaitReason::KeyringUnavailable,
                 Some(ProviderLookup::NoModel) => WaitReason::NoModel,
             };
             return Err(Blocked::after(reason, self.cfg.no_key_retry));

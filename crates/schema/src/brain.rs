@@ -92,6 +92,9 @@ pub enum Stage {
 #[serde(rename_all = "snake_case")]
 pub enum WaitReason {
     NoApiKey,
+    /// The keyring is locked or cannot be reached, so it is not known whether
+    /// it holds a key.
+    KeyringUnavailable,
     NoModel,
     NoConnection,
     ProviderRefused,
@@ -238,5 +241,13 @@ mod tests {
             let j = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<BrainRequest>(&j).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn keyring_wait_reason_wire_name() {
+        assert_eq!(
+            serde_json::to_string(&WaitReason::KeyringUnavailable).unwrap(),
+            r#""keyring_unavailable""#
+        );
     }
 }
