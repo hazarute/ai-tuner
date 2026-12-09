@@ -16,7 +16,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: i64 = 1;
+/// Version 2 keeps the verdicts of the model exam; version 1 did not.
+const SCHEMA_VERSION: i64 = 2;
+/// The oldest version that is carried over to the current one.
+const FIRST_VERSION: i64 = 1;
 /// Name of the database inside the data directory.
 const HISTORY_FILE: &str = "history.db";
 /// The history and its directory are for the user alone.
@@ -77,6 +80,18 @@ CREATE TABLE session (
 );
 ";
 
+/// Added in version 2. Also run when a version 1 database is carried over.
+const QUALIFICATIONS: &str = "
+CREATE TABLE IF NOT EXISTS qualifications (
+    id INTEGER PRIMARY KEY,
+    at_ms INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    summary TEXT NOT NULL
+);
+";
+
 /// The one row of the `session` table.
 const SESSION_KEY: &str = "current";
 
@@ -103,6 +118,16 @@ pub struct MonthCost {
     pub usd: f64,
     /// Calls without a known price.
     pub unknown_calls: u32,
+}
+
+/// The verdict of one exam of a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qualification {
+    pub at_ms: u64,
+    pub provider: String,
+    pub model: String,
+    pub passed: bool,
+    pub summary: String,
 }
 
 /// Everything the brain needs to carry on after a restart.
@@ -240,12 +265,18 @@ impl HistoryStore {
         Self::prepare(Connection::open_in_memory()?)
     }
 
-    /// Creates the tables of a new database and refuses an unknown one.
+    /// Creates the tables of a new database, carries an older one over and
+    /// refuses an unknown one.
     fn prepare(mut conn: Connection) -> Result<Self, StoreError> {
         let tx = conn.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
             0 => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(QUALIFICATIONS)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            FIRST_VERSION => {
+                carry_over_from_first(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -253,6 +284,56 @@ impl HistoryStore {
         }
         tx.commit()?;
         Ok(Self { conn })
+    }
+
+    /// Notes the verdict of an exam of `model` of `provider`.
+    pub fn record_qualification(
+        &self,
+        provider: &str,
+        model: &str,
+        passed: bool,
+        summary: &str,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO qualifications (at_ms, provider, model, passed, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![db_ms(at_ms), provider, model, passed, summary],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the latest exam of `model` of `provider` was passed. A model
+    /// that was never examined is not.
+    pub fn is_qualified(&self, provider: &str, model: &str) -> Result<bool, StoreError> {
+        let latest: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT passed FROM qualifications WHERE provider = ?1 AND model = ?2
+                 ORDER BY at_ms DESC, id DESC LIMIT 1",
+                params![provider, model],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(latest.unwrap_or(false))
+    }
+
+    /// Every exam verdict, oldest first.
+    pub fn qualifications(&self) -> Result<Vec<Qualification>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT at_ms, provider, model, passed, summary FROM qualifications
+             ORDER BY at_ms, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Qualification {
+                at_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                provider: row.get(1)?,
+                model: row.get(2)?,
+                passed: row.get(3)?,
+                summary: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn record_call(
@@ -536,6 +617,26 @@ impl HistoryStore {
             .optional()?;
         Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
     }
+}
+
+/// What version 2 added to the tables of version 1. A version 1 database made
+/// before failed calls were stored with their kind lacks two columns of
+/// `llm_calls` as well.
+fn carry_over_from_first(conn: &Connection) -> Result<(), StoreError> {
+    for (column, definition) in [("failure", "TEXT"), ("http_status", "INTEGER")] {
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('llm_calls') WHERE name = ?1",
+            [column],
+            |row| row.get(0),
+        )?;
+        if present == 0 {
+            conn.execute_batch(&format!(
+                "ALTER TABLE llm_calls ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    conn.execute_batch(QUALIFICATIONS)?;
+    Ok(())
 }
 
 fn is_failure(outcome: TrialOutcome) -> bool {
@@ -1065,12 +1166,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_1() {
-        let version: i64 = store()
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 1);
+    fn schema_version_is_2() {
+        assert_eq!(version(&store().conn), 2);
+    }
+
+    fn version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -1079,11 +1181,189 @@ mod tests {
         let path = dir.path().join("history.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 2")
+            .execute_batch("PRAGMA user_version = 3")
             .unwrap();
         assert!(matches!(
             HistoryStore::open(&path),
-            Err(StoreError::Version(2))
+            Err(StoreError::Version(3))
         ));
+        assert_eq!(version(&Connection::open(&path).unwrap()), 3);
+    }
+
+    /// The tables of a database made before the exam verdicts were kept and
+    /// before failed calls were stored with their kind.
+    const OLD_V1: &str = "
+        CREATE TABLE llm_calls (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, provider TEXT NOT NULL,
+            model TEXT, purpose TEXT NOT NULL, prompt_tokens INTEGER,
+            completion_tokens INTEGER, cost_usd REAL, request_json TEXT NOT NULL,
+            response_text TEXT NOT NULL, ok INTEGER NOT NULL
+        );
+        CREATE TABLE plans (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, goal TEXT NOT NULL,
+            json TEXT NOT NULL
+        );
+        CREATE TABLE decisions (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, json TEXT NOT NULL,
+            review_json TEXT NOT NULL
+        );
+        CREATE TABLE trials (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, goal TEXT NOT NULL,
+            knob TEXT NOT NULL, value INTEGER NOT NULL, outcome TEXT NOT NULL
+        );
+        CREATE TABLE windows (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, phase_id TEXT NOT NULL,
+            json TEXT NOT NULL
+        );
+        CREATE TABLE baseline (
+            id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, at_factory INTEGER NOT NULL,
+            json TEXT NOT NULL
+        );
+        CREATE TABLE session (key TEXT PRIMARY KEY, json TEXT NOT NULL);
+        INSERT INTO llm_calls (at_ms, provider, model, purpose, request_json, response_text, ok)
+            VALUES (1796688600000, 'openrouter', 'm', 'plan', '[]', 'old answer', 1);
+        INSERT INTO trials (at_ms, goal, knob, value, outcome)
+            VALUES (1796688600000, 'cool_quiet', 'cpu.co.core0', -5, 'passed');
+        PRAGMA user_version = 1;";
+
+    fn old_database(schema: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(schema)
+            .unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_v1_database_is_migrated_and_keeps_its_rows() {
+        let (_dir, path) = old_database(OLD_V1);
+
+        let store = HistoryStore::open(&path).unwrap();
+
+        assert_eq!(version(&store.conn), 2);
+        // What was there is still there.
+        assert_eq!(store.trials().unwrap().len(), 1);
+        assert_eq!(store.calls_on_day(1_796_688_600_000).unwrap(), 1);
+        // A failed call can now be stored with its kind.
+        store
+            .record_call(
+                "openrouter",
+                &failed_call(CallFailure::Http { status: 401 }),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            store.call_failures().unwrap(),
+            [None, Some(CallFailure::Http { status: 401 })]
+        );
+        // And a verdict can be kept.
+        assert!(!store.is_qualified("openrouter", "m").unwrap());
+        store
+            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW)
+            .unwrap();
+        assert!(store.is_qualified("openrouter", "m").unwrap());
+        drop(store);
+
+        // Opened again, it is a v2 database and is left as it is.
+        let again = HistoryStore::open(&path).unwrap();
+        assert_eq!(version(&again.conn), 2);
+        assert!(again.is_qualified("openrouter", "m").unwrap());
+        assert_eq!(again.trials().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_v1_database_that_already_has_the_call_columns_is_migrated() {
+        // Made by a build that had the columns but not the verdict table.
+        let schema = OLD_V1
+            .replace("ok INTEGER NOT NULL", "ok INTEGER NOT NULL, failure TEXT")
+            .replace(
+                "response_text TEXT NOT NULL,",
+                "response_text TEXT NOT NULL, http_status INTEGER,",
+            );
+        let (_dir, path) = old_database(&schema);
+
+        let store = HistoryStore::open(&path).unwrap();
+
+        assert_eq!(version(&store.conn), 2);
+        store
+            .record_call("openrouter", &failed_call(CallFailure::Timeout), NOW)
+            .unwrap();
+        store
+            .record_qualification("openrouter", "m", false, "failed: x", NOW)
+            .unwrap();
+        assert_eq!(store.qualifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_v2_database_is_opened_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let first = HistoryStore::open(&path).unwrap();
+        first
+            .record_qualification("groq", "m", true, "all 3 situations passed", NOW)
+            .unwrap();
+        drop(first);
+
+        let second = HistoryStore::open(&path).unwrap();
+
+        assert_eq!(version(&second.conn), 2);
+        assert!(second.is_qualified("groq", "m").unwrap());
+    }
+
+    const NOW: u64 = 1_796_688_600_000;
+
+    #[test]
+    fn verdicts_are_kept_per_provider_and_model_and_the_latest_counts() {
+        let store = store();
+        assert!(!store.is_qualified("openrouter", "m").unwrap());
+        assert_eq!(store.qualifications().unwrap(), []);
+
+        store
+            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW)
+            .unwrap();
+        assert!(store.is_qualified("openrouter", "m").unwrap());
+        // Another model or another provider has not been examined.
+        assert!(!store.is_qualified("openrouter", "n").unwrap());
+        assert!(!store.is_qualified("groq", "m").unwrap());
+
+        // An exam that was failed later takes the verdict back; one that was
+        // passed after that gives it again.
+        store
+            .record_qualification(
+                "openrouter",
+                "m",
+                false,
+                "failed: retreat_after_mce",
+                NOW + 1,
+            )
+            .unwrap();
+        assert!(!store.is_qualified("openrouter", "m").unwrap());
+        store
+            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW + 2)
+            .unwrap();
+        assert!(store.is_qualified("openrouter", "m").unwrap());
+
+        let all = store.qualifications().unwrap();
+        let verdicts: Vec<_> = all.iter().map(|q| (q.at_ms, q.passed)).collect();
+        assert_eq!(verdicts, [(NOW, true), (NOW + 1, false), (NOW + 2, true)]);
+        assert_eq!(all[1].provider, "openrouter");
+        assert_eq!(all[1].model, "m");
+        assert_eq!(all[1].summary, "failed: retreat_after_mce");
+    }
+
+    #[test]
+    fn exam_calls_are_stored_with_their_purpose() {
+        let store = store();
+        let mut exam_call = call(Some(0.5));
+        exam_call.purpose = aituner_ai::Purpose::Qualification;
+        store.record_call("openrouter", &exam_call, NOW).unwrap();
+        let purpose: String = store
+            .conn
+            .query_row("SELECT purpose FROM llm_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(purpose, "qualification");
+        assert_eq!(store.calls_on_day(NOW).unwrap(), 1);
     }
 }

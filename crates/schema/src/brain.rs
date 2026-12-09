@@ -106,6 +106,8 @@ pub enum WaitReason {
     HwdMonitorOnly,
     HwdGuardTripped,
     InvalidAnswer,
+    /// The model failed the qualification exam. Only a new start tries again.
+    ModelNotQualified,
     /// A test run could not be carried out or observed.
     BenchFailed,
 }
@@ -150,6 +152,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&WaitReason::CallLimit).unwrap(),
             r#""call_limit""#
+        );
+        assert_eq!(
+            serde_json::to_string(&WaitReason::ModelNotQualified).unwrap(),
+            r#""model_not_qualified""#
         );
     }
 
