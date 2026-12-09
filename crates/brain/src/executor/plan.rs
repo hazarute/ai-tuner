@@ -252,8 +252,12 @@ impl Executor {
             return;
         };
         // Hardware errors from before there was anything to test are not
-        // about this plan.
-        session.last_check_ms = now;
+        // about this plan. A look that was already made stays where it is:
+        // what was logged since is not read yet, and a kept value may be to
+        // blame for it, whatever plan comes.
+        if session.last_check_ms == 0 {
+            session.last_check_ms = now;
+        }
         session.plan = Some(plan);
         session.phase_index = 0;
         session.done_knobs.clear();

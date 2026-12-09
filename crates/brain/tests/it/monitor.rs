@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, TrialOutcome};
-use aituner_brain::{Clock, HistoryStore, IdleGate, PendingTrial, Session, SocketHwdClient};
+use aituner_brain::{
+    Clock, Command, HistoryStore, IdleGate, PendingTrial, Session, SocketHwdClient,
+};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{KnobChange, KnobId, Stage, TestMode, WaitReason};
+use aituner_schema::{Goal, KnobChange, KnobId, Stage, TestMode, WaitReason};
 
 use crate::executor::{
     Parts, Rig, START, START_MS, good_model, outcomes, until, until_planned, until_waiting,
@@ -223,6 +225,38 @@ async fn a_step_back_inside_the_daemons_margin_goes_to_the_edge_of_it() {
             (C2.to_string(), -8, TrialOutcome::SteppedBack),
         ]
     );
+}
+
+/// A machine check at a kept value that the model was not told about yet
+/// must still be read after the user changes the goal and a new plan comes.
+#[tokio::test]
+async fn an_error_at_a_kept_value_survives_a_goal_change() {
+    let mut w = Watched::new(FakeProvider::responder(good_model), &[C2], &[C2]).await;
+    w.session.last_check_ms = START_MS - 60_000;
+    let bench = ScriptedBench::new(Vec::new());
+    bench
+        .log()
+        .lock()
+        .unwrap()
+        .push(mce_at(10, START_MS - 30_000));
+    let mut h = w.spawn(bench);
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    until(&mut h, |s| {
+        s.stage == Stage::Monitoring
+            && records(&w.rig)
+                .iter()
+                .any(|r| r.2 == TrialOutcome::SteppedBack)
+    })
+    .await;
+
+    let c2 = C2.to_string();
+    let c2_records: Vec<_> = records(&w.rig).into_iter().filter(|r| r.0 == c2).collect();
+    assert_eq!(c2_records[0], (c2.clone(), -10, TrialOutcome::Mce));
+    assert_eq!(c2_records[1].2, TrialOutcome::SteppedBack);
 }
 
 #[tokio::test]
