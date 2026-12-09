@@ -268,6 +268,21 @@ impl Executor {
         if self.inbox.is_pending() {
             return Ok(());
         }
+        // The wait for the user can be long, and a verdict may have been
+        // written meanwhile.
+        match self.has_failed_exam() {
+            Ok(false) => {}
+            Ok(true) => {
+                drop(hold);
+                self.drop_trial_of_failed_model().await;
+                return Ok(());
+            }
+            Err(blocked) => {
+                drop(hold);
+                self.hold_back(blocked).await;
+                return Ok(());
+            }
+        }
         self.publish(Stage::Testing, None);
         // Taken before the look at the log, so that no time falls between.
         let applied_ms = self.clock.now_unix_ms();

@@ -1236,6 +1236,28 @@ async fn idle_only_waits_before_apply() {
 }
 
 #[tokio::test]
+async fn a_failed_exam_written_during_the_idle_wait_keeps_the_candidate_off() {
+    let away = Away::new(Activity::Active, TestMode::IdleOnly, two_patterns()).await;
+    let mut h = away.spawn(ScriptedBench::new(Vec::new()));
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    // By hand the model failed the exam while the trial waited for the user
+    // to go away.
+    let cfg = crate::executor::config();
+    away.rig
+        .store()
+        .record_qualification(&cfg.provider, &cfg.model, false, "by hand", START_MS + 1)
+        .unwrap();
+
+    away.user.set(AWAY);
+    until_waiting(&mut h, WaitReason::ModelNotQualified).await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(away.calls.count("apply_candidate"), 0);
+    assert!(away.rig.session().trial.is_none());
+    assert_eq!(away.rig.requests(), 0);
+}
+
+#[tokio::test]
 async fn factory_reset_during_the_idle_wait_is_seen_before_applying() {
     let away = Away::new(Activity::Active, TestMode::IdleOnly, two_patterns()).await;
     let mut h = away.spawn(ScriptedBench::new(Vec::new()));

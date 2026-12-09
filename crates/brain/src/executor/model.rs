@@ -81,7 +81,11 @@ impl Executor {
             // only over the very verdict it saw: neither a restart nor a
             // verdict written since does.
             Some((row, false)) if !self.may_retry_over(row) => {
-                return Err(Blocked::until_command(WaitReason::ModelNotQualified));
+                let blocked = Blocked::until_command(WaitReason::ModelNotQualified);
+                // Kept until a start, so that a verdict written meanwhile
+                // does not free a brain that is watching the hardware.
+                self.model_wait = Some((blocked, self.clock.now_unix_ms()));
+                return Err(blocked);
             }
             Some((_, false)) | None => {}
         }
@@ -115,13 +119,10 @@ impl Executor {
             .is_some_and(|s| s.retry_exam == Some(row))
     }
 
-    /// Whether the model that is asked has failed its exam.
-    pub(super) fn has_failed_exam(&self) -> bool {
-        matches!(
-            self.store
-                .latest_verdict(&self.cfg.provider, &self.cfg.model),
-            Ok(Some((_, false)))
-        )
+    /// Whether the model that is asked has failed its exam. A history that
+    /// cannot be read closes the gate here too.
+    pub(super) fn has_failed_exam(&self) -> Result<bool, Blocked> {
+        Ok(matches!(self.latest_verdict()?, Some((_, false))))
     }
 
     /// Keeps a passed verdict that could not be written before. The exam is

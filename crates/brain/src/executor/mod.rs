@@ -278,9 +278,16 @@ impl Executor {
         }
         if !planless && trial {
             // What a model that failed its exam decided is not carried out.
-            if self.has_failed_exam() {
-                self.drop_trial_of_failed_model().await;
-                return Ok(());
+            match self.has_failed_exam() {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.drop_trial_of_failed_model().await;
+                    return Ok(());
+                }
+                Err(blocked) => {
+                    self.hold_back(blocked).await;
+                    return Ok(());
+                }
             }
             return self.run_trial().await;
         }
