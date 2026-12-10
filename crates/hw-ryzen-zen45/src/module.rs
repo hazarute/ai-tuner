@@ -11,8 +11,8 @@ use crate::cores::{self, CoreAddr, CoreInfo};
 use crate::smu::{self, SmuStatus};
 use crate::table::{self, Family, PmLayout, Verified};
 
-const CO_HW_MIN: i32 = -50;
-const CO_HW_MAX: i32 = 50;
+pub(crate) const CO_HW_MIN: i32 = -50;
+pub(crate) const CO_HW_MAX: i32 = 50;
 const BOOST_HW_MIN: i32 = 2000;
 const BOOST_HW_MAX: i32 = 6500;
 const PM_POLL_PAUSE: Duration = Duration::from_millis(100);

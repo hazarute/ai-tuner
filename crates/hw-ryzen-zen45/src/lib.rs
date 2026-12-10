@@ -12,4 +12,7 @@ pub mod sysfs;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
 
+#[cfg(feature = "probe")]
+pub mod probe;
+
 pub use module::RyzenModule;

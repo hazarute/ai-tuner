@@ -95,7 +95,12 @@ name = "aituner-hw-ryzen-zen45"
 version = "0.1.0"
 dependencies = [
  "aituner-hw-api",
+ "aituner-platform",
+ "aituner-platform-linux",
  "aituner-schema",
+ "clap",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

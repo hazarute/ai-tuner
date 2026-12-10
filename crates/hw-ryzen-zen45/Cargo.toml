@@ -8,12 +8,28 @@ description = "AMD Ryzen Zen 4 / Zen 5 SMU hardware module for AI Tuner"
 
 [features]
 testing = []
-probe = []
+probe = [
+    "dep:clap",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:aituner-platform",
+    "dep:aituner-platform-linux",
+]
 
 [dependencies]
 aituner-hw-api = { path = "../hw-api" }
 aituner-schema = { path = "../schema" }
 thiserror.workspace = true
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+aituner-platform = { path = "../platform", optional = true }
+aituner-platform-linux = { path = "../platform-linux", optional = true }
+
+[[bin]]
+name = "aituner-ryzen-probe"
+path = "src/bin/aituner-ryzen-probe.rs"
+required-features = ["probe"]
 
 [dev-dependencies]
 tempfile.workspace = true
