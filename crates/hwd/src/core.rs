@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::time::Instant;
 
@@ -26,7 +27,7 @@ use aituner_schema::{
 
 use crate::config::HwdConfig;
 use crate::guard;
-use crate::store::{self, CandidateFile, EventLog, OwnChange, Store};
+use crate::store::{self, BootFile, CandidateFile, EventLog, OwnChange, Store};
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
@@ -40,6 +41,8 @@ pub(crate) enum MonitorReason {
     HardwareChanged,
     /// The saved factory values could not be read.
     FactoryCorrupt,
+    /// Factory values are missing after a write already happened this boot.
+    RestartNeeded,
     /// Restoring LKG and factory both failed. Only in this case does a
     /// factory reset still try to write factory values.
     RevertFailed,
@@ -193,6 +196,12 @@ pub struct Hwd {
     /// Set from the moment the computer goes to sleep until hwd has
     /// re-applied its values after waking; candidates are refused meanwhile.
     pub(crate) sleeping: bool,
+    /// Current boot identifier from `KernelLog::boot_id()`, when known and non-empty.
+    pub(crate) boot_id: Option<String>,
+    /// Real-hardware knob values captured before any write in this boot.
+    pub(crate) boot_values: Values,
+    /// Whether a valid `boot.json` for this boot has been persisted.
+    pub(crate) boot_written_this_boot: bool,
 }
 
 impl Hwd {
@@ -204,6 +213,11 @@ impl Hwd {
         let mut h =
             Self::assemble(modules, store, cfg, Instant::now()).expect("test hardware sets up");
         let factory = h.read_hardware().expect("test hardware reads");
+        h.boot_values = factory
+            .iter()
+            .filter(|(id, _)| h.is_real_knob(id))
+            .map(|(id, &v)| (id.clone(), v))
+            .collect();
         h.lkg = factory.clone();
         h.on_hardware = factory.clone();
         h.factory = factory;
@@ -261,6 +275,9 @@ impl Hwd {
             lkg_applied_at: None,
             lkg_restart_pending: false,
             sleeping: false,
+            boot_id: None,
+            boot_values: Values::new(),
+            boot_written_this_boot: false,
         })
     }
 
@@ -846,6 +863,16 @@ impl Hwd {
             return Err(WriteFailure::Hardware(format!("unknown knob {id}")));
         };
         let (index, readback) = (*index, spec.readback);
+        let real_hardware = self.modules[index].real_hardware();
+        if real_hardware
+            && !self.boot_written_this_boot
+            && let Err(e) = self.write_boot_marker()
+        {
+            return Err(WriteFailure::Hardware(format!(
+                "cannot save {}: {e}",
+                store::BOOT
+            )));
+        }
         let module = &mut self.modules[index];
         if let Err(e) = module.write_knob(id, value) {
             // The value on the hardware may have changed anyway; take what a
@@ -1017,6 +1044,48 @@ impl Hwd {
     pub(crate) fn log(&mut self, kind: EventKind) {
         if let Err(e) = self.events.push(kind) {
             eprintln!("hwd: cannot record event: {e}");
+        }
+    }
+
+    /// Whether `id` belongs to a `real_hardware()` module.
+    #[cfg(test)]
+    pub(crate) fn is_real_knob(&self, id: &KnobId) -> bool {
+        self.knobs
+            .get(id)
+            .is_some_and(|(idx, _)| self.modules[*idx].real_hardware())
+    }
+
+    /// All exposed knob ids belonging to `real_hardware()` modules.
+    pub(crate) fn real_knob_ids(&self) -> Vec<KnobId> {
+        self.knobs
+            .iter()
+            .filter(|(_, (idx, _))| self.modules[*idx].real_hardware())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Persists `boot.json` to `state_dir` (must succeed) and `runtime_dir`
+    /// (best effort with warning to stderr).
+    pub(crate) fn write_boot_marker(&mut self) -> io::Result<()> {
+        let file = BootFile {
+            boot_id: self.boot_id.clone().unwrap_or_default(),
+            values: self.boot_values.clone(),
+        };
+        self.store.write_json(store::BOOT, &file)?;
+        self.boot_written_this_boot = true;
+        self.write_runtime_boot_marker(&file);
+        Ok(())
+    }
+
+    /// Writes `boot.json` to `runtime_dir`, logging a warning on failure.
+    pub(crate) fn write_runtime_boot_marker(&self, file: &BootFile) {
+        let path = self.cfg.runtime_dir.join(store::BOOT);
+        let res = fs::create_dir_all(&self.cfg.runtime_dir).and_then(|()| {
+            let bytes = serde_json::to_vec_pretty(file)?;
+            store::atomic_write(&path, &bytes)
+        });
+        if let Err(e) = res {
+            eprintln!("hwd: cannot write {}: {e}", path.display());
         }
     }
 }
@@ -1683,6 +1752,9 @@ mod tests {
         fn hardware_id(&self) -> String {
             self.0.hardware_id()
         }
+        fn real_hardware(&self) -> bool {
+            self.0.real_hardware()
+        }
         fn writable(&self) -> bool {
             false
         }
@@ -1848,6 +1920,9 @@ mod tests {
         fn hardware_id(&self) -> String {
             self.id.to_string()
         }
+        fn real_hardware(&self) -> bool {
+            false
+        }
         fn writable(&self) -> bool {
             !self.knobs.is_empty()
         }
@@ -1985,6 +2060,9 @@ mod tests {
         }
         fn hardware_id(&self) -> String {
             self.inner.hardware_id()
+        }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
         }
         fn writable(&self) -> bool {
             self.inner.writable()

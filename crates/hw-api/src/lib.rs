@@ -25,6 +25,10 @@ pub trait HwModule: Send {
     fn name(&self) -> &str;
     /// Identifier of the concrete hardware this module drives.
     fn hardware_id(&self) -> String;
+    /// Whether this module drives real hardware (rather than a simulator or test fake).
+    fn real_hardware(&self) -> bool {
+        true
+    }
     /// Whether knobs can be written. When false, `knobs()` is empty.
     fn writable(&self) -> bool;
     /// Knobs this module exposes.

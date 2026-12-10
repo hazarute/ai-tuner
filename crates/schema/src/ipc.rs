@@ -347,12 +347,30 @@ mod tests {
             },
             EventKind::ChangeRejected {
                 error: ApiError::KnobRejected {
-                    knob,
+                    knob: knob.clone(),
                     rejection: Rejection::MarginTooSmall {
                         failed_at: -30,
                         min_margin_steps: 3,
                     },
                 },
+            },
+            EventKind::FactoryOutOfRange {
+                knob: knob.clone(),
+                factory: -45,
+                min: -40,
+                max: 10,
+            },
+            EventKind::LkgOutOfRange {
+                knob: knob.clone(),
+                lkg: -45,
+            },
+            EventKind::RestartNeeded {
+                reason: "factory unknown after a write this boot".into(),
+            },
+            EventKind::BiosLimitLowered {
+                knob,
+                factory: 1000,
+                now: 200,
             },
         ]
     }

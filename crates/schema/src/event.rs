@@ -86,6 +86,32 @@ pub enum EventKind {
     UncleanBootAtLkg {
         lkg_is_factory: bool,
     },
+    /// A knob's saved factory value lies outside its safe or hardware range,
+    /// so the knob is hidden for this run.
+    FactoryOutOfRange {
+        knob: KnobId,
+        factory: i32,
+        min: i32,
+        max: i32,
+    },
+    /// A knob's saved last-known-good value is invalid for this run and was
+    /// reset to factory.
+    LkgOutOfRange {
+        knob: KnobId,
+        lkg: i32,
+    },
+    /// Factory values are missing after hardware was already written in this
+    /// boot; a reboot is needed before tuning can continue.
+    RestartNeeded {
+        reason: String,
+    },
+    /// BIOS lowered a `never_above_factory` knob below the stored factory
+    /// value; this run caps the knob at `now`.
+    BiosLimitLowered {
+        knob: KnobId,
+        factory: i32,
+        now: i32,
+    },
 }
 
 /// Kind of hardware error found in a kernel log.

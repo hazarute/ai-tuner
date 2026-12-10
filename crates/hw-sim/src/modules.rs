@@ -232,6 +232,9 @@ macro_rules! sim_module {
             fn hardware_id(&self) -> String {
                 self.0.hardware_id.clone()
             }
+            fn real_hardware(&self) -> bool {
+                false
+            }
             fn writable(&self) -> bool {
                 self.0.writable
             }

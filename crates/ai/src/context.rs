@@ -123,6 +123,24 @@ pub enum EventBrief {
     UncleanBootAtLkg {
         lkg_is_factory: bool,
     },
+    FactoryOutOfRange {
+        knob: KnobId,
+        factory: i32,
+        min: i32,
+        max: i32,
+    },
+    LkgOutOfRange {
+        knob: KnobId,
+        lkg: i32,
+    },
+    RestartNeeded {
+        reason: String,
+    },
+    BiosLimitLowered {
+        knob: KnobId,
+        factory: i32,
+        now: i32,
+    },
 }
 
 impl From<&EventKind> for EventBrief {
@@ -183,6 +201,29 @@ impl From<&EventKind> for EventBrief {
             },
             EventKind::UncleanBootAtLkg { lkg_is_factory } => Self::UncleanBootAtLkg {
                 lkg_is_factory: *lkg_is_factory,
+            },
+            EventKind::FactoryOutOfRange {
+                knob,
+                factory,
+                min,
+                max,
+            } => Self::FactoryOutOfRange {
+                knob: knob.clone(),
+                factory: *factory,
+                min: *min,
+                max: *max,
+            },
+            EventKind::LkgOutOfRange { knob, lkg } => Self::LkgOutOfRange {
+                knob: knob.clone(),
+                lkg: *lkg,
+            },
+            EventKind::RestartNeeded { reason } => Self::RestartNeeded {
+                reason: reason.clone(),
+            },
+            EventKind::BiosLimitLowered { knob, factory, now } => Self::BiosLimitLowered {
+                knob: knob.clone(),
+                factory: *factory,
+                now: *now,
             },
         }
     }
@@ -353,6 +394,24 @@ mod tests {
             EventKind::GuardAcknowledged,
             EventKind::UncleanBootAtLkg {
                 lkg_is_factory: true,
+            },
+            EventKind::FactoryOutOfRange {
+                knob: knob(),
+                factory: -45,
+                min: -40,
+                max: 10,
+            },
+            EventKind::LkgOutOfRange {
+                knob: knob(),
+                lkg: -45,
+            },
+            EventKind::RestartNeeded {
+                reason: "factory unknown after a write this boot".into(),
+            },
+            EventKind::BiosLimitLowered {
+                knob: knob(),
+                factory: 1000,
+                now: 200,
             },
         ] {
             assert_eq!(

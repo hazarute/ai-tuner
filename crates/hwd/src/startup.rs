@@ -4,7 +4,9 @@
 //! A candidate is never applied at boot. hwd applies LKG, or factory values
 //! while the boot-loop guard is tripped.
 
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::Instant;
 
 use aituner_hw_api::HwModule;
@@ -15,7 +17,7 @@ use serde::de::DeserializeOwned;
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
 use crate::store::{
-    self, CandidateMarker, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
+    self, BootFile, CandidateMarker, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
 };
 
 /// Why hwd could not start.
@@ -78,7 +80,12 @@ impl Hwd {
     ) -> Result<Hwd, StartError> {
         let store = Store::open(&cfg.state_dir)?;
         let mut h = Hwd::assemble(modules, store, cfg.clone(), now)?;
+        h.boot_id = kernel_log.boot_id().filter(|id| !id.is_empty());
         let (first_start, saved_factory) = h.load_factory()?;
+        if !h.factory_unknown() && !h.monitor_only() {
+            h.prepare_boot_values()?;
+            h.apply_bios_lowered_limits();
+        }
 
         let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
         // A marker in the earlier format holds every knob exposed when it was
@@ -106,9 +113,12 @@ impl Hwd {
         h.store.remove(store::CLEAN)?;
         h.store.remove(store::LKG_STABLE)?;
 
-        if h.goal != Some(Goal::PushLimits) && !h.factory_unknown() {
-            h.lower_raised_lkg_at_boot()
-                .map_err(|e| io::Error::other(e.to_string()))?;
+        if !h.factory_unknown() {
+            if h.goal != Some(Goal::PushLimits) {
+                h.lower_raised_lkg_at_boot()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            h.validate_startup_ranges()?;
         }
 
         if !h.monitor_only() {
@@ -251,6 +261,13 @@ impl Hwd {
     /// hardware at all) and stand in the way of the first start that has
     /// them.
     fn capture_factory(&mut self) -> Result<(bool, Values), StartError> {
+        if !self.real_knob_ids().is_empty() && self.load_valid_boot_file().is_some() {
+            self.enter_monitor_only(MonitorReason::RestartNeeded);
+            self.log(EventKind::RestartNeeded {
+                reason: "factory unknown after a write this boot".into(),
+            });
+            return Ok((false, Values::new()));
+        }
         let values = self.read_hardware()?;
         if !self.knobs.is_empty() {
             let file = FactoryFile {
@@ -264,13 +281,188 @@ impl Hwd {
         Ok((true, values))
     }
 
-    /// Whether the factory values are unknown (damaged file or other
-    /// hardware). hwd writes nothing then.
+    /// Whether the factory values are unknown (damaged file, other hardware,
+    /// or missing after a write this boot). hwd writes nothing then.
     fn factory_unknown(&self) -> bool {
         matches!(
             self.monitor,
-            Some(MonitorReason::HardwareChanged | MonitorReason::FactoryCorrupt)
+            Some(
+                MonitorReason::HardwareChanged
+                    | MonitorReason::FactoryCorrupt
+                    | MonitorReason::RestartNeeded
+            )
         )
+    }
+
+    fn load_valid_boot_file(&self) -> Option<LoadedBoot> {
+        let boot_id = self.boot_id.as_deref();
+        let state_file = if boot_id.is_some() {
+            read_boot_file(&self.store.path(store::BOOT))
+                .filter(|f| is_valid_boot_file(boot_id, f, false))
+        } else {
+            None
+        };
+        let runtime_file = read_boot_file(&self.cfg.runtime_dir.join(store::BOOT))
+            .filter(|f| is_valid_boot_file(boot_id, f, true));
+        let state_valid = state_file.is_some();
+        let runtime_valid = runtime_file.is_some();
+        let file = state_file.or(runtime_file)?;
+        Some(LoadedBoot {
+            file,
+            state_valid,
+            runtime_valid,
+        })
+    }
+
+    /// Loads existing `boot.json` values for `real_hardware()` modules or
+    /// reads current values from hardware before any write.
+    fn prepare_boot_values(&mut self) -> Result<(), StartError> {
+        let real_ids = self.real_knob_ids();
+        if real_ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(loaded) = self.load_valid_boot_file() {
+            self.boot_written_this_boot = true;
+            self.boot_values = loaded.file.values;
+            let missing: Vec<KnobId> = real_ids
+                .into_iter()
+                .filter(|id| !self.boot_values.contains_key(id))
+                .collect();
+            let added = if missing.is_empty() {
+                false
+            } else {
+                let extra = self.read_knobs(&missing)?;
+                self.boot_values.extend(extra);
+                true
+            };
+            if added || !loaded.state_valid {
+                self.write_boot_marker()?;
+            } else if !loaded.runtime_valid {
+                let file = BootFile {
+                    boot_id: self.boot_id.clone().unwrap_or_default(),
+                    values: self.boot_values.clone(),
+                };
+                self.write_runtime_boot_marker(&file);
+            }
+        } else {
+            self.boot_written_this_boot = false;
+            let mut values = Values::new();
+            let mut to_read = Vec::new();
+            for id in real_ids {
+                if let Some(&v) = self.on_hardware.get(&id) {
+                    values.insert(id, v);
+                } else {
+                    to_read.push(id);
+                }
+            }
+            if !to_read.is_empty() {
+                values.extend(self.read_knobs(&to_read)?);
+            }
+            self.boot_values = values;
+        }
+        Ok(())
+    }
+
+    /// Caps `never_above_factory` knobs of `real_hardware()` modules to
+    /// `min(stored_factory, boot_value)` for this run without modifying
+    /// `factory.json`.
+    fn apply_bios_lowered_limits(&mut self) {
+        let mut lowered = Vec::new();
+        for (id, (index, spec)) in &self.knobs {
+            if !spec.never_above_factory || !self.modules[*index].real_hardware() {
+                continue;
+            }
+            let Some(&stored_factory) = self.factory.get(id) else {
+                continue;
+            };
+            let Some(&boot_value) = self.boot_values.get(id) else {
+                continue;
+            };
+            if boot_value < stored_factory {
+                lowered.push((id.clone(), stored_factory, boot_value));
+            }
+        }
+        for (id, stored_factory, boot_value) in lowered {
+            self.factory.insert(id.clone(), boot_value);
+            self.log(EventKind::BiosLimitLowered {
+                knob: id,
+                factory: stored_factory,
+                now: boot_value,
+            });
+        }
+    }
+
+    /// Per-knob factory and LKG range checks at startup, before any hardware
+    /// write.
+    fn validate_startup_ranges(&mut self) -> Result<(), StartError> {
+        let mut bad_factory = Vec::new();
+        for (id, (_, spec)) in &self.knobs {
+            let Some(&factory) = self.factory.get(id) else {
+                continue;
+            };
+            if factory < spec.safe_min
+                || factory > spec.safe_max
+                || factory < spec.hw_min
+                || factory > spec.hw_max
+            {
+                let min = spec.safe_min.max(spec.hw_min);
+                let max = spec.safe_max.min(spec.hw_max);
+                bad_factory.push((id.clone(), factory, min, max));
+            }
+        }
+        for (id, factory, min, max) in bad_factory {
+            self.knobs.remove(&id);
+            self.factory.remove(&id);
+            self.lkg.remove(&id);
+            self.on_hardware.remove(&id);
+            self.log(EventKind::FactoryOutOfRange {
+                knob: id,
+                factory,
+                min,
+                max,
+            });
+        }
+        if self.knobs.is_empty() {
+            self.enter_monitor_only(MonitorReason::NoWritableKnob);
+            return Ok(());
+        }
+
+        let mut bad_lkg = Vec::new();
+        for (id, (_, spec)) in &self.knobs {
+            let Some(&factory) = self.factory.get(id) else {
+                continue;
+            };
+            let Some(&lkg) = self.lkg.get(id) else {
+                continue;
+            };
+            if lkg == factory {
+                continue;
+            }
+            let off_step = (i64::from(lkg) - i64::from(factory))
+                .checked_rem(i64::from(spec.step))
+                .is_none_or(|r| r != 0);
+            let bounds = crate::guard::effective_bounds(spec, factory, self.goal);
+            if lkg < spec.safe_min
+                || lkg > spec.safe_max
+                || off_step
+                || lkg < bounds.min
+                || lkg > bounds.max
+            {
+                bad_lkg.push((id.clone(), factory, lkg));
+            }
+        }
+        if !bad_lkg.is_empty() {
+            let mut next_lkg = self.lkg.clone();
+            for (id, factory, _) in &bad_lkg {
+                next_lkg.insert(id.clone(), *factory);
+            }
+            self.store.write_json(store::LKG, &next_lkg)?;
+            self.lkg = next_lkg;
+            for (id, _, lkg) in bad_lkg {
+                self.log(EventKind::LkgOutOfRange { knob: id, lkg });
+            }
+        }
+        Ok(())
     }
 
     /// Reads a state file. A missing file gives `None`; a damaged one gives
@@ -447,6 +639,24 @@ impl Hwd {
     /// Stops writing to hardware for `reason`, keeping an earlier reason.
     fn enter_monitor_only(&mut self, reason: MonitorReason) {
         self.monitor.get_or_insert(reason);
+    }
+}
+
+struct LoadedBoot {
+    file: BootFile,
+    state_valid: bool,
+    runtime_valid: bool,
+}
+
+fn read_boot_file(path: &Path) -> Option<BootFile> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_valid_boot_file(boot_id: Option<&str>, file: &BootFile, from_runtime: bool) -> bool {
+    match boot_id {
+        Some(id) => file.boot_id == id,
+        None => from_runtime,
     }
 }
 
@@ -1619,6 +1829,9 @@ mod tests {
         fn hardware_id(&self) -> String {
             self.0.hardware_id()
         }
+        fn real_hardware(&self) -> bool {
+            self.0.real_hardware()
+        }
         fn writable(&self) -> bool {
             false
         }
@@ -1793,7 +2006,7 @@ mod tests {
     type WriteLog = Arc<Mutex<Vec<(KnobId, i32)>>>;
 
     /// Wraps a module, records every write and fails the next
-    /// `fail_power` writes to the GPU power limit.
+    /// `fail_next` writes to `BOOST` or `POWER`.
     struct Recording {
         inner: Box<dyn HwModule>,
         writes: WriteLog,
@@ -1807,6 +2020,9 @@ mod tests {
         fn hardware_id(&self) -> String {
             self.inner.hardware_id()
         }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
+        }
         fn writable(&self) -> bool {
             self.inner.writable()
         }
@@ -1819,7 +2035,7 @@ mod tests {
         fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
             self.writes.lock().unwrap().push((id.clone(), value));
             let left = self.fail_power.load(Ordering::SeqCst);
-            if id.as_str() == POWER && left > 0 {
+            if (id.as_str() == POWER || id.as_str() == BOOST) && left > 0 {
                 self.fail_power.store(left - 1, Ordering::SeqCst);
                 return Err(HwError::Device("transient write failure".into()));
             }
@@ -1894,7 +2110,7 @@ mod tests {
         // tripped guard.
         let mut lkg = sim_factory();
         lkg.insert(k(C3), -20);
-        lkg.insert(k(POWER), 300);
+        lkg.insert(k(BOOST), 50);
         state(&dir).write_json(store::LKG, &lkg).unwrap();
         let tripped = GuardFile {
             quick_crash_count: 2,
@@ -1920,7 +2136,7 @@ mod tests {
         assert_eq!(h.status().goal, Some(Goal::PushLimits));
         writes.lock().unwrap().clear();
 
-        // Leaving push_limits lowers the power limit; that write fails once,
+        // Leaving push_limits lowers the boost override; that write fails once,
         // which sends hwd through its recovery.
         fail_power.store(1, Ordering::SeqCst);
         let result = h.set_goal(Goal::CoolQuiet);
@@ -1936,7 +2152,7 @@ mod tests {
             assert_eq!(*value, factory[id], "{id} written {value}: {writes:?}");
         }
         assert_eq!(sim.value(&k(C3)), 0);
-        assert_eq!(sim.value(&k(POWER)), 285);
+        assert_eq!(sim.value(&k(BOOST)), 0);
         assert!(h.status().guard_tripped);
         assert!(!h.status().monitor_only);
         assert!(!h.lkg_restart_pending);
@@ -1983,6 +2199,9 @@ mod tests {
         }
         fn hardware_id(&self) -> String {
             self.inner.hardware_id()
+        }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
         }
         fn writable(&self) -> bool {
             self.inner.writable()
@@ -2312,5 +2531,595 @@ mod tests {
         let h = start_with_log(&dir, &NoKernelLog);
         assert!(kernel_events(&h).is_empty());
         assert!(!state(&dir).exists(store::KERNEL_SCAN));
+    }
+
+    struct BootIdLog(Option<String>);
+
+    impl KernelLog for BootIdLog {
+        fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
+            Ok(None)
+        }
+
+        fn errors_since(&self, _since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+            Ok(vec![])
+        }
+
+        fn boot_id(&self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    struct FakeHw {
+        id: String,
+        real: bool,
+        specs: Vec<KnobSpec>,
+        values: Arc<Mutex<BTreeMap<KnobId, i32>>>,
+        writes: WriteLog,
+    }
+
+    impl FakeHw {
+        fn new(
+            id: &str,
+            real: bool,
+            knobs: Vec<(KnobSpec, i32)>,
+        ) -> (Self, Arc<Mutex<BTreeMap<KnobId, i32>>>, WriteLog) {
+            let mut specs = Vec::with_capacity(knobs.len());
+            let mut map = BTreeMap::new();
+            for (spec, val) in knobs {
+                map.insert(spec.id.clone(), val);
+                specs.push(spec);
+            }
+            let values = Arc::new(Mutex::new(map));
+            let writes = WriteLog::default();
+            let hw = Self {
+                id: id.into(),
+                real,
+                specs,
+                values: values.clone(),
+                writes: writes.clone(),
+            };
+            (hw, values, writes)
+        }
+    }
+
+    impl HwModule for FakeHw {
+        fn name(&self) -> &str {
+            &self.id
+        }
+        fn hardware_id(&self) -> String {
+            self.id.clone()
+        }
+        fn real_hardware(&self) -> bool {
+            self.real
+        }
+        fn writable(&self) -> bool {
+            !self.specs.is_empty()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.specs.clone()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.values
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .ok_or_else(|| HwError::UnknownKnob(id.clone()))
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            if !self.specs.iter().any(|s| &s.id == id) {
+                return Err(HwError::UnknownKnob(id.clone()));
+            }
+            self.writes.lock().unwrap().push((id.clone(), value));
+            self.values.lock().unwrap().insert(id.clone(), value);
+            Ok(())
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            Ok(Vec::new())
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            Vec::new()
+        }
+    }
+
+    fn real_cfg(dir: &TempDir) -> HwdConfig {
+        HwdConfig {
+            runtime_dir: dir.path().join("run"),
+            ..cfg(dir)
+        }
+    }
+
+    fn ppt_spec() -> KnobSpec {
+        KnobSpec {
+            id: k("cpu.ppt_w"),
+            unit: aituner_schema::Unit::Watt,
+            step: 1,
+            hw_min: 45,
+            hw_max: 1000,
+            safe_min: 45,
+            safe_max: 1000,
+            max_delta_per_change: 30,
+            stable_direction: aituner_schema::Direction::Decrease,
+            min_margin_steps: 1,
+            above_factory_requires_push_limits: false,
+            never_above_factory: true,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        }
+    }
+
+    fn co_spec(id: &str) -> KnobSpec {
+        KnobSpec {
+            id: k(id),
+            unit: aituner_schema::Unit::Step,
+            step: 1,
+            hw_min: -50,
+            hw_max: 30,
+            safe_min: -40,
+            safe_max: 10,
+            max_delta_per_change: 5,
+            stable_direction: aituner_schema::Direction::Increase,
+            min_margin_steps: 3,
+            above_factory_requires_push_limits: false,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        }
+    }
+
+    #[test]
+    fn factory_outside_safe_range_hides_knob() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = sim_factory();
+        values.insert(k(C3), -45);
+        let saved = FactoryFile {
+            hardware_id: SIM_ID.into(),
+            values,
+        };
+        state(&dir).write_json(store::FACTORY, &saved).unwrap();
+
+        let (modules, _sim) = build(&SimConfig::default());
+        let writes = WriteLog::default();
+        let fail_power = Arc::new(AtomicU32::new(0));
+        let modules: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(Recording {
+                    inner,
+                    writes: writes.clone(),
+                    fail_power: fail_power.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
+
+        assert!(!h.knobs().iter().any(|s| s.spec.id == k(C3)));
+        assert!(kinds(&h).contains(&EventKind::FactoryOutOfRange {
+            knob: k(C3),
+            factory: -45,
+            min: -40,
+            max: 10,
+        }));
+        assert_eq!(file::<FactoryFile>(&dir, store::FACTORY), saved);
+        assert!(
+            !writes.lock().unwrap().iter().any(|(id, _)| id == &k(C3)),
+            "boot wrote hidden knob: {:?}",
+            writes.lock().unwrap()
+        );
+        writes.lock().unwrap().clear();
+        h.factory_reset().unwrap();
+        assert!(
+            !writes.lock().unwrap().iter().any(|(id, _)| id == &k(C3)),
+            "factory_reset wrote hidden knob: {:?}",
+            writes.lock().unwrap()
+        );
+
+        // When no writable knob remains, monitor-only is entered with NoWritableKnob.
+        let single_dir = tempfile::tempdir().unwrap();
+        let (hw, _vals, single_writes) = FakeHw::new("single", false, vec![(co_spec(C3), 35)]);
+        let h_single = Hwd::start(
+            &cfg(&single_dir),
+            vec![Box::new(hw)],
+            &NoKernelLog,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(h_single.status().monitor_only);
+        assert!(h_single.knobs().is_empty());
+        assert!(single_writes.lock().unwrap().is_empty());
+        assert!(kinds(&h_single).contains(&EventKind::FactoryOutOfRange {
+            knob: k(C3),
+            factory: 35,
+            min: -40,
+            max: 10,
+        }));
+    }
+
+    #[test]
+    fn hidden_knob_keeps_others_tunable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = sim_factory();
+        values.insert(k(C3), -45);
+        let saved = FactoryFile {
+            hardware_id: SIM_ID.into(),
+            values,
+        };
+        state(&dir).write_json(store::FACTORY, &saved).unwrap();
+
+        let (mut h, sim) = boot(&dir);
+        assert!(!h.status().monitor_only);
+        assert_eq!(h.knobs().len(), 10);
+        assert!(kinds(&h).contains(&EventKind::FactoryOutOfRange {
+            knob: k(C3),
+            factory: -45,
+            min: -40,
+            max: 10,
+        }));
+
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C4, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        assert_eq!(sim.value(&k(C4)), -5);
+        assert_eq!(
+            h.apply_candidate(&[ch(C3, -5)], now),
+            Err(ApiError::UnknownKnob { knob: k(C3) })
+        );
+    }
+
+    #[test]
+    fn lkg_outside_safe_range_resets_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.shutdown();
+        drop(h);
+
+        let mut bad_lkg = sim_factory();
+        bad_lkg.insert(k(C3), -45);
+        state(&dir).write_json(store::LKG, &bad_lkg).unwrap();
+
+        let (h, sim) = boot(&dir);
+        assert!(kinds(&h).contains(&EventKind::LkgOutOfRange {
+            knob: k(C3),
+            lkg: -45,
+        }));
+        assert_eq!(knob(&h, C3).lkg, 0);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], 0);
+    }
+
+    #[test]
+    fn lkg_off_step_resets_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = boot(&dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.shutdown();
+        drop(h);
+
+        let mut bad_lkg = sim_factory();
+        bad_lkg.insert(k(BOOST), 30);
+        state(&dir).write_json(store::LKG, &bad_lkg).unwrap();
+
+        let (h, sim) = boot(&dir);
+        assert!(kinds(&h).contains(&EventKind::LkgOutOfRange {
+            knob: k(BOOST),
+            lkg: 30,
+        }));
+        assert_eq!(knob(&h, BOOST).lkg, 0);
+        assert_eq!(sim.value(&k(BOOST)), 0);
+        assert_eq!(
+            file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(BOOST)],
+            0
+        );
+    }
+
+    #[test]
+    fn capture_refused_after_write_this_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = store::BootFile {
+            boot_id: "boot-1".into(),
+            values: BTreeMap::from([(k("cpu.ppt_w"), 1000)]),
+        };
+        state(&dir).write_json(store::BOOT, &marker).unwrap();
+
+        let (hw, _vals, writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 800)]);
+        let h = Hwd::start(
+            &real_cfg(&dir),
+            vec![Box::new(hw)],
+            &BootIdLog(Some("boot-1".into())),
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert!(h.status().monitor_only);
+        assert!(!exists(&dir, store::FACTORY));
+        assert!(writes.lock().unwrap().is_empty());
+        assert!(kinds(&h).contains(&EventKind::RestartNeeded {
+            reason: "factory unknown after a write this boot".into(),
+        }));
+    }
+
+    #[test]
+    fn boot_values_written_once_before_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let (hw, _vals, writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(
+            &cfg,
+            vec![Box::new(hw)],
+            &BootIdLog(Some("boot-1".into())),
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert!(!writes.lock().unwrap().is_empty());
+        let expected = store::BootFile {
+            boot_id: "boot-1".into(),
+            values: BTreeMap::from([(k("cpu.ppt_w"), 1000)]),
+        };
+        assert_eq!(file::<store::BootFile>(&dir, store::BOOT), expected);
+        let run_boot: store::BootFile =
+            serde_json::from_slice(&fs::read(cfg.runtime_dir.join(store::BOOT)).unwrap()).unwrap();
+        assert_eq!(run_boot, expected);
+
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        h.apply_candidate(&[ch("cpu.ppt_w", 950)], Instant::now())
+            .unwrap();
+        assert_eq!(file::<store::BootFile>(&dir, store::BOOT), expected);
+        let run_boot_after: store::BootFile =
+            serde_json::from_slice(&fs::read(cfg.runtime_dir.join(store::BOOT)).unwrap()).unwrap();
+        assert_eq!(run_boot_after, expected);
+    }
+
+    #[test]
+    fn service_restart_keeps_boot_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let log = BootIdLog(Some("boot-1".into()));
+
+        let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(&cfg, vec![Box::new(hw)], &log, Instant::now()).unwrap();
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch("cpu.ppt_w", 970)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.shutdown();
+        drop(h);
+        assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 970);
+
+        fs::remove_dir_all(&cfg.runtime_dir).unwrap();
+
+        let hw2 = FakeHw {
+            id: "real-ryzen".into(),
+            real: true,
+            specs: vec![ppt_spec()],
+            values: vals,
+            writes: WriteLog::default(),
+        };
+        let h2 = Hwd::start(&cfg, vec![Box::new(hw2)], &log, Instant::now()).unwrap();
+        assert!(
+            !kinds(&h2)
+                .iter()
+                .any(|e| matches!(e, EventKind::BiosLimitLowered { .. })),
+            "{:?}",
+            kinds(&h2)
+        );
+        assert_eq!(knob(&h2, "cpu.ppt_w").factory, 1000);
+    }
+
+    #[test]
+    fn state_dir_loss_still_refuses_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let log = BootIdLog(None);
+
+        let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(&cfg, vec![Box::new(hw)], &log, Instant::now()).unwrap();
+        h.shutdown();
+        drop(h);
+
+        fs::remove_dir_all(&cfg.state_dir).unwrap();
+
+        let writes2 = WriteLog::default();
+        let hw2 = FakeHw {
+            id: "real-ryzen".into(),
+            real: true,
+            specs: vec![ppt_spec()],
+            values: vals,
+            writes: writes2.clone(),
+        };
+        let h2 = Hwd::start(&cfg, vec![Box::new(hw2)], &log, Instant::now()).unwrap();
+        assert!(h2.status().monitor_only);
+        assert!(!exists(&dir, store::FACTORY));
+        assert!(writes2.lock().unwrap().is_empty());
+        assert!(kinds(&h2).contains(&EventKind::RestartNeeded {
+            reason: "factory unknown after a write this boot".into(),
+        }));
+    }
+
+    #[test]
+    fn stale_boot_id_marker_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let stale = store::BootFile {
+            boot_id: "old-boot".into(),
+            values: BTreeMap::from([(k("cpu.ppt_w"), 1000)]),
+        };
+        state(&dir).write_json(store::BOOT, &stale).unwrap();
+        fs::create_dir_all(&cfg.runtime_dir).unwrap();
+        fs::write(
+            cfg.runtime_dir.join(store::BOOT),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+
+        let (hw, _vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 800)]);
+        let h = Hwd::start(
+            &cfg,
+            vec![Box::new(hw)],
+            &BootIdLog(Some("new-boot".into())),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(!h.status().monitor_only);
+        let expected = store::BootFile {
+            boot_id: "new-boot".into(),
+            values: BTreeMap::from([(k("cpu.ppt_w"), 800)]),
+        };
+        assert_eq!(file::<store::BootFile>(&dir, store::BOOT), expected);
+        let run_boot: store::BootFile =
+            serde_json::from_slice(&fs::read(cfg.runtime_dir.join(store::BOOT)).unwrap()).unwrap();
+        assert_eq!(run_boot, expected);
+        assert_eq!(knob(&h, "cpu.ppt_w").factory, 800);
+    }
+
+    #[test]
+    fn boot_marker_unwritable_blocks_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        fs::create_dir(cfg.state_dir.join("boot.json.tmp")).unwrap();
+
+        let (hw, _vals, writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(
+            &cfg,
+            vec![Box::new(hw)],
+            &BootIdLog(Some("boot-1".into())),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "writes were not blocked: {:?}",
+            writes.lock().unwrap()
+        );
+        assert!(h.factory_reset().is_err());
+        assert!(writes.lock().unwrap().is_empty());
+
+        // When only runtime_dir cannot be written, state_dir succeeds and writes proceed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = real_cfg(&dir2);
+        fs::write(&cfg2.runtime_dir, "not a directory").unwrap();
+        let (hw2, _vals2, writes2) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let h2 = Hwd::start(
+            &cfg2,
+            vec![Box::new(hw2)],
+            &BootIdLog(Some("boot-1".into())),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(!h2.status().monitor_only);
+        assert!(!writes2.lock().unwrap().is_empty());
+        assert!(exists(&dir2, store::BOOT));
+    }
+
+    #[test]
+    fn new_knob_added_to_boot_values_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let log = BootIdLog(Some("boot-1".into()));
+
+        let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(&cfg, vec![Box::new(hw)], &log, Instant::now()).unwrap();
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch("cpu.ppt_w", 970)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.shutdown();
+        drop(h);
+        assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 970);
+
+        vals.lock().unwrap().insert(k(C3), -5);
+        let hw2 = FakeHw {
+            id: "real-ryzen".into(),
+            real: true,
+            specs: vec![ppt_spec(), co_spec(C3)],
+            values: vals,
+            writes: WriteLog::default(),
+        };
+        let _h2 = Hwd::start(&cfg, vec![Box::new(hw2)], &log, Instant::now()).unwrap();
+        let expected = store::BootFile {
+            boot_id: "boot-1".into(),
+            values: BTreeMap::from([(k("cpu.ppt_w"), 1000), (k(C3), -5)]),
+        };
+        assert_eq!(file::<store::BootFile>(&dir, store::BOOT), expected);
+        let run_boot: store::BootFile =
+            serde_json::from_slice(&fs::read(cfg.runtime_dir.join(store::BOOT)).unwrap()).unwrap();
+        assert_eq!(run_boot, expected);
+    }
+
+    #[test]
+    fn bios_lowered_after_capture_is_not_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+
+        let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
+        let mut h = Hwd::start(
+            &cfg,
+            vec![Box::new(hw)],
+            &BootIdLog(Some("boot-1".into())),
+            Instant::now(),
+        )
+        .unwrap();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.shutdown();
+        drop(h);
+
+        // Next boot: BIOS lowered PPT to 200.
+        vals.lock().unwrap().insert(k("cpu.ppt_w"), 200);
+        let hw2 = FakeHw {
+            id: "real-ryzen".into(),
+            real: true,
+            specs: vec![ppt_spec()],
+            values: vals.clone(),
+            writes: WriteLog::default(),
+        };
+        let mut h2 = Hwd::start(
+            &cfg,
+            vec![Box::new(hw2)],
+            &BootIdLog(Some("boot-2".into())),
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert!(kinds(&h2).contains(&EventKind::BiosLimitLowered {
+            knob: k("cpu.ppt_w"),
+            factory: 1000,
+            now: 200,
+        }));
+        let state_ppt = knob(&h2, "cpu.ppt_w");
+        assert_eq!(state_ppt.factory, 200);
+        assert_eq!(state_ppt.effective_max, 200);
+        assert_eq!(
+            h2.apply_candidate(&[ch("cpu.ppt_w", 201)], Instant::now()),
+            Err(ApiError::KnobRejected {
+                knob: k("cpu.ppt_w"),
+                rejection: Rejection::NeverAboveFactory { factory: 200 },
+            })
+        );
+        h2.factory_reset().unwrap();
+        assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 200);
+        assert_eq!(
+            file::<FactoryFile>(&dir, store::FACTORY).values[&k("cpu.ppt_w")],
+            1000
+        );
+    }
+
+    #[test]
+    fn simulator_writes_no_boot_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        let (modules, _sim) = build(&SimConfig::default());
+        let mut h = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(C3, -5)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.shutdown();
+
+        assert!(!exists(&dir, store::BOOT));
+        assert!(!cfg.runtime_dir.join(store::BOOT).exists());
     }
 }

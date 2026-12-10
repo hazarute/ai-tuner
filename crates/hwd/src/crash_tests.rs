@@ -74,6 +74,9 @@ impl HwModule for Rigged {
     fn hardware_id(&self) -> String {
         self.inner.hardware_id()
     }
+    fn real_hardware(&self) -> bool {
+        self.inner.real_hardware()
+    }
     fn writable(&self) -> bool {
         self.inner.writable()
     }

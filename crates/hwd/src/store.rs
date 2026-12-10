@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 /// Factory values captured on first start: `FactoryFile`.
 pub const FACTORY: &str = "factory.json";
+/// Values read from real hardware at the start of this boot: `BootFile`.
+pub const BOOT: &str = "boot.json";
 /// Last-known-good values: `BTreeMap<KnobId, i32>`.
 pub const LKG: &str = "lkg.json";
 /// Currently selected goal.
@@ -48,6 +50,14 @@ const EVENTS_IN_MEMORY: usize = 10_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactoryFile {
     pub hardware_id: String,
+    pub values: BTreeMap<KnobId, i32>,
+}
+
+/// Contents of `BOOT`: the boot id and the hardware values captured before
+/// any write to real hardware in this boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootFile {
+    pub boot_id: String,
     pub values: BTreeMap<KnobId, i32>,
 }
 
@@ -480,6 +490,13 @@ mod tests {
         };
         store.write_json(FACTORY, &factory).unwrap();
         assert_eq!(store.read_json(FACTORY), ReadOutcome::Ok(factory));
+
+        let boot = BootFile {
+            boot_id: "boot-1".into(),
+            values: values(0),
+        };
+        store.write_json(BOOT, &boot).unwrap();
+        assert_eq!(store.read_json(BOOT), ReadOutcome::Ok(boot));
 
         let guard = GuardFile {
             quick_crash_count: 1,

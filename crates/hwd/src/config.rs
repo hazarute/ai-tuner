@@ -36,6 +36,8 @@ pub struct HwdConfig {
     pub socket_path: PathBuf,
     /// Directory holding the persistent state files.
     pub state_dir: PathBuf,
+    /// Directory holding runtime state files (such as `boot.json`).
+    pub runtime_dir: PathBuf,
     /// Permission bits of the socket file.
     pub socket_mode: u32,
     /// Seconds without a heartbeat after which a candidate is taken back.
@@ -60,6 +62,7 @@ impl Default for HwdConfig {
         Self {
             socket_path: PathBuf::from("/run/aituner/hwd.sock"),
             state_dir: PathBuf::from("/var/lib/aituner"),
+            runtime_dir: PathBuf::from("/run/aituner"),
             socket_mode: 0o660,
             heartbeat_timeout_s: 90,
             thermal_poll_s: 1,
@@ -162,6 +165,7 @@ mod tests {
         let c = HwdConfig::default();
         assert_eq!(c.socket_path, PathBuf::from("/run/aituner/hwd.sock"));
         assert_eq!(c.state_dir, PathBuf::from("/var/lib/aituner"));
+        assert_eq!(c.runtime_dir, PathBuf::from("/run/aituner"));
         assert_eq!(c.socket_mode, 0o660);
         assert_eq!(c.heartbeat_timeout_s, 90);
         assert_eq!(c.thermal_poll_s, 1);
