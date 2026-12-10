@@ -22,8 +22,7 @@ pub(crate) fn co_knob_id(core: u8) -> KnobId {
     id(&format!("cpu.co.core{core}"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spec(
+struct SpecDef {
     knob: KnobId,
     unit: Unit,
     step: i32,
@@ -33,20 +32,28 @@ fn spec(
     stable: Direction,
     margin: u32,
     push: bool,
-) -> KnobSpec {
-    KnobSpec {
-        id: knob,
-        unit,
-        step,
-        hw_min: hw.0,
-        hw_max: hw.1,
-        safe_min: safe.0,
-        safe_max: safe.1,
-        max_delta_per_change: max_delta,
-        stable_direction: stable,
-        min_margin_steps: margin,
-        above_factory_requires_push_limits: push,
-        readback: true,
+    never_above_factory: bool,
+}
+
+impl SpecDef {
+    fn build(self) -> KnobSpec {
+        KnobSpec {
+            id: self.knob,
+            unit: self.unit,
+            step: self.step,
+            hw_min: self.hw.0,
+            hw_max: self.hw.1,
+            safe_min: self.safe.0,
+            safe_max: self.safe.1,
+            max_delta_per_change: self.max_delta,
+            stable_direction: self.stable,
+            min_margin_steps: self.margin,
+            above_factory_requires_push_limits: self.push,
+            never_above_factory: self.never_above_factory,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        }
     }
 }
 
@@ -54,32 +61,36 @@ fn spec(
 pub(crate) fn cpu_knobs(cores: u8) -> Vec<(KnobSpec, i32)> {
     let mut v: Vec<_> = (0..cores)
         .map(|c| {
-            let s = spec(
-                co_knob_id(c),
-                Unit::Step,
-                1,
-                (-50, 30),
-                (-40, 10),
-                5,
-                Direction::Increase,
-                3,
-                false,
-            );
+            let s = SpecDef {
+                knob: co_knob_id(c),
+                unit: Unit::Step,
+                step: 1,
+                hw: (-50, 30),
+                safe: (-40, 10),
+                max_delta: 5,
+                stable: Direction::Increase,
+                margin: 3,
+                push: false,
+                never_above_factory: false,
+            }
+            .build();
             (s, 0)
         })
         .collect();
     v.push((
-        spec(
-            id("cpu.boost_override_mhz"),
-            Unit::Mhz,
-            25,
-            (0, 200),
-            (0, 200),
-            50,
-            Direction::Decrease,
-            1,
-            true,
-        ),
+        SpecDef {
+            knob: id("cpu.boost_override_mhz"),
+            unit: Unit::Mhz,
+            step: 25,
+            hw: (0, 200),
+            safe: (0, 200),
+            max_delta: 50,
+            stable: Direction::Decrease,
+            margin: 1,
+            push: true,
+            never_above_factory: false,
+        }
+        .build(),
         0,
     ));
     v
@@ -89,31 +100,35 @@ pub(crate) fn cpu_knobs(cores: u8) -> Vec<(KnobSpec, i32)> {
 pub(crate) fn gpu_knobs() -> Vec<(KnobSpec, i32)> {
     vec![
         (
-            spec(
-                id("gpu.power_limit_w"),
-                Unit::Watt,
-                1,
-                (100, 314),
-                (100, 314),
-                30,
-                Direction::Decrease,
-                1,
-                true,
-            ),
+            SpecDef {
+                knob: id("gpu.power_limit_w"),
+                unit: Unit::Watt,
+                step: 1,
+                hw: (100, 314),
+                safe: (100, 314),
+                max_delta: 30,
+                stable: Direction::Decrease,
+                margin: 1,
+                push: true,
+                never_above_factory: true,
+            }
+            .build(),
             285,
         ),
         (
-            spec(
-                id("gpu.clock_offset_mhz"),
-                Unit::Mhz,
-                15,
-                (-495, 495),
-                (-300, 300),
-                60,
-                Direction::Decrease,
-                2,
-                false,
-            ),
+            SpecDef {
+                knob: id("gpu.clock_offset_mhz"),
+                unit: Unit::Mhz,
+                step: 15,
+                hw: (-495, 495),
+                safe: (-300, 300),
+                max_delta: 60,
+                stable: Direction::Decrease,
+                margin: 2,
+                push: false,
+                never_above_factory: false,
+            }
+            .build(),
             0,
         ),
     ]

@@ -478,6 +478,7 @@ mod tests {
 
     const C3: &str = "cpu.co.core3";
     const C4: &str = "cpu.co.core4";
+    const BOOST: &str = "cpu.boost_override_mhz";
     const POWER: &str = "gpu.power_limit_w";
     const SIM_ID: &str = "sim-cpu:8c+sim-gpu";
 
@@ -960,11 +961,11 @@ mod tests {
     fn hidden_power_limit_lowered_from_promoted_is_not_a_failure_point() {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _sim) = boot(&dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
-        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.apply_candidate(&[ch(POWER, 260)], now).unwrap();
         h.promote_candidate(now).unwrap();
-        h.apply_candidate(&[ch(POWER, 290)], now).unwrap();
+        h.apply_candidate(&[ch(POWER, 250)], now).unwrap();
         drop(h);
 
         let sim = SimConfig {
@@ -976,7 +977,7 @@ mod tests {
         assert_eq!(
             crashed_events(&h),
             vec![EventKind::CandidateCrashed {
-                values: BTreeMap::from([(k(POWER), 290)])
+                values: BTreeMap::from([(k(POWER), 250)])
             }]
         );
     }
@@ -1026,14 +1027,14 @@ mod tests {
         );
     }
 
-    /// First start under `push_limits` with the power limit promoted to 295
-    /// (factory is 285), then `candidate` applied and a crash.
+    /// First start with the power limit promoted to 260 (factory is 285),
+    /// then `candidate` applied and a crash.
     fn crash_with_power_candidate(power: i32) -> (TempDir, Hwd) {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _sim) = boot(&dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
-        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.apply_candidate(&[ch(POWER, 260)], now).unwrap();
         h.promote_candidate(now).unwrap();
         h.apply_candidate(&[ch(POWER, power)], now).unwrap();
         drop(h);
@@ -1043,24 +1044,24 @@ mod tests {
 
     #[test]
     fn raising_a_power_limit_is_a_failure_point() {
-        let (dir, h) = crash_with_power_candidate(300);
-        assert_eq!(failures_of(&dir), BTreeMap::from([(k(POWER), vec![300])]));
+        let (dir, h) = crash_with_power_candidate(270);
+        assert_eq!(failures_of(&dir), BTreeMap::from([(k(POWER), vec![270])]));
         assert_eq!(
             crashed_events(&h),
             vec![EventKind::CandidateCrashed {
-                values: BTreeMap::from([(k(POWER), 300)])
+                values: BTreeMap::from([(k(POWER), 270)])
             }]
         );
     }
 
     #[test]
     fn lowering_a_power_limit_is_not_a_failure_point() {
-        let (dir, h) = crash_with_power_candidate(290);
+        let (dir, h) = crash_with_power_candidate(250);
         assert!(!exists(&dir, store::FAILURES) || failures_of(&dir).is_empty());
         assert_eq!(
             crashed_events(&h),
             vec![EventKind::CandidateCrashed {
-                values: BTreeMap::from([(k(POWER), 290)])
+                values: BTreeMap::from([(k(POWER), 250)])
             }]
         );
     }
@@ -1733,13 +1734,13 @@ mod tests {
         assert_eq!(knob(&h, C3).lkg, -5);
     }
 
-    /// LKG with the GPU power limit raised to 300 under `push_limits`,
+    /// LKG with the CPU boost override raised to 50 under `push_limits`,
     /// followed by a clean shutdown.
     fn raised_lkg_then_clean_shutdown(dir: &TempDir) {
         let (mut h, _sim) = boot(dir);
         h.set_goal(Goal::PushLimits).unwrap();
         let now = Instant::now();
-        h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         h.promote_candidate(now).unwrap();
         h.shutdown();
     }
@@ -1747,15 +1748,12 @@ mod tests {
     fn assert_raised_lkg_snapped(dir: &TempDir) {
         let (h, sim) = boot(dir);
         assert_eq!(h.status().goal, None);
-        assert_eq!(sim.value(&k(POWER)), 285);
-        let p = knob(&h, POWER);
-        assert_eq!((p.lkg, p.current, p.effective_max), (285, 285, 285));
-        assert_eq!(
-            file::<BTreeMap<KnobId, i32>>(dir, store::LKG)[&k(POWER)],
-            285
-        );
+        assert_eq!(sim.value(&k(BOOST)), 0);
+        let b = knob(&h, BOOST);
+        assert_eq!((b.lkg, b.current, b.effective_max), (0, 0, 0));
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(dir, store::LKG)[&k(BOOST)], 0);
         assert!(kinds(&h).contains(&EventKind::LimitsSnappedToFactory {
-            knobs: vec![k(POWER)]
+            knobs: vec![k(BOOST)]
         }));
         assert!(!h.status().monitor_only);
     }
@@ -1782,8 +1780,8 @@ mod tests {
         raised_lkg_then_clean_shutdown(&dir);
         let (h, sim) = boot(&dir);
         assert_eq!(h.status().goal, Some(Goal::PushLimits));
-        assert_eq!(sim.value(&k(POWER)), 300);
-        assert_eq!(knob(&h, POWER).lkg, 300);
+        assert_eq!(sim.value(&k(BOOST)), 50);
+        assert_eq!(knob(&h, BOOST).lkg, 50);
         assert!(
             !kinds(&h)
                 .iter()

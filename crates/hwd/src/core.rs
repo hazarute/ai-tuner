@@ -701,7 +701,8 @@ impl Hwd {
                     .or_else(|| base.get(&change.knob))
             };
             let current = from.copied().unwrap_or(factory);
-            guard::check_change(spec, factory, current, Some(goal), change.value).map_err(
+            let lkg = self.lkg.get(&change.knob).copied().unwrap_or(factory);
+            guard::check_change(spec, factory, current, lkg, Some(goal), change.value).map_err(
                 |rejection| ApiError::KnobRejected {
                     knob: change.knob.clone(),
                     rejection,
@@ -1240,6 +1241,25 @@ mod tests {
     }
 
     #[test]
+    fn above_factory_requires_proven_step_from_lkg() {
+        let (mut h, _sim, _dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
+        // Stacking another 50 MHz on top of an unpromoted candidate exceeds
+        // max_delta_per_change above LKG (0).
+        assert_eq!(
+            h.apply_candidate(&[ch(BOOST, 100)], now),
+            Err(ApiError::KnobRejected {
+                knob: k(BOOST),
+                rejection: Rejection::StepNotProven { lkg: 0, max: 50 },
+            })
+        );
+        h.promote_candidate(now).unwrap();
+        assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], now), Ok(()));
+    }
+
+    #[test]
     fn second_apply_keeps_earlier_candidate_values() {
         let (mut h, sim, dir) = ready();
         let now = Instant::now();
@@ -1468,16 +1488,16 @@ mod tests {
     fn mark_failed_records_a_raised_power_limit() {
         let (mut h, _sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
-        h.apply_candidate(&[ch(POWER, 295)], now).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&[ch(POWER, 260)], now).unwrap();
         h.promote_candidate(now).unwrap();
         // Lowering is toward stable and raising is away from it.
-        h.apply_candidate(&[ch(POWER, 290)], now).unwrap();
+        h.apply_candidate(&[ch(POWER, 250)], now).unwrap();
         h.mark_candidate_failed(String::new()).unwrap();
         assert!(file_failures(&dir).is_empty());
-        h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+        h.apply_candidate(&[ch(POWER, 270)], now).unwrap();
         h.mark_candidate_failed(String::new()).unwrap();
-        assert_eq!(file_failures(&dir), BTreeMap::from([(k(POWER), vec![300])]));
+        assert_eq!(file_failures(&dir), BTreeMap::from([(k(POWER), vec![270])]));
     }
 
     #[test]
@@ -1549,28 +1569,25 @@ mod tests {
         let (mut h, sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
         h.set_goal(Goal::PushLimits).unwrap();
-        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
+        h.apply_candidate(&[ch(BOOST, 25)], now).unwrap();
         h.promote_candidate(now).unwrap();
-        h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         assert_eq!(sim.value(&k(BOOST)), 50);
-        assert_eq!(sim.value(&k(POWER)), 300);
 
         let seq = h.status().last_event_seq;
         assert_eq!(h.set_goal(Goal::CoolQuiet), Ok(()));
         assert_eq!(sim.value(&k(BOOST)), 0);
-        assert_eq!(sim.value(&k(POWER)), 285);
         assert_eq!(knob(&h, BOOST).lkg, 0);
         assert_eq!(file_lkg(&dir)[&k(BOOST)], 0);
         assert!(h.status().candidate_active);
-        assert_eq!(file_candidate(&dir)[&k(POWER)], 285);
         assert_eq!(file_candidate(&dir)[&k(BOOST)], 0);
         // The marker's base is the lowered LKG, so no lowered value counts as
         // the candidate's own change.
         assert_eq!(file_marker(&dir).base, file_lkg(&dir));
         assert_eq!(file_marker(&dir).base[&k(BOOST)], 0);
         assert_marker_dirs(&h, &dir);
-        assert_eq!(knob(&h, POWER).current, 285);
-        assert_eq!(knob(&h, POWER).effective_max, 285);
+        assert_eq!(knob(&h, BOOST).current, 0);
+        assert_eq!(knob(&h, BOOST).effective_max, 0);
         let new: Vec<_> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
         assert_eq!(
             new,
@@ -1580,7 +1597,7 @@ mod tests {
                     to: Goal::CoolQuiet
                 },
                 EventKind::LimitsSnappedToFactory {
-                    knobs: vec![k(BOOST), k(POWER)]
+                    knobs: vec![k(BOOST)]
                 },
             ]
         );
@@ -1612,8 +1629,10 @@ mod tests {
         let p = knob(&h, POWER);
         assert_eq!((p.factory, p.lkg, p.current), (285, 285, 285));
         assert_eq!((p.effective_min, p.effective_max), (100, 285));
+        assert_eq!(knob(&h, BOOST).effective_max, 0);
         h.set_goal(Goal::PushLimits).unwrap();
-        assert_eq!(knob(&h, POWER).effective_max, 314);
+        assert_eq!(knob(&h, POWER).effective_max, 285);
+        assert_eq!(knob(&h, BOOST).effective_max, 200);
         assert_eq!(h.knobs().len(), 11);
     }
 
@@ -2029,8 +2048,8 @@ mod tests {
     #[test]
     fn restore_continues_past_failing_knob() {
         let (mut h, sim, faults, _dir) = rig_faulty(SimConfig::default());
-        h.set_goal(Goal::PushLimits).unwrap();
-        h.apply_candidate(&[ch(C3, -5), ch(POWER, 290)], Instant::now())
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&[ch(C3, -5), ch(POWER, 270)], Instant::now())
             .unwrap();
         // Only writing 0 to core0 fails; every other knob must be restored.
         faults.add("cpu.co.core0", 0, Fault::Fail);

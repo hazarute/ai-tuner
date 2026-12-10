@@ -87,8 +87,10 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - Name each knob at most once across `actions` and `mark_done`.
 - A value lies between the knob's `effective_min` and `effective_max`.
 - For a knob whose `above_factory_requires_push_limits` is true, a value above `factory` is allowed only when the goal is `push_limits`.
+- A knob with `never_above_factory` never goes above `factory` in any goal.
 - The distance from `factory` is a multiple of `step`.
-- The distance from `current` is at most `max_delta_per_change`.
+- A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.
+- Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch` or `crashed`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
@@ -336,6 +338,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prompt_states_new_limit_rules() {
+        let prompt = system_prompt(Lang::En);
+        for sentence in [
+            "A value lies between the knob's `effective_min` and `effective_max`.",
+            "A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.",
+            "Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.",
+            "A knob with `never_above_factory` never goes above `factory` in any goal.",
+        ] {
+            assert!(prompt.contains(sentence), "missing: {sentence}");
+        }
+    }
+
     /// Every variant of an enum; `next` must match exhaustively, so a new
     /// variant fails to compile here.
     fn variants<T: Copy>(first: T, next: fn(T) -> Option<T>) -> Vec<T> {
@@ -461,6 +476,7 @@ mod tests {
         names.extend(wire(&log_sources()));
         names.extend(wire(&triggers()));
         names.extend(wire(&[CoreSelector::All, CoreSelector::Each]));
+        names.extend(wire(&[Direction::Increase, Direction::Decrease]));
         names
     }
 
@@ -496,6 +512,9 @@ mod tests {
                 stable_direction: Direction::Increase,
                 min_margin_steps: 3,
                 above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: None,
                 readback: true,
             },
             factory: 0,

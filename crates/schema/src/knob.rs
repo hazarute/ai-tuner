@@ -11,6 +11,9 @@ pub enum Unit {
     Step,
     Mhz,
     Watt,
+    Ampere,
+    Celsius,
+    Pwm,
 }
 
 /// Direction in which changing the value moves toward stability.
@@ -36,6 +39,12 @@ pub struct KnobSpec {
     pub stable_direction: Direction,
     pub min_margin_steps: u32,
     pub above_factory_requires_push_limits: bool,
+    #[serde(default)]
+    pub never_above_factory: bool,
+    #[serde(default)]
+    pub factory_on_overheat: bool,
+    #[serde(default)]
+    pub label: Option<String>,
     pub readback: bool,
 }
 

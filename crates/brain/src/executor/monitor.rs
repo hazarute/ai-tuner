@@ -208,5 +208,44 @@ fn margin_edge(knob: &KnobState, failed_at: i32, min_margin_steps: u32) -> Optio
     };
     let edge = i32::try_from(edge).ok()?;
     let reach = i64::from(spec.max_delta_per_change);
-    ((i64::from(edge) - i64::from(knob.lkg)).abs() <= reach).then_some(edge)
+    let reachable =
+        !moved_away(spec, knob.lkg, edge) || (i64::from(edge) - i64::from(knob.lkg)).abs() <= reach;
+    reachable.then_some(edge)
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_schema::{KnobId, KnobSpec, Unit};
+
+    use super::*;
+
+    #[test]
+    fn margin_edge_ignores_delta_toward_stability() {
+        let knob = KnobState {
+            spec: KnobSpec {
+                id: KnobId::try_from("cpu.co.core0").unwrap(),
+                unit: Unit::Step,
+                step: 1,
+                hw_min: -50,
+                hw_max: 30,
+                safe_min: -40,
+                safe_max: 10,
+                max_delta_per_change: 5,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 3,
+                above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: None,
+                readback: true,
+            },
+            factory: 0,
+            lkg: -30,
+            current: -30,
+            effective_min: -40,
+            effective_max: 10,
+        };
+        assert_eq!(margin_edge(&knob, -28, 8), Some(-20));
+        assert_eq!(margin_edge(&knob, -40, 3), None);
+    }
 }

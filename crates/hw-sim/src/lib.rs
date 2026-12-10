@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn knob_table_matches_spec() {
         let (mut mods, _) = build(&SimConfig::default());
-        // id, unit, step, hw, safe, max_delta, stable, margin, push, readback, factory
+        // id, unit, step, hw, safe, max_delta, stable, margin, push, never_above, readback, factory
         let table = [
             (
                 "cpu.co.core0",
@@ -230,6 +230,7 @@ mod tests {
                 5,
                 Direction::Increase,
                 3,
+                false,
                 false,
                 true,
                 0,
@@ -244,6 +245,7 @@ mod tests {
                 Direction::Increase,
                 3,
                 false,
+                false,
                 true,
                 0,
             ),
@@ -257,6 +259,7 @@ mod tests {
                 Direction::Decrease,
                 1,
                 true,
+                false,
                 true,
                 0,
             ),
@@ -271,6 +274,7 @@ mod tests {
                 1,
                 true,
                 true,
+                true,
                 285,
             ),
             (
@@ -283,12 +287,15 @@ mod tests {
                 Direction::Decrease,
                 2,
                 false,
+                false,
                 true,
                 0,
             ),
         ];
         let specs: Vec<_> = mods.iter().flat_map(|m| m.knobs()).collect();
-        for (id, unit, step, hw, safe, delta, dir, margin, push, readback, factory) in table {
+        for (id, unit, step, hw, safe, delta, dir, margin, push, never_above, readback, factory) in
+            table
+        {
             let s = specs
                 .iter()
                 .find(|s| s.id.as_str() == id)
@@ -301,6 +308,9 @@ mod tests {
             assert_eq!(s.stable_direction, dir, "{id}");
             assert_eq!(s.min_margin_steps, margin, "{id}");
             assert_eq!(s.above_factory_requires_push_limits, push, "{id}");
+            assert_eq!(s.never_above_factory, never_above, "{id}");
+            assert!(!s.factory_on_overheat, "{id}");
+            assert_eq!(s.label, None, "{id}");
             assert_eq!(s.readback, readback, "{id}");
             let m = if id.starts_with("cpu.") { 0 } else { 1 };
             assert_eq!(mods[m].read_knob(&k(id)).unwrap(), factory, "{id}");

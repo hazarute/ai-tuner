@@ -22,6 +22,9 @@ mod tests {
             stable_direction: Direction::Increase,
             min_margin_steps: 3,
             above_factory_requires_push_limits: false,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
             readback: true,
         }
     }
@@ -40,6 +43,9 @@ mod tests {
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
             above_factory_requires_push_limits: true,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
             readback: true,
         }
     }
@@ -58,6 +64,9 @@ mod tests {
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
             above_factory_requires_push_limits: true,
+            never_above_factory: true,
+            factory_on_overheat: false,
+            label: None,
             readback: true,
         }
     }
@@ -65,11 +74,11 @@ mod tests {
     #[test]
     fn guard_co_out_of_range() {
         assert_eq!(
-            check_change(&co(), 0, -38, Some(Goal::CoolQuiet), -41),
+            check_change(&co(), 0, -38, -38, Some(Goal::CoolQuiet), -41),
             Err(Rejection::OutOfSafeRange { min: -40, max: 10 })
         );
         assert_eq!(
-            check_change(&co(), 0, 8, Some(Goal::CoolQuiet), 11),
+            check_change(&co(), 0, 8, 8, Some(Goal::CoolQuiet), 11),
             Err(Rejection::OutOfSafeRange { min: -40, max: 10 })
         );
     }
@@ -77,11 +86,11 @@ mod tests {
     #[test]
     fn guard_co_delta() {
         assert_eq!(
-            check_change(&co(), 0, -10, Some(Goal::CoolQuiet), -20),
+            check_change(&co(), 0, -10, -10, Some(Goal::CoolQuiet), -20),
             Err(Rejection::DeltaTooLarge { max: 5 })
         );
         assert_eq!(
-            check_change(&co(), 0, -35, Some(Goal::CoolQuiet), -40),
+            check_change(&co(), 0, -35, -35, Some(Goal::CoolQuiet), -40),
             Ok(())
         );
     }
@@ -89,19 +98,19 @@ mod tests {
     #[test]
     fn guard_boost_needs_push() {
         assert_eq!(
-            check_change(&boost(), 0, 0, Some(Goal::CoolQuiet), 25),
+            check_change(&boost(), 0, 0, 0, Some(Goal::CoolQuiet), 25),
             Err(Rejection::GoalForbidsAboveFactory { factory: 0 })
         );
         assert_eq!(
-            check_change(&boost(), 0, 0, None, 25),
+            check_change(&boost(), 0, 0, 0, None, 25),
             Err(Rejection::GoalForbidsAboveFactory { factory: 0 })
         );
         assert_eq!(
-            check_change(&boost(), 0, 0, Some(Goal::PushLimits), 25),
+            check_change(&boost(), 0, 0, 0, Some(Goal::PushLimits), 25),
             Ok(())
         );
         assert_eq!(
-            check_change(&boost(), 0, 0, Some(Goal::PushLimits), 30),
+            check_change(&boost(), 0, 0, 0, Some(Goal::PushLimits), 30),
             Err(Rejection::NotStepMultiple { step: 25 })
         );
     }
@@ -109,19 +118,25 @@ mod tests {
     #[test]
     fn guard_power_above_factory() {
         assert_eq!(
-            check_change(&power(), 285, 285, Some(Goal::CoolPerformance), 300),
-            Err(Rejection::GoalForbidsAboveFactory { factory: 285 })
+            check_change(&power(), 285, 285, 285, Some(Goal::CoolPerformance), 300),
+            Err(Rejection::NeverAboveFactory { factory: 285 })
         );
         assert_eq!(
-            check_change(&power(), 285, 285, Some(Goal::PushLimits), 300),
+            check_change(&power(), 285, 285, 285, Some(Goal::PushLimits), 300),
+            Err(Rejection::NeverAboveFactory { factory: 285 })
+        );
+        // Lowering power is toward stability and bypasses the delta cap.
+        assert_eq!(
+            check_change(&power(), 285, 285, 285, Some(Goal::CoolQuiet), 250),
             Ok(())
         );
+        // Raising power back up is away from stability and respects max_delta.
         assert_eq!(
-            check_change(&power(), 285, 285, Some(Goal::CoolQuiet), 250),
+            check_change(&power(), 285, 250, 250, Some(Goal::CoolQuiet), 285),
             Err(Rejection::DeltaTooLarge { max: 30 })
         );
         assert_eq!(
-            check_change(&power(), 285, 285, Some(Goal::CoolQuiet), 260),
+            check_change(&power(), 285, 285, 285, Some(Goal::CoolQuiet), 260),
             Ok(())
         );
     }
@@ -134,7 +149,15 @@ mod tests {
         );
         assert_eq!(
             effective_bounds(&power(), 285, Some(Goal::PushLimits)),
-            Bounds { min: 100, max: 314 }
+            Bounds { min: 100, max: 285 }
+        );
+        assert_eq!(
+            effective_bounds(&boost(), 0, Some(Goal::CoolQuiet)),
+            Bounds { min: 0, max: 0 }
+        );
+        assert_eq!(
+            effective_bounds(&boost(), 0, Some(Goal::PushLimits)),
+            Bounds { min: 0, max: 200 }
         );
     }
 
@@ -171,7 +194,14 @@ mod tests {
             ..co()
         };
         assert_eq!(
-            check_change(&wide, 0, i32::MAX, Some(Goal::PushLimits), i32::MIN),
+            check_change(
+                &wide,
+                0,
+                i32::MAX,
+                i32::MAX,
+                Some(Goal::PushLimits),
+                i32::MIN
+            ),
             Err(Rejection::DeltaTooLarge { max: 5 })
         );
         let wide_step = KnobSpec {
@@ -179,16 +209,16 @@ mod tests {
             ..wide.clone()
         };
         assert_eq!(
-            check_change(&wide_step, i32::MAX, 0, Some(Goal::PushLimits), i32::MIN),
+            check_change(&wide_step, i32::MAX, 0, 0, Some(Goal::PushLimits), i32::MIN),
             Err(Rejection::NotStepMultiple { step: 7 })
         );
         assert_eq!(
-            check_change(&co(), 0, 0, Some(Goal::CoolQuiet), i32::MIN),
+            check_change(&co(), 0, 0, 0, Some(Goal::CoolQuiet), i32::MIN),
             Err(Rejection::OutOfSafeRange { min: -40, max: 10 })
         );
         let zero_step = KnobSpec { step: 0, ..co() };
         assert_eq!(
-            check_change(&zero_step, 0, 0, Some(Goal::CoolQuiet), 0),
+            check_change(&zero_step, 0, 0, 0, Some(Goal::CoolQuiet), 0),
             Err(Rejection::NotStepMultiple { step: 0 })
         );
         let wide_margin = KnobSpec {

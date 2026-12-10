@@ -30,7 +30,7 @@ use crate::store::{self, ReadOutcome, Store, crash};
 
 const C3: &str = "cpu.co.core3";
 const C4: &str = "cpu.co.core4";
-const POWER: &str = "gpu.power_limit_w";
+const BOOST: &str = "cpu.boost_override_mhz";
 
 type Failures = BTreeMap<KnobId, Vec<i32>>;
 
@@ -306,20 +306,20 @@ fn promote_blames_nothing_at_every_step() {
 
 #[test]
 fn goal_switch_blames_only_own_changes_at_every_step() {
-    // The power limit 300 is raised in LKG and only inherited by the
+    // The boost override 50 is raised in LKG and only inherited by the
     // candidate, which changes core 4. The goal switch lowers it in both.
     Scenario {
         setup: |h, _| {
             h.set_goal(Goal::PushLimits).unwrap();
             let now = Instant::now();
-            h.apply_candidate(&[ch(POWER, 300)], now).unwrap();
+            h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
             h.promote_candidate(now).unwrap();
             h.apply_candidate(&[ch(C4, -5)], now).unwrap();
         },
         op: |h| {
             let _ = h.set_goal(Goal::CoolQuiet);
         },
-        done: |dir| assert_eq!(file_lkg(dir)[&k(POWER)], 285),
+        done: |dir| assert_eq!(file_lkg(dir)[&k(BOOST)], 0),
         allowed: core4_failed_at_minus5(),
         required: core4_failed_at_minus5(),
         blameless: |_| false,
@@ -330,20 +330,20 @@ fn goal_switch_blames_only_own_changes_at_every_step() {
 
 #[test]
 fn goal_switch_lowering_a_raised_candidate_value_blames_no_inherited_value() {
-    // This time the candidate itself raised the power limit and changed
+    // This time the candidate itself raised the boost override and changed
     // core 4. Before the goal switch lowers the limit in the candidate,
     // both are its own changes; afterwards only core 4 is.
     Scenario {
         setup: |h, _| {
             h.set_goal(Goal::PushLimits).unwrap();
-            h.apply_candidate(&[ch(POWER, 300), ch(C4, -5)], Instant::now())
+            h.apply_candidate(&[ch(BOOST, 50), ch(C4, -5)], Instant::now())
                 .unwrap();
         },
         op: |h| {
             let _ = h.set_goal(Goal::CoolQuiet);
         },
-        done: |dir| assert_eq!(file_lkg(dir)[&k(POWER)], 285),
-        allowed: Failures::from([(k(C4), vec![-5]), (k(POWER), vec![300])]),
+        done: |dir| assert_eq!(file_lkg(dir)[&k(BOOST)], 0),
+        allowed: Failures::from([(k(C4), vec![-5]), (k(BOOST), vec![50])]),
         required: core4_failed_at_minus5(),
         blameless: |_| false,
         steps: 5,

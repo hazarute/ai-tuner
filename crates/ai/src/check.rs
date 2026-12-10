@@ -346,8 +346,15 @@ pub fn check_decision(
         }
         let limit = |rejection| RejectReason::Limit { rejection };
         if !(unchanged_ok && value == state.lkg) {
-            check_change(&state.spec, state.factory, state.current, Some(goal), value)
-                .map_err(limit)?;
+            check_change(
+                &state.spec,
+                state.factory,
+                state.current,
+                state.lkg,
+                Some(goal),
+                value,
+            )
+            .map_err(limit)?;
         }
         let failed_at = failures.get(knob).map_or(&[][..], Vec::as_slice);
         check_margin(&state.spec, value, failed_at).map_err(limit)?;
@@ -421,6 +428,9 @@ mod tests {
                 stable_direction: Direction::Increase,
                 min_margin_steps: 3,
                 above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: None,
                 readback: true,
             },
             factory: 0,
@@ -447,6 +457,9 @@ mod tests {
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
             above_factory_requires_push_limits: true,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
             readback: true,
         };
         boost.effective_min = 0;

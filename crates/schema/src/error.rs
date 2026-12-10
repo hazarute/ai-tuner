@@ -10,12 +10,16 @@ use crate::ids::KnobId;
 pub enum Rejection {
     /// Value lies outside the knob's effective safe range.
     OutOfSafeRange { min: i32, max: i32 },
+    /// Knob never allows values above its factory setting in any goal.
+    NeverAboveFactory { factory: i32 },
     /// Value is above factory and the current goal is not `push_limits`.
     GoalForbidsAboveFactory { factory: i32 },
     /// Value is not a multiple of the knob step.
     NotStepMultiple { step: i32 },
-    /// Change from the current value exceeds the per-change limit.
+    /// Change away from stability from the current value exceeds the per-change limit.
     DeltaTooLarge { max: i32 },
+    /// Value above factory is more than one step above the last kept value.
+    StepNotProven { lkg: i32, max: i32 },
     /// Value leaves less than the required margin from a known failure point.
     MarginTooSmall {
         failed_at: i32,

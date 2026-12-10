@@ -296,12 +296,20 @@ fn why(reason: &RejectReason) -> String {
             Rejection::OutOfSafeRange { min, max } => {
                 format!("outside the safe range {min} to {max}")
             }
+            Rejection::NeverAboveFactory { factory } => {
+                format!("this knob never goes above its factory value {factory}")
+            }
             Rejection::GoalForbidsAboveFactory { factory } => {
                 format!("the goal forbids values above the factory value {factory}")
             }
             Rejection::NotStepMultiple { step } => format!("not a multiple of the step {step}"),
             Rejection::DeltaTooLarge { max } => {
                 format!("more than {max} away from the current value")
+            }
+            Rejection::StepNotProven { lkg, max } => {
+                format!(
+                    "more than {max} above the last kept value {lkg}; keep each step before the next"
+                )
             }
             Rejection::MarginTooSmall {
                 failed_at,
@@ -395,6 +403,9 @@ fn knobs(goal: Goal) -> Vec<KnobState> {
         stable_direction: Direction::Increase,
         min_margin_steps: 3,
         above_factory_requires_push_limits: false,
+        never_above_factory: false,
+        factory_on_overheat: false,
+        label: None,
         readback: true,
     });
     let boost = KnobSpec {
@@ -409,6 +420,9 @@ fn knobs(goal: Goal) -> Vec<KnobState> {
         stable_direction: Direction::Decrease,
         min_margin_steps: 1,
         above_factory_requires_push_limits: true,
+        never_above_factory: false,
+        factory_on_overheat: false,
+        label: None,
         readback: true,
     };
     curve
@@ -715,6 +729,22 @@ mod tests {
         assert_eq!(
             (&h.knob, h.value, h.outcome),
             (&core0, -10, TrialOutcome::Passed)
+        );
+    }
+
+    #[test]
+    fn why_describes_new_rejections() {
+        assert_eq!(
+            why(&RejectReason::Limit {
+                rejection: Rejection::NeverAboveFactory { factory: 120 },
+            }),
+            "this knob never goes above its factory value 120"
+        );
+        assert_eq!(
+            why(&RejectReason::Limit {
+                rejection: Rejection::StepNotProven { lkg: 5400, max: 25 },
+            }),
+            "more than 25 above the last kept value 5400; keep each step before the next"
         );
     }
 
