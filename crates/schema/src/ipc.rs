@@ -37,6 +37,7 @@ pub enum Request {
     GetEvents { since_seq: u64 },
     GetWatchdog,
     SetWatchdog { enabled: bool },
+    AcceptRisk { text_version: u32 },
 }
 
 /// One response line sent by hwd. `id` is `None` when the request could not
@@ -272,6 +273,9 @@ mod tests {
             Request::GetEvents { since_seq: 42 },
             Request::GetWatchdog,
             Request::SetWatchdog { enabled: true },
+            Request::AcceptRisk {
+                text_version: crate::RISK_TEXT_VERSION,
+            },
         ]
     }
 
@@ -437,11 +441,40 @@ mod tests {
                 message: "m".into(),
             }),
             ResponseBody::Err(ApiError::LineTooLong { max_bytes: 65536 }),
+            ResponseBody::Err(ApiError::ConsentRequired),
         ];
         for id in [Some(1), None] {
             for result in bodies.iter().cloned() {
                 round_trip(&ResponseEnvelope { v: 1, id, result });
             }
         }
+    }
+
+    #[test]
+    fn accept_risk_wire_format() {
+        assert_eq!(crate::RISK_TEXT_VERSION, 1);
+        assert!(!crate::RISK_TEXT.is_empty());
+        let text_lower = crate::RISK_TEXT.to_ascii_lowercase();
+        assert!(text_lower.contains("warranty"));
+        assert!(text_lower.contains("risk"));
+        assert!(text_lower.contains("silent"));
+
+        let req = Request::AcceptRisk {
+            text_version: crate::RISK_TEXT_VERSION,
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"type":"accept_risk","text_version":1}"#
+        );
+        let env: RequestEnvelope =
+            serde_json::from_str(r#"{"v":1,"id":9,"req":{"type":"accept_risk","text_version":1}}"#)
+                .unwrap();
+        assert_eq!(env.id, 9);
+        assert_eq!(env.req, req);
+
+        assert_eq!(
+            serde_json::to_string(&ApiError::ConsentRequired).unwrap(),
+            r#"{"code":"consent_required"}"#
+        );
     }
 }

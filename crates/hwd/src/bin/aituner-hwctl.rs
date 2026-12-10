@@ -5,14 +5,15 @@
 //! success, the error otherwise. The exit code is 0 on success, 1 when hwd
 //! answers with an error or cannot be reached, and 2 for a usage error.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use aituner_schema::{
-    Goal, IPC_VERSION, KnobChange, KnobId, Request, RequestEnvelope, ResponseBody, ResponseEnvelope,
+    Goal, IPC_VERSION, KnobChange, KnobId, RISK_TEXT, RISK_TEXT_VERSION, Request, RequestEnvelope,
+    ResponseBody, ResponseEnvelope,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -76,6 +77,8 @@ enum Cmd {
         #[arg(default_value_t = 0)]
         since: u64,
     },
+    /// Show the risk warning and accept writing to real hardware.
+    AcceptRisk,
 }
 
 /// Goal names as hwd spells them.
@@ -136,12 +139,38 @@ impl Cmd {
                 enabled: s == Switch::On,
             },
             Cmd::Events { since } => Request::GetEvents { since_seq: since },
+            Cmd::AcceptRisk => Request::AcceptRisk {
+                text_version: RISK_TEXT_VERSION,
+            },
         }
     }
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
+fn confirm_risk_acceptance<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<bool> {
+    writeln!(writer, "{RISK_TEXT}")?;
+    write!(writer, "Type 'yes' to continue: ")?;
+    writer.flush()?;
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    Ok(line.trim() == "yes")
+}
+
+fn run_cli<R: BufRead, W: Write>(cli: Cli, reader: R, writer: W) -> ExitCode {
+    if matches!(cli.command, Cmd::AcceptRisk) {
+        match confirm_risk_acceptance(reader, writer) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("aituner-hwctl: risk consent not accepted");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("aituner-hwctl: cannot read confirmation: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let request = RequestEnvelope {
         v: IPC_VERSION,
         id: 1,
@@ -161,6 +190,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    run_cli(cli, io::stdin().lock(), io::stdout().lock())
 }
 
 /// Sends `request` and returns the JSON of the answer's response or error,
@@ -231,5 +265,84 @@ mod tests {
             let err = Cli::try_parse_from(argv).expect_err("rejected");
             assert_eq!(err.exit_code(), 2, "{args:?}");
         }
+    }
+
+    #[test]
+    fn hwctl_accept_risk_needs_yes() {
+        use std::io::Cursor;
+
+        assert_eq!(
+            request(&["accept-risk"]),
+            Request::AcceptRisk {
+                text_version: aituner_schema::RISK_TEXT_VERSION,
+            }
+        );
+
+        for answer in ["", "no\n", "y\n", "YES\n", "yes please\n"] {
+            let mut out = Vec::new();
+            let accepted = confirm_risk_acceptance(Cursor::new(answer), &mut out).unwrap();
+            assert!(!accepted, "unexpectedly accepted {answer:?}");
+            let printed = String::from_utf8(out).unwrap();
+            assert!(printed.contains(aituner_schema::RISK_TEXT), "{printed}");
+        }
+
+        for answer in ["yes\n", "  yes  \n"] {
+            let mut out = Vec::new();
+            let accepted = confirm_risk_acceptance(Cursor::new(answer), &mut out).unwrap();
+            assert!(accepted, "expected acceptance for {answer:?}");
+            let printed = String::from_utf8(out).unwrap();
+            assert!(printed.contains(aituner_schema::RISK_TEXT), "{printed}");
+        }
+
+        // Declining must not touch the daemon socket at all; accepting sends AcceptRisk.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hwd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let cli_no = Cli {
+            socket: sock.clone(),
+            command: Cmd::AcceptRisk,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            run_cli(cli_no, Cursor::new("no\n"), &mut out),
+            ExitCode::FAILURE
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "declined accept-risk must not connect to socket"
+        );
+
+        listener.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&stream).read_line(&mut req_line).unwrap();
+            let env: RequestEnvelope = serde_json::from_str(req_line.trim_end()).unwrap();
+            assert_eq!(
+                env.req,
+                Request::AcceptRisk {
+                    text_version: RISK_TEXT_VERSION
+                }
+            );
+            let resp = ResponseEnvelope {
+                v: IPC_VERSION,
+                id: Some(env.id),
+                result: ResponseBody::Ok(aituner_schema::Response::Done),
+            };
+            let mut bytes = serde_json::to_vec(&resp).unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).unwrap();
+        });
+        let cli_yes = Cli {
+            socket: sock,
+            command: Cmd::AcceptRisk,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            run_cli(cli_yes, Cursor::new("yes\n"), &mut out),
+            ExitCode::SUCCESS
+        );
+        server.join().unwrap();
     }
 }

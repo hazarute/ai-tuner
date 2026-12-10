@@ -255,6 +255,7 @@ fn error_code(error: &ApiError) -> &'static str {
         ApiError::LineTooLong { .. } => "line_too_long",
         ApiError::Platform { .. } => "platform",
         ApiError::Sleeping => "sleeping",
+        ApiError::ConsentRequired => "consent_required",
     }
 }
 
@@ -465,6 +466,7 @@ mod tests {
                 message: "m".into(),
             },
             ApiError::Sleeping,
+            ApiError::ConsentRequired,
         ] {
             let wire = serde_json::to_value(&error).unwrap();
             let event = EventKind::ChangeRejected { error };

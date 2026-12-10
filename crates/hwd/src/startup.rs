@@ -18,8 +18,8 @@ use serde::de::DeserializeOwned;
 use crate::config::HwdConfig;
 pub use crate::core::ReapplyOutcome;
 use crate::core::{
-    Hwd, MonitorReason, SetupError, Values, WriteFailure, describe, differing, error_text,
-    save_error,
+    Hwd, MonitorReason, SetupError, Values, WriteFailure, WriteIntent, describe, differing,
+    error_text, save_error,
 };
 use crate::store::{
     self, BootFile, CandidateMarker, FactoryFile, FailuresMarker, GuardFile, KernelScanFile,
@@ -88,7 +88,7 @@ impl Hwd {
         let mut h = Hwd::assemble(modules, store, cfg.clone(), now)?;
         h.boot_id = kernel_log.boot_id().filter(|id| !id.is_empty());
         let (first_start, saved_factory) = h.load_factory()?;
-        if !h.factory_unknown() && !h.monitor_only() {
+        if !h.factory_unknown() && h.monitor.is_none() {
             h.prepare_boot_values()?;
             h.apply_bios_lowered_limits();
         }
@@ -658,7 +658,7 @@ impl Hwd {
         }
         if self.guard_tripped {
             let factory = self.factory.clone();
-            let failures = self.restore(&factory);
+            let failures = self.restore(&factory, WriteIntent::Normal);
             self.clear_lkg_window();
             if failures.is_empty() {
                 self.reapply_pending = false;
@@ -682,7 +682,7 @@ impl Hwd {
         }
 
         let lkg = self.lkg.clone();
-        let failures = self.restore(&lkg);
+        let failures = self.restore(&lkg, WriteIntent::Normal);
         if failures.is_empty() {
             self.reapply_pending = false;
             self.reapply_gen = self.reapply_gen.wrapping_add(1);
@@ -2886,6 +2886,14 @@ mod tests {
         }
     }
 
+    fn write_consent(dir: &TempDir) {
+        let consent = store::ConsentFile {
+            text_version: aituner_schema::RISK_TEXT_VERSION,
+            accepted_at_unix_ms: 1_700_000_000_000,
+        };
+        state(dir).write_json(store::CONSENT, &consent).unwrap();
+    }
+
     fn ppt_spec() -> KnobSpec {
         KnobSpec {
             id: k("cpu.ppt_w"),
@@ -3102,6 +3110,7 @@ mod tests {
     fn boot_values_written_once_before_first_write() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         let (hw, _vals, writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
         let mut h = Hwd::start(
             &cfg,
@@ -3134,6 +3143,7 @@ mod tests {
     fn service_restart_keeps_boot_values() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         let log = BootIdLog(Some("boot-1".into()));
 
         let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
@@ -3170,6 +3180,7 @@ mod tests {
     fn state_dir_loss_still_refuses_capture() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         let log = BootIdLog(None);
 
         let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
@@ -3200,6 +3211,7 @@ mod tests {
     fn stale_boot_id_marker_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         let stale = store::BootFile {
             boot_id: "old-boot".into(),
             values: BTreeMap::from([(k("cpu.ppt_w"), 1000)]),
@@ -3236,6 +3248,7 @@ mod tests {
     fn boot_marker_unwritable_blocks_writes() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         fs::create_dir_all(&cfg.state_dir).unwrap();
         fs::create_dir(cfg.state_dir.join("boot.json.tmp")).unwrap();
 
@@ -3258,6 +3271,7 @@ mod tests {
         // When only runtime_dir cannot be written, state_dir succeeds and writes proceed.
         let dir2 = tempfile::tempdir().unwrap();
         let cfg2 = real_cfg(&dir2);
+        write_consent(&dir2);
         fs::write(&cfg2.runtime_dir, "not a directory").unwrap();
         let (hw2, _vals2, writes2) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
         let h2 = Hwd::start(
@@ -3276,6 +3290,7 @@ mod tests {
     fn new_knob_added_to_boot_values_without_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
         let log = BootIdLog(Some("boot-1".into()));
 
         let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
@@ -3311,6 +3326,7 @@ mod tests {
     fn bios_lowered_after_capture_is_not_raised() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = real_cfg(&dir);
+        write_consent(&dir);
 
         let (hw, vals, _writes) = FakeHw::new("real-ryzen", true, vec![(ppt_spec(), 1000)]);
         let mut h = Hwd::start(
@@ -3671,5 +3687,258 @@ mod tests {
         let (modules, _sim) = build(&SimConfig::default());
         let h2 = Hwd::start(&config, modules, &NoKernelLog, t0).unwrap();
         assert!(h2.status().last_event_seq >= seq_before_restart);
+    }
+
+    mod consent {
+        use super::*;
+        use aituner_schema::RISK_TEXT_VERSION;
+
+        type RealModules = (
+            Vec<Box<dyn HwModule>>,
+            Arc<Mutex<BTreeMap<KnobId, i32>>>,
+            WriteLog,
+        );
+
+        fn real_modules() -> RealModules {
+            let (hw, vals, writes) = FakeHw::new(
+                "real-ryzen",
+                true,
+                vec![(ppt_spec(), 1000), (co_spec(C3), 0)],
+            );
+            (vec![Box::new(hw)], vals, writes)
+        }
+
+        #[test]
+        fn no_consent_means_no_write() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let (modules, _vals, writes) = real_modules();
+            let mut h = Hwd::start(
+                &cfg,
+                modules,
+                &BootIdLog(Some("boot-1".into())),
+                Instant::now(),
+            )
+            .unwrap();
+
+            assert!(h.status().monitor_only);
+            assert!(exists(&dir, store::FACTORY));
+            assert!(!exists(&dir, store::BOOT));
+            assert!(!cfg.runtime_dir.join(store::BOOT).exists());
+            assert!(writes.lock().unwrap().is_empty());
+
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            assert_eq!(h.status().goal, Some(Goal::CoolPerformance));
+            assert_eq!(
+                state(&dir).read_json::<Goal>(store::GOAL),
+                ReadOutcome::Ok(Goal::CoolPerformance)
+            );
+            assert!(writes.lock().unwrap().is_empty());
+
+            assert_eq!(
+                h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+                Err(ApiError::ConsentRequired)
+            );
+            assert!(writes.lock().unwrap().is_empty());
+            assert!(!exists(&dir, store::BOOT));
+        }
+
+        #[test]
+        fn resume_without_consent_writes_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let saved_lkg = BTreeMap::from([(k("cpu.ppt_w"), 900), (k(C3), -10)]);
+            state(&dir).write_json(store::LKG, &saved_lkg).unwrap();
+
+            let (modules, vals, writes) = real_modules();
+            let t0 = Instant::now();
+            let mut h = Hwd::start(&cfg, modules, &BootIdLog(Some("boot-1".into())), t0).unwrap();
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 1000);
+            assert_eq!(vals.lock().unwrap()[&k(C3)], 0);
+
+            h.prepare_for_sleep();
+            let outcome = h.resume_after_sleep(t0 + Duration::from_secs(5));
+            assert_eq!(outcome, crate::core::ReapplyOutcome::Done);
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+            assert!(!exists(&dir, store::BOOT));
+            assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG), saved_lkg);
+        }
+
+        #[test]
+        fn factory_reset_works_without_consent() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let saved_factory = FactoryFile {
+                hardware_id: "real-ryzen".into(),
+                values: BTreeMap::from([(k("cpu.ppt_w"), 1000), (k(C3), 0)]),
+            };
+            state(&dir)
+                .write_json(store::FACTORY, &saved_factory)
+                .unwrap();
+            let saved_lkg = BTreeMap::from([(k("cpu.ppt_w"), 900), (k(C3), -10)]);
+            state(&dir).write_json(store::LKG, &saved_lkg).unwrap();
+
+            // Simulate BIOS lowering PPT to 800 and CO currently at -10 before daemon start.
+            let (hw, vals, writes) = FakeHw::new(
+                "real-ryzen",
+                true,
+                vec![(ppt_spec(), 800), (co_spec(C3), -10)],
+            );
+            let mut h = Hwd::start(
+                &cfg,
+                vec![Box::new(hw)],
+                &BootIdLog(Some("boot-1".into())),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+
+            // Non-factory value must be refused even under FactoryReset intent.
+            assert!(
+                h.write_one(&k(C3), -5, crate::core::WriteIntent::FactoryReset)
+                    .is_err()
+            );
+            assert!(writes.lock().unwrap().is_empty());
+
+            h.factory_reset().unwrap();
+            assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 800);
+            assert_eq!(vals.lock().unwrap()[&k(C3)], 0);
+            let logged: BTreeMap<KnobId, i32> = writes.lock().unwrap().iter().cloned().collect();
+            assert_eq!(logged[&k("cpu.ppt_w")], 800);
+            assert_eq!(logged[&k(C3)], 0);
+            assert!(h.status().stopped);
+            assert!(h.status().monitor_only);
+        }
+
+        #[test]
+        fn accept_risk_enables_writes() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let saved_lkg = BTreeMap::from([(k("cpu.ppt_w"), 900), (k(C3), -10)]);
+            state(&dir).write_json(store::LKG, &saved_lkg).unwrap();
+
+            let (modules, vals, writes) = real_modules();
+            let t0 = Instant::now();
+            let mut h = Hwd::start(&cfg, modules, &BootIdLog(Some("boot-1".into())), t0).unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+
+            assert_eq!(
+                h.accept_risk(RISK_TEXT_VERSION + 1, t0),
+                Err(ApiError::ConsentRequired)
+            );
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+
+            let t1 = t0 + Duration::from_secs(1);
+            assert_eq!(
+                h.accept_risk(RISK_TEXT_VERSION, t1),
+                Ok(crate::core::ReapplyOutcome::Done)
+            );
+            assert!(!h.status().monitor_only);
+            assert!(exists(&dir, store::CONSENT));
+            assert!(exists(&dir, store::BOOT));
+            assert_eq!(vals.lock().unwrap()[&k("cpu.ppt_w")], 900);
+            assert_eq!(vals.lock().unwrap()[&k(C3)], -10);
+
+            h.apply_candidate(&[ch(C3, -15)], t1).unwrap();
+            assert_eq!(vals.lock().unwrap()[&k(C3)], -15);
+        }
+
+        #[test]
+        fn old_text_version_counts_as_no_consent() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let old = store::ConsentFile {
+                text_version: 0,
+                accepted_at_unix_ms: 1_700_000_000_000,
+            };
+            state(&dir).write_json(store::CONSENT, &old).unwrap();
+
+            let (modules, _vals, writes) = real_modules();
+            let mut h = Hwd::start(
+                &cfg,
+                modules,
+                &BootIdLog(Some("boot-1".into())),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(
+                h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+                Err(ApiError::ConsentRequired)
+            );
+        }
+
+        #[test]
+        fn corrupt_consent_counts_as_no_consent() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            fs::create_dir_all(&cfg.state_dir).unwrap();
+            fs::write(cfg.state_dir.join(store::CONSENT), "{corrupt").unwrap();
+
+            let (modules, _vals, writes) = real_modules();
+            let mut h = Hwd::start(
+                &cfg,
+                modules,
+                &BootIdLog(Some("boot-1".into())),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(
+                h.apply_candidate(&[ch(C3, -5)], Instant::now()),
+                Err(ApiError::ConsentRequired)
+            );
+        }
+
+        #[test]
+        fn simulator_needs_no_consent() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let (modules, sim) = build(&SimConfig::default());
+            let mut h = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap();
+            assert!(!h.status().monitor_only);
+            assert!(!exists(&dir, store::CONSENT));
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+            assert_eq!(sim.value(&k(C3)), -5);
+        }
+
+        #[test]
+        fn consent_does_not_hide_other_monitor_reasons() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = real_cfg(&dir);
+            let other_factory = FactoryFile {
+                hardware_id: "other-hw".into(),
+                values: BTreeMap::from([(k("cpu.ppt_w"), 1000), (k(C3), 0)]),
+            };
+            state(&dir)
+                .write_json(store::FACTORY, &other_factory)
+                .unwrap();
+
+            let (modules, _vals, writes) = real_modules();
+            let t0 = Instant::now();
+            let mut h = Hwd::start(&cfg, modules, &BootIdLog(Some("boot-1".into())), t0).unwrap();
+            assert!(h.status().monitor_only);
+            assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
+            assert_eq!(
+                h.accept_risk(RISK_TEXT_VERSION, t0),
+                Ok(crate::core::ReapplyOutcome::Done)
+            );
+            assert!(h.status().monitor_only);
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(
+                h.apply_candidate(&[ch(C3, -5)], t0),
+                Err(ApiError::MonitorOnly)
+            );
+        }
     }
 }

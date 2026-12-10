@@ -37,6 +37,8 @@ pub const STOPPED: &str = "stopped";
 pub const GUARD: &str = "guard.json";
 /// Values that failed per knob: `FailuresFile`.
 pub const FAILURES: &str = "failures.json";
+/// User risk-consent record for writing to real hardware: `ConsentFile`.
+pub const CONSENT: &str = "consent.json";
 /// Boot id of the last previous boot whose kernel log was scanned:
 /// `KernelScanFile`.
 pub const KERNEL_SCAN: &str = "kernel_scan.json";
@@ -70,6 +72,13 @@ pub struct BootFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelScanFile {
     pub boot_id: String,
+}
+
+/// Contents of `CONSENT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentFile {
+    pub text_version: u32,
+    pub accepted_at_unix_ms: u64,
 }
 
 /// Contents of `FAILURES`.
@@ -606,6 +615,13 @@ mod tests {
             store.read_json(FAILURES),
             ReadOutcome::Ok(FailuresMarker::Legacy(legacy_failures))
         );
+
+        let consent = ConsentFile {
+            text_version: 1,
+            accepted_at_unix_ms: 1_700_000_000_000,
+        };
+        store.write_json(CONSENT, &consent).unwrap();
+        assert_eq!(store.read_json(CONSENT), ReadOutcome::Ok(consent));
     }
 
     #[test]

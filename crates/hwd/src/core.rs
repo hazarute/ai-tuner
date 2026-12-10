@@ -17,17 +17,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_schema::{
-    ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RevertReason,
-    Sample, Status,
+    ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RISK_TEXT_VERSION,
+    RevertReason, Sample, Status,
 };
 
 use crate::config::HwdConfig;
 use crate::guard;
-use crate::store::{self, BootFile, CandidateFile, EventLog, FailuresFile, OwnChange, Store};
+use crate::store::{
+    self, BootFile, CandidateFile, ConsentFile, EventLog, FailuresFile, OwnChange, ReadOutcome,
+    Store,
+};
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
@@ -66,6 +69,16 @@ pub enum ReapplyOutcome {
     Done,
     /// Every failure was `NotReady` and retries remain.
     RetryLater,
+}
+
+/// Why a hardware write is being attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteIntent {
+    /// Normal tuning write (boot/resume LKG, candidate, revert, snap).
+    Normal,
+    /// User-requested factory reset: allowed without risk consent, only for
+    /// the capped factory value of each knob.
+    FactoryReset,
 }
 
 /// Why writing values to the hardware did not take effect.
@@ -199,6 +212,8 @@ pub struct Hwd {
     pub(crate) goal: Option<Goal>,
     /// Set while hwd does not write to hardware, with the reason.
     pub(crate) monitor: Option<MonitorReason>,
+    /// Set while writable real hardware exists and valid risk consent is absent.
+    pub(crate) consent_required: bool,
     pub(crate) guard_tripped: bool,
     pub(crate) stopped: bool,
     pub(crate) last_heartbeat: Instant,
@@ -277,7 +292,7 @@ impl Hwd {
 
         let events =
             EventLog::open_with_limit(&store, cfg.event_log_max_bytes).map_err(SetupError::Io)?;
-        Ok(Hwd {
+        let mut hwd = Hwd {
             cfg,
             modules,
             knobs,
@@ -291,6 +306,7 @@ impl Hwd {
             failures: BTreeMap::new(),
             goal: None,
             monitor,
+            consent_required: false,
             guard_tripped: false,
             stopped: false,
             last_heartbeat: now,
@@ -302,7 +318,14 @@ impl Hwd {
             boot_id: None,
             boot_values: Values::new(),
             boot_written_this_boot: false,
-        })
+        };
+        if hwd.has_writable_real_hardware() {
+            hwd.consent_required = !matches!(
+                hwd.store.read_json::<ConsentFile>(store::CONSENT),
+                ReadOutcome::Ok(file) if file.text_version == RISK_TEXT_VERSION
+            );
+        }
+        Ok(hwd)
     }
 
     /// Reads the current value of every knob from the hardware.
@@ -354,9 +377,16 @@ impl Hwd {
         self.reapply_gen
     }
 
+    /// Whether any exposed writable knob belongs to a `real_hardware()` module.
+    pub(crate) fn has_writable_real_hardware(&self) -> bool {
+        self.knobs
+            .values()
+            .any(|(idx, _)| self.modules[*idx].real_hardware())
+    }
+
     /// Whether hwd is in monitor-only mode.
     pub(crate) fn monitor_only(&self) -> bool {
-        self.monitor.is_some()
+        self.monitor.is_some() || self.consent_required
     }
 
     /// Configuration the daemon runs with.
@@ -472,6 +502,9 @@ impl Hwd {
         changes: &[KnobChange],
         now: Instant,
     ) -> Result<(), ApiError> {
+        if self.consent_required {
+            return Err(ApiError::ConsentRequired);
+        }
         if self.monitor_only() {
             return Err(ApiError::MonitorOnly);
         }
@@ -702,7 +735,7 @@ impl Hwd {
             .map_err(|e| save_error(store::STOPPED, e));
         self.stopped = true;
 
-        let failures = self.restore(&factory);
+        let failures = self.restore(&factory, WriteIntent::FactoryReset);
         let removed = self.drop_candidate();
 
         let written = if failures.is_empty() {
@@ -718,6 +751,37 @@ impl Hwd {
             Err(ApiError::Hardware { message })
         };
         both(both(both(saved, marked), written), removed)
+    }
+
+    /// Records user risk consent for [`RISK_TEXT_VERSION`] and immediately
+    /// applies boot/resume values if consent was the only barrier preventing
+    /// writes.
+    pub fn accept_risk(
+        &mut self,
+        text_version: u32,
+        now: Instant,
+    ) -> Result<ReapplyOutcome, ApiError> {
+        if text_version != RISK_TEXT_VERSION {
+            return Err(ApiError::ConsentRequired);
+        }
+        let accepted_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let file = ConsentFile {
+            text_version,
+            accepted_at_unix_ms,
+        };
+        self.store
+            .write_json(store::CONSENT, &file)
+            .map_err(|e| save_error(store::CONSENT, e))?;
+        let was_required = self.consent_required;
+        self.consent_required = false;
+        if was_required && self.monitor.is_none() && !self.sleeping {
+            Ok(self.reapply(now, false))
+        } else {
+            Ok(ReapplyOutcome::Done)
+        }
     }
 
     /// Saves the candidate marker: the candidate's full `values`, the
@@ -897,28 +961,49 @@ impl Hwd {
     /// the failure is followed by a full restore.
     fn write_verified(&mut self, values: &Values) -> Result<(), WriteFailure> {
         for (id, &value) in values {
-            self.write_one(id, value)?;
+            self.write_one(id, value, WriteIntent::Normal)?;
         }
         Ok(())
     }
 
     /// Writes every value in `values`, carrying on past failures, so that as
     /// many knobs as possible end up restored. Returns every failure.
-    pub(crate) fn restore(&mut self, values: &Values) -> Vec<WriteFailure> {
+    pub(crate) fn restore(&mut self, values: &Values, intent: WriteIntent) -> Vec<WriteFailure> {
         values
             .iter()
-            .filter_map(|(id, &value)| self.write_one(id, value).err())
+            .filter_map(|(id, &value)| self.write_one(id, value, intent).err())
             .collect()
     }
 
     /// Writes one knob and reads it back if the knob supports that. Keeps
     /// `on_hardware` up to date with what the hardware reports.
-    fn write_one(&mut self, id: &KnobId, value: i32) -> Result<(), WriteFailure> {
+    pub(crate) fn write_one(
+        &mut self,
+        id: &KnobId,
+        value: i32,
+        intent: WriteIntent,
+    ) -> Result<(), WriteFailure> {
         let Some((index, spec)) = self.knobs.get(id) else {
             return Err(WriteFailure::Hardware(format!("unknown knob {id}")));
         };
         let (index, readback) = (*index, spec.readback);
         let real_hardware = self.modules[index].real_hardware();
+        if self.consent_required {
+            match intent {
+                WriteIntent::Normal => {
+                    return Err(WriteFailure::Hardware(
+                        "risk consent required before writing to real hardware".into(),
+                    ));
+                }
+                WriteIntent::FactoryReset => {
+                    if self.factory.get(id) != Some(&value) {
+                        return Err(WriteFailure::Hardware(format!(
+                            "cannot write non-factory value {value} to {id} without risk consent"
+                        )));
+                    }
+                }
+            }
+        }
         if real_hardware
             && !self.boot_written_this_boot
             && let Err(e) = self.write_boot_marker()
@@ -1000,7 +1085,7 @@ impl Hwd {
             self.restore_factory_while_tripped("restoring factory values")
         } else {
             let lkg = self.lkg.clone();
-            let to_lkg = self.restore(&lkg);
+            let to_lkg = self.restore(&lkg, WriteIntent::Normal);
             if to_lkg.is_empty() {
                 // LKG is on the hardware again; core has no clock here, so
                 // the next tick starts its stability window.
@@ -1023,7 +1108,7 @@ impl Hwd {
     /// with `what`.
     pub(crate) fn restore_factory_while_tripped(&mut self, what: &str) -> Result<(), ApiError> {
         let factory = self.factory.clone();
-        let failures = self.restore(&factory);
+        let failures = self.restore(&factory, WriteIntent::Normal);
         self.clear_lkg_window();
         if failures.is_empty() {
             return Ok(());
@@ -1049,7 +1134,7 @@ impl Hwd {
     pub(crate) fn fall_back_to_factory(&mut self, to_lkg: &[WriteFailure]) -> Result<(), ApiError> {
         self.log_mismatches(to_lkg);
         let factory = self.factory.clone();
-        let to_factory = self.restore(&factory);
+        let to_factory = self.restore(&factory, WriteIntent::Normal);
         if to_factory.is_empty() {
             let mut message = format!(
                 "restoring last-known-good failed: {}; factory values applied",

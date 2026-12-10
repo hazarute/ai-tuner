@@ -65,4 +65,6 @@ pub enum ApiError {
     Platform { message: String },
     #[error("the computer is asleep")]
     Sleeping,
+    #[error("risk consent required before writing to real hardware")]
+    ConsentRequired,
 }

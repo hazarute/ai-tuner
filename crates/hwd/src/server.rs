@@ -86,6 +86,10 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
         Request::GetWatchdog | Request::SetWatchdog { .. } => {
             return Err(watchdog_unavailable());
         }
+        Request::AcceptRisk { text_version } => {
+            hwd.accept_risk(text_version, Instant::now())?;
+            Response::Done
+        }
     })
 }
 
