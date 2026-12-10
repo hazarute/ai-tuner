@@ -91,6 +91,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aituner-hw-ryzen-zen45"
+version = "0.1.0"
+dependencies = [
+ "aituner-hw-api",
+ "aituner-schema",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "aituner-hw-sim"
 version = "0.1.0"
 dependencies = [

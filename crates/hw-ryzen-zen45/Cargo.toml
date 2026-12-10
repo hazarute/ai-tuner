@@ -1,0 +1,19 @@
+[package]
+name = "aituner-hw-ryzen-zen45"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AMD Ryzen Zen 4 / Zen 5 SMU hardware module for AI Tuner"
+
+[features]
+testing = []
+probe = []
+
+[dependencies]
+aituner-hw-api = { path = "../hw-api" }
+aituner-schema = { path = "../schema" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
