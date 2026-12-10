@@ -156,6 +156,7 @@ impl Hwd {
             eprintln!("hwd: taking the candidate back before sleep failed: {e}");
         }
         self.reapply_pending = false;
+        self.reapply_gen = self.reapply_gen.wrapping_add(1);
         self.sleeping = true;
     }
 
@@ -179,6 +180,7 @@ impl Hwd {
         if let Err(e) = self.store.remove(store::LKG_STABLE) {
             eprintln!("hwd: cannot remove {}: {e}", store::LKG_STABLE);
         }
+        self.reapply_gen = self.reapply_gen.wrapping_add(1);
         let outcome = self.reapply(now, false);
         self.sleeping = false;
         outcome
@@ -651,6 +653,7 @@ impl Hwd {
     pub fn reapply(&mut self, now: Instant, last_try: bool) -> ReapplyOutcome {
         if self.monitor_only() {
             self.reapply_pending = false;
+            self.reapply_gen = self.reapply_gen.wrapping_add(1);
             return ReapplyOutcome::Done;
         }
         if self.guard_tripped {
@@ -659,6 +662,7 @@ impl Hwd {
             self.clear_lkg_window();
             if failures.is_empty() {
                 self.reapply_pending = false;
+                self.reapply_gen = self.reapply_gen.wrapping_add(1);
                 return ReapplyOutcome::Done;
             }
             if !last_try && all_not_ready(&failures) {
@@ -670,6 +674,7 @@ impl Hwd {
                 return ReapplyOutcome::RetryLater;
             }
             self.reapply_pending = false;
+            self.reapply_gen = self.reapply_gen.wrapping_add(1);
             let e =
                 self.fail_tripped_factory_restore("restoring factory values at boot", &failures);
             eprintln!("hwd: {}", error_text(&e));
@@ -680,6 +685,7 @@ impl Hwd {
         let failures = self.restore(&lkg);
         if failures.is_empty() {
             self.reapply_pending = false;
+            self.reapply_gen = self.reapply_gen.wrapping_add(1);
             if !self.lkg_is_factory() {
                 self.lkg_applied_at = Some(now);
             }
@@ -695,6 +701,7 @@ impl Hwd {
             return ReapplyOutcome::RetryLater;
         }
         self.reapply_pending = false;
+        self.reapply_gen = self.reapply_gen.wrapping_add(1);
         if let Err(e) = self.fall_back_to_factory(&failures) {
             eprintln!("hwd: applying last-known-good at boot: {e}");
         }

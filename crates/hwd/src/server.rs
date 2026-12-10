@@ -175,18 +175,58 @@ pub async fn run_watchdog(hwd: Shared, poll: Duration) {
 }
 
 /// Retries [`Hwd::reapply`] at the configured delays in seconds while
-/// `reapply_pending` remains set and the system is not asleep.
+/// `reapply_pending` remains set for the same generation and the system is not
+/// asleep.
 pub async fn run_reapply(hwd: Shared, delays: Vec<u64>) {
+    let (generation, pending, sleeping) = {
+        let core = hwd.lock().await;
+        (core.reapply_gen(), core.reapply_pending(), core.sleeping())
+    };
+    if !pending || sleeping {
+        return;
+    }
     for (i, secs) in delays.iter().enumerate() {
         tokio::time::sleep(Duration::from_secs(*secs)).await;
         let last_try = i + 1 == delays.len();
         let mut core = hwd.lock().await;
-        if !core.reapply_pending() || core.sleeping() {
+        if core.reapply_gen() != generation || !core.reapply_pending() || core.sleeping() {
             break;
         }
         if core.reapply(Instant::now(), last_try) == ReapplyOutcome::Done {
             break;
         }
+    }
+}
+
+/// Aborts an active `run_reapply` task if `run_sleep_guard` is cancelled or a
+/// newer sleep/resume transition supersedes it. Disarmed on normal stream EOF
+/// so a finite retry loop can finish restoring LKG.
+struct ReapplyGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl ReapplyGuard {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn abort(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+
+    fn replace(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.abort();
+        self.0 = Some(task);
+    }
+
+    fn detach(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReapplyGuard {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -196,8 +236,9 @@ pub async fn run_reapply(hwd: Shared, delays: Vec<u64>) {
 /// refused; the platform is told only after the core is unlocked again. After
 /// waking, the core puts its values on the hardware again, spawning
 /// [`run_reapply`] if the device is temporarily not ready. When the
-/// notifications end, candidates are accepted again and the function returns;
-/// the daemon keeps running without sleep protection.
+/// notifications end, candidates are accepted again and the function returns
+/// without aborting any active retry task; the daemon keeps running without
+/// sleep protection.
 ///
 /// `next` is awaited directly and never raced against anything: a dropped
 /// call can lose the wake-up. Stop the loop by aborting its whole task.
@@ -206,23 +247,19 @@ pub async fn run_sleep_guard(
     mut events: Box<dyn SleepEvents>,
     retry_delays_s: Vec<u64>,
 ) {
-    let mut reapply_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut reapply_task = ReapplyGuard::new();
     while let Some(event) = events.next().await {
         match event {
             SleepEvent::GoingToSleep => {
-                if let Some(task) = reapply_task.take() {
-                    task.abort();
-                }
+                reapply_task.abort();
                 hwd.lock().await.prepare_for_sleep();
                 events.ready_for_sleep();
             }
             SleepEvent::Resumed => {
-                if let Some(task) = reapply_task.take() {
-                    task.abort();
-                }
+                reapply_task.abort();
                 let outcome = hwd.lock().await.resume_after_sleep(Instant::now());
                 if outcome == ReapplyOutcome::RetryLater {
-                    reapply_task = Some(tokio::spawn(run_reapply(
+                    reapply_task.replace(tokio::spawn(run_reapply(
                         hwd.clone(),
                         retry_delays_s.clone(),
                     )));
@@ -230,9 +267,7 @@ pub async fn run_sleep_guard(
             }
         }
     }
-    if let Some(task) = reapply_task.take() {
-        task.abort();
-    }
+    reapply_task.detach();
     eprintln!("hwd: sleep notifications ended; running without sleep protection");
     hwd.lock().await.clear_sleeping();
 }
@@ -577,83 +612,82 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reapply_loop_uses_configured_delays() {
-        use aituner_hw_api::{HwError, HwModule};
-        use aituner_schema::{KnobSpec, Sample, ThermalLimit};
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        use tokio::sync::Notify;
+    use aituner_hw_api::{HwError, HwModule};
+    use aituner_schema::{KnobSpec, Sample, ThermalLimit};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use tokio::sync::Notify;
 
-        struct CountingFlaky {
-            inner: Box<dyn HwModule>,
-            not_ready: Arc<AtomicBool>,
-            c3_attempts: Arc<AtomicU32>,
+    struct CountingFlaky {
+        inner: Box<dyn HwModule>,
+        not_ready: Arc<AtomicBool>,
+        c3_attempts: Arc<AtomicU32>,
+    }
+
+    impl HwModule for CountingFlaky {
+        fn name(&self) -> &str {
+            self.inner.name()
         }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            if id.as_str() == C3 {
+                self.c3_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.not_ready.load(Ordering::SeqCst) {
+                return Err(HwError::NotReady("not ready".into()));
+            }
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
 
-        impl HwModule for CountingFlaky {
-            fn name(&self) -> &str {
-                self.inner.name()
-            }
-            fn hardware_id(&self) -> String {
-                self.inner.hardware_id()
-            }
-            fn real_hardware(&self) -> bool {
-                self.inner.real_hardware()
-            }
-            fn writable(&self) -> bool {
-                self.inner.writable()
-            }
-            fn knobs(&self) -> Vec<KnobSpec> {
-                self.inner.knobs()
-            }
-            fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
-                self.inner.read_knob(id)
-            }
-            fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
-                if id.as_str() == C3 {
-                    self.c3_attempts.fetch_add(1, Ordering::SeqCst);
+    struct WaitingStream {
+        events: VecDeque<(Option<SleepEvent>, bool)>,
+        sim: SimHandle,
+        done: Arc<Notify>,
+    }
+
+    impl SleepEvents for WaitingStream {
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<SleepEvent>> + Send + '_>> {
+            if let Some((event, reset)) = self.events.pop_front() {
+                if reset {
+                    self.sim.reset_to_factory();
                 }
-                if self.not_ready.load(Ordering::SeqCst) {
-                    return Err(HwError::NotReady("not ready".into()));
-                }
-                self.inner.write_knob(id, value)
-            }
-            fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
-                self.inner.telemetry()
-            }
-            fn thermal_limits(&self) -> Vec<ThermalLimit> {
-                self.inner.thermal_limits()
+                Box::pin(ready(event))
+            } else {
+                let done = self.done.clone();
+                Box::pin(async move {
+                    done.notified().await;
+                    None
+                })
             }
         }
 
-        struct WaitingStream {
-            events: VecDeque<(Option<SleepEvent>, bool)>,
-            sim: SimHandle,
-            done: Arc<Notify>,
-        }
+        fn ready_for_sleep(&mut self) {}
+    }
 
-        impl SleepEvents for WaitingStream {
-            fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<SleepEvent>> + Send + '_>> {
-                if let Some((event, reset)) = self.events.pop_front() {
-                    if reset {
-                        self.sim.reset_to_factory();
-                    }
-                    Box::pin(ready(event))
-                } else {
-                    let done = self.done.clone();
-                    Box::pin(async move {
-                        done.notified().await;
-                        None
-                    })
-                }
-            }
-
-            fn ready_for_sleep(&mut self) {}
-        }
-
-        tokio::time::pause();
-
-        let dir = tempfile::tempdir().unwrap();
+    fn flaky_rig(
+        dir: &TempDir,
+        delays: Vec<u64>,
+    ) -> (Shared, SimHandle, Arc<AtomicBool>, Arc<AtomicU32>) {
         let (modules, sim) = build(&SimConfig::default());
         let not_ready = Arc::new(AtomicBool::new(false));
         let c3_attempts = Arc::new(AtomicU32::new(0));
@@ -669,18 +703,25 @@ mod tests {
             .collect();
         let cfg = HwdConfig {
             state_dir: dir.path().join("state"),
-            resume_retry_delays_s: vec![2, 5, 11],
+            resume_retry_delays_s: delays,
             ..HwdConfig::default()
         };
         let store = Store::open(&cfg.state_dir).unwrap();
-        let mut h = Hwd::for_test(wrapped, store, cfg.clone());
+        let mut h = Hwd::for_test(wrapped, store, cfg);
         h.set_goal(Goal::CoolPerformance).unwrap();
         let now = Instant::now();
         h.apply_candidate(&[change(C3, -5)], now).unwrap();
         h.promote_candidate(now).unwrap();
         c3_attempts.store(0, Ordering::SeqCst);
+        (Arc::new(Mutex::new(h)), sim, not_ready, c3_attempts)
+    }
 
-        let shared: Shared = Arc::new(Mutex::new(h));
+    #[tokio::test]
+    async fn reapply_loop_uses_configured_delays() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, sim, not_ready, c3_attempts) = flaky_rig(&dir, vec![2, 5, 11]);
         let done = Arc::new(Notify::new());
         let stream = Box::new(WaitingStream {
             events: VecDeque::from([
@@ -692,11 +733,7 @@ mod tests {
         });
 
         not_ready.store(true, Ordering::SeqCst);
-        let guard = tokio::spawn(run_sleep_guard(
-            shared.clone(),
-            stream,
-            cfg.resume_retry_delays_s.clone(),
-        ));
+        let guard = tokio::spawn(run_sleep_guard(shared.clone(), stream, vec![2, 5, 11]));
 
         for _ in 0..5 {
             tokio::task::yield_now().await;
@@ -740,5 +777,155 @@ mod tests {
 
         done.notify_one();
         guard.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_reapply_exits_on_generation_mismatch() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _sim, not_ready, c3_attempts) = flaky_rig(&dir, vec![10]);
+
+        not_ready.store(true, Ordering::SeqCst);
+        let t0 = Instant::now();
+        assert_eq!(
+            shared.lock().await.reapply(t0, false),
+            ReapplyOutcome::RetryLater
+        );
+        let gen0 = shared.lock().await.reapply_gen();
+
+        // Spawn a single-delay task whose only attempt would pass `last_try = true`.
+        let stale = tokio::spawn(run_reapply(shared.clone(), vec![10]));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        // Before the 10s delay expires, a sleep/resume cycle supersedes gen0.
+        {
+            let mut core = shared.lock().await;
+            core.prepare_for_sleep();
+            assert_eq!(
+                core.resume_after_sleep(t0 + Duration::from_secs(1)),
+                ReapplyOutcome::RetryLater
+            );
+            assert_ne!(core.reapply_gen(), gen0);
+        }
+        c3_attempts.store(0, Ordering::SeqCst);
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        stale.await.unwrap();
+
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 0);
+        let core = shared.lock().await;
+        assert!(core.reapply_pending());
+        assert!(!core.status().monitor_only);
+    }
+
+    #[tokio::test]
+    async fn sleep_guard_eof_lets_pending_reapply_finish() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, sim, not_ready, _c3_attempts) = flaky_rig(&dir, vec![2]);
+        let done = Arc::new(Notify::new());
+        // Deliver GoingToSleep, Resumed, and then immediate EOF (None).
+        let stream = Box::new(WaitingStream {
+            events: VecDeque::from([
+                (Some(SleepEvent::GoingToSleep), false),
+                (Some(SleepEvent::Resumed), true),
+                (None, false),
+            ]),
+            sim: sim.clone(),
+            done,
+        });
+
+        not_ready.store(true, Ordering::SeqCst);
+        run_sleep_guard(shared.clone(), stream, vec![2]).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(shared.lock().await.reapply_pending());
+        assert_eq!(sim.value(&k(C3)), 0);
+
+        not_ready.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!shared.lock().await.reapply_pending());
+        assert_eq!(sim.value(&k(C3)), -5);
+    }
+
+    #[tokio::test]
+    async fn factory_reset_clears_reapply_pending_and_stops_stale_reapply() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _sim, not_ready, c3_attempts) = flaky_rig(&dir, vec![5]);
+
+        not_ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            shared.lock().await.reapply(Instant::now(), false),
+            ReapplyOutcome::RetryLater
+        );
+        let stale = tokio::spawn(run_reapply(shared.clone(), vec![5]));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        not_ready.store(false, Ordering::SeqCst);
+        {
+            let mut core = shared.lock().await;
+            core.factory_reset().unwrap();
+            assert!(!core.reapply_pending());
+            core.set_goal(Goal::CoolPerformance).unwrap();
+            assert_eq!(
+                core.apply_candidate(&[change(C4, -5)], Instant::now()),
+                Ok(())
+            );
+        }
+        c3_attempts.store(0, Ordering::SeqCst);
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        stale.await.unwrap();
+
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 0);
+        assert!(!shared.lock().await.reapply_pending());
+    }
+
+    #[tokio::test]
+    async fn sleep_guard_abort_cancels_pending_reapply_task() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, sim, not_ready, c3_attempts) = flaky_rig(&dir, vec![5]);
+        let done = Arc::new(Notify::new());
+        let stream = Box::new(WaitingStream {
+            events: VecDeque::from([
+                (Some(SleepEvent::GoingToSleep), false),
+                (Some(SleepEvent::Resumed), true),
+            ]),
+            sim,
+            done,
+        });
+
+        not_ready.store(true, Ordering::SeqCst);
+        let guard = tokio::spawn(run_sleep_guard(shared.clone(), stream, vec![5]));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 1);
+
+        guard.abort();
+        let _ = guard.await;
+
+        not_ready.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 1);
     }
 }

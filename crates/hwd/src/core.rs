@@ -214,6 +214,9 @@ pub struct Hwd {
     /// Set when boot or resume reapply failed solely with `NotReady` and
     /// retries are still pending; candidates are refused meanwhile.
     pub(crate) reapply_pending: bool,
+    /// Monotonic generation bumped when a reapply cycle is cancelled, finished,
+    /// or restarted so stale retry tasks exit without racing.
+    pub(crate) reapply_gen: u64,
     /// Current boot identifier from `KernelLog::boot_id()`, when known and non-empty.
     pub(crate) boot_id: Option<String>,
     /// Real-hardware knob values captured before any write in this boot.
@@ -294,6 +297,7 @@ impl Hwd {
             lkg_restart_pending: false,
             sleeping: false,
             reapply_pending: false,
+            reapply_gen: 0,
             boot_id: None,
             boot_values: Values::new(),
             boot_written_this_boot: false,
@@ -342,6 +346,11 @@ impl Hwd {
     /// Whether a boot or resume reapply is still pending retries.
     pub fn reapply_pending(&self) -> bool {
         self.reapply_pending
+    }
+
+    /// Current reapply generation counter.
+    pub fn reapply_gen(&self) -> u64 {
+        self.reapply_gen
     }
 
     /// Whether hwd is in monitor-only mode.
@@ -684,6 +693,8 @@ impl Hwd {
             .map_err(|e| save_error(store::LKG, e));
         self.lkg = factory.clone();
         self.clear_lkg_window();
+        self.reapply_pending = false;
+        self.reapply_gen = self.reapply_gen.wrapping_add(1);
         let marked = self
             .store
             .touch(store::STOPPED)
