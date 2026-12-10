@@ -1,0 +1,1307 @@
+//! High-level [`HwModule`] implementation for AMD Ryzen Zen 4 / Zen 5 CPUs.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use aituner_hw_api::{HwError, HwModule};
+use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
+
+use crate::access::{AccessError, Backend, Mailbox, PmTable};
+use crate::cores::{self, CoreAddr, CoreInfo};
+use crate::smu::{self, SmuStatus};
+use crate::table::{self, Family, PmLayout, Verified};
+
+const CO_HW_MIN: i32 = -50;
+const CO_HW_MAX: i32 = 50;
+const BOOST_HW_MIN: i32 = 2000;
+const BOOST_HW_MAX: i32 = 6500;
+const PM_POLL_PAUSE: Duration = Duration::from_millis(100);
+const PM_POLL_ATTEMPTS: usize = 10;
+const THERMAL_LIMIT_C: f64 = 97.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PmKnobKind {
+    Ppt,
+    Tdc,
+    Edc,
+    TempLimit,
+}
+
+impl PmKnobKind {
+    fn read(self, layout: &PmLayout, bytes: &[u8]) -> Result<f32, AccessError> {
+        match self {
+            Self::Ppt => layout.ppt_limit(bytes),
+            Self::Tdc => layout.tdc_limit(bytes),
+            Self::Edc => layout.edc_limit(bytes),
+            Self::TempLimit => layout.tctl_limit(bytes),
+        }
+    }
+}
+
+struct PmKnobDef {
+    kind: PmKnobKind,
+    id: &'static str,
+    unit: Unit,
+    hw_min: i32,
+    hw_max: i32,
+    safe_min: i32,
+    safe_max: i32,
+    max_delta: i32,
+    margin: u32,
+    write_cmd: u32,
+    milli_scaled: bool,
+}
+
+const PM_KNOB_DEFS: &[PmKnobDef] = &[
+    PmKnobDef {
+        kind: PmKnobKind::Ppt,
+        id: "cpu.ppt_w",
+        unit: Unit::Watt,
+        hw_min: 10,
+        hw_max: 1000,
+        safe_min: 45,
+        safe_max: 1000,
+        max_delta: 25,
+        margin: 5,
+        write_cmd: table::PPT_WRITE,
+        milli_scaled: true,
+    },
+    PmKnobDef {
+        kind: PmKnobKind::Tdc,
+        id: "cpu.tdc_a",
+        unit: Unit::Ampere,
+        hw_min: 10,
+        hw_max: 1000,
+        safe_min: 30,
+        safe_max: 1000,
+        max_delta: 15,
+        margin: 5,
+        write_cmd: table::TDC_WRITE,
+        milli_scaled: true,
+    },
+    PmKnobDef {
+        kind: PmKnobKind::Edc,
+        id: "cpu.edc_a",
+        unit: Unit::Ampere,
+        hw_min: 10,
+        hw_max: 1000,
+        safe_min: 45,
+        safe_max: 1000,
+        max_delta: 20,
+        margin: 5,
+        write_cmd: table::EDC_WRITE,
+        milli_scaled: true,
+    },
+    PmKnobDef {
+        kind: PmKnobKind::TempLimit,
+        id: "cpu.temp_limit_c",
+        unit: Unit::Celsius,
+        hw_min: 40,
+        hw_max: 95,
+        safe_min: 60,
+        safe_max: 95,
+        max_delta: 5,
+        margin: 2,
+        write_cmd: table::TCTL_WRITE,
+        milli_scaled: false,
+    },
+];
+
+fn parse_knob_id(s: &str) -> KnobId {
+    KnobId::try_from(s).expect("valid knob id")
+}
+
+fn parse_metric_id(s: &str) -> MetricId {
+    MetricId::try_from(s).expect("valid metric id")
+}
+
+fn sanitize_model_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_underscore = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn map_access_error(err: AccessError) -> HwError {
+    match err {
+        AccessError::Status {
+            status: SmuStatus::RejectedBusy | SmuStatus::Timeout,
+            ..
+        } => HwError::NotReady(err.to_string()),
+        AccessError::NotPresent(m) => HwError::Device(m),
+        AccessError::Io(m) => HwError::Io(m),
+        other => HwError::Device(other.to_string()),
+    }
+}
+
+fn round_pm_f32(val: f32) -> Result<i32, HwError> {
+    if !val.is_finite() {
+        return Err(HwError::Device(format!("non-finite PM value: {val}")));
+    }
+    let rounded = f64::from(val).round();
+    if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+        return Err(HwError::Device(format!(
+            "PM value out of i32 range: {rounded}"
+        )));
+    }
+    Ok(rounded as i32)
+}
+
+fn read_co(backend: &mut dyn Backend, addr: CoreAddr) -> Result<i32, HwError> {
+    let arg = smu::co_read_arg(addr);
+    let out = smu::send(backend, Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
+        .map_err(map_access_error)?;
+    if smu::echo_suspect(arg, out[0]) {
+        return Err(HwError::Device(format!(
+            "SMU echoed CO_READ argument {arg:#010x}"
+        )));
+    }
+    let val = smu::decode_co(out[0]);
+    if !(CO_HW_MIN..=CO_HW_MAX).contains(&val) {
+        return Err(HwError::Device(format!(
+            "CO value {val} outside hardware range {CO_HW_MIN}..={CO_HW_MAX}"
+        )));
+    }
+    Ok(val)
+}
+
+fn read_boost(backend: &mut dyn Backend) -> Result<i32, HwError> {
+    let out =
+        smu::send(backend, Mailbox::Rsmu, table::BOOST_READ, [0; 6]).map_err(map_access_error)?;
+    if out[0] == 0 {
+        return Err(HwError::Device("SMU returned 0 for boost limit".into()));
+    }
+    let val = i32::try_from(out[0])
+        .map_err(|_| HwError::Device(format!("boost limit {} overflows i32", out[0])))?;
+    if !(BOOST_HW_MIN..=BOOST_HW_MAX).contains(&val) {
+        return Err(HwError::Device(format!(
+            "boost limit {val} outside hardware range {BOOST_HW_MIN}..={BOOST_HW_MAX}"
+        )));
+    }
+    Ok(val)
+}
+
+fn read_pm_for_kind(
+    backend: &mut dyn Backend,
+    family: Family,
+    kind: PmKnobKind,
+) -> Result<i32, HwError> {
+    let pm = backend.pm_table().map_err(map_access_error)?;
+    let layout = PmLayout::for_version(family, pm.version).ok_or_else(|| {
+        HwError::Device(format!("unsupported PM table version {:#010x}", pm.version))
+    })?;
+    let raw = kind.read(&layout, &pm.bytes).map_err(map_access_error)?;
+    round_pm_f32(raw)
+}
+
+fn co_spec(id: KnobId, label: String) -> KnobSpec {
+    KnobSpec {
+        id,
+        unit: Unit::Step,
+        step: 1,
+        hw_min: CO_HW_MIN,
+        hw_max: CO_HW_MAX,
+        safe_min: -40,
+        safe_max: 10,
+        max_delta_per_change: 5,
+        stable_direction: Direction::Increase,
+        min_margin_steps: 3,
+        above_factory_requires_push_limits: false,
+        never_above_factory: false,
+        factory_on_overheat: false,
+        label: Some(label),
+        readback: true,
+    }
+}
+
+fn boost_spec(never_above_factory: bool) -> KnobSpec {
+    KnobSpec {
+        id: parse_knob_id("cpu.boost_limit_mhz"),
+        unit: Unit::Mhz,
+        step: 25,
+        hw_min: BOOST_HW_MIN,
+        hw_max: BOOST_HW_MAX,
+        safe_min: 3000,
+        safe_max: 6500,
+        max_delta_per_change: 25,
+        stable_direction: Direction::Decrease,
+        min_margin_steps: 2,
+        above_factory_requires_push_limits: true,
+        never_above_factory,
+        factory_on_overheat: false,
+        label: None,
+        readback: true,
+    }
+}
+
+fn pm_spec(def: &PmKnobDef) -> KnobSpec {
+    KnobSpec {
+        id: parse_knob_id(def.id),
+        unit: def.unit,
+        step: 1,
+        hw_min: def.hw_min,
+        hw_max: def.hw_max,
+        safe_min: def.safe_min,
+        safe_max: def.safe_max,
+        max_delta_per_change: def.max_delta,
+        stable_direction: Direction::Decrease,
+        min_margin_steps: def.margin,
+        above_factory_requires_push_limits: false,
+        never_above_factory: true,
+        factory_on_overheat: false,
+        label: None,
+        readback: true,
+    }
+}
+
+fn probe_co(
+    backend: &mut dyn Backend,
+    family: Family,
+    model_name: &str,
+    cores_res: &Result<Vec<CoreInfo>, String>,
+    verified: Verified,
+) -> Result<Vec<(u32, CoreAddr)>, &'static str> {
+    if !verified.co {
+        return Err("co (unverified)");
+    }
+    if model_name.to_ascii_uppercase().contains("X3D") {
+        return Err("co (X3D)");
+    }
+    let core_list = match cores_res {
+        Ok(list) if !list.is_empty() => list,
+        _ => return Err("co (topology unavailable)"),
+    };
+
+    let fuse_res = cores::read_fuse_map(backend, family);
+    let addrs = cores::core_addresses(core_list, fuse_res.as_ref().map_err(String::as_str))
+        .map_err(|_| "co (fuse/topology mismatch)")?;
+
+    if let Ok(ref fuses) = fuse_res
+        && fuses.ccds.iter().any(|&(_, mask)| mask != 0)
+        && cores::probe_slots(backend, fuses).is_err()
+    {
+        return Err("co (slot probe failed)");
+    }
+
+    let mut entries = Vec::with_capacity(core_list.len());
+    for (core, addr) in core_list.iter().zip(addrs) {
+        if read_co(backend, addr).is_err() {
+            return Err("co (unreadable or out of range)");
+        }
+        entries.push((core.index, addr));
+    }
+    Ok(entries)
+}
+
+fn validated_pm_snapshot(
+    backend: &mut dyn Backend,
+    family: Family,
+    verified: Verified,
+) -> Option<(PmTable, PmLayout)> {
+    let pm = backend.pm_table().ok()?;
+    if !verified.pm_versions.contains(&pm.version) {
+        return None;
+    }
+    let layout = PmLayout::for_version(family, pm.version)?;
+    Some((pm, layout))
+}
+
+/// Hardware module driving an AMD Ryzen Zen 4 / Zen 5 CPU via a [`Backend`].
+pub struct RyzenModule {
+    backend: Box<dyn Backend>,
+    family: Family,
+    hardware_id: String,
+    driver_ok: bool,
+    knobs: Vec<KnobSpec>,
+    co_addrs: BTreeMap<KnobId, CoreAddr>,
+    pm_knobs: BTreeMap<KnobId, &'static PmKnobDef>,
+    boost_id: KnobId,
+    freq_sources: Vec<(MetricId, u32)>,
+}
+
+impl RyzenModule {
+    /// Probes CPU identity, driver codename, and verified knob capabilities.
+    ///
+    /// Returns `None` when the CPU cannot be identified or belongs to an
+    /// unsupported family. When the driver is absent or its codename disagrees,
+    /// returns a read-only module whose `telemetry()` still works.
+    pub fn new(
+        mut backend: Box<dyn Backend>,
+        cores: Result<Vec<CoreInfo>, String>,
+        verified: Option<Verified>,
+    ) -> Option<RyzenModule> {
+        let id = backend.identity().ok()?;
+        let family = table::family_of(id.family, id.model)?;
+        let verified = verified.unwrap_or_else(|| Verified::for_family(family));
+
+        let hardware_id = format!(
+            "ryzen:{:x}-{:x}-{:x}:{}:{}c",
+            id.family,
+            id.model,
+            id.stepping,
+            sanitize_model_name(&id.model_name),
+            id.cores
+        );
+
+        let freq_sources: Vec<(MetricId, u32)> = match &cores {
+            Ok(list) => list
+                .iter()
+                .filter_map(|c| {
+                    c.logical_cpus.first().map(|&cpu| {
+                        (
+                            parse_metric_id(&format!("cpu.core{}.freq_mhz", c.index)),
+                            cpu,
+                        )
+                    })
+                })
+                .collect(),
+            Err(_) => (0..id.cores)
+                .map(|n| (parse_metric_id(&format!("cpu.core{n}.freq_mhz")), n))
+                .collect(),
+        };
+
+        let boost_id = parse_knob_id("cpu.boost_limit_mhz");
+        let driver_ok = matches!(backend.codename(), Ok(c) if c == family.codename());
+        if !driver_ok {
+            eprintln!("ryzen-zen45: driver missing or codename mismatch; running read-only");
+            return Some(RyzenModule {
+                backend,
+                family,
+                hardware_id,
+                driver_ok: false,
+                knobs: Vec::new(),
+                co_addrs: BTreeMap::new(),
+                pm_knobs: BTreeMap::new(),
+                boost_id,
+                freq_sources,
+            });
+        }
+
+        let mut knobs = Vec::new();
+        let mut co_addrs = BTreeMap::new();
+        let mut pm_knobs = BTreeMap::new();
+        let mut closed_families: Vec<&'static str> = Vec::new();
+
+        match probe_co(&mut *backend, family, &id.model_name, &cores, verified) {
+            Ok(entries) => {
+                let mut labels = Vec::with_capacity(entries.len());
+                for (n, addr) in entries {
+                    let kid = parse_knob_id(&format!("cpu.co.core{n}"));
+                    let label = cores::co_label(n, addr);
+                    labels.push(label.clone());
+                    knobs.push(co_spec(kid.clone(), label));
+                    co_addrs.insert(kid, addr);
+                }
+                eprintln!("ryzen-zen45: CO mapping: {}", labels.join(", "));
+            }
+            Err(reason) => closed_families.push(reason),
+        }
+
+        if !verified.boost_down {
+            closed_families.push("boost (unverified)");
+        } else if read_boost(&mut *backend).is_ok() {
+            knobs.push(boost_spec(!verified.boost_up));
+        } else {
+            closed_families.push("boost (unreadable or out of range)");
+        }
+
+        let pm_snap = if verified.power_limits || verified.temp_limit {
+            validated_pm_snapshot(&mut *backend, family, verified)
+        } else {
+            None
+        };
+
+        if !verified.power_limits {
+            closed_families.push("power_limits (unverified)");
+        } else if let Some((ref pm, ref layout)) = pm_snap {
+            let mut exposed_any = false;
+            for def in PM_KNOB_DEFS
+                .iter()
+                .filter(|d| d.kind != PmKnobKind::TempLimit)
+            {
+                if let Ok(raw) = def.kind.read(layout, &pm.bytes)
+                    && let Ok(val) = round_pm_f32(raw)
+                    && (def.hw_min..=def.hw_max).contains(&val)
+                {
+                    let kid = parse_knob_id(def.id);
+                    knobs.push(pm_spec(def));
+                    pm_knobs.insert(kid, def);
+                    exposed_any = true;
+                }
+            }
+            if !exposed_any {
+                closed_families.push("power_limits (unreadable or out of range)");
+            }
+        } else {
+            closed_families.push("power_limits (PM version unverified or unreadable)");
+        }
+
+        if !verified.temp_limit {
+            closed_families.push("temp_limit (unverified)");
+        } else if let Some((ref pm, ref layout)) = pm_snap {
+            let def = PM_KNOB_DEFS
+                .iter()
+                .find(|d| d.kind == PmKnobKind::TempLimit)
+                .expect("temp limit def");
+            if let Ok(raw) = def.kind.read(layout, &pm.bytes)
+                && let Ok(val) = round_pm_f32(raw)
+                && (def.hw_min..=def.hw_max).contains(&val)
+            {
+                let kid = parse_knob_id(def.id);
+                knobs.push(pm_spec(def));
+                pm_knobs.insert(kid, def);
+            } else {
+                closed_families.push("temp_limit (unreadable or out of range)");
+            }
+        } else {
+            closed_families.push("temp_limit (PM version unverified or unreadable)");
+        }
+
+        if !closed_families.is_empty() {
+            eprintln!(
+                "ryzen-zen45: unexposed knob families: {}",
+                closed_families.join(", ")
+            );
+        }
+
+        Some(RyzenModule {
+            backend,
+            family,
+            hardware_id,
+            driver_ok: true,
+            knobs,
+            co_addrs,
+            pm_knobs,
+            boost_id,
+            freq_sources,
+        })
+    }
+
+    fn spec(&self, id: &KnobId) -> Option<&KnobSpec> {
+        self.knobs.iter().find(|k| &k.id == id)
+    }
+}
+
+impl HwModule for RyzenModule {
+    fn name(&self) -> &str {
+        "ryzen-zen45"
+    }
+
+    fn hardware_id(&self) -> String {
+        self.hardware_id.clone()
+    }
+
+    fn writable(&self) -> bool {
+        !self.knobs.is_empty()
+    }
+
+    fn knobs(&self) -> Vec<KnobSpec> {
+        self.knobs.clone()
+    }
+
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        if !self.writable() || self.spec(id).is_none() {
+            return Err(HwError::UnknownKnob(id.clone()));
+        }
+        if let Some(&addr) = self.co_addrs.get(id) {
+            return read_co(&mut *self.backend, addr);
+        }
+        if id == &self.boost_id {
+            return read_boost(&mut *self.backend);
+        }
+        if let Some(def) = self.pm_knobs.get(id) {
+            return read_pm_for_kind(&mut *self.backend, self.family, def.kind);
+        }
+        Err(HwError::UnknownKnob(id.clone()))
+    }
+
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        if !self.writable() {
+            return Err(HwError::NotWritable);
+        }
+        let spec = self
+            .spec(id)
+            .ok_or_else(|| HwError::UnknownKnob(id.clone()))?;
+        if value < spec.hw_min || value > spec.hw_max {
+            return Err(HwError::Device(format!(
+                "value {value} outside hardware range {}..={} for {id}",
+                spec.hw_min, spec.hw_max
+            )));
+        }
+
+        if let Some(&addr) = self.co_addrs.get(id) {
+            let arg = smu::co_write_arg(addr, value);
+            smu::send(
+                &mut *self.backend,
+                Mailbox::Rsmu,
+                table::CO_WRITE,
+                [arg, 0, 0, 0, 0, 0],
+            )
+            .map_err(map_access_error)?;
+            self.backend.pause(smu::SMU_SETTLE);
+            return Ok(());
+        }
+
+        if id == &self.boost_id {
+            let arg = u32::try_from(value)
+                .map_err(|_| HwError::Device(format!("negative boost limit {value}")))?;
+            smu::send(
+                &mut *self.backend,
+                Mailbox::Rsmu,
+                table::BOOST_WRITE,
+                [arg, 0, 0, 0, 0, 0],
+            )
+            .map_err(map_access_error)?;
+            self.backend.pause(smu::SMU_SETTLE);
+            return Ok(());
+        }
+
+        if let Some(&def) = self.pm_knobs.get(id) {
+            let arg = if def.milli_scaled {
+                smu::milli(value).map_err(map_access_error)?
+            } else {
+                u32::try_from(value)
+                    .map_err(|_| HwError::Device(format!("negative PM knob value {value}")))?
+            };
+            smu::send(
+                &mut *self.backend,
+                Mailbox::Rsmu,
+                def.write_cmd,
+                [arg, 0, 0, 0, 0, 0],
+            )
+            .map_err(map_access_error)?;
+
+            for _ in 0..PM_POLL_ATTEMPTS {
+                self.backend.pause(PM_POLL_PAUSE);
+                if let Ok(current) = read_pm_for_kind(&mut *self.backend, self.family, def.kind)
+                    && current == value
+                {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        Err(HwError::UnknownKnob(id.clone()))
+    }
+
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        let mut samples = Vec::new();
+
+        if let Ok(temp_c) = self.backend.tctl_c()
+            && temp_c.is_finite()
+        {
+            samples.push(Sample {
+                metric: parse_metric_id("cpu.temp_c"),
+                value: temp_c,
+            });
+        }
+
+        if self.driver_ok
+            && let Ok(pm) = self.backend.pm_table()
+            && let Some(layout) = PmLayout::for_version(self.family, pm.version)
+            && let Ok(ppt_w) = layout.ppt_value(&pm.bytes)
+        {
+            let ppt_w = f64::from(ppt_w);
+            if ppt_w.is_finite() {
+                samples.push(Sample {
+                    metric: parse_metric_id("cpu.package_w"),
+                    value: ppt_w,
+                });
+            }
+        }
+
+        for (metric, cpu) in &self.freq_sources {
+            if let Ok(mhz) = self.backend.core_freq_mhz(*cpu)
+                && mhz.is_finite()
+            {
+                samples.push(Sample {
+                    metric: metric.clone(),
+                    value: mhz,
+                });
+            }
+        }
+
+        if samples.is_empty() {
+            return Err(HwError::Device("no readable telemetry".into()));
+        }
+        Ok(samples)
+    }
+
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        vec![ThermalLimit {
+            metric: parse_metric_id("cpu.temp_c"),
+            max_c: THERMAL_LIMIT_C,
+        }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use aituner_hw_api::{HwError, HwModule};
+    use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, ThermalLimit, Unit};
+
+    use super::*;
+    use crate::access::{AccessError, CpuIdentity, Mailbox, PmTable};
+    use crate::cores::CoreInfo;
+    use crate::fake::{FakeSmu, SmuCall};
+    use crate::smu::SMU_SETTLE;
+    use crate::table::{
+        CODENAME_RAPHAEL, Family, NEVER_SENT, PmLayout, UnverifiedFamily, Verified,
+    };
+
+    fn cores8() -> Vec<CoreInfo> {
+        (0..8u32)
+            .map(|i| CoreInfo {
+                index: i,
+                logical_cpus: vec![i * 2, i * 2 + 1],
+                core_id: i,
+                l3_id: Some(0),
+            })
+            .collect()
+    }
+
+    struct MissingDriverBackend {
+        inner: FakeSmu,
+    }
+
+    impl Backend for MissingDriverBackend {
+        fn identity(&self) -> Result<CpuIdentity, AccessError> {
+            self.inner.identity()
+        }
+
+        fn codename(&self) -> Result<u32, AccessError> {
+            Err(AccessError::NotPresent("ryzen_smu_drv missing".into()))
+        }
+
+        fn command(
+            &mut self,
+            _mailbox: Mailbox,
+            _cmd: u32,
+            _args: [u32; 6],
+        ) -> Result<[u32; 6], AccessError> {
+            Err(AccessError::NotPresent("ryzen_smu_drv missing".into()))
+        }
+
+        fn pm_table(&mut self) -> Result<PmTable, AccessError> {
+            Err(AccessError::NotPresent("ryzen_smu_drv missing".into()))
+        }
+
+        fn smn_read(&mut self, _addr: u32) -> Result<u32, AccessError> {
+            Err(AccessError::NotPresent("ryzen_smu_drv missing".into()))
+        }
+
+        fn tctl_c(&mut self) -> Result<f64, AccessError> {
+            self.inner.tctl_c()
+        }
+
+        fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError> {
+            self.inner.core_freq_mhz(cpu)
+        }
+
+        fn pause(&mut self, d: Duration) {
+            self.inner.pause(d);
+        }
+    }
+
+    #[test]
+    fn unsupported_cpu_has_no_module() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x19,
+            model: 0x21,
+            stepping: 0,
+            model_name: "Unsupported Test CPU".into(),
+            cores: 8,
+        });
+        assert!(RyzenModule::new(Box::new(fake), Ok(cores8()), None).is_none());
+
+        let (fake2, handle2) = FakeSmu::new();
+        handle2.not_present(true);
+        assert!(RyzenModule::new(Box::new(fake2), Ok(cores8()), None).is_none());
+    }
+
+    #[test]
+    fn missing_driver_is_read_only_with_telemetry() {
+        let (fake, _handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(
+            Box::new(MissingDriverBackend { inner: fake }),
+            Ok(cores8()),
+            Some(Verified::all()),
+        )
+        .expect("module should exist in read-only mode");
+
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+        assert!(matches!(
+            module.write_knob(&ppt, 100),
+            Err(HwError::NotWritable)
+        ));
+        assert!(matches!(
+            module.read_knob(&ppt),
+            Err(HwError::UnknownKnob(_))
+        ));
+
+        let samples = module.telemetry().expect("telemetry works without driver");
+        assert!(samples.iter().any(|s| s.metric.as_str() == "cpu.temp_c"));
+        assert!(!samples.iter().any(|s| s.metric.as_str() == "cpu.package_w"));
+        for i in 0..8 {
+            let name = format!("cpu.core{i}.freq_mhz");
+            assert!(
+                samples.iter().any(|s| s.metric.as_str() == name),
+                "missing {name}"
+            );
+        }
+
+        // Codename mismatch also degrades to read-only with telemetry.
+        let (fake2, handle2) = FakeSmu::new();
+        handle2.set_codename(CODENAME_RAPHAEL);
+        let mut module2 = RyzenModule::new(Box::new(fake2), Ok(cores8()), Some(Verified::all()))
+            .expect("module should exist when codename mismatches");
+        assert!(!module2.writable());
+        assert!(module2.knobs().is_empty());
+        assert!(module2.telemetry().is_ok());
+    }
+
+    #[test]
+    fn default_verified_exposes_only_co_and_boost() {
+        let (fake, _handle) = FakeSmu::new();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert!(module.writable());
+
+        let knobs = module.knobs();
+        let ids: Vec<&str> = knobs.iter().map(|k| k.id.as_str()).collect();
+        for i in 0..8 {
+            assert!(ids.contains(&format!("cpu.co.core{i}").as_str()));
+        }
+        assert!(ids.contains(&"cpu.boost_limit_mhz"));
+        assert!(!ids.contains(&"cpu.ppt_w"));
+        assert!(!ids.contains(&"cpu.tdc_a"));
+        assert!(!ids.contains(&"cpu.edc_a"));
+        assert!(!ids.contains(&"cpu.temp_limit_c"));
+        assert_eq!(knobs.len(), 9);
+
+        let boost = knobs
+            .iter()
+            .find(|k| k.id.as_str() == "cpu.boost_limit_mhz")
+            .unwrap();
+        assert!(boost.never_above_factory);
+        assert!(boost.above_factory_requires_push_limits);
+    }
+
+    #[test]
+    fn all_verified_exposes_every_family() {
+        let (fake, _handle) = FakeSmu::new();
+        let module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        assert!(module.writable());
+
+        let knobs = module.knobs();
+        let ids: Vec<&str> = knobs.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(knobs.len(), 13);
+        for i in 0..8 {
+            assert!(ids.contains(&format!("cpu.co.core{i}").as_str()));
+        }
+        for expected in [
+            "cpu.boost_limit_mhz",
+            "cpu.ppt_w",
+            "cpu.tdc_a",
+            "cpu.edc_a",
+            "cpu.temp_limit_c",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected}");
+        }
+
+        let boost = knobs
+            .iter()
+            .find(|k| k.id.as_str() == "cpu.boost_limit_mhz")
+            .unwrap();
+        assert!(!boost.never_above_factory);
+    }
+
+    #[test]
+    fn knob_specs_match_table() {
+        let (fake, _handle) = FakeSmu::new();
+        let module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        let knobs = module.knobs();
+        let find = |id: &str| -> &KnobSpec { knobs.iter().find(|k| k.id.as_str() == id).unwrap() };
+
+        let co0 = find("cpu.co.core0");
+        assert_eq!(co0.unit, Unit::Step);
+        assert_eq!(co0.step, 1);
+        assert_eq!((co0.hw_min, co0.hw_max), (-50, 50));
+        assert_eq!((co0.safe_min, co0.safe_max), (-40, 10));
+        assert_eq!(co0.max_delta_per_change, 5);
+        assert_eq!(co0.stable_direction, Direction::Increase);
+        assert_eq!(co0.min_margin_steps, 3);
+        assert!(!co0.above_factory_requires_push_limits);
+        assert!(!co0.never_above_factory);
+        assert!(!co0.factory_on_overheat);
+        assert!(co0.readback);
+        assert_eq!(co0.label.as_deref(), Some("core 0 (CCD 0, slot 0)"));
+
+        let boost = find("cpu.boost_limit_mhz");
+        assert_eq!(boost.unit, Unit::Mhz);
+        assert_eq!(boost.step, 25);
+        assert_eq!((boost.hw_min, boost.hw_max), (2000, 6500));
+        assert_eq!((boost.safe_min, boost.safe_max), (3000, 6500));
+        assert_eq!(boost.max_delta_per_change, 25);
+        assert_eq!(boost.stable_direction, Direction::Decrease);
+        assert_eq!(boost.min_margin_steps, 2);
+        assert!(boost.above_factory_requires_push_limits);
+        assert!(!boost.never_above_factory);
+        assert!(!boost.factory_on_overheat);
+        assert!(boost.readback);
+        assert_eq!(boost.label, None);
+
+        let ppt = find("cpu.ppt_w");
+        assert_eq!(ppt.unit, Unit::Watt);
+        assert_eq!(ppt.step, 1);
+        assert_eq!((ppt.hw_min, ppt.hw_max), (10, 1000));
+        assert_eq!((ppt.safe_min, ppt.safe_max), (45, 1000));
+        assert_eq!(ppt.max_delta_per_change, 25);
+        assert_eq!(ppt.stable_direction, Direction::Decrease);
+        assert_eq!(ppt.min_margin_steps, 5);
+        assert!(!ppt.above_factory_requires_push_limits);
+        assert!(ppt.never_above_factory);
+        assert!(!ppt.factory_on_overheat);
+        assert!(ppt.readback);
+        assert_eq!(ppt.label, None);
+
+        let tdc = find("cpu.tdc_a");
+        assert_eq!(tdc.unit, Unit::Ampere);
+        assert_eq!(tdc.step, 1);
+        assert_eq!((tdc.hw_min, tdc.hw_max), (10, 1000));
+        assert_eq!((tdc.safe_min, tdc.safe_max), (30, 1000));
+        assert_eq!(tdc.max_delta_per_change, 15);
+        assert_eq!(tdc.stable_direction, Direction::Decrease);
+        assert_eq!(tdc.min_margin_steps, 5);
+        assert!(!tdc.above_factory_requires_push_limits);
+        assert!(tdc.never_above_factory);
+        assert!(!tdc.factory_on_overheat);
+        assert!(tdc.readback);
+        assert_eq!(tdc.label, None);
+
+        let edc = find("cpu.edc_a");
+        assert_eq!(edc.unit, Unit::Ampere);
+        assert_eq!(edc.step, 1);
+        assert_eq!((edc.hw_min, edc.hw_max), (10, 1000));
+        assert_eq!((edc.safe_min, edc.safe_max), (45, 1000));
+        assert_eq!(edc.max_delta_per_change, 20);
+        assert_eq!(edc.stable_direction, Direction::Decrease);
+        assert_eq!(edc.min_margin_steps, 5);
+        assert!(!edc.above_factory_requires_push_limits);
+        assert!(edc.never_above_factory);
+        assert!(!edc.factory_on_overheat);
+        assert!(edc.readback);
+        assert_eq!(edc.label, None);
+
+        let temp = find("cpu.temp_limit_c");
+        assert_eq!(temp.unit, Unit::Celsius);
+        assert_eq!(temp.step, 1);
+        assert_eq!((temp.hw_min, temp.hw_max), (40, 95));
+        assert_eq!((temp.safe_min, temp.safe_max), (60, 95));
+        assert_eq!(temp.max_delta_per_change, 5);
+        assert_eq!(temp.stable_direction, Direction::Decrease);
+        assert_eq!(temp.min_margin_steps, 2);
+        assert!(!temp.above_factory_requires_push_limits);
+        assert!(temp.never_above_factory);
+        assert!(!temp.factory_on_overheat);
+        assert!(temp.readback);
+        assert_eq!(temp.label, None);
+    }
+
+    #[test]
+    fn no_pbo_scalar_knob_and_no_scalar_command() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+
+        for k in module.knobs() {
+            assert!(!k.id.as_str().contains("scalar"), "unexpected {}", k.id);
+            module.read_knob(&k.id).expect("readable knob");
+        }
+
+        for call in handle.log() {
+            if let SmuCall::Command { mailbox, cmd, .. } = call {
+                assert!(
+                    !NEVER_SENT.contains(&(mailbox, cmd)),
+                    "forbidden command ({mailbox:?}, {cmd:#x}) sent"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn power_knobs_need_verified_pm_version() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_pm_version(0x1234_5678);
+        let module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        let ids: Vec<String> = module
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect();
+        assert!(ids.iter().any(|s| s == "cpu.co.core0"));
+        assert!(ids.iter().any(|s| s == "cpu.boost_limit_mhz"));
+        assert!(!ids.iter().any(|s| s == "cpu.ppt_w"));
+        assert!(!ids.iter().any(|s| s == "cpu.tdc_a"));
+        assert!(!ids.iter().any(|s| s == "cpu.edc_a"));
+        assert!(!ids.iter().any(|s| s == "cpu.temp_limit_c"));
+
+        // Known layout version, but not in Verified::pm_versions.
+        let (fake2, _handle2) = FakeSmu::new();
+        let v = Verified {
+            pm_versions: &[0x00621101],
+            ..Verified::all()
+        };
+        let module2 = RyzenModule::new(Box::new(fake2), Ok(cores8()), Some(v)).expect("module");
+        let ids2: Vec<String> = module2
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect();
+        assert!(!ids2.iter().any(|s| s == "cpu.ppt_w"));
+        assert!(!ids2.iter().any(|s| s == "cpu.temp_limit_c"));
+    }
+
+    #[test]
+    fn raphael_has_no_power_knobs() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x19,
+            model: 0x61,
+            stepping: 0,
+            model_name: "AMD Ryzen Test 8-Core Processor".into(),
+            cores: 8,
+        });
+        handle.set_codename(CODENAME_RAPHAEL);
+
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
+        let samples = module.telemetry().expect("telemetry");
+        assert!(samples.iter().any(|s| s.metric.as_str() == "cpu.temp_c"));
+
+        // Even with PowerLimits / TempLimit verified flags enabled, Raphael lacks PM layout.
+        let (fake2, handle2) = FakeSmu::new();
+        handle2.set_identity(CpuIdentity {
+            family: 0x19,
+            model: 0x61,
+            stepping: 0,
+            model_name: "AMD Ryzen Test 8-Core Processor".into(),
+            cores: 8,
+        });
+        handle2.set_codename(CODENAME_RAPHAEL);
+        let module2 = RyzenModule::new(
+            Box::new(fake2),
+            Ok(cores8()),
+            Some(Verified::with_one(
+                Family::Raphael,
+                UnverifiedFamily::PowerLimits,
+            )),
+        )
+        .expect("module");
+        let ids: Vec<String> = module2
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect();
+        assert!(!ids.iter().any(|s| s == "cpu.ppt_w"));
+        assert!(!ids.iter().any(|s| s == "cpu.tdc_a"));
+        assert!(!ids.iter().any(|s| s == "cpu.edc_a"));
+        assert!(!ids.iter().any(|s| s == "cpu.temp_limit_c"));
+    }
+
+    #[test]
+    fn x3d_hides_co() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x1A,
+            model: 0x44,
+            stepping: 0,
+            model_name: "AMD Ryzen Test 8-Core X3D Processor".into(),
+            cores: 8,
+        });
+        let module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        let ids: Vec<String> = module
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect();
+        assert!(!ids.iter().any(|s| s.starts_with("cpu.co.")));
+        assert!(ids.iter().any(|s| s == "cpu.boost_limit_mhz"));
+        assert!(ids.iter().any(|s| s == "cpu.ppt_w"));
+    }
+
+    #[test]
+    fn co_closed_when_fuses_disagree() {
+        let (fake, handle) = FakeSmu::new();
+        // Topology says 8 cores, fuses say 6 active slots.
+        handle.set_disabled_slots(0, 0b1001_0000);
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let ids: Vec<String> = module
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect();
+        assert!(!ids.iter().any(|s| s.starts_with("cpu.co.")));
+        assert!(ids.iter().any(|s| s == "cpu.boost_limit_mhz"));
+
+        // Harvested CCD where topology agrees (6 cores) but slot probe disagrees.
+        let (fake2, handle2) = FakeSmu::new();
+        handle2.set_disabled_slots(0, 0b1001_0000);
+        handle2.force_slot_ok(0, 4, true);
+        let cores6: Vec<CoreInfo> = [0, 1, 2, 3, 5, 6]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cid)| CoreInfo {
+                index: idx as u32,
+                logical_cpus: vec![idx as u32 * 2, idx as u32 * 2 + 1],
+                core_id: cid,
+                l3_id: Some(0),
+            })
+            .collect();
+        let module2 = RyzenModule::new(Box::new(fake2), Ok(cores6), None).expect("module");
+        assert!(
+            !module2
+                .knobs()
+                .iter()
+                .any(|k| k.id.as_str().starts_with("cpu.co."))
+        );
+    }
+
+    #[test]
+    fn co_label_names_logical_and_physical() {
+        let (fake, _handle) = FakeSmu::new();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let knobs = module.knobs();
+        let core3 = knobs
+            .iter()
+            .find(|k| k.id.as_str() == "cpu.co.core3")
+            .unwrap();
+        assert_eq!(core3.label.as_deref(), Some("core 3 (CCD 0, slot 3)"));
+
+        // Harvested CCD where slot 3 is fused off: logical core 3 maps to slot 4.
+        let (fake2, handle2) = FakeSmu::new();
+        handle2.set_disabled_slots(0, 0b0000_1000);
+        let cores7: Vec<CoreInfo> = [0, 1, 2, 4, 5, 6, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cid)| CoreInfo {
+                index: idx as u32,
+                logical_cpus: vec![idx as u32 * 2, idx as u32 * 2 + 1],
+                core_id: cid,
+                l3_id: Some(0),
+            })
+            .collect();
+        let module2 = RyzenModule::new(Box::new(fake2), Ok(cores7), None).expect("module");
+        let knobs2 = module2.knobs();
+        let core3_harvested = knobs2
+            .iter()
+            .find(|k| k.id.as_str() == "cpu.co.core3")
+            .unwrap();
+        assert_eq!(
+            core3_harvested.label.as_deref(),
+            Some("core 3 (CCD 0, slot 4)")
+        );
+    }
+
+    #[test]
+    fn co_write_then_read() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core3").unwrap();
+
+        handle.clear_pauses();
+        module.write_knob(&id, -15).expect("write co");
+        assert!(handle.pauses().contains(&SMU_SETTLE));
+        assert_eq!(module.read_knob(&id).expect("read co"), -15);
+
+        assert!(matches!(
+            module.write_knob(&id, -51),
+            Err(HwError::Device(_))
+        ));
+        assert!(matches!(
+            module.write_knob(&id, 51),
+            Err(HwError::Device(_))
+        ));
+
+        handle.echo_reads(true);
+        assert!(matches!(module.read_knob(&id), Err(HwError::Device(_))));
+    }
+
+    #[test]
+    fn boost_write_then_read() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.boost_limit_mhz").unwrap();
+
+        handle.clear_pauses();
+        module.write_knob(&id, 4850).expect("write boost");
+        assert!(handle.pauses().contains(&SMU_SETTLE));
+        assert_eq!(module.read_knob(&id).expect("read boost"), 4850);
+
+        assert!(matches!(
+            module.write_knob(&id, 1975),
+            Err(HwError::Device(_))
+        ));
+        assert!(matches!(
+            module.write_knob(&id, 6525),
+            Err(HwError::Device(_))
+        ));
+
+        handle.echo_reads(true);
+        assert!(matches!(module.read_knob(&id), Err(HwError::Device(_))));
+    }
+
+    #[test]
+    fn pm_write_waits_for_table() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+
+        handle.clear_pauses();
+        handle.freeze_pm_reads(3);
+        module.write_knob(&ppt, 120).expect("write ppt");
+        assert_eq!(handle.pauses(), vec![Duration::from_millis(100); 4]);
+        assert_eq!(module.read_knob(&ppt).expect("read ppt"), 120);
+
+        let tdc = KnobId::try_from("cpu.tdc_a").unwrap();
+        module.write_knob(&tdc, 85).expect("write tdc");
+        assert_eq!(module.read_knob(&tdc).expect("read tdc"), 85);
+
+        let edc = KnobId::try_from("cpu.edc_a").unwrap();
+        module.write_knob(&edc, 150).expect("write edc");
+        assert_eq!(module.read_knob(&edc).expect("read edc"), 150);
+
+        let tctl = KnobId::try_from("cpu.temp_limit_c").unwrap();
+        module.write_knob(&tctl, 80).expect("write temp limit");
+        assert_eq!(module.read_knob(&tctl).expect("read temp limit"), 80);
+
+        let log = handle.log();
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: table::PPT_WRITE, args } if args[0] == 120_000
+        )));
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: table::TDC_WRITE, args } if args[0] == 85_000
+        )));
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: table::EDC_WRITE, args } if args[0] == 150_000
+        )));
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: table::TCTL_WRITE, args } if args[0] == 80
+        )));
+    }
+
+    #[test]
+    fn pm_write_returns_ok_even_if_table_stays_frozen() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+
+        handle.clear_pauses();
+        handle.freeze_pm_reads(20);
+        module
+            .write_knob(&ppt, 120)
+            .expect("returns Ok even if table stays frozen");
+        assert_eq!(handle.pauses(), vec![Duration::from_millis(100); 10]);
+    }
+
+    #[test]
+    fn busy_smu_is_not_ready() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core0").unwrap();
+
+        handle.busy_for(4);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+
+        handle.busy_for(4);
+        assert!(matches!(
+            module.write_knob(&id, -10),
+            Err(HwError::NotReady(_))
+        ));
+
+        handle.timeout_for(4);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+    }
+
+    #[test]
+    fn hardware_id_is_stable_and_sanitized() {
+        let (fake, _handle) = FakeSmu::new();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(module.name(), "ryzen-zen45");
+        assert!(module.real_hardware());
+        assert_eq!(
+            module.hardware_id(),
+            "ryzen:1a-44-0:amd_ryzen_test_8_core_processor:8c"
+        );
+    }
+
+    #[test]
+    fn telemetry_drops_non_finite() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+
+        handle.set_tctl(f64::NAN);
+        handle.set_freq(0, f64::INFINITY);
+        handle.set_pm_limit(layout.ppt_value, f32::NAN);
+
+        let samples = module.telemetry().expect("remaining samples valid");
+        assert!(!samples.iter().any(|s| s.metric.as_str() == "cpu.temp_c"));
+        assert!(!samples.iter().any(|s| s.metric.as_str() == "cpu.package_w"));
+        assert!(
+            !samples
+                .iter()
+                .any(|s| s.metric.as_str() == "cpu.core0.freq_mhz")
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.metric.as_str() == "cpu.core1.freq_mhz")
+        );
+
+        for cpu in 0..16u32 {
+            handle.set_freq(cpu, f64::NEG_INFINITY);
+        }
+        assert!(matches!(module.telemetry(), Err(HwError::Device(_))));
+    }
+
+    #[test]
+    fn thermal_limit_is_97() {
+        let (fake, _handle) = FakeSmu::new();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(
+            module.thermal_limits(),
+            vec![ThermalLimit {
+                metric: MetricId::try_from("cpu.temp_c").unwrap(),
+                max_c: 97.0,
+            }]
+        );
+    }
+}

@@ -9,6 +9,16 @@ pub enum Family {
     GraniteRidge,
 }
 
+impl Family {
+    /// Returns the expected `ryzen_smu` driver codename for this CPU family.
+    pub const fn codename(self) -> u32 {
+        match self {
+            Self::Raphael => CODENAME_RAPHAEL,
+            Self::GraniteRidge => CODENAME_GRANITE_RIDGE,
+        }
+    }
+}
+
 /// Maps CPUID `(family, model)` to a supported [`Family`].
 pub fn family_of(family: u32, model: u32) -> Option<Family> {
     match (family, model) {

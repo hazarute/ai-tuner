@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod cores;
+pub mod module;
 pub mod smu;
 pub mod table;
 
@@ -10,3 +11,5 @@ pub mod sysfs;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
+
+pub use module::RyzenModule;
