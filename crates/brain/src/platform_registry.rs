@@ -217,6 +217,9 @@ fn cores_or_fallback(
         .map(|index| PhysicalCore {
             index,
             logical_cpus: vec![index],
+            package: 0,
+            core_id: index,
+            l3_id: None,
         })
         .collect()
 }
@@ -385,6 +388,9 @@ mod tests {
         let own = |index, cpu| PhysicalCore {
             index,
             logical_cpus: vec![cpu],
+            package: 0,
+            core_id: index,
+            l3_id: None,
         };
         let read = vec![own(0, 4)];
         assert_eq!(cores_or_fallback(Ok(read.clone()), 8), read);

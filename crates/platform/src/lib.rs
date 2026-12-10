@@ -51,10 +51,12 @@ pub trait KernelLog: Send + Sync {
 /// One physical CPU core and the logical CPUs (SMT threads) it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalCore {
-    /// Position in (package, core id) order. This is not the number a
-    /// curve-optimizer knob uses.
+    /// `index` is the number CPU modules give their per-core knobs (`cpu.co.core{index}`).
     pub index: u32,
     pub logical_cpus: Vec<u32>,
+    pub package: u32,
+    pub core_id: u32,
+    pub l3_id: Option<u32>,
 }
 
 /// CPU layout of the machine.

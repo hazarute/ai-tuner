@@ -1100,6 +1100,9 @@ fn expanded(patterns: Vec<PlannedPattern>) -> Vec<BenchRun> {
         .map(|index| PhysicalCore {
             index,
             logical_cpus: vec![index, index + 8],
+            package: 0,
+            core_id: index,
+            l3_id: None,
         })
         .collect();
     let test = PhaseTest {

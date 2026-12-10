@@ -36,6 +36,9 @@ fn one_core() -> Vec<PhysicalCore> {
     vec![PhysicalCore {
         index: 0,
         logical_cpus: vec![0],
+        package: 0,
+        core_id: 0,
+        l3_id: None,
     }]
 }
 
