@@ -294,12 +294,15 @@ fn probe_co(
         return Err("co (slot probe failed)");
     }
 
-    let mut entries = Vec::with_capacity(core_list.len());
-    for (core, addr) in core_list.iter().zip(addrs) {
+    let mut indices: Vec<u32> = core_list.iter().map(|c| c.index).collect();
+    indices.sort_unstable();
+
+    let mut entries = Vec::with_capacity(indices.len());
+    for (index, addr) in indices.into_iter().zip(addrs) {
         if read_co(backend, addr).is_err() {
             return Err("co (unreadable or out of range)");
         }
-        entries.push((core.index, addr));
+        entries.push((index, addr));
     }
     Ok(entries)
 }
@@ -1303,5 +1306,47 @@ mod tests {
                 max_c: 97.0,
             }]
         );
+    }
+
+    #[test]
+    fn unsorted_cores_map_to_matching_physical_slots() {
+        use crate::cores::CoreAddr;
+        use crate::smu;
+        use crate::table::CO_WRITE;
+
+        let (fake, handle) = FakeSmu::new();
+        let mut unsorted = cores8();
+        unsorted.reverse();
+
+        let mut module = RyzenModule::new(Box::new(fake), Ok(unsorted), None).expect("module");
+        let knobs = module.knobs();
+        for i in 0..8u32 {
+            let name = format!("cpu.co.core{i}");
+            let spec = knobs.iter().find(|k| k.id.as_str() == name).unwrap();
+            assert_eq!(
+                spec.label.as_deref(),
+                Some(format!("core {i} (CCD 0, slot {i})").as_str())
+            );
+        }
+
+        let core2 = KnobId::try_from("cpu.co.core2").unwrap();
+        let core5 = KnobId::try_from("cpu.co.core5").unwrap();
+        handle.clear_log();
+        module.write_knob(&core2, -12).expect("write core2");
+        module.write_knob(&core5, -20).expect("write core5");
+        assert_eq!(module.read_knob(&core2).expect("read core2"), -12);
+        assert_eq!(module.read_knob(&core5).expect("read core5"), -20);
+
+        let log = handle.log();
+        let expected_arg2 = smu::co_write_arg(CoreAddr { ccd: 0, slot: 2 }, -12);
+        let expected_arg5 = smu::co_write_arg(CoreAddr { ccd: 0, slot: 5 }, -20);
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: CO_WRITE, args } if args[0] == expected_arg2
+        )));
+        assert!(log.iter().any(|c| matches!(
+            c,
+            SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: CO_WRITE, args } if args[0] == expected_arg5
+        )));
     }
 }
