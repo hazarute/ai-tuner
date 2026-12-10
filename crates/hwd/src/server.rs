@@ -366,6 +366,23 @@ async fn answer(
         req @ (Request::GetWatchdog | Request::SetWatchdog { .. }) => {
             watchdog_request(hw_watchdog, req).await
         }
+        Request::AcceptRisk { text_version } => {
+            let mut core = hwd.lock().await;
+            match core.accept_risk(text_version, Instant::now()) {
+                Ok(ReapplyOutcome::Done) => Ok(Response::Done),
+                Ok(ReapplyOutcome::RetryLater) => {
+                    let delays = core.config().resume_retry_delays_s.clone();
+                    if delays.is_empty() {
+                        let _ = core.reapply(Instant::now(), true);
+                    } else {
+                        drop(core);
+                        tokio::spawn(run_reapply(Arc::clone(hwd), delays));
+                    }
+                    Ok(Response::Done)
+                }
+                Err(e) => Err(e),
+            }
+        }
         req => {
             let mut core = hwd.lock().await;
             handle(&mut core, req)
@@ -931,5 +948,107 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(c3_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    struct AsRealHardware(Box<dyn HwModule>);
+
+    impl HwModule for AsRealHardware {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.0.hardware_id()
+        }
+        fn real_hardware(&self) -> bool {
+            true
+        }
+        fn writable(&self) -> bool {
+            self.0.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.0.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.0.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            self.0.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.0.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.0.thermal_limits()
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_risk_over_ipc_retries_not_ready() {
+        tokio::time::pause();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            runtime_dir: dir.path().join("run"),
+            resume_retry_delays_s: vec![2, 5],
+            ..HwdConfig::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        let lkg = std::collections::BTreeMap::from([(k(C3), -5)]);
+        store.write_json(crate::store::LKG, &lkg).unwrap();
+
+        let (modules, sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(false));
+        let c3_attempts = Arc::new(AtomicU32::new(0));
+        let wrapped: Vec<Box<dyn HwModule>> = modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(CountingFlaky {
+                    inner: Box::new(AsRealHardware(inner)),
+                    not_ready: not_ready.clone(),
+                    c3_attempts: c3_attempts.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect();
+
+        let h = Hwd::start(
+            &cfg,
+            wrapped,
+            &aituner_platform::NoKernelLog,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(h.status().monitor_only);
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 0);
+        let shared: Shared = Arc::new(Mutex::new(h));
+
+        not_ready.store(true, Ordering::SeqCst);
+        let req = RequestEnvelope {
+            v: IPC_VERSION,
+            id: 7,
+            req: Request::AcceptRisk {
+                text_version: aituner_schema::RISK_TEXT_VERSION,
+            },
+        };
+        let line = serde_json::to_vec(&req).unwrap();
+        let reply = answer(&shared, None, &line).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(reply.result, ResponseBody::Ok(Response::Done));
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 1);
+        assert!(shared.lock().await.reapply_pending());
+        assert!(!shared.lock().await.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), 0);
+
+        not_ready.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!shared.lock().await.reapply_pending());
+        assert_eq!(c3_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(sim.value(&k(C3)), -5);
     }
 }
