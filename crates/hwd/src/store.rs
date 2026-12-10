@@ -42,6 +42,11 @@ pub const FAILURES: &str = "failures.json";
 pub const KERNEL_SCAN: &str = "kernel_scan.json";
 /// Append-only event log, one JSON object per line.
 pub const EVENTS: &str = "events.jsonl";
+/// Previous rotated event log, one JSON object per line.
+pub const EVENTS_OLD: &str = "events.jsonl.1";
+
+/// Default maximum byte size of `EVENTS` before rotation.
+const DEFAULT_EVENT_LOG_MAX_BYTES: u64 = 8_388_608;
 
 /// How many recent events `EventLog` keeps in memory.
 const EVENTS_IN_MEMORY: usize = 10_000;
@@ -311,23 +316,55 @@ impl Store {
     }
 }
 
-/// Append-only event log stored in `EVENTS`.
+/// Append-only event log stored in `EVENTS` with single-file rotation to
+/// `EVENTS_OLD`.
 #[derive(Debug)]
 pub struct EventLog {
+    store: Store,
     file: File,
     recent: VecDeque<Event>,
     last_seq: u64,
-    /// Set when a write or flush failed partway. The file may then end in a
-    /// half line or hold an event memory does not know about, so further
-    /// pushes are refused until `open` re-reads and repairs the file.
+    current_bytes: u64,
+    max_bytes: u64,
+    /// Set when a write, rotation, or flush failed partway. The file may then
+    /// end in a half line or hold an event memory does not know about, so
+    /// further pushes are refused until `open` re-reads and repairs the file.
     poisoned: bool,
 }
 
+fn parse_events(bytes: &[u8], recent: &mut VecDeque<Event>, last_seq: &mut u64) {
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Ok(ev) = serde_json::from_slice::<Event>(line) {
+            *last_seq = (*last_seq).max(ev.seq);
+            recent.push_back(ev);
+            if recent.len() > EVENTS_IN_MEMORY {
+                recent.pop_front();
+            }
+        }
+    }
+}
+
 impl EventLog {
-    /// Opens the log, creating it if needed. Lines that do not parse are
-    /// skipped. If the last line was cut short by a crash, a newline is
-    /// appended so the next event starts on its own line.
+    /// Opens the log with the default size cap (`8 MiB`), creating it if needed.
+    /// Reads `EVENTS_OLD` first (if present) and then `EVENTS`. Lines that do
+    /// not parse are skipped. If the last line of `EVENTS` was cut short by a
+    /// crash, a newline is appended so the next event starts on its own line.
     pub fn open(store: &Store) -> io::Result<EventLog> {
+        Self::open_with_limit(store, DEFAULT_EVENT_LOG_MAX_BYTES)
+    }
+
+    /// Opens the log with a caller-supplied size cap in bytes before rotating
+    /// `EVENTS` to `EVENTS_OLD`.
+    pub fn open_with_limit(store: &Store, max_bytes: u64) -> io::Result<EventLog> {
+        let mut recent = VecDeque::new();
+        let mut last_seq = 0;
+
+        match fs::read(store.path(EVENTS_OLD)) {
+            Ok(old_bytes) => parse_events(&old_bytes, &mut recent, &mut last_seq),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -337,39 +374,51 @@ impl EventLog {
         file.seek(SeekFrom::Start(0))?;
         file.read_to_end(&mut bytes)?;
 
-        let mut recent = VecDeque::new();
-        let mut last_seq = 0;
-        for line in bytes.split(|&b| b == b'\n') {
-            if let Ok(ev) = serde_json::from_slice::<Event>(line) {
-                last_seq = last_seq.max(ev.seq);
-                recent.push_back(ev);
-                if recent.len() > EVENTS_IN_MEMORY {
-                    recent.pop_front();
-                }
-            }
-        }
+        parse_events(&bytes, &mut recent, &mut last_seq);
 
+        let mut current_bytes = bytes.len() as u64;
         if bytes.last().is_some_and(|&b| b != b'\n') {
             file.write_all(b"\n")?;
             file.sync_data()?;
+            current_bytes = current_bytes.saturating_add(1);
         }
 
         Ok(EventLog {
+            store: store.clone(),
             file,
             recent,
             last_seq,
+            current_bytes,
+            max_bytes,
             poisoned: false,
         })
     }
 
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file.sync_data()?;
+        fs::rename(self.store.path(EVENTS), self.store.path(EVENTS_OLD))?;
+        sync_dir(&self.store.dir)?;
+        let new_file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(self.store.path(EVENTS))?;
+        sync_dir(&self.store.dir)?;
+        self.file = new_file;
+        self.current_bytes = 0;
+        Ok(())
+    }
+
     /// Appends an event with the next sequence number and flushes it to disk.
+    /// Rotates `EVENTS` to `EVENTS_OLD` before writing if the current non-empty
+    /// file would exceed `max_bytes`.
     /// An event that would not read back (for example a NaN temperature,
     /// which JSON writes as `null`) is refused with `InvalidInput` and
     /// nothing is written.
     ///
-    /// If writing or flushing fails, the error is returned and the log is
-    /// poisoned: every later push fails without writing until the log is
-    /// reopened with [`EventLog::open`].
+    /// If rotating, writing, or flushing fails, the error is returned and the
+    /// log is poisoned: every later push fails without writing until the log is
+    /// reopened with [`EventLog::open`] or [`EventLog::open_with_limit`].
     pub fn push(&mut self, kind: EventKind) -> io::Result<Event> {
         if self.poisoned {
             return Err(io::Error::other(
@@ -396,6 +445,14 @@ impl EventLog {
             }
         }
         line.push('\n');
+        let line_len = line.len() as u64;
+        if self.current_bytes > 0
+            && self.current_bytes.saturating_add(line_len) > self.max_bytes
+            && let Err(e) = self.rotate()
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
         if let Err(e) = self
             .file
             .write_all(line.as_bytes())
@@ -405,6 +462,7 @@ impl EventLog {
             return Err(e);
         }
 
+        self.current_bytes = self.current_bytes.saturating_add(line_len);
         self.last_seq = ev.seq;
         self.recent.push_back(ev.clone());
         if self.recent.len() > EVENTS_IN_MEMORY {
@@ -797,5 +855,140 @@ mod tests {
         let log = EventLog::open(&store).unwrap();
         let seqs: Vec<u64> = log.since(0).iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2]);
+    }
+
+    fn read_file_seqs(path: &Path) -> Vec<u64> {
+        let bytes = fs::read(path).unwrap();
+        bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Event>(line).ok())
+            .map(|ev| ev.seq)
+            .collect()
+    }
+
+    #[test]
+    fn rotation_keeps_seq_increasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open_with_limit(&store, 250).unwrap();
+
+        let mut seqs = Vec::new();
+        for _ in 0..10 {
+            seqs.push(log.push(reverted()).unwrap().seq);
+        }
+        assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+        assert_eq!(log.last_seq(), 10);
+        assert!(dir.path().join(EVENTS_OLD).exists());
+        assert!(fs::metadata(dir.path().join(EVENTS)).unwrap().len() <= 250);
+        assert!(fs::metadata(dir.path().join(EVENTS_OLD)).unwrap().len() <= 250);
+    }
+
+    #[test]
+    fn rotation_keeps_one_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open_with_limit(&store, 250).unwrap();
+
+        for _ in 0..16 {
+            log.push(reverted()).unwrap();
+        }
+        drop(log);
+
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![EVENTS.to_string(), EVENTS_OLD.to_string()]);
+
+        let old_seqs = read_file_seqs(&dir.path().join(EVENTS_OLD));
+        let cur_seqs = read_file_seqs(&dir.path().join(EVENTS));
+        assert!(!old_seqs.is_empty());
+        assert!(!cur_seqs.is_empty());
+        assert_eq!(*old_seqs.last().unwrap() + 1, cur_seqs[0]);
+        assert_eq!(*cur_seqs.last().unwrap(), 16);
+    }
+
+    #[test]
+    fn open_after_rotation_continues_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open_with_limit(&store, 250).unwrap();
+
+        for _ in 0..8 {
+            log.push(reverted()).unwrap();
+        }
+        drop(log);
+
+        let mut reopened = EventLog::open_with_limit(&store, 250).unwrap();
+        assert_eq!(reopened.last_seq(), 8);
+        assert_eq!(reopened.push(reverted()).unwrap().seq, 9);
+        drop(reopened);
+
+        // Simulate crash right after rename when current events.jsonl is empty.
+        fs::write(dir.path().join(EVENTS), b"").unwrap();
+        let old_last = *read_file_seqs(&dir.path().join(EVENTS_OLD)).last().unwrap();
+        let mut after_empty = EventLog::open_with_limit(&store, 250).unwrap();
+        assert_eq!(after_empty.last_seq(), old_last);
+        assert_eq!(after_empty.push(reverted()).unwrap().seq, old_last + 1);
+    }
+
+    #[test]
+    fn since_spans_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut log = EventLog::open_with_limit(&store, 250).unwrap();
+
+        for _ in 0..12 {
+            log.push(reverted()).unwrap();
+        }
+        let in_mem: Vec<u64> = log.since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(in_mem, (1..=12).collect::<Vec<_>>());
+        let in_mem_tail: Vec<u64> = log.since(5).iter().map(|e| e.seq).collect();
+        assert_eq!(in_mem_tail, (6..=12).collect::<Vec<_>>());
+        drop(log);
+
+        let old_seqs = read_file_seqs(&dir.path().join(EVENTS_OLD));
+        let cur_seqs = read_file_seqs(&dir.path().join(EVENTS));
+        let mut expected_reopen = old_seqs.clone();
+        expected_reopen.extend_from_slice(&cur_seqs);
+
+        let reopened = EventLog::open_with_limit(&store, 250).unwrap();
+        let from_zero: Vec<u64> = reopened.since(0).iter().map(|e| e.seq).collect();
+        assert_eq!(from_zero, expected_reopen);
+
+        let pivot = old_seqs[0];
+        let after_pivot: Vec<u64> = reopened.since(pivot).iter().map(|e| e.seq).collect();
+        assert_eq!(after_pivot, expected_reopen[1..].to_vec());
+    }
+
+    #[test]
+    fn rotation_keeps_last_10000_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let write_range = |path: PathBuf, start: u64, end: u64| {
+            let mut text = String::new();
+            for seq in start..=end {
+                let ev = Event {
+                    seq,
+                    at_unix_ms: 1,
+                    kind: EventKind::HeartbeatLost,
+                };
+                text.push_str(&serde_json::to_string(&ev).unwrap());
+                text.push('\n');
+            }
+            fs::write(path, text).unwrap();
+        };
+
+        write_range(dir.path().join(EVENTS_OLD), 1, 6_000);
+        write_range(dir.path().join(EVENTS), 6_001, 11_000);
+
+        let log = EventLog::open(&store).unwrap();
+        assert_eq!(log.last_seq(), 11_000);
+        let all = log.since(0);
+        assert_eq!(all.len(), 10_000);
+        assert_eq!(all[0].seq, 1_001);
+        assert_eq!(all.last().unwrap().seq, 11_000);
     }
 }

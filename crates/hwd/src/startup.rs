@@ -3640,4 +3640,36 @@ mod tests {
                 .any(|e| matches!(e, EventKind::RevertFailed { .. }))
         );
     }
+
+    #[test]
+    fn start_rotates_events_using_config_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg(&dir);
+        config.event_log_max_bytes = 4096;
+        let (modules, _sim) = build(&SimConfig::default());
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&config, modules, &NoKernelLog, t0).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+
+        // Generate enough events via candidate apply/revert to exceed 4096 bytes.
+        for i in 0..40 {
+            let val = if i % 2 == 0 { -4 } else { -5 };
+            h.apply_candidate(&[ch(C3, val)], t0).unwrap();
+            h.revert_to_lkg(RevertReason::Requested).unwrap();
+        }
+        let seq_before_restart = h.status().last_event_seq;
+        assert!(dir.path().join("state").join(store::EVENTS_OLD).exists());
+        assert!(
+            fs::metadata(dir.path().join("state").join(store::EVENTS))
+                .unwrap()
+                .len()
+                <= 4096
+        );
+        h.shutdown();
+        drop(h);
+
+        let (modules, _sim) = build(&SimConfig::default());
+        let h2 = Hwd::start(&config, modules, &NoKernelLog, t0).unwrap();
+        assert!(h2.status().last_event_seq >= seq_before_restart);
+    }
 }

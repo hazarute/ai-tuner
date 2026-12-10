@@ -58,6 +58,8 @@ pub struct HwdConfig {
     pub platform: PlatformSelect,
     /// Seconds the hardware watchdog waits before it resets a hung computer.
     pub watchdog_timeout_s: u64,
+    /// Maximum size in bytes of `events.jsonl` before rotating to `events.jsonl.1`.
+    pub event_log_max_bytes: u64,
     /// Delays in seconds between retries when hardware reports `NotReady` at boot or resume.
     pub resume_retry_delays_s: Vec<u64>,
 }
@@ -76,6 +78,7 @@ impl Default for HwdConfig {
             hardware: HardwareSelect::Auto,
             platform: PlatformSelect::Auto,
             watchdog_timeout_s: 30,
+            event_log_max_bytes: 8_388_608,
             resume_retry_delays_s: vec![1, 3, 10],
         }
     }
@@ -123,6 +126,12 @@ impl HwdConfig {
         ];
         if let Some((field, _)) = zero.into_iter().find(|(_, is_zero)| *is_zero) {
             return Err(ConfigError::Zero { field });
+        }
+        if self.event_log_max_bytes < 4096 {
+            return Err(ConfigError::Invalid {
+                field: "event_log_max_bytes",
+                reason: "must be at least 4096 bytes".into(),
+            });
         }
         if !(1..=10).contains(&self.resume_retry_delays_s.len()) {
             return Err(ConfigError::Invalid {
@@ -194,6 +203,7 @@ mod tests {
         assert_eq!(c.boot_loop_window_s, 600);
         assert_eq!(c.max_line_bytes, 65536);
         assert_eq!(c.hardware, HardwareSelect::Auto);
+        assert_eq!(c.event_log_max_bytes, 8_388_608);
         assert_eq!(c.resume_retry_delays_s, vec![1, 3, 10]);
     }
 
@@ -377,5 +387,26 @@ gpu = false
             HwdConfig::parse("resume_retry_delays_s = [60, 60, 60, 60, 60, 60, 60, 60, 60, 60]\n")
                 .unwrap();
         assert_eq!(max_ten.resume_retry_delays_s, vec![60; 10]);
+    }
+
+    #[test]
+    fn config_rejects_small_event_log() {
+        for bad in ["event_log_max_bytes = 0\n", "event_log_max_bytes = 4095\n"] {
+            let err = HwdConfig::parse(bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        field: "event_log_max_bytes",
+                        ..
+                    }
+                ),
+                "{bad}: {err:?}"
+            );
+            assert!(err.to_string().contains("event_log_max_bytes"), "{err}");
+        }
+
+        let min_ok = HwdConfig::parse("event_log_max_bytes = 4096\n").unwrap();
+        assert_eq!(min_ok.event_log_max_bytes, 4096);
     }
 }

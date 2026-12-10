@@ -275,7 +275,8 @@ impl Hwd {
         let hardware_id = ids.join("+");
         let monitor = knobs.is_empty().then_some(MonitorReason::NoWritableKnob);
 
-        let events = EventLog::open(&store).map_err(SetupError::Io)?;
+        let events =
+            EventLog::open_with_limit(&store, cfg.event_log_max_bytes).map_err(SetupError::Io)?;
         Ok(Hwd {
             cfg,
             modules,
