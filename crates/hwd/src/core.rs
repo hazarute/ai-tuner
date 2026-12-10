@@ -27,7 +27,7 @@ use aituner_schema::{
 
 use crate::config::HwdConfig;
 use crate::guard;
-use crate::store::{self, BootFile, CandidateFile, EventLog, OwnChange, Store};
+use crate::store::{self, BootFile, CandidateFile, EventLog, FailuresFile, OwnChange, Store};
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
@@ -575,11 +575,19 @@ impl Hwd {
             .collect();
         self.add_failures(failed);
         let saved = self
-            .store
-            .write_json(store::FAILURES, &self.failures)
+            .save_failures()
             .map_err(|e| save_error(store::FAILURES, e));
         let reverted = self.revert_to_lkg(RevertReason::MarkedFailed);
         both(reverted, saved)
+    }
+
+    /// Persists `self.failures` bound to `self.hardware_id`.
+    pub(crate) fn save_failures(&self) -> io::Result<()> {
+        let file = FailuresFile {
+            hardware_id: self.hardware_id.clone(),
+            values: self.failures.clone(),
+        };
+        self.store.write_json(store::FAILURES, &file)
     }
 
     /// Whether `change` moved the knob away from its stable direction, the
@@ -678,6 +686,7 @@ impl Hwd {
             .filter_map(|id| Some((id.clone(), self.knobs.get(id)?.1.stable_direction)))
             .collect();
         let marker = CandidateFile {
+            hardware_id: Some(self.hardware_id.clone()),
             base: base.clone(),
             values: values.clone(),
             dirs,
@@ -1197,8 +1206,8 @@ mod tests {
     }
 
     fn file_failures(dir: &TempDir) -> BTreeMap<KnobId, Vec<i32>> {
-        match state_store(dir).read_json(store::FAILURES) {
-            ReadOutcome::Ok(v) => v,
+        match state_store(dir).read_json::<FailuresFile>(store::FAILURES) {
+            ReadOutcome::Ok(v) => v.values,
             other => panic!("failures.json not readable: {other:?}"),
         }
     }
@@ -1252,6 +1261,14 @@ mod tests {
         );
         let s = knob(&h, C3);
         assert_eq!((s.current, s.lkg, s.factory), (-5, 0, 0));
+    }
+
+    #[test]
+    fn candidate_marker_records_hardware_id() {
+        let (mut h, _sim, dir) = ready();
+        h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
+        let marker = file_marker(&dir);
+        assert_eq!(marker.hardware_id.as_deref(), Some("sim-cpu:8c+sim-gpu"));
     }
 
     #[test]

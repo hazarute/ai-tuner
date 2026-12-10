@@ -35,7 +35,7 @@ pub const LKG_STABLE: &str = "lkg_stable";
 pub const STOPPED: &str = "stopped";
 /// Boot-loop guard state: `GuardFile`.
 pub const GUARD: &str = "guard.json";
-/// Values that failed per knob: `BTreeMap<KnobId, Vec<i32>>`.
+/// Values that failed per knob: `FailuresFile`.
 pub const FAILURES: &str = "failures.json";
 /// Boot id of the last previous boot whose kernel log was scanned:
 /// `KernelScanFile`.
@@ -67,6 +67,23 @@ pub struct KernelScanFile {
     pub boot_id: String,
 }
 
+/// Contents of `FAILURES`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailuresFile {
+    pub hardware_id: String,
+    pub values: BTreeMap<KnobId, Vec<i32>>,
+}
+
+/// Failure points as read from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum FailuresMarker {
+    /// Current format bound to a hardware id.
+    Bound(FailuresFile),
+    /// Earlier format: plain map without a hardware id.
+    Legacy(BTreeMap<KnobId, Vec<i32>>),
+}
+
 /// Contents of `CANDIDATE`: the full set of candidate values and the LKG the
 /// candidate was built on when the marker was written. Whatever differs
 /// between the two is the candidate's own change; that does not depend on
@@ -75,6 +92,8 @@ pub struct KernelScanFile {
 /// longer exposed. A marker written without `dirs` reads as empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateFile {
+    #[serde(default)]
+    pub hardware_id: Option<String>,
     pub base: BTreeMap<KnobId, i32>,
     pub values: BTreeMap<KnobId, i32>,
     #[serde(default)]
@@ -437,6 +456,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
 
         let file = CandidateFile {
+            hardware_id: Some("sim-1".into()),
             base: values(-5),
             values: values(-7),
             dirs: BTreeMap::from([(knob("cpu.co.core0"), Direction::Increase)]),
@@ -447,12 +467,13 @@ mod tests {
             ReadOutcome::Ok(CandidateMarker::Based(file))
         );
 
-        // The format without directions reads with an empty map.
+        // The format without directions or hardware_id reads with defaults.
         let without_dirs = serde_json::json!({ "base": values(-5), "values": values(-7) });
         store.write_json(CANDIDATE, &without_dirs).unwrap();
         assert_eq!(
             store.read_json(CANDIDATE),
             ReadOutcome::Ok(CandidateMarker::Based(CandidateFile {
+                hardware_id: None,
                 base: values(-5),
                 values: values(-7),
                 dirs: BTreeMap::new(),
@@ -510,6 +531,22 @@ mod tests {
                 quick_crash_count: 0,
                 tripped: false
             }
+        );
+
+        let failures = FailuresFile {
+            hardware_id: "sim-1".into(),
+            values: BTreeMap::from([(knob("cpu.co.core0"), vec![-10])]),
+        };
+        store.write_json(FAILURES, &failures).unwrap();
+        assert_eq!(
+            store.read_json(FAILURES),
+            ReadOutcome::Ok(FailuresMarker::Bound(failures))
+        );
+        let legacy_failures = BTreeMap::from([(knob("cpu.co.core0"), vec![-15])]);
+        store.write_json(FAILURES, &legacy_failures).unwrap();
+        assert_eq!(
+            store.read_json(FAILURES),
+            ReadOutcome::Ok(FailuresMarker::Legacy(legacy_failures))
         );
     }
 

@@ -4,6 +4,7 @@
 //! A candidate is never applied at boot. hwd applies LKG, or factory values
 //! while the boot-loop guard is tripped.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -17,7 +18,8 @@ use serde::de::DeserializeOwned;
 use crate::config::HwdConfig;
 use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
 use crate::store::{
-    self, BootFile, CandidateMarker, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
+    self, BootFile, CandidateMarker, FactoryFile, FailuresMarker, GuardFile, KernelScanFile,
+    ReadOutcome, Store,
 };
 
 /// Why hwd could not start.
@@ -101,7 +103,7 @@ impl Hwd {
         );
         h.goal = h.load::<Goal>(store::GOAL);
         let guard = h.load::<GuardFile>(store::GUARD).unwrap_or_default();
-        h.failures = h.load(store::FAILURES).unwrap_or_default();
+        h.failures = h.load_failures();
         // If the marker cannot be checked, tuning counts as stopped, so a
         // stop is never lost; setting a goal lets tuning continue.
         h.stopped = h.store.try_exists(store::STOPPED).unwrap_or(true);
@@ -465,6 +467,26 @@ impl Hwd {
         Ok(())
     }
 
+    /// Loads `failures.json`, supporting both the current hardware-bound format
+    /// and the legacy plain-map format. Failures recorded for different hardware
+    /// are ignored with `StateForOtherHardware`.
+    fn load_failures(&mut self) -> BTreeMap<KnobId, Vec<i32>> {
+        match self.load::<FailuresMarker>(store::FAILURES) {
+            None => BTreeMap::new(),
+            Some(FailuresMarker::Legacy(values)) => values,
+            Some(FailuresMarker::Bound(file)) => {
+                if file.hardware_id == self.hardware_id {
+                    file.values
+                } else {
+                    self.log(EventKind::StateForOtherHardware {
+                        file: store::FAILURES.into(),
+                    });
+                    BTreeMap::new()
+                }
+            }
+        }
+    }
+
     /// Reads a state file. A missing file gives `None`; a damaged one gives
     /// `None` and a `StateCorrupt` event.
     fn load<T: DeserializeOwned>(&mut self, name: &str) -> Option<T> {
@@ -547,7 +569,15 @@ impl Hwd {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
             let marker: Option<CandidateMarker> = self.load(store::CANDIDATE);
-            if unclean {
+            if let Some(CandidateMarker::Based(ref f)) = marker
+                && f.hardware_id
+                    .as_deref()
+                    .is_some_and(|hw| hw != self.hardware_id)
+            {
+                self.log(EventKind::StateForOtherHardware {
+                    file: store::CANDIDATE.into(),
+                });
+            } else if unclean {
                 let changes = marker
                     .map(|m| m.own_changes(saved_factory, plain_base))
                     .unwrap_or_default();
@@ -564,7 +594,7 @@ impl Hwd {
                     .map(|(id, c)| (id.clone(), c.value))
                     .collect();
                 self.add_failures(failed);
-                self.store.write_json(store::FAILURES, &self.failures)?;
+                self.save_failures()?;
                 self.log(EventKind::CandidateCrashed { values });
             } else {
                 self.log(EventKind::CandidateDiscardedOnShutdown);
@@ -683,7 +713,8 @@ mod tests {
     use crate::config::HwdConfig;
     use crate::core::{Hwd, MonitorReason, WriteFailure};
     use crate::store::{
-        self, CandidateFile, FactoryFile, GuardFile, KernelScanFile, ReadOutcome, Store,
+        self, CandidateFile, FactoryFile, FailuresFile, GuardFile, KernelScanFile, ReadOutcome,
+        Store,
     };
 
     const C3: &str = "cpu.co.core3";
@@ -857,7 +888,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(values.get(&k(C3)), Some(&-10));
-        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        let failures = failures_of(&dir);
         assert!(failures[&k(C3)].contains(&-10), "{failures:?}");
         assert_eq!(sim.value(&k(C3)), -5);
         assert!(!exists(&dir, store::CANDIDATE));
@@ -890,6 +921,132 @@ mod tests {
             })
         );
         assert!(!h.status().candidate_active);
+    }
+
+    #[test]
+    fn failures_of_other_hardware_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.shutdown();
+        drop(h);
+
+        let other = crate::store::FailuresFile {
+            hardware_id: "other-cpu+other-gpu".into(),
+            values: BTreeMap::from([(k(C3), vec![-10])]),
+        };
+        state(&dir).write_json(store::FAILURES, &other).unwrap();
+
+        let (mut h, _sim) = boot(&dir);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert!(kinds(&h).contains(&EventKind::StateForOtherHardware {
+            file: store::FAILURES.into(),
+        }));
+        assert_eq!(h.apply_candidate(&[ch(C3, -10)], Instant::now()), Ok(()));
+    }
+
+    #[test]
+    fn legacy_failures_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.shutdown();
+        drop(h);
+
+        let legacy = BTreeMap::from([(k(C3), vec![-10])]);
+        state(&dir).write_json(store::FAILURES, &legacy).unwrap();
+
+        let (mut h, _sim) = boot(&dir);
+        assert_eq!(h.failures, BTreeMap::from([(k(C3), vec![-10])]));
+        assert!(!kinds(&h).iter().any(|e| matches!(
+            e,
+            EventKind::StateForOtherHardware { .. } | EventKind::StateCorrupt { .. }
+        )));
+        let err = h
+            .apply_candidate(&[ch(C3, -8)], Instant::now())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ApiError::KnobRejected {
+                knob: k(C3),
+                rejection: Rejection::MarginTooSmall {
+                    failed_at: -10,
+                    min_margin_steps: 3,
+                },
+            }
+        );
+
+        // Next failure write persists in the new FailuresFile format.
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+        h.mark_candidate_failed(String::new()).unwrap();
+        let saved: crate::store::FailuresFile = file(&dir, store::FAILURES);
+        assert_eq!(saved.hardware_id, SIM_ID);
+        assert_eq!(
+            saved.values,
+            BTreeMap::from([(k(C3), vec![-10]), (k(C4), vec![-5])])
+        );
+    }
+
+    #[test]
+    fn failures_file_records_hardware_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.apply_candidate(&[ch(C3, -10)], Instant::now()).unwrap();
+        h.mark_candidate_failed(String::new()).unwrap();
+        let saved: crate::store::FailuresFile = file(&dir, store::FAILURES);
+        assert_eq!(saved.hardware_id, SIM_ID);
+        assert_eq!(saved.values, BTreeMap::from([(k(C3), vec![-10])]));
+
+        // Crash path also writes FailuresFile with hardware_id.
+        h.apply_candidate(&[ch(C4, -5)], Instant::now()).unwrap();
+        drop(h);
+        let (_h, _sim) = boot(&dir);
+        let saved: crate::store::FailuresFile = file(&dir, store::FAILURES);
+        assert_eq!(saved.hardware_id, SIM_ID);
+        assert_eq!(
+            saved.values,
+            BTreeMap::from([(k(C3), vec![-10]), (k(C4), vec![-5])])
+        );
+    }
+
+    #[test]
+    fn candidate_marker_of_other_hardware_blames_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+
+        let mut base = sim_factory();
+        base.insert(k(C3), -5);
+        let mut values = base.clone();
+        values.insert(k(C4), -10);
+        let marker = CandidateFile {
+            hardware_id: Some("other-cpu+other-gpu".into()),
+            base,
+            values,
+            dirs: BTreeMap::new(),
+        };
+        state(&dir).write_json(store::CANDIDATE, &marker).unwrap();
+
+        let (h, sim) = boot(&dir);
+        assert!(!exists(&dir, store::CANDIDATE));
+        assert!(!exists(&dir, store::FAILURES));
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        let all = kinds(&h);
+        assert!(
+            all.contains(&EventKind::StateForOtherHardware {
+                file: store::CANDIDATE.into(),
+            }),
+            "{all:?}"
+        );
+        assert!(
+            !all.iter().any(|e| matches!(
+                e,
+                EventKind::CandidateCrashed { .. }
+                    | EventKind::CandidateDiscardedOnShutdown
+                    | EventKind::UncleanBootAtLkg { .. }
+            )),
+            "{all:?}"
+        );
+        assert_eq!(file::<GuardFile>(&dir, store::GUARD).quick_crash_count, 0);
+        assert_eq!(sim.value(&k(C3)), -5);
     }
 
     #[test]
@@ -1010,7 +1167,7 @@ mod tests {
     }
 
     fn failures_of(dir: &TempDir) -> BTreeMap<KnobId, Vec<i32>> {
-        file(dir, store::FAILURES)
+        file::<FailuresFile>(dir, store::FAILURES).values
     }
 
     #[test]
@@ -1047,6 +1204,7 @@ mod tests {
             .write_json(
                 store::CANDIDATE,
                 &CandidateFile {
+                    hardware_id: Some(SIM_ID.into()),
                     base,
                     values,
                     dirs: BTreeMap::new(),
@@ -1077,6 +1235,7 @@ mod tests {
         // Core 7 moved up from its factory value, toward stability.
         values.insert(k("cpu.co.core7"), 2);
         let (dir, h) = boot_after_crash_with_marker(&CandidateFile {
+            hardware_id: None,
             base,
             values,
             dirs: BTreeMap::new(),
@@ -1129,14 +1288,61 @@ mod tests {
         );
     }
 
-    /// Boots the simulator with only `cores` CPU cores, so the higher cores
-    /// are not exposed.
+    /// Wraps a module while preserving a fixed `hardware_id`, simulating the
+    /// same machine with fewer knobs exposed.
+    struct WithHardwareId {
+        inner: Box<dyn HwModule>,
+        hardware_id: &'static str,
+    }
+
+    impl HwModule for WithHardwareId {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.hardware_id.into()
+        }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    /// Boots the simulator on the same hardware id while exposing only `cores`
+    /// CPU cores, so the higher cores are hidden.
     fn boot_with_cores(dir: &TempDir, cores: u8) -> (Hwd, SimHandle) {
         let sim = SimConfig {
             cpu_cores: cores,
             ..SimConfig::default()
         };
-        boot_with(dir, sim, Instant::now())
+        let (mut modules, handle) = build(&sim);
+        let cpu = modules.remove(0);
+        modules.insert(
+            0,
+            Box::new(WithHardwareId {
+                inner: cpu,
+                hardware_id: "sim-cpu:8c",
+            }),
+        );
+        let h = Hwd::start(&cfg(dir), modules, &NoKernelLog, Instant::now()).expect("hwd starts");
+        (h, handle)
     }
 
     #[test]
@@ -1178,11 +1384,8 @@ mod tests {
         h.apply_candidate(&[ch(POWER, 250)], now).unwrap();
         drop(h);
 
-        let sim = SimConfig {
-            gpu: false,
-            ..SimConfig::default()
-        };
-        let (h, _sim) = boot_with(&dir, sim, Instant::now());
+        let (modules, _sim) = gpu_read_only();
+        let h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         assert!(failures_of(&dir).is_empty(), "{:?}", failures_of(&dir));
         assert_eq!(
             crashed_events(&h),
@@ -2292,7 +2495,7 @@ mod tests {
         });
 
         let (h, _sim) = boot(&dir);
-        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        let failures = failures_of(&dir);
         assert_eq!(failures, BTreeMap::from([(k(C4), vec![-5])]));
         assert_eq!(
             crashed_events(&h),
@@ -2317,7 +2520,7 @@ mod tests {
         drop(h);
 
         let (h, _sim) = boot(&dir);
-        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        let failures = failures_of(&dir);
         assert_eq!(failures, BTreeMap::from([(k(C4), vec![-5])]));
         assert_eq!(
             crashed_events(&h),
@@ -2356,7 +2559,7 @@ mod tests {
 
         let (modules, _sim) = gpu_read_only();
         let h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
-        let failures: BTreeMap<KnobId, Vec<i32>> = file(&dir, store::FAILURES);
+        let failures = failures_of(&dir);
         assert_eq!(failures, BTreeMap::from([(k(C3), vec![-10])]));
         assert!(kinds(&h).contains(&EventKind::CandidateCrashed {
             values: BTreeMap::from([(k(C3), -10)])

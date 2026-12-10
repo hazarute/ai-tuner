@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 use crate::config::HwdConfig;
 use crate::core::Hwd;
-use crate::store::{self, ReadOutcome, Store, crash};
+use crate::store::{self, FailuresFile, ReadOutcome, Store, crash};
 
 const C3: &str = "cpu.co.core3";
 const C4: &str = "cpu.co.core4";
@@ -138,8 +138,8 @@ struct Scenario {
 }
 
 fn read_failures(dir: &TempDir) -> Failures {
-    match state(dir).read_json(store::FAILURES) {
-        ReadOutcome::Ok(v) => v,
+    match state(dir).read_json::<FailuresFile>(store::FAILURES) {
+        ReadOutcome::Ok(v) => v.values,
         ReadOutcome::Missing => Failures::new(),
         ReadOutcome::Corrupt => panic!("failures.json is damaged"),
     }

@@ -70,6 +70,10 @@ pub enum EventKind {
     StateCorrupt {
         file: String,
     },
+    /// A state file belongs to a different hardware id and was ignored.
+    StateForOtherHardware {
+        file: String,
+    },
     ChangeRejected {
         error: ApiError,
     },

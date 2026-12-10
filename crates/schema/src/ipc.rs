@@ -168,6 +168,12 @@ mod tests {
             r#"{"seq":3,"at_unix_ms":0,"type":"candidate_reverted","reason":"thermal"}"#
         );
         assert!(!EventKind::HeartbeatLost.is_mandatory_consult());
+        assert!(
+            !EventKind::StateForOtherHardware {
+                file: "failures.json".into(),
+            }
+            .is_mandatory_consult()
+        );
         assert!(EventKind::BootLoopGuardTripped.is_mandatory_consult());
     }
 
@@ -344,6 +350,9 @@ mod tests {
             },
             EventKind::StateCorrupt {
                 file: "lkg.json".into(),
+            },
+            EventKind::StateForOtherHardware {
+                file: "failures.json".into(),
             },
             EventKind::ChangeRejected {
                 error: ApiError::KnobRejected {

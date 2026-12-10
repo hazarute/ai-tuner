@@ -112,6 +112,9 @@ pub enum EventBrief {
     GuardAcknowledged,
     HardwareChanged,
     StateCorrupt,
+    StateForOtherHardware {
+        file: String,
+    },
     /// Only the error code; messages stay on the machine.
     ChangeRejected {
         code: String,
@@ -188,6 +191,9 @@ impl From<&EventKind> for EventBrief {
                 found: _,
             } => Self::HardwareChanged,
             EventKind::StateCorrupt { file: _ } => Self::StateCorrupt,
+            EventKind::StateForOtherHardware { file } => {
+                Self::StateForOtherHardware { file: file.clone() }
+            }
             EventKind::ChangeRejected { error } => Self::ChangeRejected {
                 code: error_code(error).to_string(),
             },
@@ -412,6 +418,9 @@ mod tests {
                 knob: knob(),
                 factory: 1000,
                 now: 200,
+            },
+            EventKind::StateForOtherHardware {
+                file: "failures.json".into(),
             },
         ] {
             assert_eq!(
