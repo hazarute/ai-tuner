@@ -59,6 +59,15 @@ pub enum SetupError {
     Io(io::Error),
 }
 
+/// Result of trying to apply boot or resume values to the hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReapplyOutcome {
+    /// Finished (values applied, monitor-only, or fell back after a non-transient error or last try).
+    Done,
+    /// Every failure was `NotReady` and retries remain.
+    RetryLater,
+}
+
 /// Why writing values to the hardware did not take effect.
 #[derive(Debug)]
 pub(crate) enum WriteFailure {
@@ -66,13 +75,15 @@ pub(crate) enum WriteFailure {
     Mismatch { knob: KnobId, wrote: i32, read: i32 },
     /// The module returned an error.
     Hardware(String),
+    /// The module reported it is temporarily not ready.
+    NotReady(String),
 }
 
 impl WriteFailure {
     fn revert_reason(&self) -> RevertReason {
         match self {
             WriteFailure::Mismatch { .. } => RevertReason::ReadbackMismatch,
-            WriteFailure::Hardware(_) => RevertReason::HardwareError,
+            WriteFailure::Hardware(_) | WriteFailure::NotReady(_) => RevertReason::HardwareError,
         }
     }
 
@@ -81,7 +92,9 @@ impl WriteFailure {
             WriteFailure::Mismatch { knob, wrote, read } => {
                 ApiError::ReadbackMismatch { knob, wrote, read }
             }
-            WriteFailure::Hardware(message) => ApiError::Hardware { message },
+            WriteFailure::Hardware(message) | WriteFailure::NotReady(message) => {
+                ApiError::Hardware { message }
+            }
         }
     }
 }
@@ -92,7 +105,9 @@ impl fmt::Display for WriteFailure {
             WriteFailure::Mismatch { knob, wrote, read } => {
                 write!(f, "{knob} read back {read} after writing {wrote}")
             }
-            WriteFailure::Hardware(message) => f.write_str(message),
+            WriteFailure::Hardware(message) | WriteFailure::NotReady(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -196,6 +211,9 @@ pub struct Hwd {
     /// Set from the moment the computer goes to sleep until hwd has
     /// re-applied its values after waking; candidates are refused meanwhile.
     pub(crate) sleeping: bool,
+    /// Set when boot or resume reapply failed solely with `NotReady` and
+    /// retries are still pending; candidates are refused meanwhile.
+    pub(crate) reapply_pending: bool,
     /// Current boot identifier from `KernelLog::boot_id()`, when known and non-empty.
     pub(crate) boot_id: Option<String>,
     /// Real-hardware knob values captured before any write in this boot.
@@ -275,6 +293,7 @@ impl Hwd {
             lkg_applied_at: None,
             lkg_restart_pending: false,
             sleeping: false,
+            reapply_pending: false,
             boot_id: None,
             boot_values: Values::new(),
             boot_written_this_boot: false,
@@ -313,6 +332,16 @@ impl Hwd {
     /// every candidate refused until restart.
     pub fn clear_sleeping(&mut self) {
         self.sleeping = false;
+    }
+
+    /// Whether the computer is currently asleep (waiting for resume).
+    pub fn sleeping(&self) -> bool {
+        self.sleeping
+    }
+
+    /// Whether a boot or resume reapply is still pending retries.
+    pub fn reapply_pending(&self) -> bool {
+        self.reapply_pending
     }
 
     /// Whether hwd is in monitor-only mode.
@@ -438,6 +467,11 @@ impl Hwd {
         }
         if self.sleeping {
             return Err(ApiError::Sleeping);
+        }
+        if self.reapply_pending {
+            return Err(ApiError::Hardware {
+                message: "boot/resume reapply pending".into(),
+            });
         }
         if self.guard_tripped {
             return Err(ApiError::GuardTripped);
@@ -889,15 +923,19 @@ impl Hwd {
             if let Ok(read) = module.read_knob(id) {
                 self.on_hardware.insert(id.clone(), read);
             }
-            return Err(WriteFailure::Hardware(format!("writing {id}: {e}")));
+            return Err(match e {
+                HwError::NotReady(_) => WriteFailure::NotReady(format!("writing {id}: {e}")),
+                other => WriteFailure::Hardware(format!("writing {id}: {other}")),
+            });
         }
         if !readback {
             self.on_hardware.insert(id.clone(), value);
             return Ok(());
         }
-        let read = module
-            .read_knob(id)
-            .map_err(|e| WriteFailure::Hardware(format!("reading {id}: {e}")))?;
+        let read = module.read_knob(id).map_err(|e| match e {
+            HwError::NotReady(_) => WriteFailure::NotReady(format!("reading {id}: {e}")),
+            other => WriteFailure::Hardware(format!("reading {id}: {other}")),
+        })?;
         self.on_hardware.insert(id.clone(), read);
         if read != value {
             return Err(WriteFailure::Mismatch {
@@ -978,13 +1016,21 @@ impl Hwd {
         if failures.is_empty() {
             return Ok(());
         }
-        self.log_mismatches(&failures);
+        Err(self.fail_tripped_factory_restore(what, &failures))
+    }
+
+    pub(crate) fn fail_tripped_factory_restore(
+        &mut self,
+        what: &str,
+        failures: &[WriteFailure],
+    ) -> ApiError {
+        self.log_mismatches(failures);
         self.monitor = Some(MonitorReason::RevertFailed);
-        let message = format!("{what} failed: {}", describe(&failures));
+        let message = format!("{what} failed: {}", describe(failures));
         self.log(EventKind::RevertFailed {
             message: message.clone(),
         });
-        Err(ApiError::Hardware { message })
+        ApiError::Hardware { message }
     }
 
     /// Second step of [`Hwd::fall_back`], after restoring LKG failed.

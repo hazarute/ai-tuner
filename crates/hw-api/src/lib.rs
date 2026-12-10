@@ -17,6 +17,9 @@ pub enum HwError {
     /// The device or driver reported an error.
     #[error("device error: {0}")]
     Device(String),
+    /// The device or driver is temporarily not ready.
+    #[error("device not ready: {0}")]
+    NotReady(String),
 }
 
 /// One piece of tunable hardware, e.g. a CPU or a GPU.

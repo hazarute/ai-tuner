@@ -18,7 +18,7 @@ use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::platform_registry::platform_for;
 use aituner_hwd::registry;
-use aituner_hwd::server::{Shared, bind, run_sleep_guard, run_watchdog, serve};
+use aituner_hwd::server::{Shared, bind, run_reapply, run_sleep_guard, run_watchdog, serve};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinError;
@@ -82,6 +82,7 @@ async fn run(args: Args) -> Result<Infallible, String> {
         status.monitor_only
     );
 
+    let boot_reapply_pending = hwd.reapply_pending();
     let shared: Shared = Arc::new(tokio::sync::Mutex::new(hwd));
     let mut server = tokio::spawn(serve(
         listener,
@@ -93,13 +94,23 @@ async fn run(args: Args) -> Result<Infallible, String> {
         shared.clone(),
         Duration::from_secs(cfg.thermal_poll_s),
     ));
+    let boot_reapply = boot_reapply_pending.then(|| {
+        tokio::spawn(run_reapply(
+            shared.clone(),
+            cfg.resume_retry_delays_s.clone(),
+        ))
+    });
 
     // Started only now: `Hwd::start` has finished its blocking work. Unlike
     // the tasks above, its end does not stop the daemon, which then runs
     // without sleep protection.
-    let sleep_guard = platform
-        .sleep
-        .map(|events| tokio::spawn(run_sleep_guard(shared.clone(), events)));
+    let sleep_guard = platform.sleep.map(|events| {
+        tokio::spawn(run_sleep_guard(
+            shared.clone(),
+            events,
+            cfg.resume_retry_delays_s.clone(),
+        ))
+    });
 
     let failure = tokio::select! {
         _ = term.recv() => None,
@@ -114,6 +125,9 @@ async fn run(args: Args) -> Result<Infallible, String> {
     // the process exits.
     server.abort();
     watchdog.abort();
+    if let Some(boot_reapply) = &boot_reapply {
+        boot_reapply.abort();
+    }
     if let Some(sleep_guard) = &sleep_guard {
         sleep_guard.abort();
     }

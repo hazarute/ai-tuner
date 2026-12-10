@@ -16,7 +16,11 @@ use aituner_schema::{ApiError, EventKind, Goal, KernelErrorKind, KnobId, RevertR
 use serde::de::DeserializeOwned;
 
 use crate::config::HwdConfig;
-use crate::core::{Hwd, MonitorReason, SetupError, Values, differing, error_text, save_error};
+pub use crate::core::ReapplyOutcome;
+use crate::core::{
+    Hwd, MonitorReason, SetupError, Values, WriteFailure, describe, differing, error_text,
+    save_error,
+};
 use crate::store::{
     self, BootFile, CandidateMarker, FactoryFile, FailuresMarker, GuardFile, KernelScanFile,
     ReadOutcome, Store,
@@ -123,9 +127,7 @@ impl Hwd {
             h.validate_startup_ranges()?;
         }
 
-        if !h.monitor_only() {
-            h.apply_boot_values(now);
-        }
+        let _ = h.reapply(now, false);
         h.last_heartbeat = now;
         Ok(h)
     }
@@ -153,6 +155,7 @@ impl Hwd {
         {
             eprintln!("hwd: taking the candidate back before sleep failed: {e}");
         }
+        self.reapply_pending = false;
         self.sleeping = true;
     }
 
@@ -162,11 +165,11 @@ impl Hwd {
     /// 1. A candidate still active is taken back (reason `Sleep`).
     /// 2. The stability window is cleared and the stability marker removed.
     /// 3. If hwd is monitor-only, nothing is written.
-    /// 4. Otherwise the boot rule applies: factory while the boot-loop guard
-    ///    is tripped, else LKG, written to every knob and verified; the
-    ///    stability window starts again at `now`.
-    /// 5. Candidates are accepted again.
-    pub fn resume_after_sleep(&mut self, now: Instant) {
+    /// 4. Otherwise [`Hwd::reapply`] writes the boot values (factory while the
+    ///    boot-loop guard is tripped, else LKG). If every failure is
+    ///    `NotReady`, `reapply_pending` stays set and `RetryLater` is returned.
+    /// 5. Candidates are accepted again (unless `reapply_pending` is set).
+    pub fn resume_after_sleep(&mut self, now: Instant) -> ReapplyOutcome {
         if self.candidate.is_some()
             && let Err(e) = self.revert_to_lkg(RevertReason::Sleep)
         {
@@ -176,10 +179,9 @@ impl Hwd {
         if let Err(e) = self.store.remove(store::LKG_STABLE) {
             eprintln!("hwd: cannot remove {}: {e}", store::LKG_STABLE);
         }
-        if !self.monitor_only() {
-            self.apply_boot_values(now);
-        }
+        let outcome = self.reapply(now, false);
         self.sleeping = false;
+        outcome
     }
 
     /// Clears a tripped boot-loop guard. The LKG that crashed twice is
@@ -636,29 +638,67 @@ impl Hwd {
         Ok(())
     }
 
-    /// Writes the boot values to every knob and verifies them (step 7).
+    /// Writes the boot/resume values to every knob and verifies them.
     ///
-    /// - Guard tripped: factory. If that fails, hwd stops writing; LKG is
-    ///   left for `acknowledge_guard` to clear.
-    /// - Otherwise LKG. If that fails, factory is restored and becomes LKG;
-    ///   if factory fails too, hwd stops writing.
-    fn apply_boot_values(&mut self, now: Instant) {
+    /// - Monitor-only: clears `reapply_pending` and returns `Done`.
+    /// - Guard tripped: factory. If all failures are `NotReady` and `!last_try`,
+    ///   keeps LKG and stays writable with `reapply_pending = true`, returning
+    ///   `RetryLater`; otherwise stops writing (monitor-only).
+    /// - Otherwise LKG. If all failures are `NotReady` and `!last_try`, keeps
+    ///   LKG without falling back to factory or entering monitor-only, sets
+    ///   `reapply_pending = true`, and returns `RetryLater`; otherwise falls
+    ///   back to factory (or monitor-only if factory also fails).
+    pub fn reapply(&mut self, now: Instant, last_try: bool) -> ReapplyOutcome {
+        if self.monitor_only() {
+            self.reapply_pending = false;
+            return ReapplyOutcome::Done;
+        }
         if self.guard_tripped {
-            if let Err(e) = self.restore_factory_while_tripped("restoring factory values at boot") {
-                eprintln!("hwd: {}", error_text(&e));
+            let factory = self.factory.clone();
+            let failures = self.restore(&factory);
+            self.clear_lkg_window();
+            if failures.is_empty() {
+                self.reapply_pending = false;
+                return ReapplyOutcome::Done;
             }
-            return;
+            if !last_try && all_not_ready(&failures) {
+                self.reapply_pending = true;
+                eprintln!(
+                    "hwd: device not ready restoring factory values, will retry: {}",
+                    describe(&failures)
+                );
+                return ReapplyOutcome::RetryLater;
+            }
+            self.reapply_pending = false;
+            let e =
+                self.fail_tripped_factory_restore("restoring factory values at boot", &failures);
+            eprintln!("hwd: {}", error_text(&e));
+            return ReapplyOutcome::Done;
         }
 
         let lkg = self.lkg.clone();
         let failures = self.restore(&lkg);
         if failures.is_empty() {
+            self.reapply_pending = false;
             if !self.lkg_is_factory() {
                 self.lkg_applied_at = Some(now);
             }
-        } else if let Err(e) = self.fall_back_to_factory(&failures) {
+            return ReapplyOutcome::Done;
+        }
+        if !last_try && all_not_ready(&failures) {
+            self.clear_lkg_window();
+            self.reapply_pending = true;
+            eprintln!(
+                "hwd: device not ready applying last-known-good, will retry: {}",
+                describe(&failures)
+            );
+            return ReapplyOutcome::RetryLater;
+        }
+        self.reapply_pending = false;
+        if let Err(e) = self.fall_back_to_factory(&failures) {
             eprintln!("hwd: applying last-known-good at boot: {e}");
         }
+        ReapplyOutcome::Done
     }
 
     /// Whether every LKG value equals its factory value.
@@ -670,6 +710,13 @@ impl Hwd {
     fn enter_monitor_only(&mut self, reason: MonitorReason) {
         self.monitor.get_or_insert(reason);
     }
+}
+
+fn all_not_ready(failures: &[WriteFailure]) -> bool {
+    !failures.is_empty()
+        && failures
+            .iter()
+            .all(|f| matches!(f, WriteFailure::NotReady(_)))
 }
 
 struct LoadedBoot {
@@ -3324,5 +3371,266 @@ mod tests {
 
         assert!(!exists(&dir, store::BOOT));
         assert!(!cfg.runtime_dir.join(store::BOOT).exists());
+    }
+
+    /// Wraps a module so every `write_knob` returns `HwError::NotReady` while
+    /// `not_ready` is true, and can optionally ignore writes on a specific knob
+    /// when `ignore_active` is true.
+    struct FlakyOnBoot {
+        inner: Box<dyn HwModule>,
+        not_ready: Arc<AtomicBool>,
+        ignore_knob: Option<(KnobId, Arc<AtomicBool>)>,
+    }
+
+    impl HwModule for FlakyOnBoot {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn hardware_id(&self) -> String {
+            self.inner.hardware_id()
+        }
+        fn real_hardware(&self) -> bool {
+            self.inner.real_hardware()
+        }
+        fn writable(&self) -> bool {
+            self.inner.writable()
+        }
+        fn knobs(&self) -> Vec<KnobSpec> {
+            self.inner.knobs()
+        }
+        fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+            self.inner.read_knob(id)
+        }
+        fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+            if self.not_ready.load(Ordering::SeqCst) {
+                return Err(HwError::NotReady("device busy".into()));
+            }
+            if let Some((ref target, ref active)) = self.ignore_knob
+                && active.load(Ordering::SeqCst)
+                && target == id
+            {
+                return Ok(());
+            }
+            self.inner.write_knob(id, value)
+        }
+        fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+            self.inner.telemetry()
+        }
+        fn thermal_limits(&self) -> Vec<ThermalLimit> {
+            self.inner.thermal_limits()
+        }
+    }
+
+    fn wrap_flaky(
+        modules: Vec<Box<dyn HwModule>>,
+        not_ready: Arc<AtomicBool>,
+        ignore_knob: Option<(KnobId, Arc<AtomicBool>)>,
+    ) -> Vec<Box<dyn HwModule>> {
+        modules
+            .into_iter()
+            .map(|inner| {
+                Box::new(FlakyOnBoot {
+                    inner,
+                    not_ready: not_ready.clone(),
+                    ignore_knob: ignore_knob.clone(),
+                }) as Box<dyn HwModule>
+            })
+            .collect()
+    }
+
+    #[test]
+    fn boot_not_ready_keeps_lkg_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _sim) = with_lkg(&dir);
+        h.shutdown();
+        drop(h);
+
+        let (modules, sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(true));
+        let wrapped = wrap_flaky(modules, not_ready.clone(), None);
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), wrapped, &NoKernelLog, t0).unwrap();
+
+        assert!(h.reapply_pending());
+        assert!(!h.status().monitor_only);
+        assert_eq!(knob(&h, C3).lkg, -5);
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], -5);
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(
+            !kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. }))
+        );
+        assert!(matches!(
+            h.apply_candidate(&[ch(C4, -5)], t0),
+            Err(ApiError::Hardware { .. })
+        ));
+
+        not_ready.store(false, Ordering::SeqCst);
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(h.reapply(t1, false), crate::core::ReapplyOutcome::Done);
+        assert!(!h.reapply_pending());
+        assert!(!h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(h.lkg_applied_at(), Some(t1));
+        assert_eq!(h.apply_candidate(&[ch(C4, -5)], t1), Ok(()));
+    }
+
+    #[test]
+    fn tripped_guard_not_ready_is_not_monitor_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _sim) = with_lkg(&dir);
+        drop(h);
+        let tripped = GuardFile {
+            quick_crash_count: 2,
+            tripped: true,
+        };
+        state(&dir).write_json(store::GUARD, &tripped).unwrap();
+
+        let (modules, sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(true));
+        let wrapped = wrap_flaky(modules, not_ready.clone(), None);
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), wrapped, &NoKernelLog, t0).unwrap();
+
+        assert!(h.status().guard_tripped);
+        assert!(h.reapply_pending());
+        assert!(!h.status().monitor_only);
+        assert_eq!(knob(&h, C3).lkg, -5);
+        assert!(
+            !kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. }))
+        );
+
+        not_ready.store(false, Ordering::SeqCst);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(h.reapply(t1, false), crate::core::ReapplyOutcome::Done);
+        assert!(!h.reapply_pending());
+        assert!(!h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(h.lkg_applied_at(), None);
+    }
+
+    #[test]
+    fn resume_retries_while_not_ready_and_keeps_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_flaky(modules, not_ready.clone(), None);
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), wrapped, &NoKernelLog, t0).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+
+        h.prepare_for_sleep();
+        sim.reset_to_factory();
+        not_ready.store(true, Ordering::SeqCst);
+
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(
+            h.resume_after_sleep(t1),
+            crate::core::ReapplyOutcome::RetryLater
+        );
+        assert!(h.reapply_pending());
+        assert!(!h.sleeping());
+        assert!(!h.status().monitor_only);
+        assert_eq!(knob(&h, C3).lkg, -5);
+        assert_eq!(file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(C3)], -5);
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(
+            !kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. }))
+        );
+        assert!(matches!(
+            h.apply_candidate(&[ch(C4, -5)], t1),
+            Err(ApiError::Hardware { .. })
+        ));
+
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(
+            h.reapply(t2, false),
+            crate::core::ReapplyOutcome::RetryLater
+        );
+        assert!(h.reapply_pending());
+        assert!(!h.status().monitor_only);
+
+        not_ready.store(false, Ordering::SeqCst);
+        let t3 = t2 + Duration::from_secs(3);
+        assert_eq!(h.reapply(t3, false), crate::core::ReapplyOutcome::Done);
+        assert!(!h.reapply_pending());
+        assert!(!h.status().monitor_only);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert_eq!(h.lkg_applied_at(), Some(t3));
+        assert_eq!(h.apply_candidate(&[ch(C4, -5)], t3), Ok(()));
+    }
+
+    #[test]
+    fn resume_gives_up_after_last_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, _sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_flaky(modules, not_ready.clone(), None);
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), wrapped, &NoKernelLog, t0).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+
+        h.prepare_for_sleep();
+        not_ready.store(true, Ordering::SeqCst);
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            h.resume_after_sleep(t1),
+            crate::core::ReapplyOutcome::RetryLater
+        );
+        assert!(h.reapply_pending());
+
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(h.reapply(t2, true), crate::core::ReapplyOutcome::Done);
+        assert!(!h.reapply_pending());
+        assert!(h.status().monitor_only);
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(
+            kinds(&h)
+                .iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. }))
+        );
+    }
+
+    #[test]
+    fn resume_mismatch_does_not_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, sim) = build(&SimConfig::default());
+        let not_ready = Arc::new(AtomicBool::new(false));
+        let ignore_c3 = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_flaky(modules, not_ready, Some((k(C3), ignore_c3.clone())));
+        let t0 = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), wrapped, &NoKernelLog, t0).unwrap();
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+        h.promote_candidate(t0).unwrap();
+
+        h.prepare_for_sleep();
+        sim.reset_to_factory();
+        ignore_c3.store(true, Ordering::SeqCst);
+        let seq = h.status().last_event_seq;
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(h.resume_after_sleep(t1), crate::core::ReapplyOutcome::Done);
+        assert!(!h.reapply_pending());
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(knob(&h, C3).lkg, 0);
+        let new = new_kinds(&h, seq);
+        assert!(new.contains(&EventKind::ReadbackMismatch {
+            knob: k(C3),
+            wrote: -5,
+            read: 0,
+        }));
+        assert!(
+            new.iter()
+                .any(|e| matches!(e, EventKind::RevertFailed { .. }))
+        );
     }
 }

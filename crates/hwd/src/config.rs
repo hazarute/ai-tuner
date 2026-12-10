@@ -23,6 +23,9 @@ pub enum ConfigError {
     /// A setting that must be positive is zero.
     #[error("invalid config: {field} must be greater than 0")]
     Zero { field: &'static str },
+    /// A setting failed validation.
+    #[error("invalid config: {field}: {reason}")]
+    Invalid { field: &'static str, reason: String },
 }
 
 /// Settings of the hardware daemon. Every field may be left out of the file;
@@ -55,6 +58,8 @@ pub struct HwdConfig {
     pub platform: PlatformSelect,
     /// Seconds the hardware watchdog waits before it resets a hung computer.
     pub watchdog_timeout_s: u64,
+    /// Delays in seconds between retries when hardware reports `NotReady` at boot or resume.
+    pub resume_retry_delays_s: Vec<u64>,
 }
 
 impl Default for HwdConfig {
@@ -71,6 +76,7 @@ impl Default for HwdConfig {
             hardware: HardwareSelect::Auto,
             platform: PlatformSelect::Auto,
             watchdog_timeout_s: 30,
+            resume_retry_delays_s: vec![1, 3, 10],
         }
     }
 }
@@ -115,10 +121,26 @@ impl HwdConfig {
             ("max_line_bytes", self.max_line_bytes == 0),
             ("watchdog_timeout_s", self.watchdog_timeout_s == 0),
         ];
-        match zero.into_iter().find(|(_, is_zero)| *is_zero) {
-            Some((field, _)) => Err(ConfigError::Zero { field }),
-            None => Ok(()),
+        if let Some((field, _)) = zero.into_iter().find(|(_, is_zero)| *is_zero) {
+            return Err(ConfigError::Zero { field });
         }
+        if !(1..=10).contains(&self.resume_retry_delays_s.len()) {
+            return Err(ConfigError::Invalid {
+                field: "resume_retry_delays_s",
+                reason: "must contain between 1 and 10 entries".into(),
+            });
+        }
+        if self
+            .resume_retry_delays_s
+            .iter()
+            .any(|&d| !(1..=60).contains(&d))
+        {
+            return Err(ConfigError::Invalid {
+                field: "resume_retry_delays_s",
+                reason: "each delay must be between 1 and 60 seconds".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -172,6 +194,7 @@ mod tests {
         assert_eq!(c.boot_loop_window_s, 600);
         assert_eq!(c.max_line_bytes, 65536);
         assert_eq!(c.hardware, HardwareSelect::Auto);
+        assert_eq!(c.resume_retry_delays_s, vec![1, 3, 10]);
     }
 
     #[test]
@@ -324,5 +347,35 @@ gpu = false
     #[test]
     fn config_default_path() {
         assert_eq!(DEFAULT_CONFIG_PATH, "/etc/aituner/hwd.toml");
+    }
+
+    #[test]
+    fn config_rejects_bad_resume_delays() {
+        for bad in [
+            "resume_retry_delays_s = []\n",
+            "resume_retry_delays_s = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n",
+            "resume_retry_delays_s = [1, 0, 5]\n",
+            "resume_retry_delays_s = [1, 61]\n",
+        ] {
+            let err = HwdConfig::parse(bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        field: "resume_retry_delays_s",
+                        ..
+                    }
+                ),
+                "{bad}: {err:?}"
+            );
+            assert!(err.to_string().contains("resume_retry_delays_s"), "{err}");
+        }
+
+        let single = HwdConfig::parse("resume_retry_delays_s = [1]\n").unwrap();
+        assert_eq!(single.resume_retry_delays_s, vec![1]);
+        let max_ten =
+            HwdConfig::parse("resume_retry_delays_s = [60, 60, 60, 60, 60, 60, 60, 60, 60, 60]\n")
+                .unwrap();
+        assert_eq!(max_ten.resume_retry_delays_s, vec![60; 10]);
     }
 }

@@ -29,3 +29,4 @@ aituner-platform-linux = { path = "../platform-linux" }
 [dev-dependencies]
 aituner-hw-sim = { path = "../hw-sim" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
