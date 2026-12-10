@@ -340,6 +340,8 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         Some("co (cpu identity unreadable)".into())
     } else if family_opt.is_none() {
         Some("co (unsupported cpu family)".into())
+    } else if !matches!(codename, Ok(c) if family_opt.is_some_and(|f| c == f.codename())) {
+        Some("co (driver missing or codename mismatch)".into())
     } else if !family_opt.is_some_and(|f| Verified::for_family(f).co) {
         Some("co (unverified)".into())
     } else if x3d == Some(true) {
@@ -415,10 +417,12 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::{CpuIdentity, Mailbox};
+    use crate::access::CpuIdentity;
     use crate::cores::CoreInfo;
     use crate::fake::{FakeSmu, SmuCall};
-    use crate::table::{CCD_FUSE_DOWN_EXT, CCD_FUSE_PRESENT, Family, PmLayout, WRITE_COMMANDS};
+    use crate::sysfs::SysfsBackend;
+    use crate::table::{Family, PmLayout, WRITE_COMMANDS};
+    use tempfile::TempDir;
 
     fn make_cores(count: u32, l3_id: Option<u32>) -> Vec<CoreInfo> {
         (0..count)
@@ -578,7 +582,38 @@ mod tests {
             Some(0x0040_0000)
         );
         assert_eq!(report.fuses_raw.down_ext.as_ref().ok().copied(), Some(0));
-        let _ = (CCD_FUSE_PRESENT, CCD_FUSE_DOWN_EXT, Mailbox::Rsmu);
+    }
+
+    #[test]
+    fn probe_codename_mismatch_or_missing_closes_co() {
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_codename(99);
+        let cores = make_cores(8, Some(0));
+        let report = probe_report(&mut fake, Ok(&cores));
+
+        assert_eq!(report.codename, Ok(99));
+        assert!(report.co_labels.is_empty());
+        assert_eq!(
+            report.co_closed_reason.as_deref(),
+            Some("co (driver missing or codename mismatch)")
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let proc_dir = tmp.path().join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(
+            proc_dir.join("cpuinfo"),
+            b"processor\t: 0\ncpu family\t: 26\nmodel\t\t: 68\nmodel name\t: AMD Ryzen Test 8-Core Processor\nstepping\t: 0\ncpu cores\t: 8\n",
+        )
+        .unwrap();
+        let mut sysfs = SysfsBackend::new(tmp.path());
+        let missing_report = probe_report(&mut sysfs, Ok(&cores));
+        assert!(missing_report.codename.is_err());
+        assert!(missing_report.co_labels.is_empty());
+        assert_eq!(
+            missing_report.co_closed_reason.as_deref(),
+            Some("co (driver missing or codename mismatch)")
+        );
     }
 
     #[test]
