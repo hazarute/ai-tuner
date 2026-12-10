@@ -58,7 +58,7 @@ pub trait Backend: Send {
     fn pm_table(&mut self) -> Result<PmTable, AccessError>;
     /// Reads a 32-bit value from the SMN address space (read-only).
     fn smn_read(&mut self, addr: u32) -> Result<u32, AccessError>;
-    fn tctl_c(&self) -> Result<f64, AccessError>;
-    fn core_freq_mhz(&self, cpu: u32) -> Result<f64, AccessError>;
+    fn tctl_c(&mut self) -> Result<f64, AccessError>;
+    fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError>;
     fn pause(&mut self, d: Duration);
 }

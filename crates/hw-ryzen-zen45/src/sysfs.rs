@@ -187,7 +187,7 @@ impl Backend for SysfsBackend {
         read_u32_le(&smn_path)
     }
 
-    fn tctl_c(&self) -> Result<f64, AccessError> {
+    fn tctl_c(&mut self) -> Result<f64, AccessError> {
         let hwmon_dir = self.root.join("sys/class/hwmon");
         let entries = fs::read_dir(&hwmon_dir).map_err(|e| map_io_err(&hwmon_dir, e))?;
 
@@ -238,7 +238,7 @@ impl Backend for SysfsBackend {
         ))
     }
 
-    fn core_freq_mhz(&self, cpu: u32) -> Result<f64, AccessError> {
+    fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError> {
         let path = self.root.join(format!(
             "sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq"
         ));
@@ -336,7 +336,7 @@ cpu cores\t: 8
         write_file(&hwmon1.join("temp2_label"), b"Tctl\n");
         write_file(&hwmon1.join("temp2_input"), b"63500\n");
 
-        let backend = SysfsBackend::new(tmp.path());
+        let mut backend = SysfsBackend::new(tmp.path());
         let tctl = backend.tctl_c().unwrap();
         assert!((tctl - 63.5).abs() < 1e-6);
     }
@@ -349,7 +349,7 @@ cpu cores\t: 8
                 .join("sys/devices/system/cpu/cpu3/cpufreq/scaling_cur_freq"),
             b"4850000\n",
         );
-        let backend = SysfsBackend::new(tmp.path());
+        let mut backend = SysfsBackend::new(tmp.path());
         let mhz = backend.core_freq_mhz(3).unwrap();
         assert!((mhz - 4850.0).abs() < 1e-6);
     }

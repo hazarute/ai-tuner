@@ -109,9 +109,14 @@ pub fn decode_co(raw: u32) -> i32 {
     i32::from((raw as u16) as i16)
 }
 
-/// Scales a value in base units (W, A) to milli-units (mW, mA).
-pub fn milli(v: i32) -> u32 {
-    v.wrapping_mul(1000) as u32
+/// Scales a non-negative value in base units (W, A) to milli-units (mW, mA).
+pub fn milli(v: i32) -> Result<u32, AccessError> {
+    let base = u32::try_from(v).map_err(|_| {
+        AccessError::Malformed(format!("milli value must be non-negative, got {v}"))
+    })?;
+    base.checked_mul(1000).ok_or_else(|| {
+        AccessError::Malformed(format!("milli value {v} overflows u32 when scaled by 1000"))
+    })
 }
 
 /// Returns true when the SMU echoed a non-zero argument word unchanged.
@@ -141,9 +146,11 @@ mod tests {
 
     #[test]
     fn milli_encoding() {
-        assert_eq!(milli(100), 100_000);
-        assert_eq!(milli(0), 0);
-        assert_eq!(milli(142), 142_000);
+        assert_eq!(milli(100).unwrap(), 100_000);
+        assert_eq!(milli(0).unwrap(), 0);
+        assert_eq!(milli(142).unwrap(), 142_000);
+        assert!(matches!(milli(-1), Err(AccessError::Malformed(_))));
+        assert!(matches!(milli(5_000_000), Err(AccessError::Malformed(_))));
     }
 
     #[test]

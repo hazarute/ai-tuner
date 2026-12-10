@@ -435,7 +435,7 @@ impl Backend for FakeSmu {
         Ok(st.smn.get(&addr).copied().unwrap_or(0))
     }
 
-    fn tctl_c(&self) -> Result<f64, AccessError> {
+    fn tctl_c(&mut self) -> Result<f64, AccessError> {
         let st = lock(&self.state);
         if !st.present {
             return Err(AccessError::NotPresent("fake SMU not present".into()));
@@ -443,7 +443,7 @@ impl Backend for FakeSmu {
         Ok(st.tctl_c)
     }
 
-    fn core_freq_mhz(&self, cpu: u32) -> Result<f64, AccessError> {
+    fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError> {
         let st = lock(&self.state);
         if !st.present {
             return Err(AccessError::NotPresent("fake SMU not present".into()));

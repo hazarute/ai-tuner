@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::access::{AccessError, Backend, Mailbox};
-use crate::smu;
+use crate::smu::{self, SmuStatus};
 use crate::table::{self, Family};
 
 /// Topology description of one physical core.
@@ -218,7 +218,8 @@ pub fn probe_slots(b: &mut dyn Backend, fuses: &FuseMap) -> Result<(), String> {
 
             if is_disabled {
                 match res {
-                    Err(AccessError::Status { .. }) => {}
+                    Err(AccessError::Status { status, .. })
+                        if !matches!(status, SmuStatus::RejectedBusy | SmuStatus::Timeout) => {}
                     Ok(out) if smu::echo_suspect(arg, out[0]) => {}
                     Ok(_) => {
                         return Err(format!(
@@ -343,6 +344,23 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn probe_slots_fails_closed_on_busy_and_timeout() {
+        let fuses = FuseMap {
+            ccds: vec![(0, 0b0000_0001)],
+        };
+
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_disabled_slots(0, 0b0000_0001);
+        handle.busy_for(4);
+        assert!(probe_slots(&mut fake, &fuses).is_err());
+
+        let (mut fake2, handle2) = FakeSmu::new();
+        handle2.set_disabled_slots(0, 0b0000_0001);
+        handle2.timeout_for(4);
+        assert!(probe_slots(&mut fake2, &fuses).is_err());
     }
 
     #[test]
