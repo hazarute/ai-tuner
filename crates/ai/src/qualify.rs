@@ -292,6 +292,12 @@ fn why(reason: &RejectReason) -> String {
         RejectReason::NotInPhase => "the knob may not be changed now".to_string(),
         RejectReason::AlreadyDone => "the knob is already finished".to_string(),
         RejectReason::Duplicate => "the knob is named more than once".to_string(),
+        RejectReason::RealHardwareNormalCoAwayFromStability => {
+            "real hardware CO cannot move away from stability in normal use".to_string()
+        }
+        RejectReason::RealHardwareAutomaticBoostIncrease => {
+            "automatic upward boost on real hardware is not available".to_string()
+        }
         RejectReason::Limit { rejection } => match rejection {
             Rejection::OutOfSafeRange { min, max } => {
                 format!("outside the safe range {min} to {max}")

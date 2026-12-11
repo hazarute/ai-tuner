@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome, core_count};
 use aituner_platform::PhysicalCore;
-use aituner_schema::limits::check_margin;
+use aituner_schema::limits::{check_margin, moved_away};
 use aituner_schema::{
     ApiError, CoreSelector, KnobChange, KnobId, KnobState, PatternKind, Phase, PhaseTest,
     Rejection, Sampling, Stage, TestMode, WaitReason,
@@ -185,7 +185,7 @@ impl Executor {
                 .await;
             return Ok(());
         }
-        let knobs = match self.hwd.knobs().await {
+        let mut knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
             Err(e) => {
                 self.wait(self.hwd_blocked(&e)).await;
@@ -287,6 +287,71 @@ impl Executor {
         // Taken before the look at the log, so that no time falls between.
         let applied_ms = self.clock.now_unix_ms();
         if !self.clear_to_apply().await {
+            return Ok(());
+        }
+        // Recheck the hardware classification and current values immediately
+        // before applying, including trials restored from a saved session.
+        let relevant = trial.changes.iter().any(|change| {
+            change.knob.as_str() == "cpu.boost_limit_mhz"
+                || (!idle_only && change.knob.as_str().starts_with("cpu.co.core"))
+        });
+        if relevant {
+            let status = match self.hwd.status().await {
+                Ok(status) => status,
+                Err(e) => {
+                    drop(hold);
+                    self.wait(self.hwd_blocked(&e)).await;
+                    return Ok(());
+                }
+            };
+            if status.real_hardware {
+                knobs = match self.hwd.knobs().await {
+                    Ok(knobs) => knobs,
+                    Err(e) => {
+                        drop(hold);
+                        self.wait(self.hwd_blocked(&e)).await;
+                        return Ok(());
+                    }
+                };
+                let refused: Vec<_> = trial
+                    .changes
+                    .iter()
+                    .filter_map(|change| {
+                        let name = change.knob.as_str();
+                        if name != "cpu.boost_limit_mhz"
+                            && (idle_only || !name.starts_with("cpu.co.core"))
+                        {
+                            return None;
+                        }
+                        let Some(state) = knobs.iter().find(|state| state.spec.id == change.knob)
+                        else {
+                            return Some(refusal(change, RejectReason::UnknownKnob));
+                        };
+                        let reason = if name == "cpu.boost_limit_mhz" && change.value > state.lkg {
+                            RejectReason::RealHardwareAutomaticBoostIncrease
+                        } else if !idle_only
+                            && name.starts_with("cpu.co.core")
+                            && moved_away(&state.spec, state.current, change.value)
+                        {
+                            RejectReason::RealHardwareNormalCoAwayFromStability
+                        } else {
+                            return None;
+                        };
+                        Some(refusal(change, reason))
+                    })
+                    .collect();
+                if !refused.is_empty() {
+                    drop(hold);
+                    self.refuse_trial(refused);
+                    return Ok(());
+                }
+            }
+        }
+        if self.inbox.is_pending()
+            || hold
+                .as_ref()
+                .is_some_and(|hold| hold.cancel_token().reason().is_some())
+        {
             return Ok(());
         }
         let trial = PendingTrial {

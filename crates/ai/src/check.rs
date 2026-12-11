@@ -138,6 +138,8 @@ pub enum RejectReason {
     NotInPhase,
     AlreadyDone,
     Duplicate,
+    RealHardwareNormalCoAwayFromStability,
+    RealHardwareAutomaticBoostIncrease,
     Limit { rejection: Rejection },
 }
 

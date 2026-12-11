@@ -159,6 +159,143 @@ fn counting(hwd: &SimHwd) -> Arc<CountingHwd> {
     ))))
 }
 
+#[tokio::test]
+async fn safety_real_normal_co_away_is_refused_before_apply() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = goal_set(&hwd).await;
+    let mut session = with_trial(seq, &[(C0, -5)]);
+    session.trial.as_mut().unwrap().applied_ms = Some(START_MS);
+    rig.store().save_session(&session).unwrap();
+    let client = counting(&hwd);
+    client.pretend_real_hardware();
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(hwd.sim.value(&knob()), 0);
+    let requests = rig.model.requests();
+    assert!(requests.iter().any(|r| {
+        r.messages.iter().any(|m| {
+            m.content
+                .contains("real_hardware_normal_co_away_from_stability")
+        })
+    }));
+}
+
+#[tokio::test]
+async fn safety_real_normal_co_toward_stability_is_allowed() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = goal_set(&hwd).await;
+    promote_in_steps(&hwd, &[-5]).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, 0)]))
+        .unwrap();
+    let client = counting(&hwd);
+    client.pretend_real_hardware();
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&knob()), 0);
+}
+
+#[tokio::test]
+async fn safety_simulator_normal_co_away_is_allowed() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let client = counting(&hwd);
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&knob()), -5);
+}
+
+#[tokio::test]
+async fn safety_real_ryzen_boost_above_lkg_is_refused_before_apply() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[("cpu.boost_limit_mhz", 25)]))
+        .unwrap();
+    let client = counting(&hwd);
+    client.pretend_real_hardware();
+    client.pretend_ryzen_boost();
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 0);
+    let requests = rig.model.requests();
+    assert!(requests.iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("real_hardware_automatic_boost_increase"))
+    }));
+}
+
+#[tokio::test]
+async fn safety_status_failure_at_trial_boundary_does_not_apply() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let client = counting(&hwd);
+    client.pretend_real_hardware();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&client);
+    client.on_call(
+        "status",
+        Box::new(move || {
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                weak.upgrade().unwrap().set_failing("status", true);
+            }
+        }),
+    );
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    assert_eq!(client.count("status"), 2);
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(hwd.sim.value(&knob()), 0);
+}
+
+#[tokio::test]
+async fn safety_simulator_ryzen_named_boost_up_is_allowed() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::PushLimits).unwrap();
+        core.status().last_event_seq
+    };
+    let mut session = with_trial(seq, &[("cpu.boost_limit_mhz", 25)]);
+    session.goal = Goal::PushLimits;
+    session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+    rig.store().save_session(&session).unwrap();
+    let client = counting(&hwd);
+    client.pretend_ryzen_boost();
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&id("cpu.boost_override_mhz")), 25);
+}
+
 /// A bench whose every run lasts until the test releases it.
 struct HeldBench {
     release: Arc<Semaphore>,
@@ -1203,6 +1340,35 @@ impl Away {
 }
 
 const AWAY: Activity = Activity::Idle { since_unix_ms: 1 };
+
+#[tokio::test]
+async fn safety_real_idle_co_away_remains_allowed() {
+    let away = Away::new(AWAY, TestMode::IdleOnly, two_patterns()).await;
+    away.calls.pretend_real_hardware();
+    let mut h = away.spawn(ScriptedBench::new(Vec::new()));
+    until_planned(&mut h).await;
+    assert_eq!(away.calls.count("apply_candidate"), 1);
+    assert_eq!(away.hwd.sim.value(&knob()), -5);
+}
+
+#[tokio::test]
+async fn safety_real_idle_ryzen_boost_up_is_blocked() {
+    let away = Away::new(AWAY, TestMode::IdleOnly, two_patterns()).await;
+    let mut session = away.rig.session();
+    session.trial.as_mut().unwrap().changes = changes(&[("cpu.boost_limit_mhz", 25)]);
+    session.plan.as_mut().unwrap().phases[0].knobs = vec![id("cpu.boost_limit_mhz")];
+    away.rig.store().save_session(&session).unwrap();
+    away.calls.pretend_real_hardware();
+    away.calls.pretend_ryzen_boost();
+    let mut h = away.spawn(ScriptedBench::new(Vec::new()));
+    until_planned(&mut h).await;
+    assert_eq!(away.calls.count("apply_candidate"), 0);
+    assert!(away.rig.model.requests().iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("real_hardware_automatic_boost_increase"))
+    }));
+}
 
 #[tokio::test]
 async fn normal_use_runs_without_load() {

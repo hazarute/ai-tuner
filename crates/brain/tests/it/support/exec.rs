@@ -94,6 +94,8 @@ pub struct CountingHwd {
     failing: Mutex<BTreeSet<&'static str>>,
     refusing: Mutex<BTreeMap<&'static str, ApiError>>,
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
+    real_hardware: Mutex<Option<bool>>,
+    ryzen_boost: Mutex<bool>,
 }
 
 impl CountingHwd {
@@ -104,6 +106,8 @@ impl CountingHwd {
             failing: Mutex::default(),
             refusing: Mutex::default(),
             hooks: Mutex::default(),
+            real_hardware: Mutex::default(),
+            ryzen_boost: Mutex::default(),
         }
     }
 
@@ -115,6 +119,14 @@ impl CountingHwd {
             .get(method)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub fn pretend_real_hardware(&self) {
+        *self.real_hardware.lock().unwrap() = Some(true);
+    }
+
+    pub fn pretend_ryzen_boost(&self) {
+        *self.ryzen_boost.lock().unwrap() = true;
     }
 
     /// Makes `method` answer that the daemon is unavailable, or stop doing so.
@@ -164,10 +176,26 @@ impl HwdClient for CountingHwd {
         self.call("hello", self.inner.hello())
     }
     fn status(&self) -> BoxFuture<'_, Result<Status, HwdError>> {
-        self.call("status", self.inner.status())
+        Box::pin(async move {
+            let mut status = self.call("status", self.inner.status()).await?;
+            if let Some(real) = *self.real_hardware.lock().unwrap() {
+                status.real_hardware = real;
+            }
+            Ok(status)
+        })
     }
     fn knobs(&self) -> BoxFuture<'_, Result<Vec<KnobState>, HwdError>> {
-        self.call("knobs", self.inner.knobs())
+        Box::pin(async move {
+            let mut knobs = self.call("knobs", self.inner.knobs()).await?;
+            if *self.ryzen_boost.lock().unwrap() {
+                for knob in &mut knobs {
+                    if knob.spec.id.as_str() == "cpu.boost_override_mhz" {
+                        knob.spec.id = "cpu.boost_limit_mhz".parse().unwrap();
+                    }
+                }
+            }
+            Ok(knobs)
+        })
     }
     fn telemetry(&self) -> BoxFuture<'_, Result<Vec<Sample>, HwdError>> {
         self.call("telemetry", self.inner.telemetry())
@@ -176,6 +204,14 @@ impl HwdClient for CountingHwd {
         self.call("set_goal", self.inner.set_goal(goal))
     }
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
+        let mut changes = changes;
+        if *self.ryzen_boost.lock().unwrap() {
+            for change in &mut changes {
+                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                    change.knob = "cpu.boost_override_mhz".parse().unwrap();
+                }
+            }
+        }
         self.call("apply_candidate", self.inner.apply_candidate(changes))
     }
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {
