@@ -326,7 +326,8 @@ fn goal_switch_blames_only_own_changes_at_every_step() {
         allowed: core4_failed_at_minus5(),
         required: core4_failed_at_minus5(),
         blameless: |_| false,
-        steps: 5,
+        // Invalidating the old stable marker is an additional durable step.
+        steps: 6,
     }
     .run();
 }

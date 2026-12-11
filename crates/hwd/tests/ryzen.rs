@@ -53,6 +53,104 @@ fn write_calls(handle: &FakeSmuHandle) -> Vec<SmuCall> {
     handle.log().into_iter().filter(|call| matches!(call, SmuCall::Command { mailbox, cmd, .. } if table::is_write_command(*mailbox, *cmd))).collect()
 }
 
+fn check_fractional_bios_limits() {
+    for fraction in [0.0_f32, 0.4, 0.6] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            runtime_dir: dir.path().join("runtime"),
+            hardware_root: dir.path().join("hardware"),
+            ..Default::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        store
+            .write_json(
+                store::CONSENT,
+                &ConsentFile {
+                    text_version: RISK_TEXT_VERSION,
+                    accepted_at_unix_ms: 1,
+                },
+            )
+            .unwrap();
+        let (fake, handle) = FakeSmu::new();
+        let mut observer = fake.clone();
+        let inputs = [
+            ("cpu.ppt_w", layout().ppt_limit, table::PPT_WRITE, 120, true),
+            ("cpu.tdc_a", layout().tdc_limit, table::TDC_WRITE, 150, true),
+            ("cpu.edc_a", layout().edc_limit, table::EDC_WRITE, 160, true),
+            (
+                "cpu.temp_limit_c",
+                layout().tctl_limit,
+                table::TCTL_WRITE,
+                90,
+                false,
+            ),
+        ];
+        for (_, offset, _, base, _) in inputs {
+            handle.set_pm_limit(offset, base as f32 + fraction);
+        }
+        let module = RyzenModule::new(Box::new(fake), Ok(cores()), Some(Verified::all())).unwrap();
+        let now = Instant::now();
+        let mut h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, now).unwrap();
+        for (name, _, cmd, base, scaled) in inputs {
+            let state = h
+                .knobs()
+                .into_iter()
+                .find(|k| k.spec.id == id(name))
+                .unwrap();
+            assert_eq!(state.factory, base, "{name} fraction {fraction}");
+            let writes: Vec<_> = write_calls(&handle)
+                .into_iter()
+                .filter_map(|call| match call {
+                    SmuCall::Command { cmd: c, args, .. } if c == cmd => Some(args[0]),
+                    _ => None,
+                })
+                .collect();
+            assert!(!writes.is_empty(), "{name}");
+            let ceiling = if scaled {
+                base as u32 * 1000
+            } else {
+                base as u32
+            };
+            assert!(writes.iter().all(|&v| v <= ceiling), "{name}: {writes:?}");
+        }
+        h.set_goal(Goal::PushLimits).unwrap();
+        for (name, _, _, base, _) in inputs {
+            assert!(matches!(
+                h.apply_candidate(&[ch(name, base + 1)], now),
+                Err(ApiError::KnobRejected {
+                    rejection: Rejection::NeverAboveFactory { .. },
+                    ..
+                })
+            ));
+        }
+        h.apply_candidate(
+            &[
+                ch("cpu.ppt_w", 110),
+                ch("cpu.tdc_a", 140),
+                ch("cpu.edc_a", 150),
+                ch("cpu.temp_limit_c", 85),
+            ],
+            now,
+        )
+        .unwrap();
+        h.factory_reset().unwrap();
+        let pm = observer.pm_table().unwrap();
+        for (_, offset, cmd, base, scaled) in inputs {
+            assert_eq!(layout().read_f32(&pm.bytes, offset).unwrap(), base as f32);
+            let ceiling = if scaled {
+                base as u32 * 1000
+            } else {
+                base as u32
+            };
+            assert!(write_calls(&handle).iter().all(|call| match call {
+                SmuCall::Command { cmd: c, args, .. } if *c == cmd => args[0] <= ceiling,
+                _ => true,
+            }));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Access {
     Read(KnobId),
@@ -259,6 +357,7 @@ fn ryzen_factory_is_read_before_any_write() {
     )));
     assert_eq!(r.state(PPT).factory, 1000);
     assert_eq!(r.state(BOOST).factory, 5400);
+    check_fractional_bios_limits();
 }
 
 #[test]
@@ -455,11 +554,29 @@ fn ryzen_factory_reset_restores_every_knob() {
             .map(|k| (k.spec.id, k.factory))
             .collect();
     r.goal(Goal::PushLimits);
-    r.h.apply_candidate(
-        &[ch(CO, -5), ch(BOOST, 5425), ch(PPT, 90), ch(TEMP, 90)],
-        r.now,
-    )
-    .unwrap();
+    let mut changes = vec![
+        ch(BOOST, 5425),
+        ch(PPT, 90),
+        ch(TEMP, 90),
+        ch("cpu.tdc_a", 450),
+        ch("cpu.edc_a", 450),
+    ];
+    changes.extend((0..8).map(|n| ch(&format!("cpu.co.core{n}"), -5)));
+    r.h.apply_candidate(&changes, r.now).unwrap();
+    let before = r.observer.pm_table().unwrap();
+    assert_eq!(layout().tdc_limit(&before.bytes).unwrap(), 450.0);
+    assert_eq!(layout().edc_limit(&before.bytes).unwrap(), 450.0);
+    for slot in 0..8 {
+        let arg = smu::co_read_arg(CoreAddr { ccd: 0, slot });
+        assert_eq!(
+            smu::decode_co(
+                r.observer
+                    .command(Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
+                    .unwrap()[0]
+            ),
+            -5
+        );
+    }
     r.h.factory_reset().unwrap();
     for (knob, value) in factory {
         let actual = r.h.knobs().into_iter().find(|k| k.spec.id == knob).unwrap();
@@ -468,6 +585,20 @@ fn ryzen_factory_reset_restores_every_knob() {
     assert_eq!(r.co(), 0);
     assert_eq!(r.boost(), 5400);
     assert_eq!(r.ppt(), 1000.0);
+    let after = r.observer.pm_table().unwrap();
+    assert_eq!(layout().tdc_limit(&after.bytes).unwrap(), 500.0);
+    assert_eq!(layout().edc_limit(&after.bytes).unwrap(), 500.0);
+    for slot in 0..8 {
+        let arg = smu::co_read_arg(CoreAddr { ccd: 0, slot });
+        assert_eq!(
+            smu::decode_co(
+                r.observer
+                    .command(Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
+                    .unwrap()[0]
+            ),
+            0
+        );
+    }
 }
 
 #[test]
@@ -477,14 +608,22 @@ fn ryzen_resume_retries_while_smu_busy() {
     r.apply(CO, -5).unwrap();
     r.h.promote_candidate(r.now).unwrap();
     r.h.prepare_for_sleep();
+    let arg = smu::co_write_arg(CoreAddr { ccd: 0, slot: 0 }, 0);
+    r.observer
+        .command(Mailbox::Rsmu, table::CO_WRITE, [arg, 0, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(r.co(), 0);
     r.handle.busy_for(4);
     assert_eq!(r.h.resume_after_sleep(r.now), ReapplyOutcome::RetryLater);
     assert!(r.h.reapply_pending());
+    r.handle.clear_log();
     assert_eq!(
         r.h.reapply(r.now + Duration::from_secs(1), false),
         ReapplyOutcome::Done
     );
     assert!(!r.h.reapply_pending());
+    let expected = smu::co_write_arg(CoreAddr { ccd: 0, slot: 0 }, -5);
+    assert!(write_calls(&r.handle).iter().any(|call| matches!(call, SmuCall::Command { cmd: table::CO_WRITE, args, .. } if args[0] == expected)));
     assert_eq!(r.co(), -5);
 }
 

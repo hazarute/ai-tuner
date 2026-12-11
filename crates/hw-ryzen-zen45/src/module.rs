@@ -145,17 +145,17 @@ fn map_access_error(err: AccessError) -> HwError {
     }
 }
 
-fn round_pm_f32(val: f32) -> Result<i32, HwError> {
+fn floor_pm_limit(val: f32) -> Result<i32, HwError> {
     if !val.is_finite() {
         return Err(HwError::Device(format!("non-finite PM value: {val}")));
     }
-    let rounded = f64::from(val).round();
-    if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+    let floored = f64::from(val).floor();
+    if floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
         return Err(HwError::Device(format!(
-            "PM value out of i32 range: {rounded}"
+            "PM value out of i32 range: {floored}"
         )));
     }
-    Ok(rounded as i32)
+    Ok(floored as i32)
 }
 
 fn read_co(backend: &mut dyn Backend, addr: CoreAddr) -> Result<i32, HwError> {
@@ -192,17 +192,24 @@ fn read_boost(backend: &mut dyn Backend) -> Result<i32, HwError> {
     Ok(val)
 }
 
+fn read_raw_pm_for_kind(
+    backend: &mut dyn Backend,
+    family: Family,
+    kind: PmKnobKind,
+) -> Result<f32, HwError> {
+    let pm = backend.pm_table().map_err(map_access_error)?;
+    let layout = PmLayout::for_version(family, pm.version).ok_or_else(|| {
+        HwError::Device(format!("unsupported PM table version {:#010x}", pm.version))
+    })?;
+    kind.read(&layout, &pm.bytes).map_err(map_access_error)
+}
+
 fn read_pm_for_kind(
     backend: &mut dyn Backend,
     family: Family,
     kind: PmKnobKind,
 ) -> Result<i32, HwError> {
-    let pm = backend.pm_table().map_err(map_access_error)?;
-    let layout = PmLayout::for_version(family, pm.version).ok_or_else(|| {
-        HwError::Device(format!("unsupported PM table version {:#010x}", pm.version))
-    })?;
-    let raw = kind.read(&layout, &pm.bytes).map_err(map_access_error)?;
-    round_pm_f32(raw)
+    floor_pm_limit(read_raw_pm_for_kind(backend, family, kind)?)
 }
 
 fn co_spec(id: KnobId, label: String) -> KnobSpec {
@@ -434,7 +441,7 @@ impl RyzenModule {
                 .filter(|d| d.kind != PmKnobKind::TempLimit)
             {
                 if let Ok(raw) = def.kind.read(layout, &pm.bytes)
-                    && let Ok(val) = round_pm_f32(raw)
+                    && let Ok(val) = floor_pm_limit(raw)
                     && (def.hw_min..=def.hw_max).contains(&val)
                 {
                     let kid = parse_knob_id(def.id);
@@ -458,7 +465,7 @@ impl RyzenModule {
                 .find(|d| d.kind == PmKnobKind::TempLimit)
                 .expect("temp limit def");
             if let Ok(raw) = def.kind.read(layout, &pm.bytes)
-                && let Ok(val) = round_pm_f32(raw)
+                && let Ok(val) = floor_pm_limit(raw)
                 && (def.hw_min..=def.hw_max).contains(&val)
             {
                 let kid = parse_knob_id(def.id);
@@ -585,13 +592,24 @@ impl HwModule for RyzenModule {
             )
             .map_err(map_access_error)?;
 
+            let mut ambiguous_readback = false;
             for _ in 0..PM_POLL_ATTEMPTS {
                 self.backend.pause(PM_POLL_PAUSE);
-                if let Ok(current) = read_pm_for_kind(&mut *self.backend, self.family, def.kind)
-                    && current == value
-                {
-                    break;
+                match read_raw_pm_for_kind(&mut *self.backend, self.family, def.kind) {
+                    Ok(current) if f64::from(current) == f64::from(value) => {
+                        ambiguous_readback = false;
+                        break;
+                    }
+                    Ok(current) => {
+                        ambiguous_readback |= floor_pm_limit(current) == Ok(value);
+                    }
+                    Err(_) => {}
                 }
+            }
+            if ambiguous_readback {
+                return Err(HwError::Device(format!(
+                    "fractional readback does not confirm {id} = {value}"
+                )));
             }
             return Ok(());
         }
@@ -675,6 +693,19 @@ mod tests {
                 l3_id: Some(0),
             })
             .collect()
+    }
+
+    #[test]
+    fn fractional_readback_does_not_hide_ignored_write() {
+        let (fake, handle) = FakeSmu::new();
+        let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+        handle.set_pm_limit(layout.ppt_limit, 120.6);
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        assert_eq!(module.read_knob(&ppt), Ok(120));
+        handle.ignore_writes(true);
+        assert!(module.write_knob(&ppt, 120).is_err());
     }
 
     struct MissingDriverBackend {

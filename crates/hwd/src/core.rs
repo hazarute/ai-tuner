@@ -957,6 +957,13 @@ impl Hwd {
 
         let mut lkg = self.lkg.clone();
         lkg.extend(target.clone());
+        let lkg_changed = lkg != self.lkg;
+        if lkg_changed {
+            self.store
+                .remove(store::LKG_STABLE)
+                .map_err(|e| save_error(store::LKG_STABLE, e))?;
+            self.clear_lkg_window();
+        }
         self.store
             .write_json(store::LKG, &lkg)
             .map_err(|e| save_error(store::LKG, e))?;
@@ -974,6 +981,14 @@ impl Hwd {
             self.write_verified(&target)
                 .map_err(|failure| self.recover(failure))
         };
+        if lkg_changed
+            && hardware.is_ok()
+            && !self.monitor_only()
+            && self.candidate.is_none()
+            && !self.lkg_is_factory()
+        {
+            self.lkg_restart_pending = true;
+        }
         Ok(Snap {
             knobs: target.into_keys().collect(),
             hardware,
@@ -1927,6 +1942,76 @@ mod tests {
         assert_eq!(
             state_store(&dir).read_json::<Goal>(store::GOAL),
             ReadOutcome::Ok(Goal::CoolQuiet)
+        );
+    }
+
+    #[test]
+    fn goal_snap_invalidates_stability_for_remaining_nonfactory_lkg() {
+        let (mut h, _sim, dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
+            .unwrap();
+        h.promote_candidate(now).unwrap();
+        h.tick(now + Duration::from_secs(h.cfg.boot_loop_window_s));
+        assert!(state_store(&dir).exists(store::LKG_STABLE));
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        assert!(!state_store(&dir).exists(store::LKG_STABLE));
+        assert_eq!(h.lkg_applied_at(), None);
+        assert!(h.lkg_restart_pending);
+        h.set_goal(Goal::PushLimits).unwrap();
+        assert_eq!(
+            h.apply_candidate(&[ch(BOOST, 25)], now),
+            Err(ApiError::KnobRejected {
+                knob: k(BOOST),
+                rejection: Rejection::LkgNotStable,
+            })
+        );
+        let restart = now + Duration::from_secs(h.cfg.boot_loop_window_s + 1);
+        h.tick(restart);
+        assert_eq!(h.lkg_applied_at(), Some(restart));
+        h.tick(restart + Duration::from_secs(h.cfg.boot_loop_window_s));
+        assert!(state_store(&dir).exists(store::LKG_STABLE));
+        assert_eq!(h.apply_candidate(&[ch(BOOST, 25)], restart), Ok(()));
+    }
+
+    #[test]
+    fn goal_snap_refuses_when_stable_marker_cannot_be_removed() {
+        let (mut h, sim, dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
+            .unwrap();
+        h.promote_candidate(now).unwrap();
+        let marker = state_dir(&dir).join(store::LKG_STABLE);
+        fs::create_dir(&marker).unwrap();
+        assert!(h.set_goal(Goal::CoolQuiet).is_err());
+        assert_eq!(knob(&h, BOOST).lkg, 25);
+        assert_eq!(sim.value(&k(BOOST)), 25);
+        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+    }
+
+    #[test]
+    fn goal_snap_save_failure_cannot_reuse_old_stability() {
+        let (mut h, _sim, dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
+            .unwrap();
+        h.promote_candidate(now).unwrap();
+        h.tick(now + Duration::from_secs(h.cfg.boot_loop_window_s));
+        assert!(state_store(&dir).exists(store::LKG_STABLE));
+        fs::create_dir(state_dir(&dir).join("lkg.json.tmp")).unwrap();
+        assert!(h.set_goal(Goal::CoolQuiet).is_err());
+        assert!(!state_store(&dir).exists(store::LKG_STABLE));
+        assert_eq!(knob(&h, BOOST).lkg, 25);
+        assert_eq!(h.lkg_applied_at(), None);
+        assert_eq!(
+            h.apply_candidate(&[ch(BOOST, 50)], now),
+            Err(ApiError::KnobRejected {
+                knob: k(BOOST),
+                rejection: Rejection::LkgNotStable,
+            })
         );
     }
 
