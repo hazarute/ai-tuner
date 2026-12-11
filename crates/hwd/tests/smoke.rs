@@ -21,6 +21,17 @@ const READY: Duration = Duration::from_secs(5);
 const EXIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
+fn valid_config(text: &str) -> String {
+    #[cfg(feature = "ryzen-unverified")]
+    {
+        format!("unverified_family = \"boost_up\"\n{text}")
+    }
+    #[cfg(not(feature = "ryzen-unverified"))]
+    {
+        text.to_owned()
+    }
+}
+
 /// A temp dir holding the config, socket and state of one simulated system.
 struct Sim {
     dir: TempDir,
@@ -36,7 +47,7 @@ impl Sim {
             sim.socket().display(),
             sim.state().display()
         );
-        std::fs::write(sim.config(), cfg).unwrap();
+        std::fs::write(sim.config(), valid_config(&cfg)).unwrap();
         sim
     }
 
@@ -329,7 +340,7 @@ fn second_instance_is_refused_and_leaves_the_first_alone() {
 fn example_config_selects_the_simulator() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hwd-sim.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    let cfg = aituner_hwd::config::HwdConfig::parse(&text).unwrap();
+    let cfg = aituner_hwd::config::HwdConfig::parse(&valid_config(&text)).unwrap();
     assert!(matches!(
         cfg.hardware,
         aituner_hwd::config::HardwareSelect::Sim(_)
@@ -342,12 +353,14 @@ fn example_config_selects_the_simulator() {
 #[test]
 fn auto_hardware_is_monitor_only() {
     let sim = Sim::new();
+    let hardware_root = tempfile::tempdir().unwrap();
     let cfg = format!(
-        "platform = \"none\"\nsocket_path = \"{}\"\nstate_dir = \"{}\"\nhardware = \"auto\"\n",
+        "platform = \"none\"\nsocket_path = \"{}\"\nstate_dir = \"{}\"\nhardware = \"auto\"\nhardware_root = \"{}\"\n",
         sim.socket().display(),
-        sim.state().display()
+        sim.state().display(),
+        hardware_root.path().display()
     );
-    std::fs::write(sim.config(), cfg).unwrap();
+    std::fs::write(sim.config(), valid_config(&cfg)).unwrap();
     let mut hwd = sim.start();
     assert_eq!(sim.ok(&["status"])["monitor_only"], true);
     let (code, out) = sim.hwctl(&["apply", "cpu.co.core3=-5"]);

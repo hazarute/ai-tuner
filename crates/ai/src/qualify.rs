@@ -311,6 +311,10 @@ fn why(reason: &RejectReason) -> String {
                     "more than {max} above the last kept value {lkg}; keep each step before the next"
                 )
             }
+            Rejection::LkgNotStable => {
+                "the last kept value has not been stable long enough; wait before the next step"
+                    .to_string()
+            }
             Rejection::MarginTooSmall {
                 failed_at,
                 min_margin_steps,
@@ -734,6 +738,12 @@ mod tests {
 
     #[test]
     fn why_describes_new_rejections() {
+        assert_eq!(
+            why(&RejectReason::Limit {
+                rejection: Rejection::LkgNotStable
+            }),
+            "the last kept value has not been stable long enough; wait before the next step"
+        );
         assert_eq!(
             why(&RejectReason::Limit {
                 rejection: Rejection::NeverAboveFactory { factory: 120 },

@@ -10,10 +10,12 @@ default-run = "aituner-hwd"
 [features]
 default = ["sim"]
 sim = ["dep:aituner-hw-sim"]
+ryzen-unverified = []
 
 [dependencies]
 aituner-schema = { path = "../schema" }
 aituner-hw-api = { path = "../hw-api" }
+aituner-hw-ryzen-zen45 = { path = "../hw-ryzen-zen45" }
 aituner-platform = { path = "../platform" }
 aituner-hw-sim = { path = "../hw-sim", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -28,5 +30,6 @@ aituner-platform-linux = { path = "../platform-linux" }
 
 [dev-dependencies]
 aituner-hw-sim = { path = "../hw-sim" }
+aituner-hw-ryzen-zen45 = { path = "../hw-ryzen-zen45", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

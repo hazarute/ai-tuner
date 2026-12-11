@@ -41,6 +41,11 @@ pub struct HwdConfig {
     pub state_dir: PathBuf,
     /// Directory holding runtime state files (such as `boot.json`).
     pub runtime_dir: PathBuf,
+    /// Root of the hardware filesystem tree.
+    pub hardware_root: PathBuf,
+    /// One explicitly selected experimental write family.
+    #[cfg(feature = "ryzen-unverified")]
+    pub unverified_family: Option<UnverifiedFamily>,
     /// Permission bits of the socket file.
     pub socket_mode: u32,
     /// Seconds without a heartbeat after which a candidate is taken back.
@@ -70,6 +75,9 @@ impl Default for HwdConfig {
             socket_path: PathBuf::from("/run/aituner/hwd.sock"),
             state_dir: PathBuf::from("/var/lib/aituner"),
             runtime_dir: PathBuf::from("/run/aituner"),
+            hardware_root: PathBuf::from("/"),
+            #[cfg(feature = "ryzen-unverified")]
+            unverified_family: None,
             socket_mode: 0o660,
             heartbeat_timeout_s: 90,
             thermal_poll_s: 1,
@@ -100,7 +108,11 @@ impl HwdConfig {
     pub fn load_or_default(path: &Path) -> Result<HwdConfig, ConfigError> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HwdConfig::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let cfg = HwdConfig::default();
+                cfg.validate()?;
+                Ok(cfg)
+            }
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
                 source,
@@ -117,6 +129,13 @@ impl HwdConfig {
 
     /// Checks the settings that must be positive.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        #[cfg(feature = "ryzen-unverified")]
+        if self.unverified_family.is_none() {
+            return Err(ConfigError::Invalid {
+                field: "unverified_family",
+                reason: "required in this build".into(),
+            });
+        }
         let zero = [
             ("heartbeat_timeout_s", self.heartbeat_timeout_s == 0),
             ("thermal_poll_s", self.thermal_poll_s == 0),
@@ -150,6 +169,27 @@ impl HwdConfig {
             });
         }
         Ok(())
+    }
+}
+
+/// Experimental family selected for a manual testing build.
+#[cfg(feature = "ryzen-unverified")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnverifiedFamily {
+    BoostUp,
+    PowerLimits,
+    TempLimit,
+}
+
+#[cfg(feature = "ryzen-unverified")]
+impl UnverifiedFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoostUp => "boost_up",
+            Self::PowerLimits => "power_limits",
+            Self::TempLimit => "temp_limit",
+        }
     }
 }
 
@@ -191,12 +231,53 @@ mod tests {
 
     use super::*;
 
+    fn valid_text(text: &str) -> String {
+        #[cfg(feature = "ryzen-unverified")]
+        {
+            format!("unverified_family = \"boost_up\"\n{text}")
+        }
+        #[cfg(not(feature = "ryzen-unverified"))]
+        {
+            text.to_owned()
+        }
+    }
+
+    fn parse_valid(text: &str) -> Result<HwdConfig, ConfigError> {
+        HwdConfig::parse(&valid_text(text))
+    }
+
+    #[cfg(not(feature = "ryzen-unverified"))]
+    #[test]
+    fn normal_build_rejects_unverified_family_key() {
+        assert!(HwdConfig::parse("unverified_family = \"boost_up\"").is_err());
+    }
+
+    #[cfg(feature = "ryzen-unverified")]
+    #[test]
+    fn unverified_build_opens_exactly_one_family() {
+        assert!(HwdConfig::parse("").is_err());
+        for family in ["boost_up", "power_limits", "temp_limit"] {
+            let cfg = HwdConfig::parse(&format!("unverified_family = \"{family}\"")).unwrap();
+            let selection = cfg.unverified_family.unwrap();
+            assert_eq!(selection.as_str(), family);
+            let v = crate::registry::verified_for_family(
+                aituner_hw_ryzen_zen45::table::Family::GraniteRidge,
+                selection,
+            );
+            assert_eq!(v.boost_up, family == "boost_up");
+            assert_eq!(v.power_limits, family == "power_limits");
+            assert_eq!(v.temp_limit, family == "temp_limit");
+        }
+        assert!(HwdConfig::parse("unverified_family = \"co\"").is_err());
+    }
+
     #[test]
     fn config_defaults() {
         let c = HwdConfig::default();
         assert_eq!(c.socket_path, PathBuf::from("/run/aituner/hwd.sock"));
         assert_eq!(c.state_dir, PathBuf::from("/var/lib/aituner"));
         assert_eq!(c.runtime_dir, PathBuf::from("/run/aituner"));
+        assert_eq!(c.hardware_root, PathBuf::from("/"));
         assert_eq!(c.socket_mode, 0o660);
         assert_eq!(c.heartbeat_timeout_s, 90);
         assert_eq!(c.thermal_poll_s, 1);
@@ -223,7 +304,7 @@ mod tests {
     #[test]
     fn config_rejects_zero_watchdog_timeout() {
         assert!(matches!(
-            HwdConfig::parse("watchdog_timeout_s = 0"),
+            parse_valid("watchdog_timeout_s = 0"),
             Err(ConfigError::Zero {
                 field: "watchdog_timeout_s"
             })
@@ -304,7 +385,7 @@ gpu = false
             "boot_loop_window_s",
             "max_line_bytes",
         ] {
-            let err = HwdConfig::parse(&format!("{field} = 0\n")).unwrap_err();
+            let err = parse_valid(&format!("{field} = 0\n")).unwrap_err();
             assert!(
                 matches!(err, ConfigError::Zero { field: f } if f == field),
                 "{field}: {err:?}"
@@ -312,9 +393,7 @@ gpu = false
             assert!(err.to_string().contains(field), "{err}");
         }
         assert_eq!(
-            HwdConfig::parse("thermal_poll_s = 2\n")
-                .unwrap()
-                .thermal_poll_s,
+            parse_valid("thermal_poll_s = 2\n").unwrap().thermal_poll_s,
             2
         );
     }
@@ -323,7 +402,7 @@ gpu = false
     fn config_load_explicit_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hwd.toml");
-        std::fs::write(&path, "heartbeat_timeout_s = 30\n").unwrap();
+        std::fs::write(&path, valid_text("heartbeat_timeout_s = 30\n")).unwrap();
         let c = HwdConfig::load(Some(&path)).unwrap();
         assert_eq!(c.heartbeat_timeout_s, 30);
     }
@@ -341,10 +420,13 @@ gpu = false
     fn config_implicit_path_falls_back_only_when_absent() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
+        #[cfg(not(feature = "ryzen-unverified"))]
         assert_eq!(
             HwdConfig::load_or_default(&missing).unwrap(),
             HwdConfig::default()
         );
+        #[cfg(feature = "ryzen-unverified")]
+        assert!(HwdConfig::load_or_default(&missing).is_err());
         // Present but unreadable as a file: not a reason to use defaults.
         let err = HwdConfig::load_or_default(dir.path()).unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }), "{err:?}");
@@ -367,7 +449,7 @@ gpu = false
             "resume_retry_delays_s = [1, 0, 5]\n",
             "resume_retry_delays_s = [1, 61]\n",
         ] {
-            let err = HwdConfig::parse(bad).unwrap_err();
+            let err = parse_valid(bad).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -381,10 +463,10 @@ gpu = false
             assert!(err.to_string().contains("resume_retry_delays_s"), "{err}");
         }
 
-        let single = HwdConfig::parse("resume_retry_delays_s = [1]\n").unwrap();
+        let single = parse_valid("resume_retry_delays_s = [1]\n").unwrap();
         assert_eq!(single.resume_retry_delays_s, vec![1]);
         let max_ten =
-            HwdConfig::parse("resume_retry_delays_s = [60, 60, 60, 60, 60, 60, 60, 60, 60, 60]\n")
+            parse_valid("resume_retry_delays_s = [60, 60, 60, 60, 60, 60, 60, 60, 60, 60]\n")
                 .unwrap();
         assert_eq!(max_ten.resume_retry_delays_s, vec![60; 10]);
     }
@@ -392,7 +474,7 @@ gpu = false
     #[test]
     fn config_rejects_small_event_log() {
         for bad in ["event_log_max_bytes = 0\n", "event_log_max_bytes = 4095\n"] {
-            let err = HwdConfig::parse(bad).unwrap_err();
+            let err = parse_valid(bad).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -406,7 +488,7 @@ gpu = false
             assert!(err.to_string().contains("event_log_max_bytes"), "{err}");
         }
 
-        let min_ok = HwdConfig::parse("event_log_max_bytes = 4096\n").unwrap();
+        let min_ok = parse_valid("event_log_max_bytes = 4096\n").unwrap();
         assert_eq!(min_ok.event_log_max_bytes, 4096);
     }
 }

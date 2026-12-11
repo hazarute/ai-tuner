@@ -102,10 +102,26 @@ pub struct Status {
     pub candidate_active: bool,
     pub hardware_id: String,
     pub last_event_seq: u64,
+    #[serde(default = "default_real_hardware")]
+    pub real_hardware: bool,
+    #[serde(default)]
+    pub lkg_stable_in_s: Option<u64>,
+}
+
+fn default_real_hardware() -> bool {
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_old_json_defaults_safely() {
+        let status: super::Status = serde_json::from_str(
+            r#"{"goal":null,"monitor_only":true,"guard_tripped":false,"stopped":false,"candidate_active":false,"hardware_id":"old","last_event_seq":0}"#,
+        ).unwrap();
+        assert!(status.real_hardware);
+        assert_eq!(status.lkg_stable_in_s, None);
+    }
     use std::collections::BTreeMap;
 
     use super::*;
@@ -418,6 +434,8 @@ mod tests {
                 candidate_active: true,
                 hardware_id: "hw".into(),
                 last_event_seq: u64::MAX,
+                real_hardware: true,
+                lkg_stable_in_s: Some(23),
             })),
             ResponseBody::Ok(Response::Knobs { knobs: vec![] }),
             ResponseBody::Ok(Response::Telemetry {

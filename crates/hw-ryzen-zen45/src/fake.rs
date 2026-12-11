@@ -75,6 +75,7 @@ fn write_pm_f32(bytes: &mut [u8], offset: usize, value: f32) {
 }
 
 /// In-memory [`Backend`] for unit and integration tests.
+#[derive(Clone)]
 pub struct FakeSmu {
     state: Arc<Mutex<FakeState>>,
 }

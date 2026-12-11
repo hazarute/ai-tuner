@@ -57,7 +57,17 @@ async fn run(args: Args) -> Result<Infallible, String> {
     let listener = bind(&cfg.socket_path, cfg.socket_mode)
         .map_err(|e| format!("cannot open socket {}: {e}", cfg.socket_path.display()))?;
 
-    let (modules, _sim) = registry::modules_for(&cfg.hardware);
+    let cores = if matches!(cfg.hardware, aituner_hwd::config::HardwareSelect::Auto) {
+        aituner_hwd::platform_registry::cpu_cores(&cfg.hardware_root)
+    } else {
+        Err("topology not needed".into())
+    };
+    let (modules, _sim) = registry::modules_for(
+        &cfg.hardware,
+        &cfg.hardware_root,
+        cores,
+        registry::selected_verified(&cfg),
+    );
     let platform = platform_for(cfg.platform, &cfg.state_dir, cfg.watchdog_timeout_s).await;
     // Before the core starts and before any client is served: a last-known-good
     // value written at startup that freezes the computer is then caught by the

@@ -20,6 +20,8 @@ pub enum Rejection {
     DeltaTooLarge { max: i32 },
     /// Value above factory is more than one step above the last kept value.
     StepNotProven { lkg: i32, max: i32 },
+    /// A non-factory LKG has not yet been marked stable.
+    LkgNotStable,
     /// Value leaves less than the required margin from a known failure point.
     MarginTooSmall {
         failed_at: i32,

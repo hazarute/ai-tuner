@@ -1,0 +1,515 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_hw_api::{HwError, HwModule};
+use aituner_hw_ryzen_zen45::{
+    RyzenModule,
+    access::{Backend, Mailbox},
+    cores::{CoreAddr, CoreInfo},
+    fake::{FakeSmu, FakeSmuHandle, SmuCall},
+    smu,
+    table::{self, Family, PmLayout, Verified},
+};
+use aituner_hwd::{
+    config::HwdConfig,
+    core::{Hwd, ReapplyOutcome},
+    store::{self, ConsentFile, Store},
+};
+use aituner_platform::NoKernelLog;
+use aituner_schema::{
+    ApiError, EventKind, Goal, KnobChange, KnobId, KnobSpec, RISK_TEXT_VERSION, Rejection,
+    RevertReason, Sample, ThermalLimit,
+};
+use tempfile::TempDir;
+
+const PPT: &str = "cpu.ppt_w";
+const BOOST: &str = "cpu.boost_limit_mhz";
+const TEMP: &str = "cpu.temp_limit_c";
+const CO: &str = "cpu.co.core0";
+
+fn id(name: &str) -> KnobId {
+    name.parse().unwrap()
+}
+fn ch(name: &str, value: i32) -> KnobChange {
+    KnobChange {
+        knob: id(name),
+        value,
+    }
+}
+fn layout() -> PmLayout {
+    PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap()
+}
+fn cores() -> Vec<CoreInfo> {
+    (0..8)
+        .map(|n| CoreInfo {
+            index: n,
+            logical_cpus: vec![n, n + 8],
+            core_id: n,
+            l3_id: Some(0),
+        })
+        .collect()
+}
+fn write_calls(handle: &FakeSmuHandle) -> Vec<SmuCall> {
+    handle.log().into_iter().filter(|call| matches!(call, SmuCall::Command { mailbox, cmd, .. } if table::is_write_command(*mailbox, *cmd))).collect()
+}
+
+#[derive(Debug)]
+enum Access {
+    Read(KnobId),
+    Write { factory_saved: bool },
+}
+
+struct Tracked {
+    inner: RyzenModule,
+    calls: Arc<Mutex<Vec<Access>>>,
+    factory_path: std::path::PathBuf,
+}
+
+impl HwModule for Tracked {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn hardware_id(&self) -> String {
+        self.inner.hardware_id()
+    }
+    fn real_hardware(&self) -> bool {
+        self.inner.real_hardware()
+    }
+    fn writable(&self) -> bool {
+        self.inner.writable()
+    }
+    fn knobs(&self) -> Vec<KnobSpec> {
+        self.inner.knobs()
+    }
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        self.calls.lock().unwrap().push(Access::Read(id.clone()));
+        self.inner.read_knob(id)
+    }
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        self.calls.lock().unwrap().push(Access::Write {
+            factory_saved: self.factory_path.exists(),
+        });
+        self.inner.write_knob(id, value)
+    }
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        self.inner.telemetry()
+    }
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        self.inner.thermal_limits()
+    }
+}
+
+struct Rig {
+    _dir: TempDir,
+    h: Hwd,
+    handle: FakeSmuHandle,
+    observer: FakeSmu,
+    store: Store,
+    now: Instant,
+    calls: Arc<Mutex<Vec<Access>>>,
+}
+
+impl Rig {
+    fn new(
+        ppt: f32,
+        temp: f32,
+        verified: Option<Verified>,
+        consent: bool,
+        co: i32,
+        missing: bool,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            runtime_dir: dir.path().join("runtime"),
+            hardware_root: dir.path().join("hardware"),
+            ..Default::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        if consent {
+            store
+                .write_json(
+                    store::CONSENT,
+                    &ConsentFile {
+                        text_version: RISK_TEXT_VERSION,
+                        accepted_at_unix_ms: 1,
+                    },
+                )
+                .unwrap();
+        }
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_pm_limit(layout().ppt_limit, ppt);
+        handle.set_pm_limit(layout().tctl_limit, temp);
+        fake.command(Mailbox::Rsmu, table::BOOST_WRITE, [5400, 0, 0, 0, 0, 0])
+            .unwrap();
+        if co != 0 {
+            fake.command(
+                Mailbox::Rsmu,
+                table::CO_WRITE,
+                [
+                    smu::co_write_arg(CoreAddr { ccd: 0, slot: 0 }, co),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap();
+        }
+        let observer = fake.clone();
+        if missing {
+            handle.set_codename(0);
+        }
+        handle.clear_log();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores()), verified).unwrap();
+        let now = Instant::now();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let module = Tracked {
+            inner: module,
+            calls: calls.clone(),
+            factory_path: store.path(store::FACTORY),
+        };
+        let h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, now).unwrap();
+        Rig {
+            _dir: dir,
+            h,
+            handle,
+            observer,
+            store,
+            now,
+            calls,
+        }
+    }
+    fn standard() -> Self {
+        Self::new(1000.0, 95.0, Some(Verified::all()), true, 0, false)
+    }
+    fn apply(&mut self, name: &str, value: i32) -> Result<(), ApiError> {
+        self.h.apply_candidate(&[ch(name, value)], self.now)
+    }
+    fn goal(&mut self, goal: Goal) {
+        self.h.set_goal(goal).unwrap();
+    }
+    fn state(&self, name: &str) -> aituner_schema::KnobState {
+        self.h
+            .knobs()
+            .into_iter()
+            .find(|v| v.spec.id == id(name))
+            .unwrap()
+    }
+    fn boost(&mut self) -> u32 {
+        self.observer
+            .command(Mailbox::Rsmu, table::BOOST_READ, [0; 6])
+            .unwrap()[0]
+    }
+    fn co(&mut self) -> i32 {
+        let arg = smu::co_read_arg(CoreAddr { ccd: 0, slot: 0 });
+        smu::decode_co(
+            self.observer
+                .command(Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
+                .unwrap()[0],
+        )
+    }
+    fn ppt(&mut self) -> f32 {
+        let pm = self.observer.pm_table().unwrap();
+        layout().ppt_limit(&pm.bytes).unwrap()
+    }
+}
+
+#[test]
+fn ryzen_factory_is_read_before_any_write() {
+    let r = Rig::standard();
+    assert!(r.h.status().real_hardware);
+    let accesses = r.calls.lock().unwrap();
+    let first = accesses
+        .iter()
+        .position(|access| matches!(access, Access::Write { .. }))
+        .unwrap();
+    assert!(matches!(
+        accesses[first],
+        Access::Write {
+            factory_saved: true
+        }
+    ));
+    for knob in r.h.knobs() {
+        assert!(
+            accesses[..first]
+                .iter()
+                .any(|access| matches!(access, Access::Read(id) if *id == knob.spec.id)),
+            "{}",
+            knob.spec.id
+        );
+    }
+    let log = r.handle.log();
+    let first = log.iter().position(|x| matches!(x, SmuCall::Command { mailbox, cmd, .. } if table::is_write_command(*mailbox, *cmd))).unwrap();
+    assert!(log[..first].iter().any(|x| matches!(x, SmuCall::PmTable)));
+    assert!(log[..first].iter().any(|x| matches!(
+        x,
+        SmuCall::Command {
+            cmd: table::BOOST_READ,
+            ..
+        }
+    )));
+    assert!(log[..first].iter().any(|x| matches!(
+        x,
+        SmuCall::Command {
+            cmd: table::CO_READ,
+            ..
+        }
+    )));
+    assert_eq!(r.state(PPT).factory, 1000);
+    assert_eq!(r.state(BOOST).factory, 5400);
+}
+
+#[test]
+fn ryzen_without_consent_writes_nothing() {
+    let mut r = Rig::new(1000.0, 95.0, Some(Verified::all()), false, 0, false);
+    assert!(write_calls(&r.handle).is_empty());
+    r.goal(Goal::PushLimits);
+    assert_eq!(r.apply(CO, -5), Err(ApiError::ConsentRequired));
+    assert!(write_calls(&r.handle).is_empty());
+}
+
+#[test]
+fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
+    let mut r = Rig::standard();
+    for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
+        r.goal(goal);
+        r.apply(PPT, 90).unwrap();
+        assert_eq!(r.ppt(), 90.0);
+        r.h.revert_to_lkg(RevertReason::Requested).unwrap();
+        assert_eq!(r.ppt(), 1000.0);
+    }
+    assert!(matches!(
+        r.apply(PPT, 1001),
+        Err(ApiError::KnobRejected {
+            rejection: Rejection::OutOfSafeRange { .. },
+            ..
+        })
+    ));
+    r.h.factory_reset().unwrap();
+    assert_eq!(r.ppt(), 1000.0);
+    let mut r = Rig::new(120.0, 95.0, Some(Verified::all()), true, 0, false);
+    r.goal(Goal::PushLimits);
+    assert_eq!(
+        r.apply(PPT, 121),
+        Err(ApiError::KnobRejected {
+            knob: id(PPT),
+            rejection: Rejection::NeverAboveFactory { factory: 120 }
+        })
+    );
+}
+
+#[test]
+fn ryzen_temp_limit_only_down() {
+    let mut r = Rig::standard();
+    r.goal(Goal::PushLimits);
+    r.apply(TEMP, 90).unwrap();
+    assert!(matches!(
+        r.apply(TEMP, 96),
+        Err(ApiError::KnobRejected {
+            rejection: Rejection::OutOfSafeRange { .. },
+            ..
+        })
+    ));
+    let mut r = Rig::new(1000.0, 90.0, Some(Verified::all()), true, 0, false);
+    r.goal(Goal::PushLimits);
+    assert_eq!(
+        r.apply(TEMP, 91),
+        Err(ApiError::KnobRejected {
+            knob: id(TEMP),
+            rejection: Rejection::NeverAboveFactory { factory: 90 }
+        })
+    );
+}
+
+#[test]
+fn ryzen_boost_climbs_one_proven_step_at_a_time() {
+    let mut r = Rig::standard();
+    r.goal(Goal::PushLimits);
+    r.apply(BOOST, 5425).unwrap();
+    assert_eq!(
+        r.apply(BOOST, 5450),
+        Err(ApiError::KnobRejected {
+            knob: id(BOOST),
+            rejection: Rejection::StepNotProven { lkg: 5400, max: 25 }
+        })
+    );
+    r.h.promote_candidate(r.now).unwrap();
+    assert_eq!(
+        r.apply(BOOST, 5450),
+        Err(ApiError::KnobRejected {
+            knob: id(BOOST),
+            rejection: Rejection::LkgNotStable
+        })
+    );
+    assert!(r.h.status().lkg_stable_in_s.is_some());
+    r.store.touch(store::LKG_STABLE).unwrap();
+    r.apply(BOOST, 5450).unwrap();
+    r.goal(Goal::CoolQuiet);
+    assert_eq!(r.boost(), 5400);
+
+    let mut r = Rig::new(1000.0, 95.0, None, true, 0, false);
+    r.goal(Goal::PushLimits);
+    assert_eq!(
+        r.apply(BOOST, 5425),
+        Err(ApiError::KnobRejected {
+            knob: id(BOOST),
+            rejection: Rejection::NeverAboveFactory { factory: 5400 }
+        })
+    );
+}
+
+#[test]
+fn ryzen_out_of_safe_range_is_rejected_without_write() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.handle.clear_log();
+    assert!(matches!(
+        r.apply(CO, -45),
+        Err(ApiError::KnobRejected {
+            rejection: Rejection::OutOfSafeRange { .. },
+            ..
+        })
+    ));
+    assert!(write_calls(&r.handle).is_empty());
+}
+
+#[test]
+fn ryzen_ignored_write_reverts() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.handle.ignore_writes(true);
+    assert!(matches!(
+        r.apply(CO, -5),
+        Err(ApiError::ReadbackMismatch {
+            wrote: -5,
+            read: 0,
+            ..
+        })
+    ));
+    assert_eq!(r.co(), 0);
+    assert!(!r.h.status().candidate_active);
+}
+
+#[test]
+fn ryzen_stale_pm_table_reverts() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.handle.freeze_pm_reads(100);
+    assert_eq!(
+        r.apply(PPT, 90),
+        Err(ApiError::ReadbackMismatch {
+            knob: id(PPT),
+            wrote: 90,
+            read: 1000
+        })
+    );
+    assert!(r.h.events_since(0).iter().any(|e| e.kind
+        == EventKind::CandidateReverted {
+            reason: RevertReason::ReadbackMismatch
+        }));
+    assert_eq!(r.state(PPT).lkg, 1000);
+    r.handle.freeze_pm_reads(0);
+    assert_eq!(r.ppt(), 1000.0);
+}
+
+#[test]
+fn ryzen_echo_read_is_an_error() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.handle.echo_reads(true);
+    let error = r.apply("cpu.co.core1", -5).unwrap_err();
+    assert!(
+        matches!(error, ApiError::Hardware { ref message } if message.contains("echoed")),
+        "{error:?}"
+    );
+    assert!(!r.h.status().candidate_active);
+}
+
+#[test]
+fn ryzen_thermal_trip_reverts_candidate() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.apply(CO, -5).unwrap();
+    r.handle.set_tctl(98.0);
+    r.h.tick(r.now + Duration::from_secs(1));
+    assert_eq!(r.co(), 0);
+    assert!(
+        r.h.events_since(0)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }))
+    );
+    assert!(r.h.events_since(0).iter().any(|e| e.kind
+        == EventKind::CandidateReverted {
+            reason: RevertReason::Thermal
+        }));
+}
+
+#[test]
+fn ryzen_factory_reset_restores_every_knob() {
+    let mut r = Rig::standard();
+    let factory: Vec<_> =
+        r.h.knobs()
+            .into_iter()
+            .map(|k| (k.spec.id, k.factory))
+            .collect();
+    r.goal(Goal::PushLimits);
+    r.h.apply_candidate(
+        &[ch(CO, -5), ch(BOOST, 5425), ch(PPT, 90), ch(TEMP, 90)],
+        r.now,
+    )
+    .unwrap();
+    r.h.factory_reset().unwrap();
+    for (knob, value) in factory {
+        let actual = r.h.knobs().into_iter().find(|k| k.spec.id == knob).unwrap();
+        assert_eq!((actual.current, actual.lkg), (value, value), "{knob}");
+    }
+    assert_eq!(r.co(), 0);
+    assert_eq!(r.boost(), 5400);
+    assert_eq!(r.ppt(), 1000.0);
+}
+
+#[test]
+fn ryzen_resume_retries_while_smu_busy() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.apply(CO, -5).unwrap();
+    r.h.promote_candidate(r.now).unwrap();
+    r.h.prepare_for_sleep();
+    r.handle.busy_for(4);
+    assert_eq!(r.h.resume_after_sleep(r.now), ReapplyOutcome::RetryLater);
+    assert!(r.h.reapply_pending());
+    assert_eq!(
+        r.h.reapply(r.now + Duration::from_secs(1), false),
+        ReapplyOutcome::Done
+    );
+    assert!(!r.h.reapply_pending());
+    assert_eq!(r.co(), -5);
+}
+
+#[test]
+fn ryzen_bios_co_outside_safe_range_hides_that_core() {
+    let r = Rig::new(1000.0, 95.0, Some(Verified::all()), true, -45, false);
+    let knobs = r.h.knobs();
+    assert!(!knobs.iter().any(|k| k.spec.id == id(CO)));
+    assert_eq!(
+        knobs
+            .iter()
+            .filter(|k| k.spec.id.as_str().starts_with("cpu.co.core"))
+            .count(),
+        7
+    );
+    assert!(r.h.events_since(0).iter().any(|e| matches!(&e.kind, EventKind::FactoryOutOfRange { knob, factory: -45, .. } if *knob == id(CO))));
+}
+
+#[test]
+fn ryzen_without_driver_is_monitor_only() {
+    let mut r = Rig::new(1000.0, 95.0, Some(Verified::all()), true, 0, true);
+    assert!(r.h.status().monitor_only);
+    assert!(!r.h.status().real_hardware);
+    assert!(r.h.knobs().is_empty());
+    r.goal(Goal::PushLimits);
+    assert_eq!(r.apply(CO, -5), Err(ApiError::MonitorOnly));
+    assert!(write_calls(&r.handle).is_empty());
+}

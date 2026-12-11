@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_schema::{
     ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RISK_TEXT_VERSION,
-    RevertReason, Sample, Status,
+    Rejection, RevertReason, Sample, Status,
 };
 
 use crate::config::HwdConfig;
@@ -406,6 +406,20 @@ impl Hwd {
 
     /// Current daemon state.
     pub fn status(&self) -> Status {
+        self.status_at(Instant::now())
+    }
+
+    fn status_at(&self, now: Instant) -> Status {
+        let lkg_stable_in_s = if self.lkg_is_factory() || self.store.exists(store::LKG_STABLE) {
+            None
+        } else {
+            let window = Duration::from_secs(self.cfg.boot_loop_window_s);
+            let elapsed = self
+                .lkg_applied_at
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            let remaining = window.saturating_sub(elapsed);
+            Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+        };
         Status {
             goal: self.goal,
             monitor_only: self.monitor_only(),
@@ -414,6 +428,11 @@ impl Hwd {
             candidate_active: self.candidate.is_some(),
             hardware_id: self.hardware_id.clone(),
             last_event_seq: self.events.last_seq(),
+            real_hardware: self
+                .knobs
+                .values()
+                .any(|(index, _)| self.modules[*index].real_hardware()),
+            lkg_stable_in_s,
         }
     }
 
@@ -857,6 +876,17 @@ impl Hwd {
                     rejection,
                 }
             })?;
+            if spec.above_factory_requires_push_limits
+                && change.value > factory
+                && change.value > lkg
+                && !self.lkg_is_factory()
+                && !self.store.exists(store::LKG_STABLE)
+            {
+                return Err(ApiError::KnobRejected {
+                    knob: change.knob.clone(),
+                    rejection: Rejection::LkgNotStable,
+                });
+            }
             next.insert(change.knob.clone(), change.value);
         }
         Ok(next)
@@ -1366,6 +1396,66 @@ mod tests {
     }
 
     #[test]
+    fn climb_needs_stable_lkg() {
+        let (mut h, sim, dir) = ready();
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        assert_eq!(h.status().lkg_stable_in_s, None);
+        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        assert_eq!(
+            h.status_at(now).lkg_stable_in_s,
+            Some(h.cfg.boot_loop_window_s)
+        );
+        let expected = ApiError::KnobRejected {
+            knob: k(BOOST),
+            rejection: Rejection::LkgNotStable,
+        };
+        assert_eq!(
+            h.check_changes(&h.lkg, Goal::PushLimits, &[ch(BOOST, 100)]),
+            Err(expected.clone())
+        );
+        assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], now), Err(expected));
+        assert_eq!(sim.value(&k(BOOST)), 50);
+        let halfway = now + Duration::from_millis(1500);
+        assert_eq!(
+            h.status_at(halfway).lkg_stable_in_s,
+            Some(h.cfg.boot_loop_window_s - 1)
+        );
+        assert_eq!(
+            h.status_at(now - Duration::from_secs(1)).lkg_stable_in_s,
+            Some(h.cfg.boot_loop_window_s)
+        );
+        assert_eq!(
+            h.status_at(now + Duration::from_secs(h.cfg.boot_loop_window_s + 1))
+                .lkg_stable_in_s,
+            Some(0)
+        );
+        h.apply_candidate(&[ch(C3, -5)], halfway).unwrap();
+        assert_eq!(
+            h.status_at(halfway).lkg_stable_in_s,
+            Some(h.cfg.boot_loop_window_s)
+        );
+        h.revert_to_lkg(RevertReason::Requested).unwrap();
+        assert_eq!(
+            h.status_at(halfway).lkg_stable_in_s,
+            Some(h.cfg.boot_loop_window_s)
+        );
+        state_store(&dir).touch(store::LKG_STABLE).unwrap();
+        assert_eq!(h.status_at(halfway).lkg_stable_in_s, None);
+        assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], halfway), Ok(()));
+    }
+
+    #[test]
+    fn status_simulated_modules_are_not_real_hardware() {
+        let (mut h, _, _) = ready();
+        assert!(!h.status().real_hardware);
+        h.lkg.remove(&k(C3));
+        assert!(h.lkg_is_factory());
+        assert_eq!(h.status().lkg_stable_in_s, None);
+    }
+
+    #[test]
     fn apply_requires_goal() {
         let (mut h, sim, _dir) = rig(SimConfig::default());
         let now = Instant::now();
@@ -1485,7 +1575,9 @@ mod tests {
             })
         );
         h.promote_candidate(now).unwrap();
-        assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], now), Ok(()));
+        let stable = now + Duration::from_secs(h.cfg.boot_loop_window_s);
+        h.tick(stable);
+        assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], stable), Ok(()));
     }
 
     #[test]
@@ -1800,7 +1892,9 @@ mod tests {
         h.set_goal(Goal::PushLimits).unwrap();
         h.apply_candidate(&[ch(BOOST, 25)], now).unwrap();
         h.promote_candidate(now).unwrap();
-        h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
+        let stable = now + Duration::from_secs(h.cfg.boot_loop_window_s);
+        h.tick(stable);
+        h.apply_candidate(&[ch(BOOST, 50)], stable).unwrap();
         assert_eq!(sim.value(&k(BOOST)), 50);
 
         let seq = h.status().last_event_seq;

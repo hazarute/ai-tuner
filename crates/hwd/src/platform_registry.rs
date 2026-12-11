@@ -8,6 +8,20 @@ use aituner_platform::{KernelLog, NoKernelLog, SleepEvents, WatchdogControl};
 
 use crate::config::PlatformSelect;
 
+/// Reads the CPU topology beneath the supplied filesystem root.
+#[cfg(target_os = "linux")]
+pub fn cpu_cores(root: &Path) -> Result<Vec<aituner_platform::PhysicalCore>, String> {
+    use aituner_platform::Topology;
+    aituner_platform_linux::SysfsTopology::new(root)
+        .physical_cores()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_cores(_root: &Path) -> Result<Vec<aituner_platform::PhysicalCore>, String> {
+    Err("CPU topology unavailable".into())
+}
+
 /// The operating-system services hwd can use. A service the platform does
 /// not offer is `None`.
 pub struct Platform {
