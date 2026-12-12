@@ -2419,6 +2419,40 @@ mod tests {
     }
 
     #[test]
+    fn tripped_guard_goal_snap_does_not_certify_unapplied_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, _) = boot(&dir);
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.shutdown();
+        drop(h);
+        let mut lkg = sim_factory();
+        lkg.insert(k(C3), -20);
+        lkg.insert(k(BOOST), 50);
+        state(&dir).write_json(store::LKG, &lkg).unwrap();
+        state(&dir)
+            .write_json(
+                store::GUARD,
+                &GuardFile {
+                    quick_crash_count: 2,
+                    tripped: true,
+                },
+            )
+            .unwrap();
+        let (modules, sim) = build(&SimConfig::default());
+        let now = Instant::now();
+        let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, now).unwrap();
+        assert!(h.status().guard_tripped);
+        assert_eq!(sim.value(&k(C3)), 0);
+        h.set_goal(Goal::CoolQuiet).unwrap();
+        h.tick(now + Duration::from_secs(1));
+        h.tick(now + Duration::from_secs(h.cfg.boot_loop_window_s + 2));
+        assert_eq!(sim.value(&k(C3)), 0);
+        assert_eq!(knob(&h, C3).lkg, -20);
+        assert!(!state(&dir).exists(store::LKG_STABLE));
+        assert_eq!(h.lkg_applied_at(), None);
+    }
+
+    #[test]
     fn stopped_survives_restart_until_goal_is_set() {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _sim) = with_lkg(&dir);

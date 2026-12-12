@@ -955,6 +955,11 @@ impl Hwd {
             return Ok(Snap::default());
         }
 
+        let lkg_was_applied = !self.guard_tripped
+            && !self.reapply_pending
+            && (self.lkg_applied_at.is_some()
+                || self.lkg_restart_pending
+                || self.store.exists(store::LKG_STABLE));
         let mut lkg = self.lkg.clone();
         lkg.extend(target.clone());
         let lkg_changed = lkg != self.lkg;
@@ -982,6 +987,7 @@ impl Hwd {
                 .map_err(|failure| self.recover(failure))
         };
         if lkg_changed
+            && lkg_was_applied
             && hardware.is_ok()
             && !self.monitor_only()
             && self.candidate.is_none()

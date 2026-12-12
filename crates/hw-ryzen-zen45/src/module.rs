@@ -593,23 +593,30 @@ impl HwModule for RyzenModule {
             .map_err(map_access_error)?;
 
             let mut ambiguous_readback = false;
+            let mut saw_readback = false;
+            let mut last_error = None;
             for _ in 0..PM_POLL_ATTEMPTS {
                 self.backend.pause(PM_POLL_PAUSE);
                 match read_raw_pm_for_kind(&mut *self.backend, self.family, def.kind) {
                     Ok(current) if f64::from(current) == f64::from(value) => {
                         ambiguous_readback = false;
+                        saw_readback = true;
                         break;
                     }
                     Ok(current) => {
+                        saw_readback = true;
                         ambiguous_readback |= floor_pm_limit(current) == Ok(value);
                     }
-                    Err(_) => {}
+                    Err(error) => last_error = Some(error),
                 }
             }
             if ambiguous_readback {
                 return Err(HwError::Device(format!(
                     "fractional readback does not confirm {id} = {value}"
                 )));
+            }
+            if !saw_readback && let Some(error) = last_error {
+                return Err(error);
             }
             return Ok(());
         }
@@ -670,6 +677,10 @@ impl HwModule for RyzenModule {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use std::time::Duration;
 
     use aituner_hw_api::{HwError, HwModule};
@@ -706,6 +717,97 @@ mod tests {
         assert_eq!(module.read_knob(&ppt), Ok(120));
         handle.ignore_writes(true);
         assert!(module.write_knob(&ppt, 120).is_err());
+    }
+
+    struct FailingPmReads {
+        inner: FakeSmu,
+        remaining: Arc<AtomicUsize>,
+        busy: bool,
+    }
+
+    impl Backend for FailingPmReads {
+        fn identity(&self) -> Result<CpuIdentity, AccessError> {
+            self.inner.identity()
+        }
+        fn codename(&self) -> Result<u32, AccessError> {
+            self.inner.codename()
+        }
+        fn command(
+            &mut self,
+            mailbox: Mailbox,
+            cmd: u32,
+            args: [u32; 6],
+        ) -> Result<[u32; 6], AccessError> {
+            self.inner.command(mailbox, cmd, args)
+        }
+        fn pm_table(&mut self) -> Result<PmTable, AccessError> {
+            if self.remaining.load(Ordering::SeqCst) > 0 {
+                self.remaining.fetch_sub(1, Ordering::SeqCst);
+                return Err(if self.busy {
+                    AccessError::Status {
+                        mailbox: Mailbox::Rsmu,
+                        cmd: 0,
+                        status: SmuStatus::RejectedBusy,
+                    }
+                } else {
+                    AccessError::Io("PM read failed".into())
+                });
+            }
+            self.inner.pm_table()
+        }
+        fn smn_read(&mut self, addr: u32) -> Result<u32, AccessError> {
+            self.inner.smn_read(addr)
+        }
+        fn tctl_c(&mut self) -> Result<f64, AccessError> {
+            self.inner.tctl_c()
+        }
+        fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError> {
+            self.inner.core_freq_mhz(cpu)
+        }
+        fn pause(&mut self, d: Duration) {
+            self.inner.pause(d);
+        }
+    }
+
+    #[test]
+    fn failed_pm_polls_cannot_confirm_fractional_ignored_write() {
+        let (fake, handle) = FakeSmu::new();
+        let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+        handle.set_pm_limit(layout.ppt_limit, 120.6);
+        let remaining = Arc::new(AtomicUsize::new(0));
+        let backend = FailingPmReads {
+            inner: fake,
+            remaining: remaining.clone(),
+            busy: false,
+        };
+        let mut module =
+            RyzenModule::new(Box::new(backend), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        handle.ignore_writes(true);
+        remaining.store(10, Ordering::SeqCst);
+        assert!(module.write_knob(&ppt, 120).is_err());
+        assert_eq!(module.read_knob(&ppt), Ok(120));
+    }
+
+    #[test]
+    fn busy_pm_polls_propagate_not_ready_and_transient_failure_recovers() {
+        let (fake, _) = FakeSmu::new();
+        let remaining = Arc::new(AtomicUsize::new(0));
+        let backend = FailingPmReads {
+            inner: fake,
+            remaining: remaining.clone(),
+            busy: true,
+        };
+        let mut module =
+            RyzenModule::new(Box::new(backend), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        remaining.store(10, Ordering::SeqCst);
+        assert!(matches!(
+            module.write_knob(&ppt, 120),
+            Err(HwError::NotReady(_))
+        ));
+        remaining.store(1, Ordering::SeqCst);
+        assert_eq!(module.write_knob(&ppt, 120), Ok(()));
     }
 
     struct MissingDriverBackend {
