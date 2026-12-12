@@ -152,6 +152,51 @@ fn knob_current(knobs: &Value, id: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn automatic_candidate_rejects_intervening_manual_change() {
+    let f = serve_default().await;
+    let mut brain = Client::connect(&f.path).await;
+    let mut manual = Client::connect(&f.path).await;
+    brain.ok(set_goal("cool_quiet")).await;
+    manual.ok(apply(C3, json!(-5))).await;
+    manual.ok(apply(C3, json!(-10))).await;
+    let snapshot = brain.ok(json!({"type": "list_knobs"})).await;
+    manual.ok(apply(C3, json!(0))).await;
+    let response = brain
+        .call(json!({
+            "type": "apply_candidate_if_unchanged",
+            "changes": [{"knob": C3, "value": -5}],
+            "expected": snapshot["knobs"]
+        }))
+        .await;
+    assert_eq!(response["err"]["code"], "state_changed", "{response}");
+    let current = brain.ok(json!({"type": "list_knobs"})).await;
+    assert_eq!(knob_current(&current, C3), 0);
+}
+
+#[tokio::test]
+async fn automatic_boost_rejects_intervening_manual_decrease() {
+    const BOOST: &str = "cpu.boost_override_mhz";
+    let f = serve_default().await;
+    let mut brain = Client::connect(&f.path).await;
+    let mut manual = Client::connect(&f.path).await;
+    brain.ok(set_goal("push_limits")).await;
+    manual.ok(apply(BOOST, json!(25))).await;
+    manual.ok(json!({"type": "promote_candidate"})).await;
+    let snapshot = brain.ok(json!({"type": "list_knobs"})).await;
+    manual.ok(apply(BOOST, json!(0))).await;
+    let response = brain
+        .call(json!({
+            "type": "apply_candidate_if_unchanged",
+            "changes": [{"knob": BOOST, "value": 25}],
+            "expected": snapshot["knobs"]
+        }))
+        .await;
+    assert_eq!(response["err"]["code"], "state_changed", "{response}");
+    let current = brain.ok(json!({"type": "list_knobs"})).await;
+    assert_eq!(knob_current(&current, BOOST), 0);
+}
+
+#[tokio::test]
 async fn hello_and_status() {
     let f = serve_default().await;
     let mut c = Client::connect(&f.path).await;

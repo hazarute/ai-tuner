@@ -51,6 +51,8 @@ pub enum ApiError {
     GuardNotTripped,
     #[error("change list is empty")]
     EmptyChange,
+    #[error("knob state changed before the candidate could be applied")]
+    StateChanged,
     #[error("no candidate is active")]
     NoCandidate,
     #[error("knob {knob} read back {read} after writing {wrote}")]

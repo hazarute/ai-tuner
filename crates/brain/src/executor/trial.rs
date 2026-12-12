@@ -327,7 +327,9 @@ impl Executor {
                         else {
                             return Some(refusal(change, RejectReason::UnknownKnob));
                         };
-                        let reason = if name == "cpu.boost_limit_mhz" && change.value > state.lkg {
+                        let reason = if name == "cpu.boost_limit_mhz"
+                            && (change.value > state.lkg || change.value > state.current)
+                        {
                             RejectReason::RealHardwareAutomaticBoostIncrease
                         } else if !idle_only
                             && name.starts_with("cpu.co.core")
@@ -359,7 +361,7 @@ impl Executor {
             applied_boot: self.bench.boot_id(),
             ..trial
         };
-        if let Err(not_applied) = self.apply(&trial).await {
+        if let Err(not_applied) = self.apply(&trial, &knobs).await {
             drop(hold);
             match not_applied {
                 NotApplied::Settled => {}
@@ -506,13 +508,20 @@ impl Executor {
     }
 
     /// Puts the changes on the hardware.
-    async fn apply(&mut self, trial: &PendingTrial) -> Result<(), NotApplied> {
+    async fn apply(
+        &mut self,
+        trial: &PendingTrial,
+        expected: &[KnobState],
+    ) -> Result<(), NotApplied> {
         // Saved first: the brain may end while the daemon is applying.
         if let Some(session) = &mut self.session {
             session.trial = Some(trial.clone());
         }
         self.save();
-        let applied = self.hwd.apply_candidate(trial.changes.clone()).await;
+        let applied = self
+            .hwd
+            .apply_candidate_if_unchanged(trial.changes.clone(), expected.to_vec())
+            .await;
         let Err(error) = applied else {
             if let Some(session) = &mut self.session {
                 session.rejected_only_consults = 0;
@@ -546,6 +555,8 @@ impl Executor {
             HwdError::Api(ApiError::Sleeping) => NotApplied::Sleeping,
             HwdError::Api(ApiError::MonitorOnly) => unusable(WaitReason::HwdMonitorOnly),
             HwdError::Api(ApiError::GuardTripped) => unusable(WaitReason::HwdGuardTripped),
+            HwdError::Api(ApiError::StateChanged) => unusable(WaitReason::HwdUnavailable),
+            HwdError::Api(ApiError::Malformed { .. }) => unusable(WaitReason::HwdUnavailable),
             error @ HwdError::Unavailable(_) => {
                 self.end_trial(ConsultReason::ErrorEvent);
                 NotApplied::Blocked(self.hwd_blocked(&error))

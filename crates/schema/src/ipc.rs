@@ -26,18 +26,34 @@ pub enum Request {
     GetStatus,
     ListKnobs,
     ReadTelemetry,
-    SetGoal { goal: Goal },
-    ApplyCandidate { changes: Vec<KnobChange> },
+    SetGoal {
+        goal: Goal,
+    },
+    ApplyCandidate {
+        changes: Vec<KnobChange>,
+    },
+    ApplyCandidateIfUnchanged {
+        changes: Vec<KnobChange>,
+        expected: Vec<KnobState>,
+    },
     PromoteCandidate,
     RevertToLkg,
-    MarkCandidateFailed { note: String },
+    MarkCandidateFailed {
+        note: String,
+    },
     FactoryReset,
     AcknowledgeGuard,
     Heartbeat,
-    GetEvents { since_seq: u64 },
+    GetEvents {
+        since_seq: u64,
+    },
     GetWatchdog,
-    SetWatchdog { enabled: bool },
-    AcceptRisk { text_version: u32 },
+    SetWatchdog {
+        enabled: bool,
+    },
+    AcceptRisk {
+        text_version: u32,
+    },
 }
 
 /// One response line sent by hwd. `id` is `None` when the request could not

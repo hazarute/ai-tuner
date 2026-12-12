@@ -214,6 +214,28 @@ impl HwdClient for CountingHwd {
         }
         self.call("apply_candidate", self.inner.apply_candidate(changes))
     }
+    fn apply_candidate_if_unchanged(
+        &self,
+        mut changes: Vec<KnobChange>,
+        mut expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        if *self.ryzen_boost.lock().unwrap() {
+            for change in &mut changes {
+                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                    change.knob = "cpu.boost_override_mhz".parse().unwrap();
+                }
+            }
+            for state in &mut expected {
+                if state.spec.id.as_str() == "cpu.boost_limit_mhz" {
+                    state.spec.id = "cpu.boost_override_mhz".parse().unwrap();
+                }
+            }
+        }
+        self.call(
+            "apply_candidate",
+            self.inner.apply_candidate_if_unchanged(changes, expected),
+        )
+    }
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {
         self.call("promote", self.inner.promote())
     }

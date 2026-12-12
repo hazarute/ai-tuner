@@ -50,6 +50,18 @@ pub trait HwdClient: Send + Sync {
     fn set_goal(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>>;
     /// Puts `changes` on the hardware on trial.
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>>;
+    /// Applies only if the daemon still has exactly the validated knob state.
+    fn apply_candidate_if_unchanged(
+        &self,
+        _changes: Vec<KnobChange>,
+        _expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async {
+            Err(HwdError::Api(ApiError::Malformed {
+                message: "conditional apply unsupported".into(),
+            }))
+        })
+    }
     /// Makes the candidate the last-known-good setting.
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>>;
     /// Takes the candidate back to the last-known-good setting.
@@ -145,6 +157,14 @@ impl HwdClient for SocketHwdClient {
 
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
         self.command(Request::ApplyCandidate { changes })
+    }
+
+    fn apply_candidate_if_unchanged(
+        &self,
+        changes: Vec<KnobChange>,
+        expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::ApplyCandidateIfUnchanged { changes, expected })
     }
 
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {

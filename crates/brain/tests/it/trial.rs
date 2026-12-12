@@ -245,6 +245,49 @@ async fn safety_real_ryzen_boost_above_lkg_is_refused_before_apply() {
 }
 
 #[tokio::test]
+async fn safety_real_ryzen_boost_at_lkg_but_above_current_is_refused() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::PushLimits).unwrap();
+        core.apply_candidate(&changes(&[("cpu.boost_override_mhz", 25)]), Instant::now())
+            .unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+        core.status().last_event_seq
+    };
+    let mut session = with_trial(seq, &[("cpu.boost_limit_mhz", 25)]);
+    session.goal = Goal::PushLimits;
+    rig.store().save_session(&session).unwrap();
+    let client = counting(&hwd);
+    client.pretend_real_hardware();
+    client.pretend_ryzen_boost();
+    let core = hwd.hwd.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    client.on_call(
+        "status",
+        Box::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                core.try_lock()
+                    .unwrap()
+                    .apply_candidate(&changes(&[("cpu.boost_override_mhz", 0)]), Instant::now())
+                    .unwrap();
+            }
+        }),
+    );
+    let mut h = rig.spawn(Parts {
+        hwd: client.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert!(rig.model.requests().iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("real_hardware_automatic_boost_increase"))
+    }));
+}
+
+#[tokio::test]
 async fn safety_status_failure_at_trial_boundary_does_not_apply() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
     let seq = goal_set(&hwd).await;

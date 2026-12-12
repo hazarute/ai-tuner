@@ -247,6 +247,7 @@ fn error_code(error: &ApiError) -> &'static str {
         ApiError::GuardTripped => "guard_tripped",
         ApiError::GuardNotTripped => "guard_not_tripped",
         ApiError::EmptyChange => "empty_change",
+        ApiError::StateChanged => "state_changed",
         ApiError::NoCandidate => "no_candidate",
         ApiError::ReadbackMismatch { .. } => "readback_mismatch",
         ApiError::Hardware { .. } => "hardware",

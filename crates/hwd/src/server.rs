@@ -56,6 +56,13 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             hwd.apply_candidate(&changes, Instant::now())?;
             Response::Done
         }
+        Request::ApplyCandidateIfUnchanged { changes, expected } => {
+            if hwd.knobs() != expected {
+                return Err(ApiError::StateChanged);
+            }
+            hwd.apply_candidate(&changes, Instant::now())?;
+            Response::Done
+        }
         Request::PromoteCandidate => {
             hwd.promote_candidate(Instant::now())?;
             Response::Done
