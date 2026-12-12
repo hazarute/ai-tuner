@@ -514,6 +514,27 @@ fn ryzen_stale_pm_table_reverts() {
 }
 
 #[test]
+fn ryzen_poll_timeout_with_distinct_value_reverts_even_if_later_read_matches() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.handle.freeze_pm_reads(10);
+    assert_eq!(
+        r.apply(PPT, 90),
+        Err(ApiError::ReadbackMismatch {
+            knob: id(PPT),
+            wrote: 90,
+            read: 1000,
+        })
+    );
+    assert!(r.h.events_since(0).iter().any(|e| e.kind
+        == EventKind::CandidateReverted {
+            reason: RevertReason::ReadbackMismatch
+        }));
+    assert!(!r.h.status().candidate_active);
+    assert_eq!(r.ppt(), 1000.0);
+}
+
+#[test]
 fn ryzen_echo_read_is_an_error() {
     let mut r = Rig::standard();
     r.goal(Goal::CoolPerformance);

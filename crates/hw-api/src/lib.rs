@@ -20,6 +20,9 @@ pub enum HwError {
     /// The device or driver is temporarily not ready.
     #[error("device not ready: {0}")]
     NotReady(String),
+    /// The device reported a value different from the requested write.
+    #[error("readback mismatch: wrote {wrote}, read {read}")]
+    ReadbackMismatch { wrote: i32, read: i32 },
 }
 
 /// One piece of tunable hardware, e.g. a CPU or a GPU.

@@ -1073,6 +1073,11 @@ impl Hwd {
             }
             return Err(match e {
                 HwError::NotReady(_) => WriteFailure::NotReady(format!("writing {id}: {e}")),
+                HwError::ReadbackMismatch { wrote, read } => WriteFailure::Mismatch {
+                    knob: id.clone(),
+                    wrote,
+                    read,
+                },
                 other => WriteFailure::Hardware(format!("writing {id}: {other}")),
             });
         }

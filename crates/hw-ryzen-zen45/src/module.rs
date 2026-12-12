@@ -592,33 +592,26 @@ impl HwModule for RyzenModule {
             )
             .map_err(map_access_error)?;
 
-            let mut ambiguous_readback = false;
-            let mut saw_readback = false;
-            let mut last_error = None;
+            let mut last_error = HwError::Device(format!("no PM readback for {id}"));
             for _ in 0..PM_POLL_ATTEMPTS {
                 self.backend.pause(PM_POLL_PAUSE);
-                match read_raw_pm_for_kind(&mut *self.backend, self.family, def.kind) {
+                last_error = match read_raw_pm_for_kind(&mut *self.backend, self.family, def.kind) {
                     Ok(current) if f64::from(current) == f64::from(value) => {
-                        ambiguous_readback = false;
-                        saw_readback = true;
-                        break;
+                        return Ok(());
                     }
-                    Ok(current) => {
-                        saw_readback = true;
-                        ambiguous_readback |= floor_pm_limit(current) == Ok(value);
-                    }
-                    Err(error) => last_error = Some(error),
-                }
+                    Ok(current) => match floor_pm_limit(current) {
+                        Ok(read) if read != value => {
+                            HwError::ReadbackMismatch { wrote: value, read }
+                        }
+                        Ok(_) => HwError::Device(format!(
+                            "fractional readback does not confirm {id} = {value}"
+                        )),
+                        Err(error) => error,
+                    },
+                    Err(error) => error,
+                };
             }
-            if ambiguous_readback {
-                return Err(HwError::Device(format!(
-                    "fractional readback does not confirm {id} = {value}"
-                )));
-            }
-            if !saw_readback && let Some(error) = last_error {
-                return Err(error);
-            }
-            return Ok(());
+            return Err(last_error);
         }
 
         Err(HwError::UnknownKnob(id.clone()))
@@ -719,6 +712,21 @@ mod tests {
         assert!(module.write_knob(&ppt, 120).is_err());
     }
 
+    #[test]
+    fn stale_distinct_polls_cannot_confirm_later_fractional_read() {
+        let (fake, handle) = FakeSmu::new();
+        let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+        handle.set_pm_limit(layout.ppt_limit, 130.0);
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        handle.freeze_pm_reads(10);
+        handle.set_pm_limit(layout.ppt_limit, 120.6);
+        handle.ignore_writes(true);
+        assert!(module.write_knob(&ppt, 120).is_err());
+        assert_eq!(module.read_knob(&ppt), Ok(120));
+    }
+
     struct FailingPmReads {
         inner: FakeSmu,
         remaining: Arc<AtomicUsize>,
@@ -808,6 +816,29 @@ mod tests {
         ));
         remaining.store(1, Ordering::SeqCst);
         assert_eq!(module.write_knob(&ppt, 120), Ok(()));
+    }
+
+    #[test]
+    fn busy_then_stale_distinct_polls_still_report_mismatch() {
+        let (fake, handle) = FakeSmu::new();
+        let remaining = Arc::new(AtomicUsize::new(0));
+        let backend = FailingPmReads {
+            inner: fake,
+            remaining: remaining.clone(),
+            busy: true,
+        };
+        let mut module =
+            RyzenModule::new(Box::new(backend), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        handle.freeze_pm_reads(9);
+        remaining.store(1, Ordering::SeqCst);
+        assert_eq!(
+            module.write_knob(&ppt, 120),
+            Err(HwError::ReadbackMismatch {
+                wrote: 120,
+                read: 1000,
+            })
+        );
     }
 
     struct MissingDriverBackend {
@@ -1353,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn pm_write_returns_ok_even_if_table_stays_frozen() {
+    fn pm_write_reports_mismatch_if_table_stays_frozen() {
         let (fake, handle) = FakeSmu::new();
         let mut module =
             RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
@@ -1361,9 +1392,13 @@ mod tests {
 
         handle.clear_pauses();
         handle.freeze_pm_reads(20);
-        module
-            .write_knob(&ppt, 120)
-            .expect("returns Ok even if table stays frozen");
+        assert_eq!(
+            module.write_knob(&ppt, 120),
+            Err(HwError::ReadbackMismatch {
+                wrote: 120,
+                read: 1000,
+            })
+        );
         assert_eq!(handle.pauses(), vec![Duration::from_millis(100); 10]);
     }
 
