@@ -155,6 +155,31 @@ async fn monitoring_mce_steps_back_then_consults() {
 }
 
 #[tokio::test]
+async fn step_back_does_not_overwrite_a_concurrently_promoted_lkg() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    let core = w.hwd.hwd.clone();
+    w.calls.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            let mut core = core.try_lock().expect("daemon is idle");
+            core.apply_candidate(
+                &[KnobChange {
+                    knob: id(C2),
+                    value: -5,
+                }],
+                Instant::now(),
+            )
+            .unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    assert_eq!(lkg(&w.hwd, C2).await, -5);
+    assert_eq!(outcomes(&w.rig), [(-10, TrialOutcome::Mce)]);
+}
+
+#[tokio::test]
 async fn monitoring_step_back_works_without_llm() {
     let w = Watched::new(consulting(Vec::new()), &[C1, C2], &[C1, C2]).await;
     let mut parts = w.parts(finding(vec![vec![mce(1)], vec![mce(2)]]));
@@ -228,6 +253,36 @@ async fn a_step_back_inside_the_daemons_margin_goes_to_the_edge_of_it() {
             (C2.to_string(), -8, TrialOutcome::SteppedBack),
         ]
     );
+}
+
+#[tokio::test]
+async fn margin_retry_does_not_overwrite_a_concurrently_promoted_lkg() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    w.daemon_remembers_failure(C2, -11).await;
+    let core = w.hwd.hwd.clone();
+    let first = AtomicBool::new(true);
+    w.calls.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            let mut core = core.try_lock().expect("daemon is idle");
+            core.apply_candidate(
+                &[KnobChange {
+                    knob: id(C2),
+                    value: -5,
+                }],
+                Instant::now(),
+            )
+            .unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    assert_eq!(lkg(&w.hwd, C2).await, -5);
+    assert_eq!(outcomes(&w.rig), [(-10, TrialOutcome::Mce)]);
 }
 
 /// A machine check at a kept value that the model was not told about yet

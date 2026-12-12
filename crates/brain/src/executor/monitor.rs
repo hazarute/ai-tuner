@@ -119,27 +119,43 @@ impl Executor {
         if cores.is_empty() {
             return;
         }
-        let knobs = match self.hwd.knobs().await {
-            Ok(knobs) => knobs,
-            Err(e) => {
-                eprintln!("brain: cannot step back: {e}");
-                return;
-            }
-        };
         for n in cores {
+            let knobs = match self.hwd.knobs().await {
+                Ok(knobs) => knobs,
+                Err(e) => {
+                    eprintln!("brain: cannot step back: {e}");
+                    return;
+                }
+            };
             let name = format!("cpu.co.core{n}");
             let knob = knobs.iter().find(|k| k.spec.id.as_str() == name);
             if let Some(knob) = knob
                 && moved_away(&knob.spec, knob.factory, knob.lkg)
             {
-                self.step_one_back(knob).await;
+                // Clear a candidate before taking the snapshot used for the
+                // guarded write; reverting can itself change current values.
+                if !self.revert_candidate().await {
+                    return;
+                }
+                let knobs = match self.hwd.knobs().await {
+                    Ok(knobs) => knobs,
+                    Err(e) => {
+                        eprintln!("brain: cannot step back: {e}");
+                        return;
+                    }
+                };
+                if let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name)
+                    && moved_away(&knob.spec, knob.factory, knob.lkg)
+                {
+                    self.step_one_back(knob, &knobs).await;
+                }
             }
         }
     }
 
     /// Records the kept value of `knob` as failed and keeps the one a step
     /// nearer factory instead.
-    async fn step_one_back(&mut self, knob: &KnobState) {
+    async fn step_one_back(&mut self, knob: &KnobState, expected: &[KnobState]) {
         let change = |value| {
             vec![KnobChange {
                 knob: knob.spec.id.clone(),
@@ -152,11 +168,7 @@ impl Executor {
             Direction::Increase => knob.lkg.saturating_add(spec.step).min(knob.factory),
             Direction::Decrease => knob.lkg.saturating_sub(spec.step).max(knob.factory),
         };
-        // Whatever else is on the hardware would be kept along with the step.
-        if !self.revert_candidate().await {
-            return;
-        }
-        let mut stepped = self.apply_and_keep(change(value)).await;
+        let mut stepped = self.apply_and_keep(change(value), expected).await;
         // The daemon keeps its own distance from values that failed on it.
         // A step inside that distance is refused; the nearest value outside
         // it is tried once, if it is within reach of one change.
@@ -171,14 +183,16 @@ impl Executor {
             && let Some(edge) = margin_edge(knob, *failed_at, *min_margin_steps)
             && edge != value
         {
-            self.revert_candidate().await;
-            stepped = self.apply_and_keep(change(edge)).await;
+            stepped = self.apply_and_keep(change(edge), expected).await;
             if stepped.is_ok() {
                 return self.record_trials(&change(edge), TrialOutcome::SteppedBack);
             }
         }
         match stepped {
             Ok(()) => self.record_trials(&change(value), TrialOutcome::SteppedBack),
+            Err(HwdError::Api(ApiError::StateChanged)) => {
+                eprintln!("brain: cannot step back: hardware state changed");
+            }
             Err(e) => {
                 eprintln!("brain: cannot step back: {e}");
                 self.revert_candidate().await;
@@ -186,8 +200,14 @@ impl Executor {
         }
     }
 
-    async fn apply_and_keep(&mut self, changes: Vec<KnobChange>) -> Result<(), HwdError> {
-        self.hwd.apply_candidate(changes).await?;
+    async fn apply_and_keep(
+        &mut self,
+        changes: Vec<KnobChange>,
+        expected: &[KnobState],
+    ) -> Result<(), HwdError> {
+        self.hwd
+            .apply_candidate_if_unchanged(changes, expected.to_vec())
+            .await?;
         self.hwd.promote().await
     }
 }
