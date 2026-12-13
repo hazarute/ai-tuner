@@ -545,11 +545,7 @@ impl Executor {
         }
         let applied = self
             .hwd
-            .apply_reserved_candidate(
-                candidate_id.clone(),
-                trial.changes.clone(),
-                expected.to_vec(),
-            )
+            .apply_reserved_candidate(candidate_id, trial.changes.clone(), expected.to_vec())
             .await;
         let error = match applied {
             Ok(()) => {
@@ -561,11 +557,7 @@ impl Executor {
                     Ok(())
                 } else {
                     self.break_trial(ConsultReason::ErrorEvent);
-                    // The reservation was saved before apply. A rollback is
-                    // safe even while the verdict store is unavailable.
-                    if let Err(error) = self.hwd.revert_owned(candidate_id).await {
-                        eprintln!("brain: cannot take the unsaved attempt back: {error}");
-                    }
+                    self.revert_trial_candidate().await;
                     Err(NotApplied::Blocked(self.bench_blocked()))
                 };
             }

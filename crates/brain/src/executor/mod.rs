@@ -153,6 +153,8 @@ pub struct Executor {
     inbox: Inbox,
     /// Trial history is committed together with the session that judged it.
     trial_records: Vec<TrialRecord>,
+    /// The candidate identity in the last committed session.
+    durable_candidate_id: Option<String>,
     /// The wait a failed call to the model asked for, and when it began.
     /// While monitoring the loop goes on and must not ask again before.
     model_wait: Option<(Blocked, u64)>,
@@ -183,6 +185,10 @@ impl Executor {
             eprintln!("brain: cannot read the saved session: {e}");
             None
         });
+        let durable_candidate_id = session
+            .as_ref()
+            .and_then(Session::owned_candidate_id)
+            .map(str::to_owned);
         let mut executor = Executor {
             hwd,
             providers,
@@ -194,6 +200,7 @@ impl Executor {
             status,
             cores,
             trial_records: Vec::new(),
+            durable_candidate_id,
             session,
             provider: None,
             inbox: Inbox::default(),
@@ -337,6 +344,11 @@ impl Executor {
             eprintln!("brain: cannot save the session: {e}");
             return false;
         }
+        self.durable_candidate_id = self
+            .session
+            .as_ref()
+            .and_then(Session::owned_candidate_id)
+            .map(str::to_owned);
         self.trial_records.clear();
         true
     }

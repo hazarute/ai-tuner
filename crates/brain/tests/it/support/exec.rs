@@ -92,6 +92,7 @@ pub struct CountingHwd {
     inner: Arc<dyn HwdClient>,
     counts: Mutex<BTreeMap<&'static str, usize>>,
     failing: Mutex<BTreeSet<&'static str>>,
+    losing_reply: Mutex<BTreeSet<&'static str>>,
     refusing: Mutex<BTreeMap<&'static str, ApiError>>,
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
     real_hardware: Mutex<Option<bool>>,
@@ -104,6 +105,7 @@ impl CountingHwd {
             inner,
             counts: Mutex::default(),
             failing: Mutex::default(),
+            losing_reply: Mutex::default(),
             refusing: Mutex::default(),
             hooks: Mutex::default(),
             real_hardware: Mutex::default(),
@@ -144,6 +146,11 @@ impl CountingHwd {
         self.refusing.lock().unwrap().insert(method, error);
     }
 
+    /// Executes the next call successfully but loses its reply.
+    pub fn lose_next_reply(&self, method: &'static str) {
+        self.losing_reply.lock().unwrap().insert(method);
+    }
+
     /// Calls `hook` on every call of `method`, before it reaches the daemon.
     pub fn on_call(&self, method: &'static str, hook: Hook) {
         self.hooks.lock().unwrap().insert(method, hook);
@@ -166,7 +173,11 @@ impl CountingHwd {
             if let Some(error) = refusal {
                 return Err(HwdError::Api(error));
             }
-            inner.await
+            let result = inner.await?;
+            if self.losing_reply.lock().unwrap().remove(method) {
+                return Err(HwdError::Unavailable("reply was lost".into()));
+            }
+            Ok(result)
         })
     }
 }
@@ -205,6 +216,17 @@ impl HwdClient for CountingHwd {
     }
     fn set_goal_if_no_candidate(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
         self.call("set_goal", self.inner.set_goal_if_no_candidate(goal))
+    }
+    fn set_goal_if_reset_unchanged(
+        &self,
+        goal: Goal,
+        factory_reset_id: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call(
+            "set_goal",
+            self.inner
+                .set_goal_if_reset_unchanged(goal, factory_reset_id),
+        )
     }
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
         let mut changes = changes;

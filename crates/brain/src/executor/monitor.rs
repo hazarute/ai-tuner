@@ -130,9 +130,9 @@ impl Executor {
                 }
             };
             let name = format!("cpu.co.core{n}");
-            let knob = knobs.iter().find(|k| k.spec.id.as_str() == name);
-            if let Some(knob) = knob
-                && moved_away(&knob.spec, knob.factory, knob.lkg)
+            let initial = knobs.iter().find(|k| k.spec.id.as_str() == name);
+            if let Some(initial) = initial
+                && moved_away(&initial.spec, initial.factory, initial.lkg)
             {
                 // Never replace a candidate belonging to another actor.
                 if !matches!(self.hwd.status().await, Ok(status) if !status.candidate_active) {
@@ -146,6 +146,7 @@ impl Executor {
                     }
                 };
                 if let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name)
+                    && (knob.factory, knob.lkg) == (initial.factory, initial.lkg)
                     && moved_away(&knob.spec, knob.factory, knob.lkg)
                 {
                     self.step_one_back(knob, &knobs).await;

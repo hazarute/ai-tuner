@@ -2,7 +2,7 @@
 
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{Event, EventKind, KnobChange, KnobState, WaitReason};
+use aituner_schema::{ApiError, Event, EventKind, KnobChange, KnobState, WaitReason};
 
 use crate::store::PendingTrial;
 
@@ -33,7 +33,6 @@ impl Executor {
             return Reconciled::Stopped;
         };
         let goal = session.goal;
-        let goal_pending = session.goal_pending;
         // A first session starts from now. A daemon that lost its event log
         // counts from the beginning again.
         let since = session
@@ -76,8 +75,8 @@ impl Executor {
             .session
             .as_ref()
             .is_some_and(|s| s.candidate_cleanup.is_some());
-        // The event cursor, outcomes and cleanup intent are saved together,
-        // before making any request that could change the hardware.
+        // Save the event cursor, outcomes and cleanup intent together. An
+        // already committed reservation still permits a plain rollback.
         if let Err(blocked) = self.cleanup_candidate().await {
             return Reconciled::Blocked(blocked);
         }
@@ -87,28 +86,54 @@ impl Executor {
                 Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
             };
         }
-        // A failed or deferred start must not change someone else's candidate.
-        if goal_pending {
+        if let Some(session) = &mut self.session
+            && session.goal_pending
+        {
+            // Without a baseline (old sessions or hwd unreachable at Start),
+            // retry only when there is no evidence of a factory reset.
+            let reset_id = &status.factory_reset_id;
+            let start_is_current = session.goal_pending_reset.as_ref().map_or_else(
+                || reset_id.is_empty() && !status.stopped,
+                |expected| expected == reset_id,
+            );
+            if !start_is_current {
+                session.drop_plan();
+                session.user_stopped = true;
+                session.factory_reset_seen = true;
+                session.goal_pending = false;
+                session.goal_pending_reset = None;
+                return Reconciled::Stopped;
+            }
             if (status.goal != Some(goal) || status.stopped) && !status.candidate_active {
-                if let Err(e) = self.hwd.set_goal_if_no_candidate(goal).await {
+                if let Err(e) = self
+                    .hwd
+                    .set_goal_if_reset_unchanged(goal, reset_id.clone())
+                    .await
+                {
                     return Reconciled::Blocked(self.hwd_blocked(&e));
                 }
-                status = match self.hwd.status().await {
+                let updated = match self.hwd.status().await {
                     Ok(status) => status,
                     Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
                 };
+                if updated.factory_reset_id != *reset_id {
+                    return Reconciled::Blocked(
+                        self.hwd_blocked(&HwdError::Api(ApiError::StateChanged)),
+                    );
+                }
+                status = updated;
             }
-            if status.goal == Some(goal)
-                && !status.stopped
-                && let Some(session) = &mut self.session
-            {
+            if status.goal == Some(goal) && !status.stopped {
                 session.goal_pending = false;
+                session.goal_pending_reset = None;
             }
         }
         if status.stopped {
             if let Some(session) = &mut self.session {
                 session.user_stopped = true;
                 session.factory_reset_seen = true;
+                session.goal_pending = false;
+                session.goal_pending_reset = None;
             }
             return Reconciled::Stopped;
         }

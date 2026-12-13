@@ -32,6 +32,11 @@ pub enum Request {
     SetGoalIfNoCandidate {
         goal: Goal,
     },
+    /// Sets the goal only if there is no active candidate or newer reset.
+    SetGoalIfResetUnchanged {
+        goal: Goal,
+        factory_reset_id: String,
+    },
     ApplyCandidate {
         changes: Vec<KnobChange>,
     },
@@ -137,6 +142,9 @@ pub struct Status {
     pub monitor_only: bool,
     pub guard_tripped: bool,
     pub stopped: bool,
+    /// Changes at each factory reset, including when tuning stays stopped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub factory_reset_id: String,
     pub candidate_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_id: Option<String>,
@@ -316,6 +324,10 @@ mod tests {
             Request::SetGoalIfNoCandidate {
                 goal: Goal::PushLimits,
             },
+            Request::SetGoalIfResetUnchanged {
+                goal: Goal::PushLimits,
+                factory_reset_id: "reset".into(),
+            },
             Request::ReserveCandidate,
             Request::ApplyOwnedCandidateIfUnchanged {
                 candidate_id: "candidate".into(),
@@ -482,6 +494,7 @@ mod tests {
                 monitor_only: false,
                 guard_tripped: true,
                 stopped: false,
+                factory_reset_id: "reset".into(),
                 candidate_active: true,
                 candidate_id: Some("candidate".into()),
                 hardware_id: "hw".into(),

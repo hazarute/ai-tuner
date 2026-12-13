@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,16 @@ use crate::store::{
 
 /// One value per knob.
 pub(crate) type Values = BTreeMap<KnobId, i32>;
+
+/// An opaque identity for checking whether an operation is still current.
+pub(crate) fn operation_id() -> String {
+    let state = std::collections::hash_map::RandomState::new();
+    let mut first = state.build_hasher();
+    first.write_u8(0);
+    let mut second = state.build_hasher();
+    second.write_u8(1);
+    format!("{:016x}{:016x}", first.finish(), second.finish())
+}
 
 /// Why hwd does not write to hardware (monitor-only mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +215,7 @@ pub struct Hwd {
     pub(crate) lkg: Values,
     /// Full set of candidate values (LKG with the tested changes on top).
     pub(crate) candidate: Option<Values>,
-    /// Identity of an automatically applied candidate, never persisted.
+    /// Identity of an automatically applied candidate, also in its crash marker.
     pub(crate) candidate_id: Option<String>,
     pub(crate) reserved_candidate_id: Option<String>,
     /// Values believed to be on the hardware: updated after every write
@@ -219,6 +230,7 @@ pub struct Hwd {
     pub(crate) consent_required: bool,
     pub(crate) guard_tripped: bool,
     pub(crate) stopped: bool,
+    pub(crate) factory_reset_id: String,
     pub(crate) last_heartbeat: Instant,
     /// When the current LKG was put on the hardware, if it differs from
     /// factory; used to decide when it counts as stable.
@@ -314,6 +326,7 @@ impl Hwd {
             consent_required: false,
             guard_tripped: false,
             stopped: false,
+            factory_reset_id: String::new(),
             last_heartbeat: now,
             lkg_applied_at: None,
             lkg_restart_pending: false,
@@ -430,6 +443,7 @@ impl Hwd {
             monitor_only: self.monitor_only(),
             guard_tripped: self.guard_tripped,
             stopped: self.stopped,
+            factory_reset_id: self.factory_reset_id.clone(),
             candidate_active: self.candidate.is_some(),
             candidate_id: self.candidate_id.clone(),
             hardware_id: self.hardware_id.clone(),
@@ -511,6 +525,13 @@ impl Hwd {
     /// clears the flag. If the marker cannot be removed, the flag stays set
     /// so that memory matches what the next start will load.
     fn resume(&mut self) -> Result<(), ApiError> {
+        if self.stopped && !self.factory_reset_id.is_empty() {
+            // Keep the reset visible to a pending start even after resuming.
+            // Until the stop marker is removed it remains authoritative.
+            self.store
+                .write_json(store::LAST_FACTORY_RESET, &self.factory_reset_id)
+                .map_err(|e| save_error(store::LAST_FACTORY_RESET, e))?;
+        }
         self.store
             .remove(store::STOPPED)
             .map_err(|e| ApiError::Hardware {
@@ -767,9 +788,10 @@ impl Hwd {
         self.clear_lkg_window();
         self.reapply_pending = false;
         self.reapply_gen = self.reapply_gen.wrapping_add(1);
+        self.factory_reset_id = operation_id();
         let marked = self
             .store
-            .touch(store::STOPPED)
+            .write_json(store::STOPPED, &self.factory_reset_id)
             .map_err(|e| save_error(store::STOPPED, e));
         self.stopped = true;
 
@@ -956,11 +978,10 @@ impl Hwd {
     /// Brings knobs that may exceed factory only under `push_limits` back to
     /// factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought
-    /// back too. The candidate marker is saved again after `lkg.json`, with
-    /// the lowered LKG as its base; either file alone is consistent for
-    /// boot, since the marker carries its own base. Fails only if the
-    /// lowered values cannot be saved; a hardware failure is carried in the
-    /// result.
+    /// back too. An owned trial is reverted to the lowered LKG so it cannot
+    /// keep running or be promoted with changed values. A manual candidate
+    /// stays active with the lowered LKG as the base of its updated marker.
+    /// A hardware failure is carried in the result.
     fn snap_raised_limits(&mut self) -> Result<Snap, ApiError> {
         let limited = self.push_only_factory();
         let mut target = Values::new();
@@ -998,19 +1019,22 @@ impl Hwd {
             .write_json(store::LKG, &lkg)
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = lkg;
-        if let Some(mut candidate) = self.candidate.clone() {
-            candidate.extend(target.clone());
-            // Saved on top of the lowered LKG: the lowered knobs then equal
-            // their base, so they are no one's own change.
-            self.save_candidate_marker(&self.lkg, &candidate, None)?;
-            self.candidate_id = None;
-            self.candidate = Some(candidate);
-        }
-        let hardware = if self.monitor_only() {
-            Ok(())
+        let hardware = if self.candidate_id.is_some() {
+            self.revert_to_lkg(RevertReason::Requested)
         } else {
-            self.write_verified(&target)
-                .map_err(|failure| self.recover(failure))
+            if let Some(mut candidate) = self.candidate.clone() {
+                candidate.extend(target.clone());
+                // The lowered knobs equal their base, so they are no one's
+                // own change in the manual candidate.
+                self.save_candidate_marker(&self.lkg, &candidate, None)?;
+                self.candidate = Some(candidate);
+            }
+            if self.monitor_only() {
+                Ok(())
+            } else {
+                self.write_verified(&target)
+                    .map_err(|failure| self.recover(failure))
+            }
         };
         if lkg_changed
             && lkg_was_applied
@@ -1981,6 +2005,57 @@ mod tests {
             state_store(&dir).read_json::<Goal>(store::GOAL),
             ReadOutcome::Ok(Goal::CoolQuiet)
         );
+    }
+
+    #[test]
+    fn goal_switch_restores_remaining_owned_candidate_changes() {
+        use crate::server::handle;
+        use aituner_schema::{Request, Response};
+
+        let (mut h, sim, dir) = rig(SimConfig::default());
+        let now = Instant::now();
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
+            .unwrap();
+        h.promote_candidate(now).unwrap();
+        h.tick(now + Duration::from_secs(h.cfg.boot_loop_window_s));
+
+        let Response::CandidateReserved { candidate_id } =
+            handle(&mut h, Request::ReserveCandidate).unwrap()
+        else {
+            panic!("expected a reservation")
+        };
+        let expected = h
+            .knobs()
+            .iter()
+            .map(aituner_schema::knob::GuardKnob::from)
+            .collect();
+        handle(
+            &mut h,
+            Request::ApplyOwnedCandidateIfUnchanged {
+                candidate_id: candidate_id.clone(),
+                changes: vec![ch(BOOST, 50), ch(C3, -10)],
+                expected,
+            },
+        )
+        .unwrap();
+        assert_eq!(sim.value(&k(C3)), -10);
+
+        handle(
+            &mut h,
+            Request::SetGoal {
+                goal: Goal::CoolQuiet,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            handle(&mut h, Request::PromoteOwnedCandidate { candidate_id }),
+            Err(ApiError::StateChanged)
+        );
+        assert_eq!(sim.value(&k(BOOST)), 0);
+        assert_eq!(sim.value(&k(C3)), -5);
+        assert!(!h.status().candidate_active);
+        assert!(!state_store(&dir).exists(store::CANDIDATE));
     }
 
     #[test]

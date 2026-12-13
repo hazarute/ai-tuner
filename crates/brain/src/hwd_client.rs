@@ -55,6 +55,17 @@ pub trait HwdClient: Send + Sync {
             ))
         })
     }
+    fn set_goal_if_reset_unchanged(
+        &self,
+        _goal: Goal,
+        _factory_reset_id: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async {
+            Err(HwdError::Protocol(
+                "reset-guarded goal change unsupported".into(),
+            ))
+        })
+    }
     /// Puts `changes` on the hardware on trial.
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>>;
     /// Applies only if the daemon still has exactly the validated knob state.
@@ -201,6 +212,17 @@ impl HwdClient for SocketHwdClient {
 
     fn set_goal_if_no_candidate(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
         self.command(Request::SetGoalIfNoCandidate { goal })
+    }
+
+    fn set_goal_if_reset_unchanged(
+        &self,
+        goal: Goal,
+        factory_reset_id: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::SetGoalIfResetUnchanged {
+            goal,
+            factory_reset_id,
+        })
     }
 
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {

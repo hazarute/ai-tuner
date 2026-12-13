@@ -1192,6 +1192,65 @@ async fn trial_to_run(model: FakeProvider) -> (Rig, SimHwd, Arc<CountingHwd>) {
 }
 
 #[tokio::test]
+async fn durable_attempt_is_reverted_during_storage_outage_even_after_retry() {
+    for lost_reply in [false, true] {
+        let (rig, hwd, calls) = trial_to_run(consulting(Vec::new())).await;
+        let db = rig.db();
+        calls.on_call(
+            "apply_candidate",
+            Box::new(move || {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TRIGGER fail_attempt_save BEFORE UPDATE ON session
+                         BEGIN SELECT RAISE(FAIL, 'test: storage outage'); END;",
+                    )
+                    .unwrap();
+            }),
+        );
+        if lost_reply {
+            calls.lose_next_reply("apply_candidate");
+        }
+        calls.set_failing("revert", true);
+        let mut h = rig.spawn(Parts {
+            hwd: calls.clone(),
+            ..rig.parts(&hwd)
+        });
+        until(&mut h, |s| {
+            matches!(
+                s.waiting,
+                Some(WaitReason::BenchFailed | WaitReason::HwdUnavailable)
+            ) && calls.count("revert") != 0
+        })
+        .await;
+
+        let trial = rig.session().trial.unwrap();
+        assert!(trial.apply_unconfirmed);
+        let candidate = hwd.hwd.lock().await.status();
+        assert_eq!(candidate.candidate_id, trial.candidate_id);
+        assert!(
+            candidate.candidate_active,
+            "apply executed despite lost_reply={lost_reply}"
+        );
+        assert_eq!(hwd.sim.value(&knob()), -5);
+        calls.set_failing("revert", false);
+
+        // Keep storage unwritable. Cleanup is still allowed using the durable
+        // reservation, without testing or keeping the unconfirmed candidate.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hwd.hwd.lock().await.status().candidate_active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("owned revert must be retried during the storage outage");
+        assert_eq!(hwd.sim.value(&knob()), 0);
+        assert_eq!(calls.count("promote"), 0);
+        assert!(outcomes(&rig).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn unsaved_attempt_cannot_be_applied_or_tested() {
     for after_apply in [false, true] {
         let (rig, hwd, calls) = trial_to_run(consulting(Vec::new())).await;

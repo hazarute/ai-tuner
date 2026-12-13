@@ -30,9 +30,10 @@ pub const CANDIDATE: &str = "candidate.pending";
 pub const CLEAN: &str = "clean_shutdown";
 /// Marker that the last-known-good values have proven stable.
 pub const LKG_STABLE: &str = "lkg_stable";
-/// Marker that tuning is stopped after a factory reset, until a goal is
-/// set again.
+/// The latest factory reset's identity while tuning is stopped.
 pub const STOPPED: &str = "stopped";
+/// The latest factory reset's identity after a goal has resumed tuning.
+pub const LAST_FACTORY_RESET: &str = "last_factory_reset.json";
 /// Boot-loop guard state: `GuardFile`.
 pub const GUARD: &str = "guard.json";
 /// Values that failed per knob: `FailuresFile`.

@@ -19,7 +19,7 @@ use crate::config::HwdConfig;
 pub use crate::core::ReapplyOutcome;
 use crate::core::{
     Hwd, MonitorReason, SetupError, Values, WriteFailure, WriteIntent, describe, differing,
-    error_text, save_error,
+    error_text, operation_id, save_error,
 };
 use crate::store::{
     self, BootFile, CandidateMarker, FactoryFile, FailuresMarker, GuardFile, KernelScanFile,
@@ -111,6 +111,18 @@ impl Hwd {
         // If the marker cannot be checked, tuning counts as stopped, so a
         // stop is never lost; setting a goal lets tuning continue.
         h.stopped = h.store.try_exists(store::STOPPED).unwrap_or(true);
+        let reset_file = if h.stopped {
+            store::STOPPED
+        } else {
+            store::LAST_FACTORY_RESET
+        };
+        h.factory_reset_id = match fs::read(h.store.path(reset_file)) {
+            // A legacy stop is distinct from a daemon never reset.
+            Ok(data) if h.stopped && data.is_empty() => "legacy-stop".into(),
+            Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|_| operation_id()),
+            Err(e) if !h.stopped && e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(_) => operation_id(),
+        };
 
         let unclean = !first_start && !h.store.exists(store::CLEAN);
         h.check_boot(unclean, guard, &saved_factory, &plain_base)?;

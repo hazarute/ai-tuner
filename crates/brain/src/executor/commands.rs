@@ -22,6 +22,7 @@ impl Executor {
         };
         session.user_stopped = true;
         session.goal_pending = false;
+        session.goal_pending_reset = None;
         session.take_trial();
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
@@ -32,6 +33,12 @@ impl Executor {
     /// Takes up the user's choice. The event position stays where it was, so
     /// that what happened while stopped is still seen.
     async fn start(&mut self, goal: Goal, test_mode: TestMode) {
+        let reset_id = self
+            .hwd
+            .status()
+            .await
+            .ok()
+            .map(|status| status.factory_reset_id);
         // The key or the model may have changed.
         self.provider = None;
         self.model_wait = None;
@@ -61,6 +68,7 @@ impl Executor {
         }
         session.goal = goal;
         session.goal_pending = true;
+        session.goal_pending_reset = reset_id.clone();
         session.test_mode = test_mode;
         if goal_changed {
             add_reason(&mut session.pending_reasons, ConsultReason::GoalChanged);
@@ -69,10 +77,16 @@ impl Executor {
         // Also lets a stopped daemon go on. Reconciliation retries a goal
         // change deferred while somebody else has a candidate on trial.
         if self.revert_trial_candidate().await
-            && self.hwd.set_goal_if_no_candidate(goal).await.is_ok()
+            && let Some(reset_id) = reset_id
+            && self
+                .hwd
+                .set_goal_if_reset_unchanged(goal, reset_id)
+                .await
+                .is_ok()
             && let Some(session) = &mut self.session
         {
             session.goal_pending = false;
+            session.goal_pending_reset = None;
         }
         self.save();
     }
@@ -83,21 +97,26 @@ impl Executor {
     }
 
     pub(super) async fn cleanup_candidate(&mut self) -> Result<(), Blocked> {
-        if !self.save() {
-            return Err(self.bench_blocked());
-        }
+        let saved = self.save();
         let Some(session) = &self.session else {
             return Ok(());
         };
-        let cleanup = session.candidate_cleanup.clone();
-        let id = session.trial.as_ref().and_then(|t| t.candidate_id.clone());
-        let (id, note) = match cleanup {
-            Some(cleanup) => (cleanup.id, cleanup.failure_note),
-            None => match id {
-                Some(id) => (id, None),
-                None => return Ok(()),
-            },
+        let Some(id) = session.owned_candidate_id().map(str::to_owned) else {
+            return if saved {
+                Ok(())
+            } else {
+                Err(self.bench_blocked())
+            };
         };
+        let note = session
+            .candidate_cleanup
+            .as_ref()
+            .and_then(|cleanup| cleanup.failure_note.clone());
+        // A plain rollback can use a previously committed reservation even
+        // during a storage outage. A failure verdict must still be saved first.
+        if !saved && (note.is_some() || self.durable_candidate_id.as_deref() != Some(&id)) {
+            return Err(self.bench_blocked());
+        }
         let result = match note {
             Some(note) if !matches!(self.hwd.status().await, Ok(status) if !status.candidate_active) => {
                 self.hwd.mark_failed_owned(id.clone(), note).await
@@ -118,7 +137,7 @@ impl Executor {
         } else {
             self.forget_apply();
         }
-        if self.save() {
+        if saved && self.save() {
             Ok(())
         } else {
             Err(self.bench_blocked())

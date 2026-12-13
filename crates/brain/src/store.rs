@@ -148,6 +148,9 @@ pub struct Session {
     pub user_stopped: bool,
     #[serde(default)]
     pub goal_pending: bool,
+    /// Reset identity observed when the pending Start was requested.
+    #[serde(default)]
+    pub goal_pending_reset: Option<String>,
     pub plan: Option<Plan>,
     pub phase_index: usize,
     pub done_knobs: Vec<KnobId>,
@@ -184,6 +187,7 @@ impl Session {
             test_mode,
             user_stopped: false,
             goal_pending: false,
+            goal_pending_reset: None,
             plan: None,
             phase_index: 0,
             done_knobs: Vec::new(),
@@ -225,6 +229,13 @@ impl Session {
         self.plan
             .as_ref()
             .is_some_and(|plan| self.phase_index >= plan.phases.len())
+    }
+
+    pub(crate) fn owned_candidate_id(&self) -> Option<&str> {
+        self.candidate_cleanup
+            .as_ref()
+            .map(|cleanup| cleanup.id.as_str())
+            .or_else(|| self.trial.as_ref()?.candidate_id.as_deref())
     }
 
     /// Ends the trial independently of its hardware cleanup.
@@ -842,6 +853,7 @@ mod tests {
             test_mode: TestMode::IdleOnly,
             user_stopped: false,
             goal_pending: false,
+            goal_pending_reset: None,
             plan: Some(plan()),
             phase_index: 0,
             done_knobs: vec![knob(1)],

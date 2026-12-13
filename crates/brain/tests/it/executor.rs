@@ -1074,6 +1074,86 @@ async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
 }
 
 #[tokio::test]
+async fn deferred_start_does_not_undo_later_factory_reset_after_restart() {
+    for manual_resume in [false, true] {
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+        {
+            let mut core = hwd.hwd.lock().await;
+            core.set_goal(Goal::CoolPerformance).unwrap();
+            core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        }
+        rig.set_key(Key::Missing);
+        let mut h = rig.spawn(rig.parts(&hwd));
+        h.send(START).await;
+        until_waiting(&mut h, WaitReason::NoApiKey).await;
+        assert!(rig.session().goal_pending);
+        assert!(hwd.hwd.lock().await.status().candidate_active);
+        assert_eq!(h.close().await, ExecOutcome::Stopped);
+
+        {
+            let mut core = hwd.hwd.lock().await;
+            core.factory_reset().unwrap();
+            if manual_resume {
+                core.set_goal(Goal::CoolPerformance).unwrap();
+            }
+        }
+        let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+        let mut h = rig.spawn(rig.parts(&hwd));
+        until(&mut h, |s| {
+            s.stage == Stage::Stopped || !rig.session().goal_pending
+        })
+        .await;
+        let status = hwd.hwd.lock().await.status();
+        assert_eq!(status.stopped, !manual_resume);
+        assert_eq!(status.goal, Some(Goal::CoolPerformance));
+        assert!(rig.session().user_stopped);
+        assert!(!rig.session().goal_pending);
+
+        h.send(START).await;
+        until_waiting(&mut h, WaitReason::NoApiKey).await;
+        let status = hwd.hwd.lock().await.status();
+        assert!(!status.stopped);
+        assert_eq!(status.goal, Some(Goal::CoolQuiet));
+    }
+}
+
+#[tokio::test]
+async fn reset_between_status_and_guarded_start_is_not_undone() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    hwd.hwd.lock().await.factory_reset().unwrap();
+    rig.set_key(Key::Missing);
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let core = hwd.hwd.clone();
+    let first = AtomicBool::new(true);
+    counting.on_call(
+        "set_goal",
+        Box::new(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                core.try_lock().unwrap().factory_reset().unwrap();
+            }
+        }),
+    );
+    let mut h = rig.spawn(Parts {
+        hwd: counting,
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::NoApiKey)
+            || rig
+                .store()
+                .load_session()
+                .unwrap()
+                .is_some_and(|s| s.user_stopped)
+    })
+    .await;
+    assert!(hwd.hwd.lock().await.status().stopped);
+    assert!(rig.session().user_stopped);
+}
+
+#[tokio::test]
 async fn failed_set_goal_is_retried_not_taken_as_factory_reset() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     hwd.hwd.lock().await.factory_reset().unwrap();

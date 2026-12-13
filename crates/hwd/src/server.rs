@@ -59,6 +59,16 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             hwd.set_goal(goal)?;
             Response::Done
         }
+        Request::SetGoalIfResetUnchanged {
+            goal,
+            factory_reset_id,
+        } => {
+            if hwd.factory_reset_id != factory_reset_id || hwd.candidate.is_some() {
+                return Err(ApiError::StateChanged);
+            }
+            hwd.set_goal(goal)?;
+            Response::Done
+        }
         Request::ApplyCandidate { changes } => {
             hwd.apply_candidate(&changes, Instant::now())?;
             Response::Done
@@ -80,14 +90,7 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             if hwd.candidate.is_some() {
                 return Err(ApiError::StateChanged);
             }
-            // An opaque generation marker, not an authorization credential.
-            use std::hash::{BuildHasher, Hasher};
-            let state = std::collections::hash_map::RandomState::new();
-            let mut first = state.build_hasher();
-            first.write_u8(0);
-            let mut second = state.build_hasher();
-            second.write_u8(1);
-            let candidate_id = format!("{:016x}{:016x}", first.finish(), second.finish());
+            let candidate_id = crate::core::operation_id();
             hwd.reserved_candidate_id = Some(candidate_id.clone());
             Response::CandidateReserved { candidate_id }
         }

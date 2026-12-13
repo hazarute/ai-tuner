@@ -1,7 +1,7 @@
 //! Watching the computer once every phase of the plan is done, and carrying
 //! on after the brain was stopped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,36 @@ async fn monitoring_mce_steps_back_then_consults() {
     assert_eq!(consult.reasons, [ConsultReason::Monitoring]);
     assert!(consult.phase.is_none() && consult.monitoring);
     assert_eq!(consult.allowed_knobs, [id(C0), id(C2)]);
+}
+
+#[tokio::test]
+async fn step_back_does_not_blame_lkg_promoted_between_reads() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    let core = w.hwd.hwd.clone();
+    let reads = AtomicUsize::new(0);
+    w.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) != 1 {
+                return;
+            }
+            let mut core = core.try_lock().expect("daemon is idle");
+            core.apply_candidate(
+                &[KnobChange {
+                    knob: id(C2),
+                    value: -5,
+                }],
+                Instant::now(),
+            )
+            .unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -5);
+    assert!(outcomes(&w.rig).is_empty());
 }
 
 #[tokio::test]
