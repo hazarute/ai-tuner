@@ -256,15 +256,12 @@ impl Session {
     }
 }
 
-/// A kept value that raised a machine check, as it was when the error was
-/// found.
+/// A kept value that raised a machine check. It is on record as failed from
+/// the save that first holds this.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwedStepBack {
     pub knob: KnobId,
-    pub factory: i32,
     pub kept: i32,
-    /// Whether `kept` has been recorded as failed.
-    pub recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -904,9 +901,7 @@ mod tests {
             }),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),
-                factory: 0,
                 kept: -10,
-                recorded: true,
             }],
             candidate_cleanup: None,
             last_judged_candidate_id: None,

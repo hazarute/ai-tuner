@@ -14,7 +14,8 @@ use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{Goal, KnobChange, KnobId, RevertReason, Stage, TestMode, WaitReason};
 
 use crate::executor::{
-    Parts, Rig, START, START_MS, good_model, outcomes, until, until_planned, until_waiting,
+    Parts, Rig, START, START_MS, good_model, outcomes, until, until_planned, until_stopped,
+    until_waiting,
 };
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
@@ -181,7 +182,10 @@ async fn step_back_does_not_blame_lkg_promoted_between_reads() {
     until(&mut h, |_| !w.rig.consults().is_empty()).await;
 
     assert_eq!(lkg(&w.hwd, C2).await, -5);
-    assert!(outcomes(&w.rig).is_empty());
+    // The value kept when the error was found is on record; the newer one is
+    // neither blamed nor written over.
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+    assert_eq!(w.calls.count("apply_candidate"), 0);
 }
 
 #[tokio::test]
@@ -633,6 +637,74 @@ async fn a_newer_kept_value_further_from_factory_is_still_stepped_back() {
     assert_eq!(lkg(&w.hwd, C2).await, -9);
     assert_eq!(records(&w.rig), stepped_back_once());
     assert_eq!(w.calls.count("apply_candidate"), 1);
+}
+
+/// The daemon stops answering right after the error was taken up, and a
+/// value further from factory is kept before it answers again.
+#[tokio::test]
+async fn an_error_is_on_record_whatever_is_kept_before_the_step_back_is_tried() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    manual_candidate(&w.hwd, C2, -15).await;
+    let calls = Arc::downgrade(&w.calls);
+    let reads = AtomicUsize::new(0);
+    w.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                calls.upgrade().unwrap().set_failing("knobs", true);
+            }
+        }),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    w.calls.set_failing("knobs", false);
+    let began = w.rig.clock.now_unix_ms();
+    until(&mut h, |_| {
+        records(&w.rig).len() == 2 || w.rig.clock.now_unix_ms() > began + 3 * 3_600_000
+    })
+    .await;
+
+    assert_eq!(records(&w.rig), stepped_back_once());
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+}
+
+/// A stop that arrives while the kept value is being read leaves the error on
+/// record, and what is owed is taken after the next start.
+#[tokio::test]
+async fn an_error_is_on_record_when_a_stop_arrives_while_it_is_taken_up() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    let commands = h.commands.clone();
+    let once = AtomicBool::new(false);
+    w.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                commands.try_send(Command::Stop).unwrap();
+            }
+        }),
+    );
+    until_stopped(&mut h).await;
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+    manual_candidate(&w.hwd, C2, -15).await;
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+
+    h.send(Command::Start {
+        goal: Goal::CoolQuiet,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+    assert_eq!(records(&w.rig), stepped_back_once());
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
 }
 
 #[tokio::test]

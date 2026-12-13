@@ -112,12 +112,14 @@ impl Executor {
         let _ = self.settle_step_backs().await;
     }
 
-    /// Marks the log as looked at and notes the step backs `errors` ask for:
-    /// one for every core that raised a machine check and whose kept value is
-    /// beyond factory, however many lines the log has about it. One save
-    /// stores both, so an error is never marked as seen without what it asks
-    /// for. `false` leaves the log unmarked because what is kept cannot be
-    /// read; the next look finds the errors again.
+    /// Marks the log as looked at, records every kept value that raised a
+    /// machine check as failed and notes that it is to be stepped back: once
+    /// for every core whose kept value is beyond factory, however many lines
+    /// the log has about it. One save stores the three, so an error is never
+    /// marked as seen without its record and what it asks for, and nothing
+    /// that happens to the kept value later loses it. `false` leaves the log
+    /// unmarked because what is kept cannot be read; the next look finds the
+    /// errors again.
     pub(super) async fn take_up_errors(&mut self, began_ms: u64, errors: &[KernelError]) -> bool {
         // Core `n` is the one of the `n`th curve-optimizer knob, which holds
         // for the simulated hardware.
@@ -149,18 +151,19 @@ impl Executor {
                 }
                 let owed = OwedStepBack {
                     knob: knob.spec.id.clone(),
-                    factory: knob.factory,
                     kept: knob.lkg,
-                    recorded: false,
                 };
                 // One already owed for the same value stands for this error
                 // as well, or the list would grow for as long as it waits.
-                if let Some(session) = &mut self.session
-                    && !session.owed_step_backs.iter().any(|o| {
-                        (&o.knob, o.factory, o.kept) == (&owed.knob, owed.factory, owed.kept)
-                    })
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| !s.owed_step_backs.contains(&owed))
                 {
-                    session.owed_step_backs.push(owed);
+                    self.record_trials(&change(knob, owed.kept), TrialOutcome::Mce);
+                    if let Some(session) = &mut self.session {
+                        session.owed_step_backs.push(owed);
+                    }
                 }
             }
         }
@@ -183,7 +186,7 @@ impl Executor {
             if self.inbox.is_pending() {
                 break;
             }
-            match self.settle_step_back(at, &owed).await {
+            match self.settle_step_back(&owed).await {
                 Settled::Done => {
                     if let Some(session) = &mut self.session {
                         session.owed_step_backs.remove(at);
@@ -203,8 +206,8 @@ impl Executor {
         result
     }
 
-    /// One try at the step back `owed`, the `at`th of the session.
-    async fn settle_step_back(&mut self, at: usize, owed: &OwedStepBack) -> Settled {
+    /// One try at the step back `owed`.
+    async fn settle_step_back(&mut self, owed: &OwedStepBack) -> Settled {
         let knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
             Err(e) => {
@@ -216,21 +219,9 @@ impl Executor {
         let Some(knob) = knobs.iter().find(|k| k.spec.id == owed.knob) else {
             return Settled::Owed;
         };
-        if !owed.recorded {
-            // What changed since the error was found is neither blamed nor
-            // written over.
-            if (knob.factory, knob.lkg) != (owed.factory, owed.kept) {
-                return Settled::Done;
-            }
-            self.record_trials(&change(knob, owed.kept), TrialOutcome::Mce);
-            if let Some(owed) = self
-                .session
-                .as_mut()
-                .and_then(|s| s.owed_step_backs.get_mut(at))
-            {
-                owed.recorded = true;
-            }
-        } else if !still_beyond(knob, knob.lkg, owed.kept) {
+        // A value kept since that is nearer factory than the failed one ends
+        // it, and is not written over.
+        if !still_beyond(knob, knob.lkg, owed.kept) {
             return Settled::Done;
         }
         // Stored before anything is written to the hardware.
