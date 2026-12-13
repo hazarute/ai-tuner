@@ -1,0 +1,634 @@
+//! Raising boost: only under `push_limits`, only while the user is away, only
+//! with one core under a light load, and only as long as the clock the core
+//! reaches keeps rising.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_ai::{ConsultReason, MetricSummary, RejectReason, Rejected};
+use aituner_brain::{
+    BenchRun, Clock, Command, HwdClient, IdleGate, Observation, Session, SocketHwdClient,
+};
+use aituner_platform::Activity;
+use aituner_schema::{
+    CoreSelector, Goal, KnobChange, KnobId, PatternKind, PlannedPattern, TestMode, WaitReason,
+};
+
+use crate::executor::{
+    Answer, Parts, Rig, START_MS, decision, until, until_planned, until_stopped, until_waiting,
+};
+use crate::support::{
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
+};
+use crate::trial::{consulting, planned, set, with_trial};
+
+/// The boost knob of the simulator.
+const SIM: &str = "cpu.boost_override_mhz";
+/// The boost knob of the real module.
+const REAL: &str = "cpu.boost_limit_mhz";
+/// Longer than the daemon waits before it counts a kept value as stable.
+const PAST_THE_WINDOW: Duration = Duration::from_secs(3_600);
+
+fn id(name: &str) -> KnobId {
+    name.parse().unwrap()
+}
+
+fn light_core_3() -> PlannedPattern {
+    PlannedPattern {
+        kind: PatternKind::CpuSingleCoreLight,
+        core: CoreSelector::One(3),
+        minutes: 1,
+        period_ms: None,
+    }
+}
+
+/// Makes `session` one that tunes boost under `push_limits` while the user is
+/// away.
+fn pushing(mut session: Session) -> Session {
+    session.goal = Goal::PushLimits;
+    session.test_mode = TestMode::IdleOnly;
+    let plan = session.plan.as_mut().unwrap();
+    plan.goal = Goal::PushLimits;
+    plan.phases[0].test.mode = TestMode::IdleOnly;
+    plan.phases[0].test.patterns = vec![light_core_3()];
+    session
+}
+
+/// A trial of `value` on the boost knob called `knob`.
+fn boost_trial(seq: u64, knob: &str, value: i32) -> Session {
+    pushing(with_trial(seq, &[(knob, value)]))
+}
+
+/// No trial yet: the model is asked first.
+fn boost_question(seq: u64) -> Session {
+    let mut session = pushing(planned(seq, &[SIM]));
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    session
+}
+
+fn raise(value: i32) -> Answer {
+    Ok(decision(&format!("[{}]", set(SIM, value)), ""))
+}
+
+async fn push_goal(hwd: &SimHwd) -> u64 {
+    let mut core = hwd.hwd.lock().await;
+    core.set_goal(Goal::PushLimits).unwrap();
+    core.status().last_event_seq
+}
+
+/// Keeps `value` of the simulator's boost knob before the brain starts.
+async fn keep_boost(hwd: &SimHwd, value: i32) {
+    let mut core = hwd.hwd.lock().await;
+    let changes = [KnobChange {
+        knob: id(SIM),
+        value,
+    }];
+    core.apply_candidate(&changes, Instant::now()).unwrap();
+    core.promote_candidate(Instant::now()).unwrap();
+    core.tick(Instant::now() + PAST_THE_WINDOW);
+}
+
+/// A client of `hwd` that lets the daemon's stability window pass whenever it
+/// is asked for its status with no candidate on the hardware.
+fn settled(hwd: &SimHwd) -> Arc<CountingHwd> {
+    let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let core = hwd.hwd.clone();
+    client.on_call(
+        "status",
+        Box::new(move || {
+            if let Ok(mut core) = core.try_lock()
+                && !core.status().candidate_active
+            {
+                core.tick(Instant::now() + PAST_THE_WINDOW);
+            }
+        }),
+    );
+    client
+}
+
+/// What a light run on core 3 shows when `metric` reached `mhz`.
+fn reading_of(metric: &str, mhz: f64) -> Observation {
+    let run = BenchRun {
+        phase_id: "co".into(),
+        kind: PatternKind::CpuSingleCoreLight,
+        cpu: Some(3),
+        period_ms: None,
+        duration: Duration::from_secs(60),
+        sampling: Duration::from_secs(1),
+        metrics: Vec::new(),
+        load: true,
+    };
+    let mut seen = clean_observation(&run);
+    seen.window.metrics = vec![MetricSummary {
+        metric: metric.parse().unwrap(),
+        min: 400.0,
+        avg: 4_000.0,
+        max: mhz + 20.0,
+        p95: mhz,
+    }];
+    seen
+}
+
+fn reading(mhz: f64) -> Observation {
+    reading_of("cpu.core3.freq_mhz", mhz)
+}
+
+/// A bench whose runs reach `clocks` in turn.
+fn clocked(clocks: &[f64]) -> ScriptedBench {
+    ScriptedBench::new(clocks.iter().map(|&mhz| Ok(reading(mhz))).collect())
+}
+
+/// An executor whose user is away.
+fn spawn_away(
+    rig: &Rig,
+    hwd: &SimHwd,
+    client: Arc<dyn HwdClient>,
+    bench: ScriptedBench,
+) -> ExecHarness {
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    rig.spawn(Parts {
+        hwd: client,
+        bench: Box::new(bench),
+        gate: Some(IdleGate::new(user, Arc::new(FakeAwake::default()))),
+        ..rig.parts(hwd)
+    })
+}
+
+fn refused(knob: &str, value: i32, reason: RejectReason) -> Rejected {
+    Rejected::Action {
+        knob: id(knob),
+        value,
+        reason,
+    }
+}
+
+/// Every refusal the model was told of, in order.
+fn told(rig: &Rig) -> Vec<Rejected> {
+    rig.consults()
+        .into_iter()
+        .flat_map(|context| context.rejections)
+        .collect()
+}
+
+#[tokio::test]
+async fn boost_gain_updates_best() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
+    let seq = push_goal(&hwd).await;
+    rig.store()
+        .save_session(&boost_trial(seq, SIM, 25))
+        .unwrap();
+    let client = settled(&hwd);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_480.0, 5_505.0]));
+    until_planned(&mut h).await;
+
+    let session = rig.session();
+    assert_eq!(session.boost_best_mhz, Some(5_505));
+    assert!(!session.boost_plateau);
+    assert_eq!(client.count("apply_candidate"), 2);
+    assert_eq!(hwd.sim.value(&id(SIM)), 50);
+}
+
+#[tokio::test]
+async fn boost_plateau_stops_climb() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, SIM, 25);
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_510.0]));
+    until_planned(&mut h).await;
+
+    let session = rig.session();
+    assert!(session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_505));
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
+    assert_eq!(told(&rig), [refused(SIM, 50, RejectReason::BoostPlateau)]);
+}
+
+#[tokio::test]
+async fn boost_gain_of_the_threshold_keeps_climbing() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, SIM, 25);
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_515.0]));
+    until_planned(&mut h).await;
+
+    let session = rig.session();
+    assert_eq!(session.boost_best_mhz, Some(5_515));
+    assert!(!session.boost_plateau);
+}
+
+#[tokio::test]
+async fn boost_without_clock_reading_stops() {
+    for seen in [
+        // No metric at all, and only the clock of a core that was not tested.
+        ScriptedBench::new(Vec::new()),
+        ScriptedBench::new(vec![Ok(reading_of("cpu.core0.freq_mhz", 5_600.0))]),
+        ScriptedBench::new(vec![Ok(reading(f64::NAN))]),
+    ] {
+        let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
+        let seq = push_goal(&hwd).await;
+        rig.store()
+            .save_session(&boost_trial(seq, SIM, 25))
+            .unwrap();
+        let client = settled(&hwd);
+        let mut h = spawn_away(&rig, &hwd, client.clone(), seen);
+        until_planned(&mut h).await;
+
+        let session = rig.session();
+        assert!(session.boost_plateau);
+        assert_eq!(session.boost_best_mhz, None);
+        assert_eq!(client.count("apply_candidate"), 1);
+        assert_eq!(told(&rig), [refused(SIM, 50, RejectReason::BoostPlateau)]);
+    }
+}
+
+/// The plan may name the metrics to sample; the gain rule needs the clock of
+/// the tested core all the same.
+#[tokio::test]
+async fn boost_run_samples_the_clock_the_plan_left_out() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, SIM, 25);
+    session.plan.as_mut().unwrap().phases[0].sampling.metrics = vec!["cpu.temp_c".parse().unwrap()];
+    rig.store().save_session(&session).unwrap();
+    let bench = clocked(&[5_480.0]);
+    let runs = bench.runs();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), bench);
+    until_planned(&mut h).await;
+
+    let sampled: Vec<String> = runs.lock().unwrap()[0]
+        .metrics
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(sampled, ["cpu.temp_c", "cpu.core3.freq_mhz"]);
+}
+
+#[tokio::test]
+async fn plateau_resets_on_goal_change() {
+    for (goal, kept) in [(Goal::CoolQuiet, false), (Goal::PushLimits, true)] {
+        let (rig, hwd) = Rig::new(consulting(vec![])).await;
+        let seq = push_goal(&hwd).await;
+        let mut session = pushing(planned(seq, &[SIM]));
+        session.user_stopped = true;
+        session.boost_best_mhz = Some(5_505);
+        session.boost_plateau = true;
+        rig.store().save_session(&session).unwrap();
+        let mut h = rig.spawn(rig.parts(&hwd));
+        // Another test mode alone says nothing new about the clock.
+        h.send(Command::Start {
+            goal,
+            test_mode: TestMode::NormalUse,
+        })
+        .await;
+        until(&mut h, |s| s.test_mode == Some(TestMode::NormalUse)).await;
+        h.close().await;
+
+        let session = rig.session();
+        assert_eq!(session.boost_plateau, kept, "{goal:?}");
+        assert_eq!(session.boost_best_mhz, kept.then_some(5_505), "{goal:?}");
+    }
+}
+
+#[tokio::test]
+async fn boost_gain_is_forgotten_after_a_factory_reset() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = pushing(planned(seq, &[SIM]));
+    session.boost_best_mhz = Some(5_505);
+    session.boost_plateau = true;
+    rig.store().save_session(&session).unwrap();
+    hwd.hwd.lock().await.factory_reset().unwrap();
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_stopped(&mut h).await;
+    h.close().await;
+
+    let session = rig.session();
+    assert!(!session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, None);
+}
+
+#[tokio::test]
+async fn boost_gain_is_forgotten_when_the_kept_boost_drops() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
+    let seq = push_goal(&hwd).await;
+    // Measured at 25, while the daemon keeps 0 again.
+    let mut session = boost_question(seq);
+    session.boost_best_mhz = Some(5_505);
+    session.boost_plateau = true;
+    session.boost_measured_at = Some(25);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_400.0]));
+    until_planned(&mut h).await;
+
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(told(&rig), []);
+    // The first reading after that only sets the mark.
+    let session = rig.session();
+    assert_eq!(session.boost_best_mhz, Some(5_400));
+    assert!(!session.boost_plateau);
+}
+
+/// A step already waiting is judged by what holds now too.
+#[tokio::test]
+async fn boost_gain_is_forgotten_before_a_waiting_step() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, REAL, 25);
+    session.boost_best_mhz = Some(5_505);
+    session.boost_plateau = true;
+    session.boost_measured_at = Some(25);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    client.pretend_real_hardware();
+    client.pretend_ryzen_boost();
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_400.0]));
+    until_planned(&mut h).await;
+
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(rig.session().boost_best_mhz, Some(5_400));
+}
+
+#[tokio::test]
+async fn boost_gain_stays_while_the_kept_boost_does() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
+    let seq = push_goal(&hwd).await;
+    keep_boost(&hwd, 25).await;
+    let mut session = boost_question(seq);
+    session.boost_best_mhz = Some(5_505);
+    session.boost_plateau = true;
+    session.boost_measured_at = Some(25);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
+    until_planned(&mut h).await;
+
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(told(&rig), [refused(SIM, 50, RejectReason::BoostPlateau)]);
+}
+
+#[tokio::test]
+async fn boost_lowered_by_a_trial_forgets_the_gain() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    keep_boost(&hwd, 25).await;
+    let mut session = boost_trial(seq, SIM, 0);
+    session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
+    session.boost_best_mhz = Some(5_505);
+    session.boost_plateau = true;
+    session.boost_measured_at = Some(25);
+    rig.store().save_session(&session).unwrap();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_300.0]));
+    until_planned(&mut h).await;
+
+    let session = rig.session();
+    assert_eq!(hwd.sim.value(&id(SIM)), 0);
+    assert!(!session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, None);
+}
+
+#[tokio::test]
+async fn boost_raise_in_normal_use_is_refused_at_the_decision() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_question(seq);
+    session.test_mode = TestMode::NormalUse;
+    session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::NormalUse;
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
+    until_planned(&mut h).await;
+
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(
+        told(&rig),
+        [refused(SIM, 25, RejectReason::BoostNeedsTestLoad)]
+    );
+}
+
+#[tokio::test]
+async fn boost_step_waits_for_stable_lkg() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    rig.store()
+        .save_session(&boost_trial(seq, SIM, 25))
+        .unwrap();
+    let client = settled(&hwd);
+    client.pretend_lkg_stable_in(Some(120));
+    let applied_at = Arc::new(Mutex::new(None));
+    let (at, clock) = (applied_at.clone(), rig.clock.clone());
+    client.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            at.lock().unwrap().get_or_insert(clock.now_unix_ms());
+        }),
+    );
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_480.0]));
+    until_waiting(&mut h, WaitReason::LkgSettling).await;
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(rig.requests(), 0, "the wait costs no consultation");
+
+    client.pretend_lkg_stable_in(None);
+    until_planned(&mut h).await;
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
+    assert!(applied_at.lock().unwrap().unwrap() >= START_MS + 120_000);
+    // The model heard of the trial only, not of the wait.
+    assert_eq!(rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+}
+
+/// A session with a boost trial on what looks like real hardware.
+struct Real {
+    rig: Rig,
+    hwd: SimHwd,
+    client: Arc<CountingHwd>,
+}
+
+impl Real {
+    /// `change` alters the session in which every condition for a boost step
+    /// is met; `kept` is the boost value the daemon keeps beforehand.
+    async fn new(kept: i32, value: i32, change: impl FnOnce(&mut Session)) -> Self {
+        let (rig, hwd) = Rig::new(consulting(vec![])).await;
+        let seq = push_goal(&hwd).await;
+        if kept != 0 {
+            keep_boost(&hwd, kept).await;
+        }
+        let mut session = boost_trial(seq, REAL, value);
+        session.trial.as_mut().unwrap().base = [(id(REAL), kept)].into();
+        change(&mut session);
+        rig.store().save_session(&session).unwrap();
+        let client = settled(&hwd);
+        client.pretend_real_hardware();
+        client.pretend_ryzen_boost();
+        Self { rig, hwd, client }
+    }
+
+    async fn run(&self) {
+        let bench = clocked(&[5_480.0]);
+        let mut h = spawn_away(&self.rig, &self.hwd, self.client.clone(), bench);
+        until_planned(&mut h).await;
+    }
+
+    async fn assert_refused(&self, value: i32, reason: RejectReason) {
+        self.run().await;
+        assert_eq!(self.client.count("apply_candidate"), 0, "{reason:?}");
+        assert_eq!(told(&self.rig), [refused(REAL, value, reason)]);
+    }
+}
+
+#[tokio::test]
+async fn real_boost_step_is_tried_when_every_condition_holds() {
+    for (kept, value) in [(0, 25), (25, 50)] {
+        let real = Real::new(kept, value, |_| {}).await;
+        real.run().await;
+        assert_eq!(real.client.count("apply_candidate"), 1);
+        assert_eq!(real.hwd.sim.value(&id(SIM)), value);
+        assert_eq!(real.rig.session().boost_best_mhz, Some(5_480));
+    }
+}
+
+#[tokio::test]
+async fn real_boost_raise_stays_refused_outside_push_limits() {
+    let real = Real::new(0, 25, |s| s.goal = Goal::CoolPerformance).await;
+    real.assert_refused(25, RejectReason::RealHardwareAutomaticBoostIncrease)
+        .await;
+}
+
+#[tokio::test]
+async fn real_boost_raise_stays_refused_in_normal_use() {
+    let real = Real::new(0, 25, |s| s.test_mode = TestMode::NormalUse).await;
+    real.assert_refused(25, RejectReason::BoostNeedsTestLoad)
+        .await;
+}
+
+#[tokio::test]
+async fn real_boost_raise_stays_refused_without_a_single_core_light_run() {
+    let real = Real::new(0, 25, |s| {
+        s.plan.as_mut().unwrap().phases[0].test.patterns[0].kind = PatternKind::CpuAllCoreHeavy;
+    })
+    .await;
+    real.assert_refused(25, RejectReason::BoostNeedsTestLoad)
+        .await;
+}
+
+#[tokio::test]
+async fn real_boost_raise_stays_refused_after_a_plateau() {
+    let real = Real::new(0, 25, |s| s.boost_plateau = true).await;
+    real.assert_refused(25, RejectReason::BoostPlateau).await;
+}
+
+/// Boost was lowered by hand after the step was decided. Neither the step nor
+/// the cleanup after it may raise the value again.
+#[tokio::test]
+async fn real_boost_lowered_by_hand_stays_lowered() {
+    for value in [25, 50] {
+        let real = Real::new(25, value, |_| {}).await;
+        real.hwd
+            .hwd
+            .lock()
+            .await
+            .apply_candidate(
+                &[KnobChange {
+                    knob: id(SIM),
+                    value: 0,
+                }],
+                Instant::now(),
+            )
+            .unwrap();
+        // Asked about only once the candidate of the user is gone, so the
+        // refusal is what the run ends on.
+        let bench = clocked(&[5_480.0]);
+        let mut h = spawn_away(&real.rig, &real.hwd, real.client.clone(), bench);
+        until(&mut h, |_| real.rig.requests() > 0).await;
+        h.close().await;
+
+        assert_eq!(real.client.count("apply_candidate"), 0);
+        assert_eq!(
+            told(&real.rig)[0],
+            refused(
+                REAL,
+                value,
+                RejectReason::RealHardwareAutomaticBoostIncrease
+            )
+        );
+        assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
+        assert!(real.hwd.hwd.lock().await.status().candidate_active);
+    }
+}
+
+/// The same while the step is on the hardware: what takes the step back must
+/// not write over the value of the user.
+#[tokio::test]
+async fn real_boost_cleanup_leaves_a_manual_lowering_in_place() {
+    let real = Real::new(25, 50, |_| {}).await;
+    let mut bench = clocked(&[5_480.0]);
+    let core = real.hwd.hwd.clone();
+    bench.on_run(Box::new(move |_| {
+        core.try_lock()
+            .unwrap()
+            .apply_candidate(
+                &[KnobChange {
+                    knob: id(SIM),
+                    value: 0,
+                }],
+                Instant::now(),
+            )
+            .unwrap();
+    }));
+    let mut h = spawn_away(&real.rig, &real.hwd, real.client.clone(), bench);
+    until_planned(&mut h).await;
+
+    assert_eq!(real.client.count("apply_candidate"), 1);
+    assert_eq!(real.client.count("promote"), 0);
+    assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
+    assert!(real.hwd.hwd.lock().await.status().candidate_active);
+}
+
+#[tokio::test]
+async fn real_co_undervolt_in_normal_use_is_refused_at_the_decision() {
+    const C0: &str = "cpu.co.core0";
+    for real in [false, true] {
+        let answer = Ok(decision(&format!("[{}]", set(C0, -5)), ""));
+        let (rig, hwd) = Rig::new(consulting(vec![answer])).await;
+        let seq = push_goal(&hwd).await;
+        let mut session = planned(seq, &[C0]);
+        session.goal = Goal::PushLimits;
+        session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+        session.pending_reasons = vec![ConsultReason::Scheduled];
+        rig.store().save_session(&session).unwrap();
+        let client = settled(&hwd);
+        if real {
+            client.pretend_real_hardware();
+        }
+        let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
+        until_planned(&mut h).await;
+
+        let expected = real.then(|| refused(C0, -5, RejectReason::CoNeedsTestLoad));
+        assert_eq!(told(&rig), Vec::from_iter(expected), "{real}");
+        assert_eq!(client.count("apply_candidate"), usize::from(!real));
+        let prompted = rig.model.requests()[0].messages[0]
+            .content
+            .contains("curve optimizer values may only move toward");
+        assert_eq!(prompted, real);
+    }
+}
+
+#[test]
+fn session_without_boost_fields_loads() {
+    let session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut json = serde_json::to_value(&session).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    for name in ["boost_best_mhz", "boost_plateau", "boost_measured_at"] {
+        assert!(fields.remove(name).is_some(), "{name}");
+    }
+    let loaded: Session = serde_json::from_value(json).unwrap();
+    assert_eq!(loaded, session);
+}

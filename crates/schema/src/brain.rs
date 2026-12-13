@@ -108,6 +108,8 @@ pub enum WaitReason {
     /// A candidate the brain did not put on the hardware is there and is
     /// left alone until it is gone.
     CandidateActive,
+    /// A boost step waits until the kept value counts as stable.
+    LkgSettling,
     InvalidAnswer,
     /// The model failed the qualification exam. Only a new start tries again.
     ModelNotQualified,
@@ -241,6 +243,7 @@ mod tests {
             WaitReason::HwdMonitorOnly,
             WaitReason::HwdGuardTripped,
             WaitReason::CandidateActive,
+            WaitReason::LkgSettling,
             WaitReason::InvalidAnswer,
             WaitReason::BenchFailed,
         ] {

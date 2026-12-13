@@ -31,6 +31,7 @@ impl Executor {
             Ok(status) => status,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
+        self.real_hardware = status.real_hardware;
         let Some(session) = &self.session else {
             return Reconciled::Stopped;
         };
@@ -291,6 +292,7 @@ impl Executor {
             EventKind::FactoryReset => {
                 if let Some(session) = &mut self.session {
                     session.drop_plan();
+                    session.forget_boost_gain();
                 }
                 None
             }

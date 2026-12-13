@@ -97,6 +97,7 @@ pub struct CountingHwd {
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
     real_hardware: Mutex<Option<bool>>,
     ryzen_boost: Mutex<bool>,
+    lkg_stable_in: Mutex<Option<u64>>,
 }
 
 impl CountingHwd {
@@ -110,6 +111,7 @@ impl CountingHwd {
             hooks: Mutex::default(),
             real_hardware: Mutex::default(),
             ryzen_boost: Mutex::default(),
+            lkg_stable_in: Mutex::default(),
         }
     }
 
@@ -129,6 +131,12 @@ impl CountingHwd {
 
     pub fn pretend_ryzen_boost(&self) {
         *self.ryzen_boost.lock().unwrap() = true;
+    }
+
+    /// Makes the status say the kept value counts as stable only in `secs`,
+    /// or what the daemon says again.
+    pub fn pretend_lkg_stable_in(&self, secs: Option<u64>) {
+        *self.lkg_stable_in.lock().unwrap() = secs;
     }
 
     /// Makes `method` answer that the daemon is unavailable, or stop doing so.
@@ -191,6 +199,9 @@ impl HwdClient for CountingHwd {
             let mut status = self.call("status", self.inner.status()).await?;
             if let Some(real) = *self.real_hardware.lock().unwrap() {
                 status.real_hardware = real;
+            }
+            if let Some(secs) = *self.lkg_stable_in.lock().unwrap() {
+                status.lkg_stable_in_s = Some(secs);
             }
             Ok(status)
         })

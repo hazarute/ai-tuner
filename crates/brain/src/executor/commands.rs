@@ -63,6 +63,10 @@ impl Executor {
             _ => None,
         };
 
+        // Not for another test mode alone: the clock a core reached holds.
+        if goal_changed || session.factory_reset_seen {
+            session.forget_boost_gain();
+        }
         if start_over {
             session.drop_plan();
         }

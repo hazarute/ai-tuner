@@ -2,6 +2,7 @@
 //! harness in `support`.
 
 mod bench;
+mod boost;
 mod consult;
 mod e2e;
 mod executor;

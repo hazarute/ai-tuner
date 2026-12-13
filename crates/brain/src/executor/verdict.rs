@@ -1,6 +1,6 @@
 //! What a finished test run says about the candidate.
 
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobState, Rejection};
@@ -10,7 +10,11 @@ use super::trial::Attempt;
 use super::{Executor, add_reason};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
-use crate::store::PendingTrial;
+use crate::store::{PendingTrial, Session};
+
+/// The least a boost step has to add to the reached clock for another one to
+/// follow.
+const BOOST_GAIN_MIN_MHZ: i32 = 10;
 
 impl Executor {
     /// Ends a trial whose run saw a wrong computation or a hardware error.
@@ -208,14 +212,15 @@ impl Executor {
         }
     }
 
-    /// Makes the candidate that passed the last-known-good setting.
-    pub(super) async fn keep(&mut self, trial: PendingTrial) {
+    /// Makes the candidate that passed the last-known-good setting. `reached`
+    /// is the highest clock a single core got to in its test.
+    pub(super) async fn keep(&mut self, trial: PendingTrial, reached: Option<i32>) {
         let Some(id) = trial.candidate_id.clone() else {
             self.break_trial(ConsultReason::Interrupted);
             return;
         };
         let error = match self.hwd.promote_owned(id).await {
-            Ok(()) => return self.pass(&trial),
+            Ok(()) => return self.pass(&trial, reached),
             Err(error) => error,
         };
         eprintln!("brain: cannot keep the candidate: {error}");
@@ -235,16 +240,35 @@ impl Executor {
         }
     }
 
-    fn pass(&mut self, trial: &PendingTrial) {
+    fn pass(&mut self, trial: &PendingTrial, reached: Option<i32>) {
         self.record_trials(&trial.changes, TrialOutcome::Passed);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         if let Some(session) = &mut self.session {
+            let raised = trial.changes.iter().filter(|c| {
+                is_boost_knob(&c.knob) && trial.base.get(&c.knob).is_some_and(|&b| c.value > b)
+            });
+            for change in raised {
+                note_boost_step(session, change.value, reached);
+            }
             for knob in &trial.done_after {
                 finish(session, knob.clone());
             }
             session.trial = None;
             add_reason(&mut session.pending_reasons, ConsultReason::TrialPassed);
         }
+    }
+}
+
+/// Takes up what a kept boost raise to `value` reached: without a higher clock
+/// than before, or without a reading, boost is not raised again.
+fn note_boost_step(session: &mut Session, value: i32, reached: Option<i32>) {
+    session.boost_measured_at = Some(value);
+    match (session.boost_best_mhz, reached) {
+        (_, None) => session.boost_plateau = true,
+        (Some(best), Some(clock)) if clock < best.saturating_add(BOOST_GAIN_MIN_MHZ) => {
+            session.boost_plateau = true;
+        }
+        (_, Some(clock)) => session.boost_best_mhz = Some(clock),
     }
 }

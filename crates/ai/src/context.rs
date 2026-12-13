@@ -293,6 +293,9 @@ pub struct PlanContext {
     pub history: Vec<TrialRecord>,
     pub reasons: Vec<ConsultReason>,
     pub events: Vec<EventBrief>,
+    /// Only selects the rules of the system prompt, so it is not sent.
+    #[serde(skip)]
+    pub real_hardware: bool,
 }
 
 /// Why the model is being consulted.
@@ -331,6 +334,9 @@ pub struct ConsultContext {
     pub history: Vec<TrialRecord>,
     pub rejections: Vec<Rejected>,
     pub minutes_since_last_consult: u32,
+    /// Only selects the rules of the system prompt, so it is not sent.
+    #[serde(skip)]
+    pub real_hardware: bool,
 }
 
 #[cfg(test)]

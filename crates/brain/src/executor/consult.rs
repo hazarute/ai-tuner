@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
-    AskFailure, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected, ask,
-    check_decision, check_plan, consult_messages, parse_decision,
+    AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
+    ask, check_decision, check_plan, consult_messages, parse_decision,
 };
 use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Stage};
 
@@ -37,6 +37,9 @@ impl Executor {
                 return;
             }
         };
+        if let Some(session) = &mut self.session {
+            session.note_boost_lkg(&knobs);
+        }
         let Some(context) = self.consult_context(knobs) else {
             return;
         };
@@ -125,6 +128,7 @@ impl Executor {
             }),
             rejections: session.pending_rejections.clone(),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
+            real_hardware: self.real_hardware,
         })
     }
 
@@ -135,6 +139,11 @@ impl Executor {
         context: &ConsultContext,
         failures: &BTreeMap<KnobId, Vec<i32>>,
     ) {
+        let boost = BoostGate {
+            test_mode: context.test_mode,
+            plateau: self.session.as_ref().is_some_and(|s| s.boost_plateau),
+            real_hardware: context.real_hardware,
+        };
         let review = check_decision(
             decision,
             &context.knobs,
@@ -142,6 +151,7 @@ impl Executor {
             &context.allowed_knobs,
             &context.done_knobs,
             failures,
+            boost,
         );
         let now = self.clock.now_unix_ms();
         if let Err(e) = self.store.save_decision(decision, &review, now) {

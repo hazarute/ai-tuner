@@ -200,10 +200,9 @@ async fn safety_real_normal_co_away_is_refused_before_apply() {
     assert_eq!(hwd.sim.value(&knob()), 0);
     let requests = rig.model.requests();
     assert!(requests.iter().any(|r| {
-        r.messages.iter().any(|m| {
-            m.content
-                .contains("real_hardware_normal_co_away_from_stability")
-        })
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("co_needs_test_load"))
     }));
 }
 

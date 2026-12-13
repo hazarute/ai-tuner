@@ -19,6 +19,16 @@ pub enum Lang {
 
 /// The fixed instructions that precede every request.
 pub fn system_prompt(lang: Lang) -> String {
+    instructions(lang, false)
+}
+
+/// [`system_prompt`], with the rule that only real hardware has.
+fn instructions(lang: Lang, real_hardware: bool) -> String {
+    let co_rule = if real_hardware {
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`."
+    } else {
+        ""
+    };
     let language = match lang {
         Lang::Tr => "Turkish",
         Lang::En => "English",
@@ -91,6 +101,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - The distance from `factory` is a multiple of `step`.
 - A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.
 - Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
+- Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises.{co_rule}
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
@@ -114,7 +125,7 @@ pub fn plan_messages(lang: Lang, context: &PlanContext) -> Vec<ChatMessage> {
         "Propose a tuning plan for the context below. \
          Reply with only an `{PLAN_SCHEMA}` JSON object."
     );
-    messages(lang, &instruction, context)
+    messages(lang, &instruction, context, context.real_hardware)
 }
 
 /// Messages asking for the next decision.
@@ -123,17 +134,22 @@ pub fn consult_messages(lang: Lang, context: &ConsultContext) -> Vec<ChatMessage
         "Decide the next step from the context below. \
          Reply with only an `{DECISION_SCHEMA}` JSON object."
     );
-    messages(lang, &instruction, context)
+    messages(lang, &instruction, context, context.real_hardware)
 }
 
-fn messages(lang: Lang, instruction: &str, context: &impl Serialize) -> Vec<ChatMessage> {
+fn messages(
+    lang: Lang,
+    instruction: &str,
+    context: &impl Serialize,
+    real_hardware: bool,
+) -> Vec<ChatMessage> {
     // The context types hold only strings, numbers, lists and string-keyed
     // maps, which always serialize.
     let json = serde_json::to_string(context).expect("context serializes");
     vec![
         ChatMessage {
             role: Role::System,
-            content: system_prompt(lang),
+            content: instructions(lang, real_hardware),
         },
         ChatMessage {
             role: Role::User,
@@ -202,6 +218,7 @@ mod tests {
             history: Vec::new(),
             reasons: Vec::new(),
             events: private_events(),
+            real_hardware: false,
         }
     }
 
@@ -226,6 +243,7 @@ mod tests {
                 },
             }],
             minutes_since_last_consult: 30,
+            real_hardware: false,
         }
     }
 
@@ -353,6 +371,35 @@ mod tests {
             "A knob with `never_above_factory` never goes above `factory` in any goal.",
         ] {
             assert!(prompt.contains(sentence), "missing: {sentence}");
+        }
+    }
+
+    #[test]
+    fn prompt_states_boost_rule() {
+        let prompt = system_prompt(Lang::En);
+        let sentence = "Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises.";
+        assert!(prompt.contains(sentence), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_states_co_normal_use_rule() {
+        let sentence =
+            "In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.";
+        for real_hardware in [false, true] {
+            let mut plan = plan_context();
+            plan.real_hardware = real_hardware;
+            let mut consult = consult_context();
+            consult.real_hardware = real_hardware;
+            for messages in [
+                plan_messages(Lang::En, &plan),
+                consult_messages(Lang::Tr, &consult),
+            ] {
+                assert_eq!(
+                    messages[0].content.contains(sentence),
+                    real_hardware,
+                    "{real_hardware}"
+                );
+            }
         }
     }
 
@@ -588,7 +635,8 @@ mod tests {
         let quoted: Vec<&str> = prompt.split('`').skip(1).step_by(2).collect();
         assert!(quoted.contains(&"max_delta_per_change"), "{quoted:?}");
         for token in quoted {
-            if token == "cpu.co.coreN" {
+            // Knob ids the prompt names are not context fields.
+            if token == "cpu.co.coreN" || crate::check::BOOST_KNOBS.contains(&token) {
                 continue;
             }
             for name in token.split('.') {

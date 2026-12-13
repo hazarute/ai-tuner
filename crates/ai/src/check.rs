@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aituner_schema::limits::{check_change, check_margin};
+use aituner_schema::limits::{check_change, check_margin, moved_away};
 use aituner_schema::{
     CoreSelector, Decision, Goal, KnobChange, KnobId, KnobState, MarkDone, PatternKind, Phase,
     Plan, Rejection, TestMode,
@@ -19,6 +19,19 @@ pub(crate) const SAMPLING_INTERVAL_S: (i64, i64) = (1, 60);
 pub(crate) const PATTERN_MINUTES: (i64, i64) = (1, 120);
 pub(crate) const PERIOD_MS: (i64, i64) = (100, 60_000);
 pub(crate) const MAX_TRIAL_MINUTES: u32 = 480;
+
+/// The boost ceiling knob, as the real module and the simulator name it.
+pub const BOOST_KNOBS: &[&str] = &["cpu.boost_limit_mhz", "cpu.boost_override_mhz"];
+
+/// What decides, besides the limit rules, whether a knob may be moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoostGate {
+    /// Only `idle_only` runs a synthetic load on a change.
+    pub test_mode: TestMode,
+    /// The reached clock stopped rising with the boost limit.
+    pub plateau: bool,
+    pub real_hardware: bool,
+}
 
 /// One reason a plan cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +62,9 @@ pub enum PlanIssue {
         cores: u32,
     },
     EmptyKnobs {
+        phase: String,
+    },
+    BoostWithoutSingleCoreLight {
         phase: String,
     },
     TrialTooLong {
@@ -85,6 +101,9 @@ impl PlanIssue {
                 "Phase {phase:?} names core {core}, but there are {cores} cores numbered from 0."
             ),
             Self::EmptyKnobs { phase } => format!("Phase {phase:?} lists no knobs."),
+            Self::BoostWithoutSingleCoreLight { phase } => format!(
+                "Phase {phase:?} lists a boost knob but has no `cpu_single_core_light` pattern."
+            ),
             Self::TrialTooLong {
                 phase,
                 minutes,
@@ -138,9 +157,19 @@ pub enum RejectReason {
     NotInPhase,
     AlreadyDone,
     Duplicate,
-    RealHardwareNormalCoAwayFromStability,
+    /// Boost above the kept value without a synthetic load to test it.
+    BoostNeedsTestLoad,
+    /// Boost above the kept value after the reached clock stopped rising.
+    BoostPlateau,
+    /// Undervolting further on real hardware without a synthetic load.
+    #[serde(alias = "real_hardware_normal_co_away_from_stability")]
+    CoNeedsTestLoad,
+    /// A boost raise on real hardware that is no proven step under
+    /// `push_limits`.
     RealHardwareAutomaticBoostIncrease,
-    Limit { rejection: Rejection },
+    Limit {
+        rejection: Rejection,
+    },
 }
 
 /// Checks a plan against the user's goal and test mode, the known knobs and
@@ -170,6 +199,7 @@ pub fn check_plan(
             });
         }
         check_phase(&mut issues, index, phase, knobs, cores, mode);
+        check_boost_phase(&mut issues, phase, goal);
     }
     if issues.is_empty() {
         Ok(())
@@ -267,6 +297,50 @@ fn check_phase(
     }
 }
 
+/// Under `push_limits` a phase with a boost knob has to drive one core to its
+/// highest clock.
+fn check_boost_phase(issues: &mut Vec<PlanIssue>, phase: &Phase, goal: Goal) {
+    let boosts = goal == Goal::PushLimits && phase.knobs.iter().any(is_boost_knob);
+    let tested = phase
+        .test
+        .patterns
+        .iter()
+        .any(|p| p.kind == PatternKind::CpuSingleCoreLight);
+    if boosts && !tested {
+        issues.push(PlanIssue::BoostWithoutSingleCoreLight {
+            phase: phase.id.clone(),
+        });
+    }
+}
+
+/// Whether `id` is one of [`BOOST_KNOBS`].
+pub fn is_boost_knob(id: &KnobId) -> bool {
+    BOOST_KNOBS.contains(&id.as_str())
+}
+
+impl BoostGate {
+    /// Whether the knob in `state` may be moved to `value`.
+    fn check(self, state: &KnobState, value: i32) -> Result<(), RejectReason> {
+        let untested = self.test_mode == TestMode::NormalUse;
+        if is_boost_knob(&state.spec.id) && value > state.lkg {
+            if untested {
+                return Err(RejectReason::BoostNeedsTestLoad);
+            }
+            if self.plateau {
+                return Err(RejectReason::BoostPlateau);
+            }
+        }
+        if self.real_hardware
+            && untested
+            && state.spec.id.as_str().starts_with("cpu.co.core")
+            && moved_away(&state.spec, state.current, value)
+        {
+            return Err(RejectReason::CoNeedsTestLoad);
+        }
+        Ok(())
+    }
+}
+
 fn check_range(
     issues: &mut Vec<PlanIssue>,
     field: impl FnOnce() -> String,
@@ -320,6 +394,7 @@ fn find<'a>(knobs: &'a [KnobState], id: &KnobId) -> Option<&'a KnobState> {
 /// `phase_knobs` are the knobs that may be touched now, `done` those already
 /// finished and `failures` the values at which each knob was seen to fail.
 /// `plan_revision` is not looked at; check it with [`check_plan`].
+/// `boost` holds what else limits raising boost and undervolting.
 pub fn check_decision(
     d: &Decision,
     knobs: &[KnobState],
@@ -327,6 +402,7 @@ pub fn check_decision(
     phase_knobs: &[KnobId],
     done: &[KnobId],
     failures: &BTreeMap<KnobId, Vec<i32>>,
+    boost: BoostGate,
 ) -> DecisionReview {
     let mut review = DecisionReview {
         accepted: Vec::new(),
@@ -362,6 +438,10 @@ pub fn check_decision(
         check_margin(&state.spec, state.factory, value, failed_at).map_err(limit)?;
         if done.contains(knob) {
             return Err(RejectReason::AlreadyDone);
+        }
+        // Finishing a knob at its kept value changes nothing.
+        if !(unchanged_ok && value == state.lkg) {
+            boost.check(state, value)?;
         }
         Ok(())
     };
@@ -560,7 +640,24 @@ mod tests {
         failures: &BTreeMap<KnobId, Vec<i32>>,
     ) -> DecisionReview {
         let allowed: Vec<KnobId> = knobs.iter().map(|k| k.spec.id.clone()).collect();
-        check_decision(d, knobs, Goal::CoolPerformance, &allowed, done, failures)
+        check_decision(
+            d,
+            knobs,
+            Goal::CoolPerformance,
+            &allowed,
+            done,
+            failures,
+            ungated(),
+        )
+    }
+
+    /// Nothing but the limit rules.
+    fn ungated() -> BoostGate {
+        BoostGate {
+            test_mode: TestMode::IdleOnly,
+            plateau: false,
+            real_hardware: false,
+        }
     }
 
     fn action(knob: KnobId, value: i32, reason: RejectReason) -> Rejected {
@@ -900,6 +997,7 @@ mod tests {
             &[id(BOOST)],
             &[],
             &BTreeMap::new(),
+            ungated(),
         );
         assert_eq!(
             r.rejected,
@@ -916,6 +1014,7 @@ mod tests {
             &[id(BOOST)],
             &[],
             &BTreeMap::new(),
+            ungated(),
         );
         assert_eq!(r.accepted, d.actions);
     }
@@ -1007,6 +1106,7 @@ mod tests {
             &[core(0)],
             &[],
             &BTreeMap::new(),
+            ungated(),
         );
         assert_eq!(
             r.rejected,
@@ -1099,5 +1199,179 @@ mod tests {
             &failures,
         );
         assert!(finished.rejected.is_empty(), "{:?}", finished.rejected);
+    }
+
+    /// The limits on raising boost and, on real hardware, on undervolting
+    /// while the user works.
+    mod boost_gate {
+        use super::*;
+
+        const LIMIT: &str = "cpu.boost_limit_mhz";
+
+        fn gate(test_mode: TestMode, plateau: bool, real_hardware: bool) -> BoostGate {
+            BoostGate {
+                test_mode,
+                plateau,
+                real_hardware,
+            }
+        }
+
+        /// Reviews `d` under `push_limits` with every knob allowed.
+        fn gated(d: &Decision, knobs: &[KnobState], gate: BoostGate) -> DecisionReview {
+            let allowed: Vec<KnobId> = knobs.iter().map(|k| k.spec.id.clone()).collect();
+            check_decision(
+                d,
+                knobs,
+                Goal::PushLimits,
+                &allowed,
+                &[],
+                &BTreeMap::new(),
+                gate,
+            )
+        }
+
+        /// `knobs()` with the boost knob called `name`.
+        fn knobs_with_boost_named(name: &str) -> Vec<KnobState> {
+            let mut v = knobs();
+            v[8].spec.id = id(name);
+            v
+        }
+
+        fn boost_plan(name: &str, goal: Goal, kind: PatternKind) -> Plan {
+            let mut p = plan();
+            p.goal = goal;
+            p.phases[0].knobs = vec![id(name)];
+            p.phases[0].test.patterns = vec![pattern(kind, CoreSelector::One(0), 5)];
+            p
+        }
+
+        #[test]
+        fn boost_phase_needs_single_core_light() {
+            for name in [BOOST, LIMIT] {
+                let knobs = knobs_with_boost_named(name);
+                for kind in [PatternKind::Idle, PatternKind::CpuSingleCoreHeavy] {
+                    let p = boost_plan(name, Goal::PushLimits, kind);
+                    assert_eq!(
+                        check_plan(&p, &knobs, Goal::PushLimits, TestMode::IdleOnly),
+                        Err(vec![PlanIssue::BoostWithoutSingleCoreLight {
+                            phase: "p1".into()
+                        }]),
+                        "{name} {kind:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                PlanIssue::BoostWithoutSingleCoreLight { phase: "p1".into() }.describe(),
+                "Phase \"p1\" lists a boost knob but has no `cpu_single_core_light` pattern."
+            );
+        }
+
+        #[test]
+        fn boost_phase_ok_with_single_core_light() {
+            for name in [BOOST, LIMIT] {
+                let p = boost_plan(name, Goal::PushLimits, PatternKind::CpuSingleCoreLight);
+                let knobs = knobs_with_boost_named(name);
+                assert_eq!(
+                    check_plan(&p, &knobs, Goal::PushLimits, TestMode::IdleOnly),
+                    Ok(())
+                );
+            }
+            // Outside `push_limits` boost cannot go above factory anyway.
+            let p = boost_plan(BOOST, Goal::CoolPerformance, PatternKind::Idle);
+            assert_eq!(check(&p), Ok(()));
+        }
+
+        #[test]
+        fn boost_raise_rejected_in_normal_use() {
+            for name in [BOOST, LIMIT] {
+                let knobs = knobs_with_boost_named(name);
+                let d = decision(&[(id(name), 50)], &[]);
+                let r = gated(&d, &knobs, gate(TestMode::NormalUse, false, false));
+                assert_eq!(
+                    r.rejected,
+                    vec![action(id(name), 50, RejectReason::BoostNeedsTestLoad)],
+                    "{name}"
+                );
+                let r = gated(&d, &knobs, gate(TestMode::IdleOnly, false, true));
+                assert_eq!(r.accepted, d.actions, "{name}");
+            }
+        }
+
+        #[test]
+        fn lowering_boost_needs_no_test_load() {
+            let mut knobs = knobs();
+            knobs[8].lkg = 50;
+            knobs[8].current = 50;
+            for value in [0, 25, 50] {
+                let d = decision(&[(id(BOOST), value)], &[]);
+                let r = gated(&d, &knobs, gate(TestMode::NormalUse, true, true));
+                assert_eq!(r.accepted, d.actions, "{value}");
+            }
+        }
+
+        #[test]
+        fn boost_raise_rejected_on_plateau() {
+            let d = decision(&[(id(BOOST), 25)], &[]);
+            let r = gated(&d, &knobs(), gate(TestMode::IdleOnly, true, false));
+            assert_eq!(
+                r.rejected,
+                vec![action(id(BOOST), 25, RejectReason::BoostPlateau)]
+            );
+        }
+
+        /// A new final value is tried like an action; the kept one is not.
+        #[test]
+        fn boost_gate_covers_a_new_final_value() {
+            let d = decision(&[], &[(id(BOOST), 25)]);
+            let r = gated(&d, &knobs(), gate(TestMode::IdleOnly, true, false));
+            assert_eq!(
+                r.rejected,
+                vec![marked(id(BOOST), 25, RejectReason::BoostPlateau)]
+            );
+            let kept = decision(&[], &[(id(BOOST), 0), (core(0), 0)]);
+            let mut knobs = knobs();
+            knobs[0].current = 5;
+            let r = gated(&kept, &knobs, gate(TestMode::NormalUse, true, true));
+            assert_eq!(r.done, kept.mark_done);
+        }
+
+        #[test]
+        fn co_away_rejected_in_normal_use_on_real_hardware() {
+            let d = decision(&[(core(3), -15)], &[]);
+            let knobs = knobs_with_core3(-10);
+            let r = gated(&d, &knobs, gate(TestMode::NormalUse, false, true));
+            assert_eq!(
+                r.rejected,
+                vec![action(core(3), -15, RejectReason::CoNeedsTestLoad)]
+            );
+            let r = gated(&d, &knobs, gate(TestMode::IdleOnly, false, true));
+            assert_eq!(r.accepted, d.actions);
+        }
+
+        #[test]
+        fn co_toward_stability_allowed_in_normal_use() {
+            let d = decision(&[(core(3), -5)], &[]);
+            let knobs = knobs_with_core3(-10);
+            let r = gated(&d, &knobs, gate(TestMode::NormalUse, false, true));
+            assert_eq!(r.accepted, d.actions);
+        }
+
+        #[test]
+        fn simulator_normal_use_co_unchanged() {
+            let d = decision(&[(core(3), -15)], &[]);
+            let knobs = knobs_with_core3(-10);
+            let r = gated(&d, &knobs, gate(TestMode::NormalUse, false, false));
+            assert_eq!(r.accepted, d.actions);
+        }
+
+        /// A saved session may still hold the name the refusal had before.
+        #[test]
+        fn earlier_co_refusal_name_still_loads() {
+            let old = r#"{"why":"real_hardware_normal_co_away_from_stability"}"#;
+            assert_eq!(
+                serde_json::from_str::<RejectReason>(old).unwrap(),
+                RejectReason::CoNeedsTestLoad
+            );
+        }
     }
 }

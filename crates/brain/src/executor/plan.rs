@@ -215,6 +215,7 @@ impl Executor {
             history,
             reasons: session.pending_reasons.clone(),
             events: session.pending_events.clone(),
+            real_hardware: self.real_hardware,
         };
         // A stop may have come while the knobs were read.
         if self.inbox.is_pending() {

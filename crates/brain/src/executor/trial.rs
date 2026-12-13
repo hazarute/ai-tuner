@@ -4,12 +4,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome, core_count};
+use aituner_ai::{
+    ConsultReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count, is_boost_knob,
+};
 use aituner_platform::PhysicalCore;
 use aituner_schema::limits::{check_margin, moved_away};
 use aituner_schema::{
-    ApiError, CoreSelector, KnobChange, KnobId, KnobState, PatternKind, Phase, PhaseTest,
-    Rejection, Sampling, Stage, TestMode, WaitReason,
+    ApiError, CoreSelector, Goal, KnobChange, KnobId, KnobState, MetricId, PatternKind, Phase,
+    PhaseTest, Rejection, Sampling, Stage, TestMode, WaitReason,
 };
 use tokio::time::MissedTickBehavior;
 
@@ -21,7 +23,7 @@ use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
-use crate::store::PendingTrial;
+use crate::store::{PendingTrial, Session};
 
 /// How often a trial is begun again after the user came back.
 const MAX_INTERRUPTIONS: u32 = 3;
@@ -117,6 +119,51 @@ fn misses_a_core(
     })
 }
 
+/// The metric holding the clock of the core that `cpu` belongs to.
+fn clock_metric(cpu: u32, cores: &[PhysicalCore]) -> Option<MetricId> {
+    let core = cores.iter().find(|core| core.logical_cpus.contains(&cpu))?;
+    format!("cpu.core{}.freq_mhz", core.index).parse().ok()
+}
+
+/// The clock the core under a single light load reached, by the 95th
+/// percentile of its readings. `None` for any other window, and where that
+/// clock was not read.
+fn reached_mhz(window: &WindowSummary, cores: &[PhysicalCore]) -> Option<i32> {
+    if window.pattern != PatternKind::CpuSingleCoreLight || !window.load {
+        return None;
+    }
+    let metric = clock_metric(window.cpu?, cores)?;
+    let read = window.metrics.iter().find(|m| m.metric == metric)?;
+    (read.p95.is_finite() && read.p95 > 0.0).then(|| read.p95.round() as i32)
+}
+
+/// Why real hardware does not take `value` for the boost knob in `state`.
+/// Nothing but one step up from the kept value, under `push_limits` and
+/// tested with a single core under a light load, raises it.
+fn real_boost_refusal(
+    session: &Session,
+    state: &KnobState,
+    value: i32,
+    single_light: bool,
+) -> Option<RejectReason> {
+    if value <= state.current && value <= state.lkg {
+        return None;
+    }
+    // Where the hardware does not hold the kept value, as after it was
+    // lowered by hand, there is nothing to step from.
+    if session.goal != Goal::PushLimits || state.current != state.lkg {
+        Some(RejectReason::RealHardwareAutomaticBoostIncrease)
+    } else if session.test_mode != TestMode::IdleOnly {
+        Some(RejectReason::BoostNeedsTestLoad)
+    } else if session.boost_plateau {
+        Some(RejectReason::BoostPlateau)
+    } else if !single_light {
+        Some(RejectReason::BoostNeedsTestLoad)
+    } else {
+        None
+    }
+}
+
 /// A candidate on the hardware.
 #[derive(Clone, Copy)]
 pub(super) struct Attempt<'a> {
@@ -158,7 +205,7 @@ impl Executor {
         let Some(phase) = self.phase_for(changes) else {
             return Vec::new();
         };
-        expand(
+        let mut runs = expand(
             &phase.test,
             &phase.id,
             &phase.sampling,
@@ -166,7 +213,22 @@ impl Executor {
             &self.cores,
             // A synthetic load only while the user is away.
             session.test_mode == TestMode::IdleOnly,
-        )
+        );
+        if changes.iter().any(|c| is_boost_knob(&c.knob)) {
+            // A boost step is judged by the clock of the tested core, whatever
+            // metrics the plan names. An empty list samples all of them.
+            let light = runs
+                .iter_mut()
+                .filter(|r| r.kind == PatternKind::CpuSingleCoreLight && !r.metrics.is_empty());
+            for run in light {
+                if let Some(metric) = run.cpu.and_then(|cpu| clock_metric(cpu, &self.cores))
+                    && !run.metrics.contains(&metric)
+                {
+                    run.metrics.push(metric);
+                }
+            }
+        }
+        runs
     }
 
     /// Tries the pending changes: every run of the phase on them, then they
@@ -195,6 +257,9 @@ impl Executor {
                 return Ok(());
             }
         };
+        if let Some(session) = &mut self.session {
+            session.note_boost_lkg(&knobs);
+        }
         // Also for a trial resumed after more failures became known.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,
@@ -293,7 +358,7 @@ impl Executor {
         // Recheck the hardware classification and current values immediately
         // before applying, including trials restored from a saved session.
         let relevant = trial.changes.iter().any(|change| {
-            change.knob.as_str() == "cpu.boost_limit_mhz"
+            is_boost_knob(&change.knob)
                 || (!idle_only && change.knob.as_str().starts_with("cpu.co.core"))
         });
         if relevant {
@@ -314,29 +379,27 @@ impl Executor {
                         return Ok(());
                     }
                 };
+                let single_light = runs
+                    .iter()
+                    .any(|r| r.kind == PatternKind::CpuSingleCoreLight && r.cpu.is_some());
                 let refused: Vec<_> = trial
                     .changes
                     .iter()
                     .filter_map(|change| {
-                        let name = change.knob.as_str();
-                        if name != "cpu.boost_limit_mhz"
-                            && (idle_only || !name.starts_with("cpu.co.core"))
-                        {
+                        let boost = is_boost_knob(&change.knob);
+                        let co = change.knob.as_str().starts_with("cpu.co.core");
+                        if !boost && (idle_only || !co) {
                             return None;
                         }
                         let Some(state) = knobs.iter().find(|state| state.spec.id == change.knob)
                         else {
                             return Some(refusal(change, RejectReason::UnknownKnob));
                         };
-                        let reason = if name == "cpu.boost_limit_mhz"
-                            && (change.value > state.lkg || change.value > state.current)
-                        {
-                            RejectReason::RealHardwareAutomaticBoostIncrease
-                        } else if !idle_only
-                            && name.starts_with("cpu.co.core")
-                            && moved_away(&state.spec, state.current, change.value)
-                        {
-                            RejectReason::RealHardwareNormalCoAwayFromStability
+                        let reason = if boost {
+                            let session = self.session.as_ref()?;
+                            real_boost_refusal(session, state, change.value, single_light)?
+                        } else if moved_away(&state.spec, state.current, change.value) {
+                            RejectReason::CoNeedsTestLoad
                         } else {
                             return None;
                         };
@@ -348,6 +411,23 @@ impl Executor {
                     self.refuse_trial(refused);
                     return Ok(());
                 }
+            }
+            // A step above factory starts from a kept value that counts as
+            // stable, which the daemon asks for too.
+            let steps_up = trial.changes.iter().any(|change| {
+                is_boost_knob(&change.knob)
+                    && knobs
+                        .iter()
+                        .any(|k| k.spec.id == change.knob && change.value > k.factory.max(k.lkg))
+            });
+            if steps_up && let Some(left) = status.lkg_stable_in_s {
+                drop(hold);
+                self.hold_back(Blocked {
+                    reason: WaitReason::LkgSettling,
+                    hold: Hold::For(Duration::from_secs(left.max(1))),
+                })
+                .await;
+                return Ok(());
             }
         }
         if self.inbox.is_pending()
@@ -393,6 +473,8 @@ impl Executor {
             knobs: &knobs,
             applied_ms,
         };
+        // The highest clock a single core reached in these runs.
+        let mut reached = None;
         for run in &runs {
             // The user may have come back between two runs.
             if token.reason() == Some(Interrupt::UserReturned) {
@@ -403,7 +485,7 @@ impl Executor {
                 self.give_way(on).await;
                 return Ok(());
             }
-            if !self.run_pattern(on, run, &token).await? {
+            if !self.run_pattern(on, run, &token, &mut reached).await? {
                 return Ok(());
             }
         }
@@ -412,7 +494,7 @@ impl Executor {
             if self.inbox.is_pending() {
                 self.give_way(on).await;
             } else {
-                self.keep(trial).await;
+                self.keep(trial, reached).await;
             }
         }
         Ok(())
@@ -465,6 +547,7 @@ impl Executor {
         on: Attempt<'_>,
         run: &BenchRun,
         token: &CancelToken,
+        reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
         let watched = {
             let watcher = watch_revert(self.hwd.clone(), run.sampling, token.clone());
@@ -505,7 +588,10 @@ impl Executor {
             return Ok(false);
         }
         match result {
-            Ok(seen) => Ok(self.judge(on, seen).await),
+            Ok(seen) => {
+                *reached = (*reached).max(reached_mhz(&seen.window, &self.cores));
+                Ok(self.judge(on, seen).await)
+            }
             // Says nothing about the values.
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");

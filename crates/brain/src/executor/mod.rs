@@ -146,6 +146,9 @@ pub struct Executor {
     cfg: ExecConfig,
     status: watch::Sender<BrainStatus>,
     cores: Vec<PhysicalCore>,
+    /// Whether the daemon drives real hardware, as of the last look at it.
+    /// Taken as real until it has said otherwise.
+    real_hardware: bool,
     /// `None` until the user starts for the first time.
     session: Option<Session>,
     /// Kept until the next start or until the provider refuses us.
@@ -199,6 +202,7 @@ impl Executor {
             cfg,
             status,
             cores,
+            real_hardware: true,
             trial_records: Vec::new(),
             durable_candidate_id,
             session,

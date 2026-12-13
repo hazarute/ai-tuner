@@ -10,7 +10,7 @@ use aituner_schema::{
 };
 
 use crate::ask::{AskFailure, AskOutcome, CallRecord, MAX_CALLS_PER_ASK, ask};
-use crate::check::{PlanIssue, RejectReason, Rejected, check_decision, check_plan};
+use crate::check::{BoostGate, PlanIssue, RejectReason, Rejected, check_decision, check_plan};
 use crate::context::{ConsultContext, ConsultReason, PlanContext, TrialOutcome, TrialRecord};
 use crate::parse::{AnswerError, parse_decision, parse_plan};
 use crate::prompt::{Lang, consult_messages, plan_messages};
@@ -141,6 +141,7 @@ async fn plan_for_cool_performance(
         history: Vec::new(),
         reasons: Vec::new(),
         events: Vec::new(),
+        real_hardware: false,
     };
     // As in real use, a plan that breaks a rule is asked for once more.
     let parse = |answer: &str| {
@@ -249,6 +250,11 @@ async fn decide(
         &context.allowed_knobs,
         &context.done_knobs,
         failures,
+        BoostGate {
+            test_mode: context.test_mode,
+            plateau: false,
+            real_hardware: false,
+        },
     );
     if review.rejected.is_empty() {
         Ok(())
@@ -292,11 +298,19 @@ fn why(reason: &RejectReason) -> String {
         RejectReason::NotInPhase => "the knob may not be changed now".to_string(),
         RejectReason::AlreadyDone => "the knob is already finished".to_string(),
         RejectReason::Duplicate => "the knob is named more than once".to_string(),
-        RejectReason::RealHardwareNormalCoAwayFromStability => {
-            "real hardware CO cannot move away from stability in normal use".to_string()
+        RejectReason::BoostNeedsTestLoad => {
+            "raising boost needs idle-only tests with a single-core light load".to_string()
+        }
+        RejectReason::BoostPlateau => {
+            "raising boost stopped: the reached clock did not rise".to_string()
+        }
+        RejectReason::CoNeedsTestLoad => {
+            "moving curve optimizer away from stability on real hardware needs idle-only tests"
+                .to_string()
         }
         RejectReason::RealHardwareAutomaticBoostIncrease => {
-            "automatic upward boost on real hardware is not available".to_string()
+            "on real hardware boost is only raised one proven step above the kept value under `push_limits`"
+                .to_string()
         }
         RejectReason::Limit { rejection } => match rejection {
             Rejection::OutOfSafeRange { min, max } => {
@@ -385,6 +399,7 @@ fn consult_context(
         history: vec![tried],
         rejections: Vec::new(),
         minutes_since_last_consult: 30,
+        real_hardware: false,
     }
 }
 
@@ -740,6 +755,30 @@ mod tests {
             (&h.knob, h.value, h.outcome),
             (&core0, -10, TrialOutcome::Passed)
         );
+    }
+
+    #[test]
+    fn boost_refusals_are_described() {
+        for (reason, sentence) in [
+            (
+                RejectReason::BoostNeedsTestLoad,
+                "raising boost needs idle-only tests with a single-core light load",
+            ),
+            (
+                RejectReason::BoostPlateau,
+                "raising boost stopped: the reached clock did not rise",
+            ),
+            (
+                RejectReason::CoNeedsTestLoad,
+                "moving curve optimizer away from stability on real hardware needs idle-only tests",
+            ),
+            (
+                RejectReason::RealHardwareAutomaticBoostIncrease,
+                "on real hardware boost is only raised one proven step above the kept value under `push_limits`",
+            ),
+        ] {
+            assert_eq!(why(&reason), sentence);
+        }
     }
 
     #[test]
