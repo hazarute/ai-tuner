@@ -203,6 +203,9 @@ impl HwdClient for CountingHwd {
     fn set_goal(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
         self.call("set_goal", self.inner.set_goal(goal))
     }
+    fn set_goal_if_no_candidate(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("set_goal", self.inner.set_goal_if_no_candidate(goal))
+    }
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
         let mut changes = changes;
         if *self.ryzen_boost.lock().unwrap() {
@@ -234,6 +237,48 @@ impl HwdClient for CountingHwd {
         self.call(
             "apply_candidate",
             self.inner.apply_candidate_if_unchanged(changes, expected),
+        )
+    }
+    fn reserve_candidate(&self) -> BoxFuture<'_, Result<String, HwdError>> {
+        self.call("reserve_candidate", self.inner.reserve_candidate())
+    }
+    fn apply_reserved_candidate(
+        &self,
+        id: String,
+        mut changes: Vec<KnobChange>,
+        mut expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        if *self.ryzen_boost.lock().unwrap() {
+            for change in &mut changes {
+                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                    change.knob = "cpu.boost_override_mhz".parse().unwrap();
+                }
+            }
+            for state in &mut expected {
+                if state.spec.id.as_str() == "cpu.boost_limit_mhz" {
+                    state.spec.id = "cpu.boost_override_mhz".parse().unwrap();
+                }
+            }
+        }
+        self.call(
+            "apply_candidate",
+            self.inner.apply_reserved_candidate(id, changes, expected),
+        )
+    }
+    fn promote_owned(&self, candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("promote", self.inner.promote_owned(candidate_id))
+    }
+    fn revert_owned(&self, candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call("revert", self.inner.revert_owned(candidate_id))
+    }
+    fn mark_failed_owned(
+        &self,
+        candidate_id: String,
+        note: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.call(
+            "mark_failed",
+            self.inner.mark_failed_owned(candidate_id, note),
         )
     }
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {

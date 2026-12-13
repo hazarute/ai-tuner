@@ -52,15 +52,89 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             hwd.set_goal(goal)?;
             Response::Done
         }
+        Request::SetGoalIfNoCandidate { goal } => {
+            if hwd.candidate.is_some() {
+                return Err(ApiError::StateChanged);
+            }
+            hwd.set_goal(goal)?;
+            Response::Done
+        }
         Request::ApplyCandidate { changes } => {
             hwd.apply_candidate(&changes, Instant::now())?;
             Response::Done
         }
         Request::ApplyCandidateIfUnchanged { changes, expected } => {
-            if hwd.knobs() != expected {
+            if hwd
+                .knobs()
+                .iter()
+                .map(aituner_schema::knob::GuardKnob::from)
+                .collect::<Vec<_>>()
+                != expected
+            {
                 return Err(ApiError::StateChanged);
             }
             hwd.apply_candidate(&changes, Instant::now())?;
+            Response::Done
+        }
+        Request::ReserveCandidate => {
+            if hwd.candidate.is_some() {
+                return Err(ApiError::StateChanged);
+            }
+            // An opaque generation marker, not an authorization credential.
+            use std::hash::{BuildHasher, Hasher};
+            let state = std::collections::hash_map::RandomState::new();
+            let mut first = state.build_hasher();
+            first.write_u8(0);
+            let mut second = state.build_hasher();
+            second.write_u8(1);
+            let candidate_id = format!("{:016x}{:016x}", first.finish(), second.finish());
+            hwd.reserved_candidate_id = Some(candidate_id.clone());
+            Response::CandidateReserved { candidate_id }
+        }
+        Request::ApplyOwnedCandidateIfUnchanged {
+            candidate_id,
+            changes,
+            expected,
+        } => {
+            if hwd.reserved_candidate_id.as_deref() != Some(&candidate_id) {
+                return Err(ApiError::StateChanged);
+            }
+            hwd.reserved_candidate_id = None;
+            if hwd
+                .knobs()
+                .iter()
+                .map(aituner_schema::knob::GuardKnob::from)
+                .collect::<Vec<_>>()
+                != expected
+                || hwd.candidate.is_some()
+            {
+                return Err(ApiError::StateChanged);
+            }
+            hwd.apply_candidate_with_owner(&changes, Instant::now(), Some(candidate_id))?;
+            Response::Done
+        }
+        Request::PromoteOwnedCandidate { candidate_id } => {
+            check_candidate_owner(hwd, &candidate_id)?;
+            hwd.promote_candidate(Instant::now())?;
+            Response::Done
+        }
+        Request::RevertOwnedCandidate { candidate_id } => {
+            if hwd.reserved_candidate_id.as_deref() == Some(&candidate_id) {
+                // Invalidate even if a delayed apply has not reached the lock.
+                hwd.reserved_candidate_id = None;
+            } else {
+                check_candidate_owner(hwd, &candidate_id)?;
+                hwd.revert_to_lkg(RevertReason::Requested)?;
+            }
+            Response::Done
+        }
+        Request::MarkOwnedCandidateFailed { candidate_id, note } => {
+            if hwd.reserved_candidate_id.as_deref() == Some(&candidate_id) {
+                hwd.reserved_candidate_id = None;
+            } else {
+                check_candidate_owner(hwd, &candidate_id)?;
+                hwd.mark_candidate_failed(note)?;
+            }
             Response::Done
         }
         Request::PromoteCandidate => {
@@ -98,6 +172,14 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             Response::Done
         }
     })
+}
+
+fn check_candidate_owner(hwd: &Hwd, candidate_id: &str) -> Result<(), ApiError> {
+    if hwd.candidate.is_some() && hwd.candidate_id.as_deref() == Some(candidate_id) {
+        Ok(())
+    } else {
+        Err(ApiError::StateChanged)
+    }
 }
 
 /// Creates the socket at `path` with permission bits `mode`. A missing
@@ -489,6 +571,119 @@ mod tests {
             knob: k(knob),
             value,
         }
+    }
+
+    #[test]
+    fn owned_operations_refuse_a_candidate_changed_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, _) = build(&SimConfig::default());
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            ..HwdConfig::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        let mut h = Hwd::for_test(modules, store, cfg);
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let expected = h
+            .knobs()
+            .iter()
+            .map(aituner_schema::knob::GuardKnob::from)
+            .collect();
+        let Response::CandidateReserved { candidate_id } =
+            handle(&mut h, Request::ReserveCandidate).unwrap()
+        else {
+            panic!("expected candidate id")
+        };
+        handle(
+            &mut h,
+            Request::ApplyOwnedCandidateIfUnchanged {
+                candidate_id: candidate_id.clone(),
+                changes: vec![change(C3, -5)],
+                expected,
+            },
+        )
+        .unwrap();
+        h.apply_candidate(&[change(C4, -5)], Instant::now())
+            .unwrap();
+        assert_eq!(
+            handle(
+                &mut h,
+                Request::PromoteOwnedCandidate {
+                    candidate_id: candidate_id.clone()
+                }
+            ),
+            Err(ApiError::StateChanged)
+        );
+        assert_eq!(
+            handle(
+                &mut h,
+                Request::RevertOwnedCandidate {
+                    candidate_id: candidate_id.clone()
+                }
+            ),
+            Err(ApiError::StateChanged)
+        );
+        assert_eq!(
+            handle(
+                &mut h,
+                Request::MarkOwnedCandidateFailed {
+                    candidate_id,
+                    note: "test".into()
+                }
+            ),
+            Err(ApiError::StateChanged)
+        );
+        assert!(h.status().candidate_active);
+        assert!(
+            h.knobs()
+                .iter()
+                .any(|state| state.spec.id == k(C4) && state.current == -5 && state.lkg == 0)
+        );
+    }
+
+    #[test]
+    fn owned_operations_refuse_an_identical_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (modules, _) = build(&SimConfig::default());
+        let cfg = HwdConfig {
+            state_dir: dir.path().join("state"),
+            ..HwdConfig::default()
+        };
+        let store = Store::open(&cfg.state_dir).unwrap();
+        let mut h = Hwd::for_test(modules, store, cfg);
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let expected = h
+            .knobs()
+            .iter()
+            .map(aituner_schema::knob::GuardKnob::from)
+            .collect();
+        let Response::CandidateReserved { candidate_id } =
+            handle(&mut h, Request::ReserveCandidate).unwrap()
+        else {
+            panic!("expected candidate id")
+        };
+        handle(
+            &mut h,
+            Request::ApplyOwnedCandidateIfUnchanged {
+                candidate_id: candidate_id.clone(),
+                changes: vec![change(C3, -5)],
+                expected,
+            },
+        )
+        .unwrap();
+        h.revert_to_lkg(RevertReason::Requested).unwrap();
+        h.apply_candidate(&[change(C3, -5)], Instant::now())
+            .unwrap();
+        assert_eq!(
+            handle(&mut h, Request::PromoteOwnedCandidate { candidate_id }),
+            Err(ApiError::StateChanged)
+        );
+        assert!(h.status().candidate_active);
+        assert!(
+            h.knobs()
+                .iter()
+                .any(|state| state.spec.id == k(C3) && state.current == -5 && state.lkg == 0)
+        );
     }
 
     /// What the core and the hardware looked like at one moment.

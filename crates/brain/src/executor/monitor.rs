@@ -10,6 +10,7 @@ use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Direction, KnobChange, KnobState, Rejection, Stage};
 
 use crate::hwd_client::HwdError;
+use crate::store::CandidateCleanup;
 
 use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
@@ -91,13 +92,14 @@ impl Executor {
         if let Some(session) = &mut self.session {
             // A trial still waiting is not applied over an error before the
             // model has heard of it.
-            session.trial = None;
+            session.take_trial();
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);
         }
         // Stored first: a brain that ends after a step back must not find the
         // same error and step back again.
-        self.save();
-        self.step_back(&errors).await;
+        if self.save() {
+            self.step_back(&errors).await;
+        }
     }
 
     /// Takes every core that raised a machine check, and whose kept value is
@@ -132,9 +134,8 @@ impl Executor {
             if let Some(knob) = knob
                 && moved_away(&knob.spec, knob.factory, knob.lkg)
             {
-                // Clear a candidate before taking the snapshot used for the
-                // guarded write; reverting can itself change current values.
-                if !self.revert_candidate().await {
+                // Never replace a candidate belonging to another actor.
+                if !matches!(self.hwd.status().await, Ok(status) if !status.candidate_active) {
                     return;
                 }
                 let knobs = match self.hwd.knobs().await {
@@ -195,7 +196,6 @@ impl Executor {
             }
             Err(e) => {
                 eprintln!("brain: cannot step back: {e}");
-                self.revert_candidate().await;
             }
         }
     }
@@ -205,10 +205,37 @@ impl Executor {
         changes: Vec<KnobChange>,
         expected: &[KnobState],
     ) -> Result<(), HwdError> {
-        self.hwd
-            .apply_candidate_if_unchanged(changes, expected.to_vec())
-            .await?;
-        self.hwd.promote().await
+        let unavailable = || HwdError::Unavailable("cannot save candidate state".into());
+        if !self.revert_trial_candidate().await {
+            return Err(HwdError::Unavailable(
+                "candidate cleanup still pending".into(),
+            ));
+        }
+        let id = self.hwd.reserve_candidate().await?;
+        let session = self.session.as_mut().ok_or_else(unavailable)?;
+        session.candidate_cleanup = Some(CandidateCleanup {
+            id: id.clone(),
+            failure_note: None,
+        });
+        if !self.save() {
+            return Err(unavailable());
+        }
+        let result = match self
+            .hwd
+            .apply_reserved_candidate(id.clone(), changes, expected.to_vec())
+            .await
+        {
+            Ok(()) => self.hwd.promote_owned(id).await,
+            Err(error) => Err(error),
+        };
+        if result.is_ok() {
+            if let Some(session) = &mut self.session {
+                session.candidate_cleanup = None;
+            }
+        } else {
+            self.revert_trial_candidate().await;
+        }
+        result
     }
 }
 

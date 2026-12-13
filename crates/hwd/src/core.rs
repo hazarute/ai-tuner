@@ -204,6 +204,9 @@ pub struct Hwd {
     pub(crate) lkg: Values,
     /// Full set of candidate values (LKG with the tested changes on top).
     pub(crate) candidate: Option<Values>,
+    /// Identity of an automatically applied candidate, never persisted.
+    pub(crate) candidate_id: Option<String>,
+    pub(crate) reserved_candidate_id: Option<String>,
     /// Values believed to be on the hardware: updated after every write
     /// that succeeded, from the read-back value where there is one.
     pub(crate) on_hardware: Values,
@@ -303,6 +306,8 @@ impl Hwd {
             lkg: Values::new(),
             on_hardware: Values::new(),
             candidate: None,
+            candidate_id: None,
+            reserved_candidate_id: None,
             failures: BTreeMap::new(),
             goal: None,
             monitor,
@@ -426,6 +431,7 @@ impl Hwd {
             guard_tripped: self.guard_tripped,
             stopped: self.stopped,
             candidate_active: self.candidate.is_some(),
+            candidate_id: self.candidate_id.clone(),
             hardware_id: self.hardware_id.clone(),
             last_event_seq: self.events.last_seq(),
             real_hardware: self
@@ -483,6 +489,7 @@ impl Hwd {
     /// error is returned afterwards. Tuning stays stopped if the stop
     /// marker cannot be removed; that error is returned too.
     pub fn set_goal(&mut self, goal: Goal) -> Result<(), ApiError> {
+        self.reserved_candidate_id = None;
         let snap = if goal == Goal::PushLimits {
             Snap::default()
         } else {
@@ -520,6 +527,16 @@ impl Hwd {
         &mut self,
         changes: &[KnobChange],
         now: Instant,
+    ) -> Result<(), ApiError> {
+        self.reserved_candidate_id = None;
+        self.apply_candidate_with_owner(changes, now, None)
+    }
+
+    pub(crate) fn apply_candidate_with_owner(
+        &mut self,
+        changes: &[KnobChange],
+        now: Instant,
+        candidate_id: Option<String>,
     ) -> Result<(), ApiError> {
         if self.consent_required {
             return Err(ApiError::ConsentRequired);
@@ -561,9 +578,10 @@ impl Hwd {
 
         // The marker must be on disk before the hardware changes, so a crash
         // in between is seen at the next boot.
-        self.save_candidate_marker(&self.lkg, &next)?;
+        self.save_candidate_marker(&self.lkg, &next, candidate_id.as_deref())?;
         let changed = differing(&next, &self.on_hardware);
         let applied = differing(&next, &self.lkg);
+        self.candidate_id = candidate_id;
         self.candidate = Some(next);
         // From here LKG is no longer what the hardware holds, so time under
         // the candidate never counts toward LKG's stability.
@@ -614,7 +632,7 @@ impl Hwd {
             .map_err(|e| ApiError::Hardware {
                 message: format!("cannot remove {}: {e}", store::LKG_STABLE),
             })?;
-        self.save_candidate_marker(&candidate, &candidate)?;
+        self.save_candidate_marker(&candidate, &candidate, self.candidate_id.as_deref())?;
         self.store
             .write_json(store::LKG, &candidate)
             .map_err(|e| save_error(store::LKG, e))?;
@@ -733,6 +751,7 @@ impl Hwd {
     /// unless that mode was entered because a revert failed: then factory
     /// values are still attempted, and monitor-only mode stays on either way.
     pub fn factory_reset(&mut self) -> Result<(), ApiError> {
+        self.reserved_candidate_id = None;
         if self
             .monitor
             .is_some_and(|r| r != MonitorReason::RevertFailed)
@@ -809,13 +828,19 @@ impl Hwd {
     /// `base` are the candidate's own changes, whatever `lkg.json` holds by
     /// then. Whoever changes LKG while a candidate stays active saves the
     /// marker again, before or after `lkg.json`, as suits it.
-    fn save_candidate_marker(&self, base: &Values, values: &Values) -> Result<(), ApiError> {
+    fn save_candidate_marker(
+        &self,
+        base: &Values,
+        values: &Values,
+        candidate_id: Option<&str>,
+    ) -> Result<(), ApiError> {
         let dirs = values
             .keys()
             .filter_map(|id| Some((id.clone(), self.knobs.get(id)?.1.stable_direction)))
             .collect();
         let marker = CandidateFile {
             hardware_id: Some(self.hardware_id.clone()),
+            candidate_id: candidate_id.map(str::to_owned),
             base: base.clone(),
             values: values.clone(),
             dirs,
@@ -977,7 +1002,8 @@ impl Hwd {
             candidate.extend(target.clone());
             // Saved on top of the lowered LKG: the lowered knobs then equal
             // their base, so they are no one's own change.
-            self.save_candidate_marker(&self.lkg, &candidate)?;
+            self.save_candidate_marker(&self.lkg, &candidate, None)?;
+            self.candidate_id = None;
             self.candidate = Some(candidate);
         }
         let hardware = if self.monitor_only() {
@@ -1240,6 +1266,7 @@ impl Hwd {
     /// forgotten even if the marker cannot be deleted; that error is
     /// returned.
     fn drop_candidate(&mut self) -> Result<(), ApiError> {
+        self.candidate_id = None;
         self.candidate = None;
         self.store
             .remove(store::CANDIDATE)

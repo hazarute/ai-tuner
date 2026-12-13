@@ -11,7 +11,7 @@ use aituner_ai::{
     TrialRecord,
 };
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Clock, Command, IdleGate, Interrupt, LocalBench,
+    BenchError, BenchRun, CancelToken, Clock, Command, HwdClient, IdleGate, Interrupt, LocalBench,
     Observation, PendingTrial, Session, SocketHwdClient, TestBench, expand, watch_revert,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind, NoKernelLog, PhysicalCore};
@@ -28,10 +28,31 @@ use crate::executor::{
 };
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
-    clean_observation, restart_sim_hwd,
+    clean_observation, restart_sim_hwd, start_sim_hwd,
 };
 
 const C1: &str = "cpu.co.core1";
+
+#[tokio::test]
+async fn conditional_apply_fits_default_socket_limit_for_255_cores() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = SimHwdOptions {
+        sim: aituner_hw_sim::SimConfig {
+            cpu_cores: 255,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let hwd = start_sim_hwd(dir.path(), opts).await;
+    let client = SocketHwdClient::new(&hwd.socket);
+    client.set_goal(Goal::CoolQuiet).await.unwrap();
+    let snapshot = client.knobs().await.unwrap();
+    client
+        .apply_candidate_if_unchanged(changes(&[(C0, -5)]), snapshot)
+        .await
+        .expect("one-knob trial must fit the default socket limit");
+    assert_eq!(hwd.sim.value(&id(C0)), -5);
+}
 
 /// A model that gives `answers` to the first consultations and finishes the
 /// plan after that.
@@ -99,6 +120,8 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             interruptions: 0,
             applied_ms: None,
             applied_boot: None,
+            candidate_id: None,
+            apply_unconfirmed: false,
         }),
         ..planned(seq, &knobs)
     }
@@ -984,15 +1007,16 @@ async fn no_model_call_after_a_stop() {
     }
 }
 
-/// A promote whose answer is lost has still happened.
+/// A lost promotion answer is not evidence that this trial was promoted.
 #[tokio::test]
-async fn promote_that_happened_despite_an_error_counts() {
+async fn lost_promotion_response_does_not_count_as_passed() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
     let seq = goal_set(&hwd).await;
     rig.store()
         .save_session(&with_trial(seq, &[(C0, -5)]))
         .unwrap();
     let hwd_calls = counting(&hwd);
+    hwd_calls.set_failing("promote", true);
     let core = hwd.hwd.clone();
     hwd_calls.on_call(
         "promote",
@@ -1007,8 +1031,70 @@ async fn promote_that_happened_despite_an_error_counts() {
     });
     until_planned(&mut h).await;
 
-    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Passed)]);
-    assert_eq!(rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    assert!(!outcomes(&rig).contains(&(-5, TrialOutcome::Passed)));
+    assert!(
+        !rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::TrialPassed)
+    );
+}
+
+#[tokio::test]
+async fn promotion_does_not_keep_a_manual_addition_to_the_tested_candidate() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let client = counting(&hwd);
+    let core = hwd.hwd.clone();
+    client.on_call(
+        "promote",
+        Box::new(move || {
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.apply_candidate(&changes(&[(C1, -5)]), Instant::now())
+                .unwrap();
+        }),
+    );
+    let mut h = rig.spawn(Parts {
+        hwd: client,
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    let core = hwd.hwd.lock().await;
+    assert!(core.status().candidate_active);
+    assert_eq!(hwd.sim.value(&C1.parse().unwrap()), -5);
+    assert_eq!(lkg(&core.knobs(), C1), 0);
+    assert!(!outcomes(&rig).contains(&(-5, TrialOutcome::Passed)));
+}
+
+#[tokio::test]
+async fn promotion_does_not_accept_a_replaced_identical_candidate() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C0, -5)]))
+        .unwrap();
+    let client = counting(&hwd);
+    let core = hwd.hwd.clone();
+    client.on_call(
+        "promote",
+        Box::new(move || {
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.revert_to_lkg(RevertReason::Requested).unwrap();
+            core.apply_candidate(&change(-5), Instant::now()).unwrap();
+        }),
+    );
+    let mut h = rig.spawn(Parts {
+        hwd: client,
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    let core = hwd.hwd.lock().await;
+    assert!(core.status().candidate_active);
+    assert_eq!(hwd.sim.value(&knob()), -5);
+    assert_eq!(lkg(&core.knobs(), C0), 0);
+    assert!(!outcomes(&rig).contains(&(-5, TrialOutcome::Passed)));
 }
 
 #[tokio::test]
@@ -1036,14 +1122,15 @@ async fn failed_promote_takes_the_candidate_back() {
     until_planned(&mut h).await;
 
     assert!(!hwd.hwd.lock().await.status().candidate_active);
-    // Taken back by the trial itself, not found left over afterwards.
+    // The interruption and its cleanup obligation precede the rollback.
     let stored = stored.lock().unwrap().clone().expect("a revert");
-    assert!(stored.trial.is_some());
-    assert!(outcomes(&rig).is_empty());
+    assert!(stored.trial.is_none());
+    assert!(stored.candidate_cleanup.is_some());
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Interrupted)]);
     assert!(
         rig.consults()[0]
             .reasons
-            .contains(&ConsultReason::ErrorEvent)
+            .contains(&ConsultReason::Interrupted)
     );
 }
 
@@ -1102,6 +1189,37 @@ async fn trial_to_run(model: FakeProvider) -> (Rig, SimHwd, Arc<CountingHwd>) {
         .unwrap();
     let hwd_calls = counting(&hwd);
     (rig, hwd, hwd_calls)
+}
+
+#[tokio::test]
+async fn unsaved_attempt_cannot_be_applied_or_tested() {
+    for after_apply in [false, true] {
+        let (rig, hwd, calls) = trial_to_run(consulting(Vec::new())).await;
+        let when = if after_apply {
+            "json_extract(NEW.json, '$.trial.candidate_id') IS NOT NULL
+             AND json_extract(NEW.json, '$.trial.apply_unconfirmed') = 0"
+        } else {
+            "json_extract(NEW.json, '$.trial.candidate_id') IS NOT NULL"
+        };
+        rusqlite::Connection::open(rig.db())
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_attempt_save BEFORE UPDATE ON session
+                 WHEN {when} BEGIN SELECT RAISE(FAIL, 'test cannot save the attempt'); END;"
+            ))
+            .unwrap();
+        let mut h = rig.spawn(Parts {
+            hwd: calls.clone(),
+            ..rig.parts(&hwd)
+        });
+        until_waiting(&mut h, WaitReason::BenchFailed).await;
+
+        assert_eq!(calls.count("apply_candidate"), usize::from(after_apply));
+        assert_eq!(calls.count("promote"), 0);
+        assert!(!hwd.hwd.lock().await.status().candidate_active);
+        assert_eq!(hwd.sim.value(&knob()), 0);
+        assert!(outcomes(&rig).is_empty());
+    }
 }
 
 /// The value is blamed, the trial is over and it was applied only once.
@@ -1977,14 +2095,15 @@ async fn unreadable_log_before_the_apply_keeps_the_candidate_off() {
 async fn left_in_mid_trial(on_hardware: bool) -> (Rig, SimHwd, Arc<CountingHwd>, ScriptedBench) {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
     let seq = goal_set(&hwd).await;
-    if on_hardware {
-        hwd.hwd
-            .lock()
-            .await
-            .apply_candidate(&change(-5), Instant::now())
-            .unwrap();
-    }
     let mut session = with_trial(seq, &[(C0, -5)]);
+    if on_hardware {
+        let client = SocketHwdClient::new(&hwd.socket);
+        let id = client
+            .apply_owned_candidate(change(-5), client.knobs().await.unwrap())
+            .await
+            .unwrap();
+        session.trial.as_mut().unwrap().candidate_id = Some(id);
+    }
     session.trial.as_mut().unwrap().applied_ms = Some(START_MS);
     rig.store().save_session(&session).unwrap();
     rig.clock.advance(Duration::from_secs(60));
@@ -2019,6 +2138,61 @@ async fn errors_of_an_unjudged_attempt_condemn_it_after_a_restart() {
                 .contains(&ConsultReason::ErrorEvent)
         );
     }
+}
+
+#[tokio::test]
+async fn judged_trial_keeps_its_owner_on_disk_before_failed_cleanup() {
+    let (rig, hwd, calls, bench) = left_in_mid_trial(true).await;
+    let id = rig.session().trial.unwrap().candidate_id.unwrap();
+    let db = rig.db();
+    calls.on_call(
+        "mark_failed",
+        Box::new(move || {
+            let store = aituner_brain::HistoryStore::open(&db).unwrap();
+            let session = store.load_session().unwrap().unwrap();
+            assert_eq!(session.candidate_cleanup.unwrap().id, id);
+            assert!(session.trial.is_none());
+            assert_eq!(store.trials().unwrap().len(), 1);
+        }),
+    );
+    calls.set_failing("mark_failed", true);
+    calls.set_failing("revert", true);
+    let mut h = rig.spawn(Parts {
+        hwd: calls.clone(),
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    h.task.abort();
+    assert!(h.task.await.unwrap_err().is_cancelled());
+    assert!(hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+
+    let mut resumed = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut resumed).await;
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+}
+
+#[tokio::test]
+async fn crash_before_failed_cleanup_does_not_record_the_trial_twice() {
+    let (rig, hwd, calls, bench) = left_in_mid_trial(true).await;
+    calls.set_failing("mark_failed", true);
+    let mut h = rig.spawn(Parts {
+        hwd: calls,
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    h.task.abort();
+    assert!(h.task.await.unwrap_err().is_cancelled());
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+
+    let hwd = restart_sim_hwd(hwd, rig.dir.path(), SimHwdOptions::default()).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+    assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Mce)]);
+    assert!(rig.consults()[0].reasons.contains(&ConsultReason::Crash));
 }
 
 #[tokio::test]

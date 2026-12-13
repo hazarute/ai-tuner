@@ -343,6 +343,8 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             interruptions: 0,
             applied_ms: None,
             applied_boot: None,
+            candidate_id: None,
+            apply_unconfirmed: false,
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }
@@ -711,16 +713,20 @@ async fn leftover_candidate_reverted_on_start() {
     let seq = {
         let mut core = hwd.hwd.lock().await;
         core.set_goal(Goal::CoolQuiet).unwrap();
-        let seq = core.status().last_event_seq;
-        core.apply_candidate(&change(-5), Instant::now()).unwrap();
-        seq
+        core.status().last_event_seq
     };
+    let client = SocketHwdClient::new(&hwd.socket);
+    let candidate_id = client
+        .apply_owned_candidate(change(-5), client.knobs().await.unwrap())
+        .await
+        .unwrap();
     // With a plan, a trial that stayed would be applied again at once.
-    let session = Session {
+    let mut session = Session {
         plan: Some(plan_over(&[C0])),
         last_consult_ms: START_MS,
         ..session_with_trial(seq)
     };
+    session.trial.as_mut().unwrap().candidate_id = Some(candidate_id);
     rig.store().save_session(&session).unwrap();
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
@@ -737,6 +743,58 @@ async fn leftover_candidate_reverted_on_start() {
     assert_eq!(counting.count("apply_candidate"), 0);
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Interrupted)]);
     assert_eq!(rig.session().trial, None);
+}
+
+#[tokio::test]
+async fn failed_leftover_revert_keeps_ownership_for_retry() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    rig.set_key(Key::Missing);
+    let client = SocketHwdClient::new(&hwd.socket);
+    client.set_goal(Goal::CoolQuiet).await.unwrap();
+    let seq = client.status().await.unwrap().last_event_seq;
+    let id = client
+        .apply_owned_candidate(change(-5), client.knobs().await.unwrap())
+        .await
+        .unwrap();
+    let mut session = session_with_trial(seq);
+    let trial = session.trial.as_mut().unwrap();
+    trial.candidate_id = Some(id.clone());
+    trial.applied_ms = Some(START_MS);
+    rig.store().save_session(&session).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(client)));
+    counting.set_failing("revert", true);
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    assert_eq!(rig.session().candidate_cleanup.unwrap().id, id);
+    assert!(hwd.hwd.lock().await.status().candidate_active);
+    counting.set_failing("revert", false);
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+    assert!(!hwd.hwd.lock().await.status().candidate_active);
+}
+
+#[tokio::test]
+async fn manual_candidate_is_left_untouched_without_a_trial() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let client = SocketHwdClient::new(&hwd.socket);
+    client.set_goal(Goal::CoolQuiet).await.unwrap();
+    let seq = client.status().await.unwrap().last_event_seq;
+    client.apply_candidate(change(-5)).await.unwrap();
+    let mut session = session_with_trial(seq);
+    session.trial = None;
+    rig.store().save_session(&session).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(client)));
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until_planned(&mut h).await;
+    assert!(hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(hwd.sim.value(&knob()), -5);
+    assert_eq!(counting.count("revert"), 0);
+    assert_eq!(counting.count("apply_candidate"), 0);
 }
 
 #[tokio::test]
@@ -966,7 +1024,7 @@ async fn factory_reset_while_stopped_drops_the_plan() {
 async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     rig.set_key(Key::Missing);
-    let (seq, last) = {
+    let seq = {
         let mut core = hwd.hwd.lock().await;
         core.set_goal(Goal::CoolQuiet).unwrap();
         let seq = core.status().last_event_seq;
@@ -974,10 +1032,20 @@ async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
         hwd.sim.set_metric("cpu.temp_c", 99.0);
         core.tick(Instant::now());
         hwd.sim.set_metric("cpu.temp_c", 50.0);
-        core.apply_candidate(&change(-3), Instant::now()).unwrap();
-        (seq, core.status().last_event_seq)
+        seq
     };
-    rig.store().save_session(&session_with_trial(seq)).unwrap();
+    let client = SocketHwdClient::new(&hwd.socket);
+    let id = client
+        .apply_owned_candidate(change(-3), client.knobs().await.unwrap())
+        .await
+        .unwrap();
+    let last = client.status().await.unwrap().last_event_seq;
+    let mut session = session_with_trial(seq);
+    session.candidate_cleanup = Some(aituner_brain::store::CandidateCleanup {
+        id: id.clone(),
+        failure_note: None,
+    });
+    rig.store().save_session(&session).unwrap();
     let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
@@ -999,7 +1067,7 @@ async fn events_are_saved_before_the_leftover_candidate_is_reverted() {
 
     let stored = stored.lock().unwrap().clone().expect("a revert");
     assert_eq!(stored.last_event_seq, Some(last));
-    assert_eq!(stored.trial, None);
+    assert_eq!(stored.candidate_cleanup.unwrap().id, id);
     assert!(stored.pending_reasons.contains(&ConsultReason::Thermal));
     assert!(!stored.pending_events.is_empty());
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::Thermal)]);
@@ -1351,19 +1419,22 @@ async fn crash_returns_without_hwd_calls() {
 #[tokio::test]
 async fn closing_the_channel_takes_the_candidate_back() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
-    let mut h = rig.spawn(rig.parts(&hwd));
-    h.send(START).await;
-    until_planned(&mut h).await;
-    hwd.hwd
-        .lock()
+    let client = SocketHwdClient::new(&hwd.socket);
+    client.set_goal(Goal::CoolQuiet).await.unwrap();
+    let mut session = session_with_trial(client.status().await.unwrap().last_event_seq);
+    let id = client
+        .apply_owned_candidate(change(-5), client.knobs().await.unwrap())
         .await
-        .apply_candidate(&change(-5), Instant::now())
         .unwrap();
+    session.trial.as_mut().unwrap().candidate_id = Some(id);
+    rig.store().save_session(&session).unwrap();
+    let h = rig.spawn(rig.parts(&hwd));
 
     assert_eq!(h.close().await, ExecOutcome::Stopped);
 
     assert!(!hwd.hwd.lock().await.status().candidate_active);
     assert!(!rig.session().user_stopped);
+    assert_eq!(rig.session().trial.unwrap().candidate_id, None);
 }
 
 #[test]

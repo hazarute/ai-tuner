@@ -2,7 +2,7 @@
 
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Event, EventKind, KnobChange, KnobState, WaitReason};
+use aituner_schema::{Event, EventKind, KnobChange, KnobState, WaitReason};
 
 use crate::store::PendingTrial;
 
@@ -15,7 +15,9 @@ const MAX_PENDING_EVENTS: usize = 50;
 
 pub(super) enum Reconciled {
     /// Work may go on.
-    Ready,
+    Ready {
+        candidate_active: bool,
+    },
     /// The daemon was put back to factory settings; tuning stops.
     Stopped,
     Blocked(Blocked),
@@ -27,14 +29,68 @@ impl Executor {
             Ok(status) => status,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
-        let Some(goal) = self.session.as_ref().map(|s| s.goal) else {
+        let Some(session) = &self.session else {
             return Reconciled::Stopped;
         };
-        // The daemon could not be told the goal at the start. Being stopped
-        // then is left over from before, not a new factory reset.
-        if self.goal_unsent {
-            if status.goal != Some(goal) || status.stopped {
-                if let Err(e) = self.hwd.set_goal(goal).await {
+        let goal = session.goal;
+        let goal_pending = session.goal_pending;
+        // A first session starts from now. A daemon that lost its event log
+        // counts from the beginning again.
+        let since = session
+            .last_event_seq
+            .map_or(status.last_event_seq, |seq| seq.min(status.last_event_seq));
+        let events = match self.hwd.events_since(since).await {
+            Ok(events) => events,
+            Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
+        };
+        // After a crash the candidate was not on the hardware of this boot,
+        // and the daemon's event says what there is to say.
+        let rebooted = events.iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
+            )
+        });
+        let candidate_id = session
+            .trial
+            .as_ref()
+            .and_then(|t| t.candidate_id.as_deref());
+        let owned_trial = candidate_id.is_some();
+        if !rebooted
+            && (!status.candidate_active
+                || (owned_trial && candidate_id == status.candidate_id.as_deref()))
+            && let Err(blocked) = self.judge_unfinished().await
+        {
+            return Reconciled::Blocked(blocked);
+        }
+        if let Some(session) = &mut self.session {
+            session.last_event_seq = Some(since);
+        }
+        self.take_events(&events).await;
+        if owned_trial {
+            // It might have been applied or promoted before the response was
+            // lost. Neither is a passing verdict for the unfinished trial.
+            self.drop_trial(TrialOutcome::Interrupted);
+        }
+        let cleanup = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.candidate_cleanup.is_some());
+        // The event cursor, outcomes and cleanup intent are saved together,
+        // before making any request that could change the hardware.
+        if let Err(blocked) = self.cleanup_candidate().await {
+            return Reconciled::Blocked(blocked);
+        }
+        if cleanup {
+            status = match self.hwd.status().await {
+                Ok(status) => status,
+                Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
+            };
+        }
+        // A failed or deferred start must not change someone else's candidate.
+        if goal_pending {
+            if (status.goal != Some(goal) || status.stopped) && !status.candidate_active {
+                if let Err(e) = self.hwd.set_goal_if_no_candidate(goal).await {
                     return Reconciled::Blocked(self.hwd_blocked(&e));
                 }
                 status = match self.hwd.status().await {
@@ -42,19 +98,18 @@ impl Executor {
                     Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
                 };
             }
-            self.goal_unsent = false;
+            if status.goal == Some(goal)
+                && !status.stopped
+                && let Some(session) = &mut self.session
+            {
+                session.goal_pending = false;
+            }
         }
-        if status.stopped
-            && let Err(blocked) = self.judge_unfinished().await
-        {
-            return Reconciled::Blocked(blocked);
-        }
-        let Some(session) = &mut self.session else {
-            return Reconciled::Stopped;
-        };
         if status.stopped {
-            session.user_stopped = true;
-            session.factory_reset_seen = true;
+            if let Some(session) = &mut self.session {
+                session.user_stopped = true;
+                session.factory_reset_seen = true;
+            }
             return Reconciled::Stopped;
         }
         let unusable = if status.monitor_only {
@@ -70,44 +125,9 @@ impl Executor {
                 hold: Hold::For(self.cfg.hwd_retry),
             });
         }
-
-        // A first session starts from now. A daemon that lost its event log
-        // counts from the beginning again.
-        let since = session
-            .last_event_seq
-            .map_or(status.last_event_seq, |seq| seq.min(status.last_event_seq));
-        session.last_event_seq = Some(since);
-        let events = match self.hwd.events_since(since).await {
-            Ok(events) => events,
-            Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
-        };
-        // After a crash the candidate was not on the hardware of this boot,
-        // and the daemon's event says what there is to say.
-        let rebooted = events.iter().any(|e| {
-            matches!(
-                e.kind,
-                EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
-            )
-        });
-        if !rebooted && let Err(blocked) = self.judge_unfinished().await {
-            return Reconciled::Blocked(blocked);
+        Reconciled::Ready {
+            candidate_active: status.candidate_active,
         }
-        self.take_events(&events).await;
-        // Before anything else is awaited: trials recorded for these events
-        // must not be recorded again if the brain ends here.
-        self.save();
-
-        // A candidate nobody is testing: the brain ended in mid-trial.
-        if status.candidate_active {
-            let reverted = self.hwd.revert().await;
-            self.drop_trial(TrialOutcome::Interrupted);
-            self.save();
-            match reverted {
-                Ok(()) | Err(HwdError::Api(ApiError::NoCandidate)) => {}
-                Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
-            }
-        }
-        Reconciled::Ready
     }
 
     /// Reads the log for an attempt that nobody judged to its end, because
@@ -117,6 +137,9 @@ impl Executor {
         let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
             return Ok(());
         };
+        if trial.apply_unconfirmed {
+            return Ok(());
+        }
         let Some(applied_ms) = trial.applied_ms else {
             return Ok(());
         };
@@ -127,16 +150,20 @@ impl Executor {
             && then != now
         {
             self.drop_trial(TrialOutcome::Interrupted);
-            self.save();
             return Ok(());
         }
         let began = self.clock.now_unix_ms();
         match self.bench.errors_since(applied_ms).await {
-            Ok(errors) if errors.is_empty() => self.forget_apply(),
+            Ok(errors) if errors.is_empty() => {
+                if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+                    trial.applied_ms = None;
+                    trial.applied_boot = None;
+                }
+            }
             Ok(errors) => {
                 let knobs = self.hwd.knobs().await;
                 let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
-                self.fail_trial(&trial, &knobs, 0, &errors, began).await;
+                self.fail_trial(&trial, &knobs, 0, &errors, began);
             }
             Err(e) => eprintln!("brain: cannot look for hardware errors: {e}"),
         }
@@ -193,6 +220,14 @@ impl Executor {
             session.last_event_seq = Some(event.seq);
         }
         let reason = match &event.kind {
+            EventKind::CandidateCrashed { .. }
+                if event.candidate_id.is_some()
+                    && self.session.as_ref().is_some_and(|session| {
+                        session.last_judged_candidate_id == event.candidate_id
+                    }) =>
+            {
+                Some(ConsultReason::Crash)
+            }
             EventKind::CandidateCrashed { values } => {
                 // The only record of the trial that crashed.
                 let changes: Vec<_> = values
@@ -207,12 +242,16 @@ impl Executor {
                         return true;
                     };
                     let base = trial
+                        .filter(|t| {
+                            event.candidate_id.is_none() || t.candidate_id == event.candidate_id
+                        })
                         .and_then(|t| t.base.get(&c.knob))
                         .unwrap_or(&state.lkg);
                     moved_away(&state.spec, *base, c.value)
                 });
                 self.record_trials(&blamed, TrialOutcome::Crashed);
                 self.record_trials(&others, TrialOutcome::Interrupted);
+                self.note_verdict(event.candidate_id.as_deref());
                 self.forget_trial();
                 Some(ConsultReason::Crash)
             }
@@ -255,14 +294,15 @@ impl Executor {
 
     fn forget_trial(&mut self) {
         if let Some(session) = &mut self.session {
-            session.trial = None;
+            session.take_trial();
         }
     }
 
     /// Ends the pending trial, recording its values with `outcome`.
     fn drop_trial(&mut self, outcome: TrialOutcome) {
-        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.take()) {
+        if let Some(trial) = self.session.as_mut().and_then(|s| s.take_trial()) {
             self.record_trials(&trial.changes, outcome);
+            self.note_verdict(trial.candidate_id.as_deref());
         }
     }
 }

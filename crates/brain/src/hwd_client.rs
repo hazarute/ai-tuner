@@ -48,6 +48,13 @@ pub trait HwdClient: Send + Sync {
     fn knobs(&self) -> BoxFuture<'_, Result<Vec<KnobState>, HwdError>>;
     fn telemetry(&self) -> BoxFuture<'_, Result<Vec<Sample>, HwdError>>;
     fn set_goal(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>>;
+    fn set_goal_if_no_candidate(&self, _goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async {
+            Err(HwdError::Protocol(
+                "conditional goal change unsupported".into(),
+            ))
+        })
+    }
     /// Puts `changes` on the hardware on trial.
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>>;
     /// Applies only if the daemon still has exactly the validated knob state.
@@ -61,6 +68,43 @@ pub trait HwdClient: Send + Sync {
                 message: "conditional apply unsupported".into(),
             }))
         })
+    }
+    /// Reserves an identity without writing hardware, so it can be saved first.
+    fn reserve_candidate(&self) -> BoxFuture<'_, Result<String, HwdError>> {
+        Box::pin(async { Err(HwdError::Protocol("owned candidates unsupported".into())) })
+    }
+    fn apply_reserved_candidate(
+        &self,
+        _candidate_id: String,
+        _changes: Vec<KnobChange>,
+        _expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async { Err(HwdError::Protocol("owned candidates unsupported".into())) })
+    }
+    fn apply_owned_candidate(
+        &self,
+        changes: Vec<KnobChange>,
+        expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<String, HwdError>> {
+        Box::pin(async move {
+            let id = self.reserve_candidate().await?;
+            self.apply_reserved_candidate(id.clone(), changes, expected)
+                .await?;
+            Ok(id)
+        })
+    }
+    fn promote_owned(&self, _candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async { Err(HwdError::Protocol("owned candidates unsupported".into())) })
+    }
+    fn revert_owned(&self, _candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async { Err(HwdError::Protocol("owned candidates unsupported".into())) })
+    }
+    fn mark_failed_owned(
+        &self,
+        _candidate_id: String,
+        _note: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        Box::pin(async { Err(HwdError::Protocol("owned candidates unsupported".into())) })
     }
     /// Makes the candidate the last-known-good setting.
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>>;
@@ -155,6 +199,10 @@ impl HwdClient for SocketHwdClient {
         self.command(Request::SetGoal { goal })
     }
 
+    fn set_goal_if_no_candidate(&self, goal: Goal) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::SetGoalIfNoCandidate { goal })
+    }
+
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
         self.command(Request::ApplyCandidate { changes })
     }
@@ -164,7 +212,53 @@ impl HwdClient for SocketHwdClient {
         changes: Vec<KnobChange>,
         expected: Vec<KnobState>,
     ) -> BoxFuture<'_, Result<(), HwdError>> {
+        let expected = expected
+            .iter()
+            .map(aituner_schema::knob::GuardKnob::from)
+            .collect();
         self.command(Request::ApplyCandidateIfUnchanged { changes, expected })
+    }
+
+    fn reserve_candidate(&self) -> BoxFuture<'_, Result<String, HwdError>> {
+        Box::pin(async move {
+            match self.call(Request::ReserveCandidate).await? {
+                Response::CandidateReserved { candidate_id } => Ok(candidate_id),
+                other => Err(unexpected(&other)),
+            }
+        })
+    }
+
+    fn apply_reserved_candidate(
+        &self,
+        candidate_id: String,
+        changes: Vec<KnobChange>,
+        expected: Vec<KnobState>,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        let expected = expected
+            .iter()
+            .map(aituner_schema::knob::GuardKnob::from)
+            .collect();
+        self.command(Request::ApplyOwnedCandidateIfUnchanged {
+            candidate_id,
+            changes,
+            expected,
+        })
+    }
+
+    fn promote_owned(&self, candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::PromoteOwnedCandidate { candidate_id })
+    }
+
+    fn revert_owned(&self, candidate_id: String) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::RevertOwnedCandidate { candidate_id })
+    }
+
+    fn mark_failed_owned(
+        &self,
+        candidate_id: String,
+        note: String,
+    ) -> BoxFuture<'_, Result<(), HwdError>> {
+        self.command(Request::MarkOwnedCandidateFailed { candidate_id, note })
     }
 
     fn promote(&self) -> BoxFuture<'_, Result<(), HwdError>> {

@@ -469,6 +469,8 @@ fn waiting_for_idle(session: &mut Session) {
         interruptions: 0,
         applied_ms: None,
         applied_boot: None,
+        candidate_id: None,
+        apply_unconfirmed: false,
     });
 }
 
@@ -539,6 +541,8 @@ async fn an_error_blamed_on_a_candidate_is_not_blamed_on_what_is_kept() {
         interruptions: 0,
         applied_ms: None,
         applied_boot: None,
+        candidate_id: None,
+        apply_unconfirmed: false,
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -624,6 +628,8 @@ async fn unjudged_from_boot_a(now: &str) -> (Watched, ExecHarness) {
         interruptions: 0,
         applied_ms: Some(START_MS),
         applied_boot: Some("a".into()),
+        candidate_id: None,
+        apply_unconfirmed: false,
     });
     w.rig.clock.advance(Duration::from_secs(60));
     let mut bench = ScriptedBench::new(Vec::new());
@@ -672,6 +678,8 @@ async fn the_boot_is_saved_with_the_apply_time() {
         interruptions: 0,
         applied_ms: None,
         applied_boot: None,
+        candidate_id: None,
+        apply_unconfirmed: false,
     });
     let saved = saved_at(&w, "apply_candidate");
     let mut bench = ScriptedBench::new(Vec::new());
@@ -750,6 +758,8 @@ async fn an_error_logged_during_a_read_is_not_skipped() {
             interruptions: 0,
             applied_ms: None,
             applied_boot: None,
+            candidate_id: None,
+            apply_unconfirmed: false,
         });
         let mut bench = ScriptedBench::new(Vec::new());
         let (log, clock) = (bench.log(), w.rig.clock.clone());

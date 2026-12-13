@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ApiError;
 use crate::event::Event;
 use crate::goal::Goal;
-use crate::knob::{KnobChange, KnobState};
+use crate::knob::{GuardKnob, KnobChange, KnobState};
 use crate::telemetry::Sample;
 
 /// One request line sent by a client.
@@ -29,12 +29,31 @@ pub enum Request {
     SetGoal {
         goal: Goal,
     },
+    SetGoalIfNoCandidate {
+        goal: Goal,
+    },
     ApplyCandidate {
         changes: Vec<KnobChange>,
     },
     ApplyCandidateIfUnchanged {
         changes: Vec<KnobChange>,
-        expected: Vec<KnobState>,
+        expected: Vec<GuardKnob>,
+    },
+    ReserveCandidate,
+    ApplyOwnedCandidateIfUnchanged {
+        candidate_id: String,
+        changes: Vec<KnobChange>,
+        expected: Vec<GuardKnob>,
+    },
+    PromoteOwnedCandidate {
+        candidate_id: String,
+    },
+    RevertOwnedCandidate {
+        candidate_id: String,
+    },
+    MarkOwnedCandidateFailed {
+        candidate_id: String,
+        note: String,
     },
     PromoteCandidate,
     RevertToLkg,
@@ -93,6 +112,9 @@ pub enum Response {
         events: Vec<Event>,
     },
     Watchdog(WatchdogStatus),
+    CandidateReserved {
+        candidate_id: String,
+    },
     Done,
 }
 
@@ -116,6 +138,8 @@ pub struct Status {
     pub guard_tripped: bool,
     pub stopped: bool,
     pub candidate_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
     pub hardware_id: String,
     pub last_event_seq: u64,
     #[serde(default = "default_real_hardware")]
@@ -192,6 +216,7 @@ mod tests {
         let ev = Event {
             seq: 3,
             at_unix_ms: 0,
+            candidate_id: None,
             kind: EventKind::CandidateReverted {
                 reason: RevertReason::Thermal,
             },
@@ -287,6 +312,15 @@ mod tests {
             Request::ReadTelemetry,
             Request::SetGoal {
                 goal: Goal::PushLimits,
+            },
+            Request::SetGoalIfNoCandidate {
+                goal: Goal::PushLimits,
+            },
+            Request::ReserveCandidate,
+            Request::ApplyOwnedCandidateIfUnchanged {
+                candidate_id: "candidate".into(),
+                changes: Vec::new(),
+                expected: Vec::new(),
             },
             Request::ApplyCandidate {
                 changes: vec![KnobChange {
@@ -434,6 +468,7 @@ mod tests {
             round_trip(&Event {
                 seq: i as u64,
                 at_unix_ms: 1_700_000_000_000,
+                candidate_id: Some("candidate".into()),
                 kind,
             });
         }
@@ -448,6 +483,7 @@ mod tests {
                 guard_tripped: true,
                 stopped: false,
                 candidate_active: true,
+                candidate_id: Some("candidate".into()),
                 hardware_id: "hw".into(),
                 last_event_seq: u64::MAX,
                 real_hardware: true,
@@ -464,10 +500,14 @@ mod tests {
                 events: vec![Event {
                     seq: 9,
                     at_unix_ms: 5,
+                    candidate_id: None,
                     kind: EventKind::HeartbeatLost,
                 }],
             }),
             ResponseBody::Ok(Response::Watchdog(sample_watchdog())),
+            ResponseBody::Ok(Response::CandidateReserved {
+                candidate_id: "candidate".into(),
+            }),
             ResponseBody::Ok(Response::Done),
             ResponseBody::Err(ApiError::NoGoal),
             ResponseBody::Err(ApiError::Sleeping),

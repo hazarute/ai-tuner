@@ -6,7 +6,7 @@ use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobState, Rejection};
 
 use super::consult::finish;
-use super::trial::{Attempt, all_kept};
+use super::trial::Attempt;
 use super::{Executor, add_reason};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
@@ -14,7 +14,7 @@ use crate::store::PendingTrial;
 
 impl Executor {
     /// Ends a trial whose run saw a wrong computation or a hardware error.
-    pub(super) async fn condemn(
+    pub(super) fn condemn(
         &mut self,
         trial: &PendingTrial,
         knobs: &[KnobState],
@@ -33,8 +33,7 @@ impl Executor {
             seen.mismatches,
             &seen.kernel_errors,
             run_began_ms,
-        )
-        .await;
+        );
     }
 
     /// Looks for hardware errors logged since the candidate went on, which
@@ -54,14 +53,12 @@ impl Executor {
         }
         match read {
             Ok(errors) => {
-                self.fail_trial(on.trial, on.knobs, 0, &errors, began).await;
+                self.fail_trial(on.trial, on.knobs, 0, &errors, began);
             }
             // As little a verdict as a run that could not be made.
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
                 self.break_trial(ConsultReason::ErrorEvent);
-                self.save();
-                self.revert_candidate().await;
             }
         }
         false
@@ -93,16 +90,18 @@ impl Executor {
                 return false;
             }
         };
-        if !self.note_events_of_trial(trial, on.knobs, &events).await {
-            // A factory reset or a crash took the trial with it.
-            self.clear_of_errors(on).await;
+        if !self.note_events_of_trial(trial, on.knobs, &events) {
             return false;
         }
 
-        if seen.interrupted == Some(Interrupt::HwdReverted) || !status.candidate_active {
+        if seen.interrupted == Some(Interrupt::HwdReverted)
+            || status.candidate_id != trial.candidate_id
+            || !status.candidate_active
+        {
             if !self.clear_of_errors(on).await {
                 return false;
             }
+            self.note_verdict(trial.candidate_id.as_deref());
             let thermal = events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
@@ -123,8 +122,7 @@ impl Executor {
         if demanding {
             let began = self.clock.now_unix_ms();
             if self.clear_of_errors(on).await {
-                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors, began)
-                    .await;
+                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors, began);
             }
             false
         } else if self.inbox.is_pending() {
@@ -137,7 +135,7 @@ impl Executor {
 
     /// Notes what the daemon logged during the run. `false` means the trial
     /// is gone with it, as after a factory reset.
-    async fn note_events_of_trial(
+    fn note_events_of_trial(
         &mut self,
         trial: &PendingTrial,
         knobs: &[KnobState],
@@ -160,16 +158,16 @@ impl Executor {
             return false;
         };
         let goes_on = !crashed && session.plan.is_some();
-        if goes_on {
-            session.trial = Some(trial.clone());
+        session.trial = Some(trial.clone());
+        if !goes_on {
+            session.take_trial();
         }
-        self.save();
         goes_on
     }
 
     /// Ends the trial as failed and marks a candidate still on the hardware.
     /// Only a value that moved away from stability can be blamed.
-    pub(super) async fn fail_trial(
+    pub(super) fn fail_trial(
         &mut self,
         trial: &PendingTrial,
         knobs: &[KnobState],
@@ -197,58 +195,49 @@ impl Executor {
             });
         self.record_trials(&others, TrialOutcome::Interrupted);
         self.record_trials(&blamed, outcome);
+        self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         self.checked_log(look_began_ms, errors);
         self.end_trial(ConsultReason::ErrorEvent);
-        self.save();
-        // The daemon may have taken it back already.
-        if let Ok(status) = self.hwd.status().await
-            && !status.candidate_active
+        if let Some(cleanup) = self
+            .session
+            .as_mut()
+            .and_then(|s| s.candidate_cleanup.as_mut())
         {
-            return;
-        }
-        // A candidate that stays is taken back by the reconciliation.
-        if let Err(e) = self.hwd.mark_failed(note.into()).await {
-            eprintln!("brain: cannot mark the candidate as failed: {e}");
+            cleanup.failure_note = Some(note.into());
         }
     }
 
     /// Makes the candidate that passed the last-known-good setting.
     pub(super) async fn keep(&mut self, trial: PendingTrial) {
-        let error = match self.hwd.promote().await {
+        let Some(id) = trial.candidate_id.clone() else {
+            self.break_trial(ConsultReason::Interrupted);
+            return;
+        };
+        let error = match self.hwd.promote_owned(id).await {
             Ok(()) => return self.pass(&trial),
             Err(error) => error,
         };
         eprintln!("brain: cannot keep the candidate: {error}");
+        self.note_verdict(trial.candidate_id.as_deref());
         match error {
             HwdError::Api(ApiError::KnobRejected {
                 knob,
                 rejection: rejection @ Rejection::MarginTooSmall { .. },
             }) => {
-                self.revert_candidate().await;
                 self.refuse_by_daemon(&trial, &knob, rejection);
             }
             _ => {
-                // No candidate and the values in place: the daemon did keep
-                // them, only its answer was lost or incomplete.
-                let gone = matches!(
-                    self.hwd.revert().await,
-                    Err(HwdError::Api(ApiError::NoCandidate))
-                );
-                if gone
-                    && let Ok(knobs) = self.hwd.knobs().await
-                    && all_kept(&trial.changes, &knobs)
-                {
-                    self.pass(&trial);
-                } else {
-                    self.break_trial(ConsultReason::ErrorEvent);
-                }
+                // Matching LKG values cannot prove who promoted them.
+                self.record_trials(&trial.changes, TrialOutcome::Interrupted);
+                self.break_trial(ConsultReason::Interrupted);
             }
         }
     }
 
     fn pass(&mut self, trial: &PendingTrial) {
         self.record_trials(&trial.changes, TrialOutcome::Passed);
+        self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         if let Some(session) = &mut self.session {
             for knob in &trial.done_after {

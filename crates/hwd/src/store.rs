@@ -108,6 +108,8 @@ pub enum FailuresMarker {
 pub struct CandidateFile {
     #[serde(default)]
     pub hardware_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
     pub base: BTreeMap<KnobId, i32>,
     pub values: BTreeMap<KnobId, i32>,
     #[serde(default)]
@@ -429,6 +431,14 @@ impl EventLog {
     /// log is poisoned: every later push fails without writing until the log is
     /// reopened with [`EventLog::open`] or [`EventLog::open_with_limit`].
     pub fn push(&mut self, kind: EventKind) -> io::Result<Event> {
+        self.push_with_candidate(kind, None)
+    }
+
+    pub(crate) fn push_with_candidate(
+        &mut self,
+        kind: EventKind,
+        candidate_id: Option<String>,
+    ) -> io::Result<Event> {
         if self.poisoned {
             return Err(io::Error::other(
                 "event log is unusable after an earlier write failure; reopen it",
@@ -441,6 +451,7 @@ impl EventLog {
         let ev = Event {
             seq: self.last_seq + 1,
             at_unix_ms,
+            candidate_id,
             kind,
         };
         let mut line = serde_json::to_string(&ev)?;
@@ -524,6 +535,7 @@ mod tests {
 
         let file = CandidateFile {
             hardware_id: Some("sim-1".into()),
+            candidate_id: Some("candidate".into()),
             base: values(-5),
             values: values(-7),
             dirs: BTreeMap::from([(knob("cpu.co.core0"), Direction::Increase)]),
@@ -541,6 +553,7 @@ mod tests {
             store.read_json(CANDIDATE),
             ReadOutcome::Ok(CandidateMarker::Based(CandidateFile {
                 hardware_id: None,
+                candidate_id: None,
                 base: values(-5),
                 values: values(-7),
                 dirs: BTreeMap::new(),
@@ -766,6 +779,7 @@ mod tests {
             let ev = Event {
                 seq,
                 at_unix_ms: 1,
+                candidate_id: None,
                 kind: EventKind::HeartbeatLost,
             };
             text.push_str(&serde_json::to_string(&ev).unwrap());
@@ -989,6 +1003,7 @@ mod tests {
                 let ev = Event {
                     seq,
                     at_unix_ms: 1,
+                    candidate_id: None,
                     kind: EventKind::HeartbeatLost,
                 };
                 text.push_str(&serde_json::to_string(&ev).unwrap());

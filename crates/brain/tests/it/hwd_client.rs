@@ -57,6 +57,45 @@ async fn hello_and_knobs_over_socket() {
 }
 
 #[tokio::test]
+async fn owned_candidate_socket_rejects_replaced_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+    let client = SocketHwdClient::new(&d.socket);
+    client.set_goal(Goal::CoolPerformance).await.unwrap();
+    let id = client
+        .apply_owned_candidate(change(-5), client.knobs().await.unwrap())
+        .await
+        .unwrap();
+    client.revert().await.unwrap();
+    client.apply_candidate(change(-5)).await.unwrap();
+    assert!(matches!(
+        client.promote_owned(id).await,
+        Err(HwdError::Api(ApiError::StateChanged))
+    ));
+    assert!(client.status().await.unwrap().candidate_active);
+}
+
+#[tokio::test]
+async fn canceling_a_reservation_prevents_a_late_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+    let client = SocketHwdClient::new(&d.socket);
+    client.set_goal(Goal::CoolPerformance).await.unwrap();
+    let expected = client.knobs().await.unwrap();
+    let id = client.reserve_candidate().await.unwrap();
+    client.revert_owned(id.clone()).await.unwrap();
+
+    assert!(matches!(
+        client
+            .apply_reserved_candidate(id, change(-5), expected)
+            .await,
+        Err(HwdError::Api(ApiError::StateChanged))
+    ));
+    assert!(!client.status().await.unwrap().candidate_active);
+    assert_eq!(current(&client).await, 0);
+}
+
+#[tokio::test]
 async fn apply_promote_revert_cycle() {
     let dir = tempfile::tempdir().unwrap();
     let d = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;

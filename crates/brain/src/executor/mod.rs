@@ -151,10 +151,8 @@ pub struct Executor {
     /// Kept until the next start or until the provider refuses us.
     provider: Option<Arc<dyn Provider>>,
     inbox: Inbox,
-    /// The daemon has not yet taken the goal of the last start.
-    goal_unsent: bool,
-    /// A candidate may be on the hardware although tuning is stopped.
-    revert_owed: bool,
+    /// Trial history is committed together with the session that judged it.
+    trial_records: Vec<TrialRecord>,
     /// The wait a failed call to the model asked for, and when it began.
     /// While monitoring the loop goes on and must not ask again before.
     model_wait: Option<(Blocked, u64)>,
@@ -195,11 +193,10 @@ impl Executor {
             cfg,
             status,
             cores,
-            revert_owed: session.as_ref().is_some_and(|s| s.user_stopped),
+            trial_records: Vec::new(),
             session,
             provider: None,
             inbox: Inbox::default(),
-            goal_unsent: false,
             model_wait: None,
             broken_trials: 0,
             last_explain: None,
@@ -229,7 +226,7 @@ impl Executor {
                 self.handle(command).await;
             }
             if self.inbox.is_closed() {
-                self.revert_candidate().await;
+                self.revert_trial_candidate().await;
                 self.save();
                 return ExecOutcome::Stopped;
             }
@@ -245,27 +242,28 @@ impl Executor {
     }
 
     async fn stay_stopped(&mut self) {
-        if self.revert_owed {
-            self.revert_owed = !self.revert_candidate().await;
+        if let Some(session) = &mut self.session {
+            session.take_trial();
         }
+        let settled = self.revert_trial_candidate().await;
         self.publish(Stage::Stopped, None);
-        if self.revert_owed {
-            self.sleep(self.cfg.hwd_retry).await;
-        } else {
+        if settled {
             self.inbox.wait().await;
+        } else {
+            self.sleep(self.cfg.hwd_retry).await;
         }
     }
 
     /// One step of the work of a running session.
     async fn step(&mut self) -> Result<(), MachineCrashed> {
-        match self.reconcile().await {
-            Reconciled::Ready => {}
+        let candidate_active = match self.reconcile().await {
+            Reconciled::Ready { candidate_active } => candidate_active,
             Reconciled::Stopped => return Ok(()),
             Reconciled::Blocked(blocked) => {
                 self.wait(blocked).await;
                 return Ok(());
             }
-        }
+        };
         let Some(session) = &self.session else {
             return Ok(());
         };
@@ -289,7 +287,7 @@ impl Executor {
                     return Ok(());
                 }
             }
-            return self.run_trial().await;
+            return self.run_trial(candidate_active).await;
         }
         if planless || reasons {
             if monitoring && let Some(blocked) = self.model_still_blocked() {
@@ -332,12 +330,15 @@ impl Executor {
         self.inbox.unless_command(clock.sleep(delay)).await;
     }
 
-    fn save(&self) {
+    fn save(&mut self) -> bool {
         if let Some(session) = &self.session
-            && let Err(e) = self.store.save_session(session)
+            && let Err(e) = self.store.save_progress(session, &self.trial_records)
         {
             eprintln!("brain: cannot save the session: {e}");
+            return false;
         }
+        self.trial_records.clear();
+        true
     }
 
     /// Saves the session in its new stage and tells whoever watches.
@@ -390,6 +391,8 @@ impl Executor {
         if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
             trial.applied_ms = None;
             trial.applied_boot = None;
+            trial.candidate_id = None;
+            trial.apply_unconfirmed = false;
         }
     }
 
@@ -399,22 +402,25 @@ impl Executor {
         }
     }
 
-    fn record_trials(&self, changes: &[KnobChange], outcome: TrialOutcome) {
+    fn record_trials(&mut self, changes: &[KnobChange], outcome: TrialOutcome) {
         let Some(session) = &self.session else {
             return;
         };
         let at_unix_ms = self.clock.now_unix_ms();
         for change in changes {
-            let record = TrialRecord {
+            self.trial_records.push(TrialRecord {
                 goal: session.goal,
                 knob: change.knob.clone(),
                 value: change.value,
                 outcome,
                 at_unix_ms,
-            };
-            if let Err(e) = self.store.record_trial(&record) {
-                eprintln!("brain: cannot record a trial: {e}");
-            }
+            });
+        }
+    }
+
+    fn note_verdict(&mut self, candidate_id: Option<&str>) {
+        if let (Some(session), Some(id)) = (&mut self.session, candidate_id) {
+            session.last_judged_candidate_id = Some(id.to_owned());
         }
     }
 }

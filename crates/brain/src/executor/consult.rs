@@ -65,7 +65,7 @@ impl Executor {
                 return;
             }
             Err(failure) => {
-                self.revert_candidate().await;
+                self.revert_trial_candidate().await;
                 match failure {
                     AskFailure::Answer(e) => {
                         eprintln!("brain: unusable decision: {e}");
@@ -216,6 +216,8 @@ impl Executor {
                 interruptions: 0,
                 applied_ms: None,
                 applied_boot: None,
+                candidate_id: None,
+                apply_unconfirmed: false,
             });
         }
 

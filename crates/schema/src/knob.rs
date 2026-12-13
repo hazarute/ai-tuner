@@ -59,6 +59,32 @@ pub struct KnobState {
     pub effective_max: i32,
 }
 
+/// Compact, lossless projection of the state used by trial guards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardKnob(
+    pub KnobId,
+    pub i32,
+    pub i32,
+    pub i32,
+    pub i32,
+    pub i32,
+    pub Direction,
+);
+
+impl From<&KnobState> for GuardKnob {
+    fn from(state: &KnobState) -> Self {
+        Self(
+            state.spec.id.clone(),
+            state.factory,
+            state.current,
+            state.lkg,
+            state.effective_min,
+            state.effective_max,
+            state.spec.stable_direction,
+        )
+    }
+}
+
 /// Request to set one knob to an integer value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnobChange {

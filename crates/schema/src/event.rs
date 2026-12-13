@@ -164,6 +164,9 @@ impl EventKind {
 pub struct Event {
     pub seq: u64,
     pub at_unix_ms: u64,
+    /// The identity of an owned candidate recovered from its crash marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
     #[serde(flatten)]
     pub kind: EventKind,
 }

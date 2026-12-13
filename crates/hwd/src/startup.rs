@@ -582,6 +582,10 @@ impl Hwd {
                     file: store::CANDIDATE.into(),
                 });
             } else if unclean {
+                let candidate_id = match &marker {
+                    Some(CandidateMarker::Based(file)) => file.candidate_id.clone(),
+                    _ => None,
+                };
                 let changes = marker
                     .map(|m| m.own_changes(saved_factory, plain_base))
                     .unwrap_or_default();
@@ -599,7 +603,12 @@ impl Hwd {
                     .collect();
                 self.add_failures(failed);
                 self.save_failures()?;
-                self.log(EventKind::CandidateCrashed { values });
+                if let Err(e) = self
+                    .events
+                    .push_with_candidate(EventKind::CandidateCrashed { values }, candidate_id)
+                {
+                    eprintln!("hwd: cannot record event: {e}");
+                }
             } else {
                 self.log(EventKind::CandidateDiscardedOnShutdown);
             }
@@ -1073,6 +1082,7 @@ mod tests {
         values.insert(k(C4), -10);
         let marker = CandidateFile {
             hardware_id: Some("other-cpu+other-gpu".into()),
+            candidate_id: None,
             base,
             values,
             dirs: BTreeMap::new(),
@@ -1259,6 +1269,7 @@ mod tests {
                 store::CANDIDATE,
                 &CandidateFile {
                     hardware_id: Some(SIM_ID.into()),
+                    candidate_id: None,
                     base,
                     values,
                     dirs: BTreeMap::new(),
@@ -1290,6 +1301,7 @@ mod tests {
         values.insert(k("cpu.co.core7"), 2);
         let (dir, h) = boot_after_crash_with_marker(&CandidateFile {
             hardware_id: None,
+            candidate_id: None,
             base,
             values,
             dirs: BTreeMap::new(),

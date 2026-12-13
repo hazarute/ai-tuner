@@ -151,6 +151,25 @@ fn knob_current(knobs: &Value, id: &str) -> i64 {
         .unwrap()
 }
 
+fn guard_snapshot(knobs: &Value) -> Vec<Value> {
+    knobs["knobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            json!([
+                k["spec"]["id"],
+                k["factory"],
+                k["current"],
+                k["lkg"],
+                k["effective_min"],
+                k["effective_max"],
+                k["spec"]["stable_direction"]
+            ])
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn automatic_candidate_rejects_intervening_manual_change() {
     let f = serve_default().await;
@@ -165,7 +184,7 @@ async fn automatic_candidate_rejects_intervening_manual_change() {
         .call(json!({
             "type": "apply_candidate_if_unchanged",
             "changes": [{"knob": C3, "value": -5}],
-            "expected": snapshot["knobs"]
+            "expected": guard_snapshot(&snapshot)
         }))
         .await;
     assert_eq!(response["err"]["code"], "state_changed", "{response}");
@@ -188,7 +207,7 @@ async fn automatic_boost_rejects_intervening_manual_decrease() {
         .call(json!({
             "type": "apply_candidate_if_unchanged",
             "changes": [{"knob": BOOST, "value": 25}],
-            "expected": snapshot["knobs"]
+            "expected": guard_snapshot(&snapshot)
         }))
         .await;
     assert_eq!(response["err"]["code"], "state_changed", "{response}");

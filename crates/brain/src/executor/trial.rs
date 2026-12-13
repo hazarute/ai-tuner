@@ -171,7 +171,10 @@ impl Executor {
 
     /// Tries the pending changes: every run of the phase on them, then they
     /// are kept.
-    pub(super) async fn run_trial(&mut self) -> Result<(), MachineCrashed> {
+    pub(super) async fn run_trial(
+        &mut self,
+        mut candidate_active: bool,
+    ) -> Result<(), MachineCrashed> {
         let Some(session) = &self.session else {
             return Ok(());
         };
@@ -244,7 +247,9 @@ impl Executor {
             };
             // The wait can take long: what happened meanwhile comes first.
             match self.reconcile().await {
-                Reconciled::Ready => {}
+                Reconciled::Ready {
+                    candidate_active: active,
+                } => candidate_active = active,
                 Reconciled::Stopped => return Ok(()),
                 Reconciled::Blocked(blocked) => {
                     drop(hold);
@@ -282,12 +287,6 @@ impl Executor {
                 self.hold_back(blocked).await;
                 return Ok(());
             }
-        }
-        self.publish(Stage::Testing, None);
-        // Taken before the look at the log, so that no time falls between.
-        let applied_ms = self.clock.now_unix_ms();
-        if !self.clear_to_apply().await {
-            return Ok(());
         }
         // Recheck the hardware classification and current values immediately
         // before applying, including trials restored from a saved session.
@@ -356,12 +355,24 @@ impl Executor {
         {
             return Ok(());
         }
-        let trial = PendingTrial {
+        if candidate_active {
+            drop(hold);
+            self.wait(self.hwd_blocked(&HwdError::Api(ApiError::StateChanged)))
+                .await;
+            return Ok(());
+        }
+        self.publish(Stage::Testing, None);
+        // Taken before the look at the log, so that no time falls between.
+        let applied_ms = self.clock.now_unix_ms();
+        if !self.clear_to_apply().await {
+            return Ok(());
+        }
+        let mut trial = PendingTrial {
             applied_ms: Some(applied_ms),
             applied_boot: self.bench.boot_id(),
             ..trial
         };
-        if let Err(not_applied) = self.apply(&trial, &knobs).await {
+        if let Err(not_applied) = self.apply(&mut trial, &knobs).await {
             drop(hold);
             match not_applied {
                 NotApplied::Settled => {}
@@ -439,11 +450,9 @@ impl Executor {
     /// A command comes first: the candidate goes and the trial is begun again
     /// after it. A stop takes the candidate back itself.
     pub(super) async fn give_way(&mut self, on: Attempt<'_>) {
-        if self.clear_of_errors(on).await
-            && !self.inbox.stop_queued()
-            && self.revert_candidate().await
-        {
-            self.forget_apply();
+        if self.clear_of_errors(on).await && !self.inbox.stop_queued() {
+            self.retire_attempt();
+            self.revert_trial_candidate().await;
         }
     }
 
@@ -481,7 +490,7 @@ impl Executor {
         if let Ok(seen) = &result
             && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
         {
-            self.condemn(on.trial, on.knobs, seen, began).await;
+            self.condemn(on.trial, on.knobs, seen, began);
             return Ok(false);
         }
         if interrupted == Some(Interrupt::UserReturned) {
@@ -499,7 +508,6 @@ impl Executor {
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
                 if self.clear_of_errors(on).await {
-                    self.revert_candidate().await;
                     self.break_trial(ConsultReason::ErrorEvent);
                 }
                 Ok(false)
@@ -510,27 +518,63 @@ impl Executor {
     /// Puts the changes on the hardware.
     async fn apply(
         &mut self,
-        trial: &PendingTrial,
+        trial: &mut PendingTrial,
         expected: &[KnobState],
     ) -> Result<(), NotApplied> {
-        // Saved first: the brain may end while the daemon is applying.
+        let candidate_id = match self.hwd.reserve_candidate().await {
+            Ok(id) => id,
+            Err(error) => return Err(NotApplied::Blocked(self.hwd_blocked(&error))),
+        };
+        trial.candidate_id = Some(candidate_id.clone());
+        // The daemon may apply even if the reply never reaches us.
         if let Some(session) = &mut self.session {
-            session.trial = Some(trial.clone());
+            session.trial = Some(PendingTrial {
+                apply_unconfirmed: true,
+                ..trial.clone()
+            });
         }
-        self.save();
+        if !self.save() {
+            // No apply was sent. Keep the proposed trial to try once storage
+            // is available, and cancel the unused reservation.
+            self.retire_attempt();
+            return Err(NotApplied::Blocked(self.bench_blocked()));
+        }
+        if self.inbox.is_pending() {
+            self.retire_attempt();
+            return Err(NotApplied::Settled);
+        }
         let applied = self
             .hwd
-            .apply_candidate_if_unchanged(trial.changes.clone(), expected.to_vec())
+            .apply_reserved_candidate(
+                candidate_id.clone(),
+                trial.changes.clone(),
+                expected.to_vec(),
+            )
             .await;
-        let Err(error) = applied else {
-            if let Some(session) = &mut self.session {
-                session.rejected_only_consults = 0;
+        let error = match applied {
+            Ok(()) => {
+                if let Some(session) = &mut self.session {
+                    session.rejected_only_consults = 0;
+                    session.trial = Some(trial.clone());
+                }
+                return if self.save() {
+                    Ok(())
+                } else {
+                    self.break_trial(ConsultReason::ErrorEvent);
+                    // The reservation was saved before apply. A rollback is
+                    // safe even while the verdict store is unavailable.
+                    if let Err(error) = self.hwd.revert_owned(candidate_id).await {
+                        eprintln!("brain: cannot take the unsaved attempt back: {error}");
+                    }
+                    Err(NotApplied::Blocked(self.bench_blocked()))
+                };
             }
-            self.save();
-            return Ok(());
+            Err(error) => error,
         };
         eprintln!("brain: the candidate was not applied: {error}");
-        self.forget_apply();
+        // Move the reservation into cleanup even if the daemon rejected the
+        // request: an ambiguous reply cannot prove that the write did not run.
+        self.retire_attempt();
         // The status may not show it, so the next try must not follow at
         // once.
         let unusable = |reason| {
@@ -548,7 +592,7 @@ impl Executor {
                 if let Some(session) = &mut self.session {
                     session.user_stopped = true;
                     session.factory_reset_seen = true;
-                    session.trial = None;
+                    session.take_trial();
                 }
                 NotApplied::Settled
             }
@@ -562,11 +606,23 @@ impl Executor {
                 NotApplied::Blocked(self.hwd_blocked(&error))
             }
             HwdError::Api(_) | HwdError::Protocol(_) => {
-                self.revert_candidate().await;
                 self.break_trial(ConsultReason::ErrorEvent);
                 NotApplied::Settled
             }
         })
+    }
+
+    /// Cancels the current attempt while retaining its proposal for retry.
+    fn retire_attempt(&mut self) {
+        if let Some(session) = &mut self.session
+            && let Some(mut pending) = session.take_trial()
+        {
+            pending.candidate_id = None;
+            pending.applied_ms = None;
+            pending.applied_boot = None;
+            pending.apply_unconfirmed = false;
+            session.trial = Some(pending);
+        }
     }
 
     /// The daemon refused a value of the trial.
@@ -598,7 +654,7 @@ impl Executor {
     /// Drops the trial and tells the model why at the next consultation.
     fn refuse_trial(&mut self, refused: Vec<Rejected>) {
         if let Some(session) = &mut self.session {
-            session.trial = None;
+            session.take_trial();
             session.pending_rejections.extend(refused);
             count_rejected(session);
         }
@@ -608,7 +664,6 @@ impl Executor {
     /// its exam: nothing is applied, and a candidate left on the hardware is
     /// taken off. Whoever asks next is told it did not happen.
     pub(super) async fn drop_trial_of_failed_model(&mut self) {
-        self.revert_candidate().await;
         let applied = self
             .session
             .as_ref()
@@ -617,13 +672,19 @@ impl Executor {
             .map(|t| t.changes.clone());
         if let Some(changes) = applied {
             self.record_trials(&changes, TrialOutcome::Interrupted);
+            let id = self
+                .session
+                .as_ref()
+                .and_then(|s| s.trial.as_ref()?.candidate_id.clone());
+            self.note_verdict(id.as_deref());
         }
         self.end_trial(ConsultReason::ErrorEvent);
+        self.revert_trial_candidate().await;
     }
 
     pub(super) fn end_trial(&mut self, reason: ConsultReason) {
         if let Some(session) = &mut self.session {
-            session.trial = None;
+            session.take_trial();
             add_reason(&mut session.pending_reasons, reason);
         }
     }
@@ -636,7 +697,7 @@ impl Executor {
         if self.broken_trials < MAX_BROKEN_TRIALS {
             self.end_trial(reason);
         } else if let Some(session) = &mut self.session {
-            session.trial = None;
+            session.take_trial();
         }
     }
 
@@ -645,17 +706,18 @@ impl Executor {
         if !self.clear_of_errors(on).await {
             return;
         }
-        if self.revert_candidate().await {
-            self.forget_apply();
-        }
         self.record_trials(&on.trial.changes, TrialOutcome::Interrupted);
+        self.note_verdict(on.trial.candidate_id.as_deref());
         let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
             return;
         };
         pending.interruptions = pending.interruptions.saturating_add(1);
         if pending.interruptions >= MAX_INTERRUPTIONS {
             self.end_trial(ConsultReason::Interrupted);
+        } else {
+            self.retire_attempt();
         }
+        self.revert_trial_candidate().await;
     }
 }
 
@@ -665,13 +727,4 @@ fn refusal(change: &KnobChange, reason: RejectReason) -> Rejected {
         value: change.value,
         reason,
     }
-}
-
-/// Whether every value of `changes` is last-known-good in `knobs`.
-pub(super) fn all_kept(changes: &[KnobChange], knobs: &[KnobState]) -> bool {
-    changes.iter().all(|change| {
-        knobs
-            .iter()
-            .any(|k| k.spec.id == change.knob && k.lkg == change.value)
-    })
 }

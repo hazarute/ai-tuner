@@ -146,6 +146,8 @@ pub struct Session {
     pub goal: Goal,
     pub test_mode: TestMode,
     pub user_stopped: bool,
+    #[serde(default)]
+    pub goal_pending: bool,
     pub plan: Option<Plan>,
     pub phase_index: usize,
     pub done_knobs: Vec<KnobId>,
@@ -157,6 +159,12 @@ pub struct Session {
     pub pending_events: Vec<EventBrief>,
     pub pending_rejections: Vec<Rejected>,
     pub trial: Option<PendingTrial>,
+    /// An owned candidate still to be taken back, even if the trial is over.
+    #[serde(default)]
+    pub candidate_cleanup: Option<CandidateCleanup>,
+    /// The last owned attempt with a verdict, even if a late crash is reported.
+    #[serde(default)]
+    pub last_judged_candidate_id: Option<String>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
@@ -175,6 +183,7 @@ impl Session {
             goal,
             test_mode,
             user_stopped: false,
+            goal_pending: false,
             plan: None,
             phase_index: 0,
             done_knobs: Vec::new(),
@@ -186,6 +195,8 @@ impl Session {
             pending_events: Vec::new(),
             pending_rejections: Vec::new(),
             trial: None,
+            candidate_cleanup: None,
+            last_judged_candidate_id: None,
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
@@ -201,7 +212,7 @@ impl Session {
         self.plan = None;
         self.phase_index = 0;
         self.done_knobs.clear();
-        self.trial = None;
+        self.take_trial();
         self.next_consult_minutes = None;
         self.factory_reset_seen = false;
         // It spoke of a phase of the dropped plan.
@@ -215,6 +226,24 @@ impl Session {
             .as_ref()
             .is_some_and(|plan| self.phase_index >= plan.phases.len())
     }
+
+    /// Ends the trial independently of its hardware cleanup.
+    pub(crate) fn take_trial(&mut self) -> Option<PendingTrial> {
+        let trial = self.trial.take()?;
+        if let Some(id) = &trial.candidate_id {
+            self.candidate_cleanup = Some(CandidateCleanup {
+                id: id.clone(),
+                failure_note: None,
+            });
+        }
+        Some(trial)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateCleanup {
+    pub id: String,
+    pub failure_note: Option<String>,
 }
 
 /// Changes under test.
@@ -234,6 +263,12 @@ pub struct PendingTrial {
     /// The boot of `applied_ms`, where it can be told.
     #[serde(default)]
     pub applied_boot: Option<String>,
+    /// Daemon-issued identity of the candidate created for this attempt.
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    /// The daemon has yet to acknowledge the apply request.
+    #[serde(default)]
+    pub apply_unconfirmed: bool,
 }
 
 /// The history database.
@@ -638,6 +673,23 @@ impl HistoryStore {
         Ok(())
     }
 
+    pub(crate) fn save_progress(
+        &self,
+        session: &Session,
+        trials: &[TrialRecord],
+    ) -> Result<(), StoreError> {
+        if trials.is_empty() {
+            return self.save_session(session);
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        for trial in trials {
+            self.record_trial(trial)?;
+        }
+        self.save_session(session)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_session(&self) -> Result<Option<Session>, StoreError> {
         let json: Option<String> = self
             .conn
@@ -789,6 +841,7 @@ mod tests {
             goal: Goal::CoolQuiet,
             test_mode: TestMode::IdleOnly,
             user_stopped: false,
+            goal_pending: false,
             plan: Some(plan()),
             phase_index: 0,
             done_knobs: vec![knob(1)],
@@ -818,7 +871,11 @@ mod tests {
                 interruptions: 1,
                 applied_ms: None,
                 applied_boot: None,
+                candidate_id: None,
+                apply_unconfirmed: false,
             }),
+            candidate_cleanup: None,
+            last_judged_candidate_id: None,
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,
