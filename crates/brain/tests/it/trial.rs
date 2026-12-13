@@ -308,6 +308,10 @@ async fn safety_real_ryzen_boost_at_lkg_but_above_current_is_refused() {
             .iter()
             .any(|m| m.content.contains("real_hardware_automatic_boost_increase"))
     }));
+    // The boost lowered by hand stays lowered, on the candidate it is on.
+    let boost = "cpu.boost_override_mhz".parse().unwrap();
+    assert_eq!(hwd.sim.value(&boost), 0);
+    assert!(hwd.hwd.lock().await.status().candidate_active);
 }
 
 #[tokio::test]
