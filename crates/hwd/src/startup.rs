@@ -478,7 +478,13 @@ impl Hwd {
                 .checked_rem(i64::from(spec.step))
                 .is_none_or(|r| r != 0);
             let bounds = crate::guard::effective_bounds(spec, factory, self.goal);
-            if lkg < spec.safe_min
+            // A cooling value that overheated is not applied again, even if
+            // its restore never reached `lkg.json`.
+            let failed = self.failures.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let overheated = spec.factory_on_overheat
+                && crate::guard::check_margin(spec, factory, lkg, failed).is_err();
+            if overheated
+                || lkg < spec.safe_min
                 || lkg > spec.safe_max
                 || off_step
                 || lkg < bounds.min

@@ -9,7 +9,7 @@ use aituner_hw_hwmon_fan::FanModule;
 use aituner_hwd::{
     config::HwdConfig,
     core::Hwd,
-    store::{self, ConsentFile, Store},
+    store::{self, ConsentFile, FailuresFile, Store},
 };
 use aituner_platform::NoKernelLog;
 use aituner_schema::{
@@ -216,6 +216,33 @@ fn unreadable_temperature_without_consent_writes_nothing() {
     }
     assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
     assert_eq!(lkg(&h), 120);
+}
+
+#[test]
+fn a_start_never_puts_an_overheated_value_back() {
+    let board = Board::new();
+    let mut h = board.slowed();
+    let hardware_id = h.status().hardware_id;
+    h.shutdown();
+    drop(h);
+    // What an overheat leaves when its restore never reached `lkg.json`.
+    store(&board.config())
+        .write_json(
+            store::FAILURES,
+            &FailuresFile {
+                hardware_id,
+                values: [(id(POINT), vec![120])].into(),
+            },
+        )
+        .unwrap();
+
+    let h = board.start();
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    assert_eq!(lkg(&h), 150);
+    assert!(h.events_since(0).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::LkgOutOfRange { knob, lkg: 120 } if *knob == id(POINT)
+    )));
 }
 
 #[test]
