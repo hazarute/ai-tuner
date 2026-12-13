@@ -22,6 +22,16 @@ pub enum RevertReason {
     Sleep,
 }
 
+/// Why hwd put the cooling knobs back to factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoolingEmergency {
+    /// A measured temperature was above its limit.
+    Overheat,
+    /// A limited temperature could not be read.
+    TemperatureUnreadable,
+}
+
 /// What happened. Contains `f64`, so only `PartialEq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -51,6 +61,10 @@ pub enum EventKind {
         metric: MetricId,
         value_c: f64,
         limit_c: f64,
+        /// Values below factory that cooling knobs held, on the hardware or
+        /// in LKG, when the limit tripped. Each is now a failure point.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        cooling: BTreeMap<KnobId, Vec<i32>>,
     },
     HeartbeatLost,
     FactoryReset,
@@ -116,10 +130,15 @@ pub enum EventKind {
         factory: i32,
         now: i32,
     },
-    /// A temperature limit tripped or could not be read, and these cooling
-    /// knobs were written back to factory and verified.
+    /// An emergency, never routine: a temperature limit tripped or could not
+    /// be read, and these cooling knobs were written back to factory and
+    /// verified.
     CoolingRestored {
         knobs: Vec<KnobId>,
+        emergency: CoolingEmergency,
+        /// The write was made without risk consent, which only a measured
+        /// overheat allows.
+        without_consent: bool,
     },
 }
 

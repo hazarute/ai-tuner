@@ -91,7 +91,19 @@ pub fn check_change(
 /// For an `Increase` knob the worst failure is the largest one and `value`
 /// must be at least `margin * step` above it; for `Decrease` the smallest,
 /// and `value` must be at least that far below it.
-pub fn check_margin(spec: &KnobSpec, value: i32, failures: &[i32]) -> Result<(), Rejection> {
+///
+/// A cooling knob (`factory_on_overheat`) may always hold `factory`, or
+/// anything further toward stability: a failure close to factory never keeps
+/// it away from the stock curve.
+pub fn check_margin(
+    spec: &KnobSpec,
+    factory: i32,
+    value: i32,
+    failures: &[i32],
+) -> Result<(), Rejection> {
+    if spec.factory_on_overheat && !moved_away(spec, factory, value) {
+        return Ok(());
+    }
     let worst = match spec.stable_direction {
         Direction::Increase => failures.iter().max(),
         Direction::Decrease => failures.iter().min(),

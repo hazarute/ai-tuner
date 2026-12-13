@@ -139,6 +139,7 @@ impl Hwd {
             h.validate_startup_ranges()?;
         }
 
+        h.read_cooling_hardware();
         let _ = h.reapply(now, false);
         h.last_heartbeat = now;
         Ok(h)
@@ -379,6 +380,23 @@ impl Hwd {
             self.boot_values = values;
         }
         Ok(())
+    }
+
+    /// Learns what the cooling knobs hold now. Without risk consent the boot
+    /// write is skipped, and a curve left slow on the hardware must still be
+    /// seen. A knob that cannot be read is left out.
+    fn read_cooling_hardware(&mut self) {
+        let cooling: Vec<KnobId> = self
+            .knobs
+            .iter()
+            .filter(|(_, (_, spec))| spec.factory_on_overheat)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cooling {
+            if let Ok(values) = self.read_knobs(std::slice::from_ref(&id)) {
+                self.on_hardware.extend(values);
+            }
+        }
     }
 
     /// Caps `never_above_factory` knobs of `real_hardware()` modules to

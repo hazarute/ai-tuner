@@ -91,9 +91,14 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - The distance from `factory` is a multiple of `step`.
 - A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.
 - Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
-- Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch` or `crashed`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`.
+- Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
+
+# Overheating
+These are emergencies; take them seriously and tell the user in `explain`.
+- A `thermal_trip` event with `cooling` lists the fan values that were in effect when a temperature limit was exceeded: that fan setting overheated. They are recorded as failed (history outcome `overheated`). Never set those values, or lower ones, again.
+- A `cooling_restored` event means the program wrote the factory fan values back. With `emergency` `overheat` the temperature was too high. With `emergency` `temperature_unreadable` it could not be read, and no value failed.
 
 # Stability
 The result must be fully stable. Once you find a limit, step back from it by the margin, let that value pass its test, and then finish the knob with `mark_done`, giving `final` equal to its `lkg`.
@@ -145,10 +150,10 @@ mod tests {
     use crate::extract::extract_json_object;
     use crate::provider::Role;
     use aituner_schema::{
-        ApiError, ConsultRule, ConsultTrigger, CoreSelector, DECISION_SCHEMA, Decision, Direction,
-        EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, LogSource, MarkDone, MetricId,
-        PLAN_SCHEMA, PatternKind, Phase, PhaseTest, Plan, PlannedPattern, Rejection, Sampling,
-        TestMode, Unit,
+        ApiError, ConsultRule, ConsultTrigger, CoolingEmergency, CoreSelector, DECISION_SCHEMA,
+        Decision, Direction, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, LogSource,
+        MarkDone, MetricId, PLAN_SCHEMA, PatternKind, Phase, PhaseTest, Plan, PlannedPattern,
+        Rejection, Sampling, TestMode, Unit,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -351,6 +356,41 @@ mod tests {
         }
     }
 
+    fn overheat_events() -> Vec<EventBrief> {
+        let trip = EventKind::ThermalTrip {
+            metric: MetricId::try_from("cpu.temp_c").unwrap(),
+            value_c: 98.0,
+            limit_c: 97.0,
+            cooling: std::collections::BTreeMap::from([(knob(), vec![100])]),
+        };
+        let restored = |emergency| EventKind::CoolingRestored {
+            knobs: vec![knob()],
+            emergency,
+            without_consent: true,
+        };
+        [
+            trip,
+            restored(CoolingEmergency::Overheat),
+            restored(CoolingEmergency::TemperatureUnreadable),
+        ]
+        .iter()
+        .map(EventBrief::from)
+        .collect()
+    }
+
+    #[test]
+    fn prompt_says_an_overheated_fan_setting_must_not_be_repeated() {
+        let prompt = system_prompt(Lang::En);
+        for sentence in [
+            "that fan setting overheated",
+            "the program wrote the factory fan values back",
+            "Never set those values, or lower ones, again",
+            "`factory` and any value beyond it toward `stable_direction` is always allowed",
+        ] {
+            assert!(prompt.contains(sentence), "missing: {sentence}");
+        }
+    }
+
     /// Every variant of an enum; `next` must match exhaustively, so a new
     /// variant fails to compile here.
     fn variants<T: Copy>(first: T, next: fn(T) -> Option<T>) -> Vec<T> {
@@ -491,7 +531,8 @@ mod tests {
             Thermal => Some(TrialOutcome::Rejected),
             TrialOutcome::Rejected => Some(Interrupted),
             Interrupted => Some(SteppedBack),
-            SteppedBack => None,
+            SteppedBack => Some(Overheated),
+            Overheated => None,
         })
     }
 
@@ -534,6 +575,14 @@ mod tests {
         keys(&serde_json::to_value(full_decision()).unwrap(), &mut known);
         known.extend(enum_names());
         known.extend(wire(&outcomes()));
+        // The events the prompt explains, with their fields and values.
+        for event in overheat_events() {
+            let value = serde_json::to_value(event).unwrap();
+            keys(&value, &mut known);
+            for field in ["type", "emergency"] {
+                known.extend(value[field].as_str().map(str::to_owned));
+            }
+        }
 
         let prompt = system_prompt(Lang::En);
         let quoted: Vec<&str> = prompt.split('`').skip(1).step_by(2).collect();

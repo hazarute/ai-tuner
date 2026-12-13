@@ -359,7 +359,7 @@ pub fn check_decision(
             .map_err(limit)?;
         }
         let failed_at = failures.get(knob).map_or(&[][..], Vec::as_slice);
-        check_margin(&state.spec, value, failed_at).map_err(limit)?;
+        check_margin(&state.spec, state.factory, value, failed_at).map_err(limit)?;
         if done.contains(knob) {
             return Err(RejectReason::AlreadyDone);
         }
@@ -1075,5 +1075,29 @@ mod tests {
             let json = serde_json::to_string(&value).unwrap();
             assert_eq!(serde_json::from_str::<Rejected>(&json).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn a_cooling_knob_at_factory_passes_the_margin_rule() {
+        let mut fan = co_state(0);
+        fan.spec.factory_on_overheat = true;
+        let failures = BTreeMap::from([(core(0), vec![-1])]);
+        let at = |value| {
+            review_with(
+                &decision(&[(core(0), value)], &[]),
+                std::slice::from_ref(&fan),
+                &[],
+                &failures,
+            )
+        };
+        assert_eq!(at(0).accepted.len(), 1);
+        assert_eq!(at(-1).accepted.len(), 0);
+        let finished = review_with(
+            &decision(&[], &[(core(0), 0)]),
+            std::slice::from_ref(&fan),
+            &[],
+            &failures,
+        );
+        assert!(finished.rejected.is_empty(), "{:?}", finished.rejected);
     }
 }

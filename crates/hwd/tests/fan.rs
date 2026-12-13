@@ -12,7 +12,9 @@ use aituner_hwd::{
     store::{self, ConsentFile, Store},
 };
 use aituner_platform::NoKernelLog;
-use aituner_schema::{ApiError, EventKind, Goal, KnobChange, KnobId, RISK_TEXT_VERSION, Rejection};
+use aituner_schema::{
+    ApiError, CoolingEmergency, EventKind, Goal, KnobChange, KnobId, RISK_TEXT_VERSION, Rejection,
+};
 use tempfile::TempDir;
 
 /// The curve point the tests move: 150 from the factory, followed by a point
@@ -149,21 +151,104 @@ fn fan_sensor_overheat_without_cpu_module_restores_curve() {
             &new[..],
             [
                 EventKind::ThermalTrip { value_c, limit_c, .. },
-                EventKind::CoolingRestored { knobs },
+                EventKind::CoolingRestored {
+                    knobs,
+                    emergency: CoolingEmergency::Overheat,
+                    without_consent: false,
+                },
             ] if *value_c == 98.0 && *limit_c == 97.0 && knobs == &[id(POINT)]
         ),
         "{new:?}"
     );
 }
 
-#[test]
-fn cooling_restore_without_consent_writes_nothing() {
-    let board = Board::new();
+/// An hwd restarted on a slowed curve after its consent went away.
+fn restarted_without_consent(board: &Board) -> Hwd {
     board.slowed().shutdown();
     fs::remove_file(store(&board.config()).path(store::CONSENT)).unwrap();
-    let mut h = board.start();
+    board.start()
+}
+
+#[test]
+fn measured_overheat_without_consent_restores_the_factory_curve() {
+    let board = Board::new();
+    let mut h = restarted_without_consent(&board);
+    let seq = h.status().last_event_seq;
     board.write("temp1_input", "98000");
     h.tick(Instant::now() + Duration::from_secs(1));
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    assert_eq!(lkg(&h), 150);
+    let new: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
+    assert!(
+        new.contains(&EventKind::CoolingRestored {
+            knobs: vec![id(POINT)],
+            emergency: CoolingEmergency::Overheat,
+            without_consent: true,
+        }),
+        "{new:?}"
+    );
+}
+
+#[test]
+fn measured_overheat_restores_a_curve_left_by_a_crash_without_consent() {
+    let board = Board::new();
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&change(100), Instant::now()).unwrap();
+    // No shutdown: the candidate stays on the hardware, LKG is factory.
+    drop(h);
+    fs::remove_file(store(&board.config()).path(store::CONSENT)).unwrap();
+    let mut h = board.start();
+    assert_eq!(board.curve(), [90, 100, 160, 200, 255]);
+    board.write("temp1_input", "98000");
+    h.tick(Instant::now() + Duration::from_secs(1));
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+}
+
+#[test]
+fn unreadable_temperature_without_consent_writes_nothing() {
+    let board = Board::new();
+    let mut h = restarted_without_consent(&board);
+    fs::remove_file(board.chip().join("temp1_input")).unwrap();
+    let now = Instant::now();
+    for n in 1..=5 {
+        h.tick(now + Duration::from_secs(n));
+    }
     assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
     assert_eq!(lkg(&h), 120);
+}
+
+#[test]
+fn overheated_curve_leaves_factory_usable_after_a_restart() {
+    let board = Board::new();
+    let mut h = board.slowed();
+    board.write("temp1_input", "98000");
+    h.tick(Instant::now() + Duration::from_secs(1));
+    board.write("temp1_input", "42000");
+    h.shutdown();
+    drop(h);
+
+    let mut h = board.start();
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    let state = h
+        .knobs()
+        .into_iter()
+        .find(|k| k.spec.id == id(POINT))
+        .expect("knob");
+    assert_eq!((state.factory, state.lkg), (150, 150));
+    assert!(!h.events_since(0).iter().any(|e| matches!(
+        e.kind,
+        EventKind::FactoryOutOfRange { .. } | EventKind::LkgOutOfRange { .. }
+    )));
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    assert!(matches!(
+        h.apply_candidate(&change(120), Instant::now()),
+        Err(ApiError::KnobRejected {
+            rejection: Rejection::MarginTooSmall { failed_at: 120, .. },
+            ..
+        })
+    ));
+    h.apply_candidate(&change(150), Instant::now()).unwrap();
+    h.factory_reset().unwrap();
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
 }

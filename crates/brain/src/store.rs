@@ -754,6 +754,7 @@ fn is_failure(outcome: TrialOutcome) -> bool {
             | TrialOutcome::NvidiaXid
             | TrialOutcome::ComputeMismatch
             | TrialOutcome::Crashed
+            | TrialOutcome::Overheated
     )
 }
 
@@ -1230,6 +1231,7 @@ mod tests {
             (2, -7, Rejected),
             (2, -8, Interrupted),
             (2, -9, SteppedBack),
+            (3, -4, Overheated),
         ]
         .into_iter()
         .enumerate()
@@ -1240,7 +1242,11 @@ mod tests {
         }
         assert_eq!(
             store.failure_points().unwrap(),
-            BTreeMap::from([(knob(0), vec![-30, -20]), (knob(1), vec![-25, -15])])
+            BTreeMap::from([
+                (knob(0), vec![-30, -20]),
+                (knob(1), vec![-25, -15]),
+                (knob(3), vec![-4]),
+            ])
         );
     }
 

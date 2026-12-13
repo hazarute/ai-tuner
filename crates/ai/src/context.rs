@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use aituner_schema::{
-    ApiError, EventKind, Goal, KernelErrorKind, KnobId, KnobState, MetricId, PatternKind, Phase,
-    RevertReason, TestMode,
+    ApiError, CoolingEmergency, EventKind, Goal, KernelErrorKind, KnobId, KnobState, MetricId,
+    PatternKind, Phase, RevertReason, TestMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +59,8 @@ pub enum TrialOutcome {
     Rejected,
     Interrupted,
     SteppedBack,
+    /// A cooling value that was in effect when a temperature limit tripped.
+    Overheated,
 }
 
 /// One tried knob value and its result.
@@ -98,6 +100,8 @@ pub enum EventBrief {
         metric: MetricId,
         value_c: f64,
         limit_c: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        cooling: BTreeMap<KnobId, Vec<i32>>,
     },
     HeartbeatLost,
     FactoryReset,
@@ -146,6 +150,8 @@ pub enum EventBrief {
     },
     CoolingRestored {
         knobs: Vec<KnobId>,
+        emergency: CoolingEmergency,
+        without_consent: bool,
     },
 }
 
@@ -173,10 +179,12 @@ impl From<&EventKind> for EventBrief {
                 metric,
                 value_c,
                 limit_c,
+                cooling,
             } => Self::ThermalTrip {
                 metric: metric.clone(),
                 value_c: *value_c,
                 limit_c: *limit_c,
+                cooling: cooling.clone(),
             },
             EventKind::HeartbeatLost => Self::HeartbeatLost,
             EventKind::FactoryReset => Self::FactoryReset,
@@ -234,8 +242,14 @@ impl From<&EventKind> for EventBrief {
                 factory: *factory,
                 now: *now,
             },
-            EventKind::CoolingRestored { knobs } => Self::CoolingRestored {
+            EventKind::CoolingRestored {
+                knobs,
+                emergency,
+                without_consent,
+            } => Self::CoolingRestored {
                 knobs: knobs.clone(),
+                emergency: *emergency,
+                without_consent: *without_consent,
             },
         }
     }
@@ -391,9 +405,16 @@ mod tests {
                 read: 0,
             },
             EventKind::ThermalTrip {
-                metric,
+                metric: metric.clone(),
                 value_c: 96.0,
                 limit_c: 95.0,
+                cooling: BTreeMap::new(),
+            },
+            EventKind::ThermalTrip {
+                metric,
+                value_c: 98.0,
+                limit_c: 97.0,
+                cooling: BTreeMap::from([(knob(), vec![100, 120])]),
             },
             EventKind::HeartbeatLost,
             EventKind::FactoryReset,
@@ -432,6 +453,13 @@ mod tests {
             },
             EventKind::CoolingRestored {
                 knobs: vec![knob()],
+                emergency: CoolingEmergency::Overheat,
+                without_consent: true,
+            },
+            EventKind::CoolingRestored {
+                knobs: vec![knob()],
+                emergency: CoolingEmergency::TemperatureUnreadable,
+                without_consent: false,
             },
         ] {
             assert_eq!(

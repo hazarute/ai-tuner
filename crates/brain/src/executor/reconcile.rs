@@ -2,7 +2,9 @@
 
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Event, EventKind, KnobChange, KnobState, WaitReason};
+use aituner_schema::{
+    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, WaitReason,
+};
 
 use crate::store::PendingTrial;
 
@@ -294,10 +296,28 @@ impl Executor {
             }
             // Our own doing.
             EventKind::GoalChanged { .. } => return,
-            EventKind::ThermalTrip { .. } => {
+            EventKind::ThermalTrip { cooling, .. } => {
                 self.drop_trial(TrialOutcome::Thermal);
+                // Fan values that were on while it overheated are failures,
+                // whether or not a trial had set them.
+                let overheated: Vec<_> = cooling
+                    .iter()
+                    .flat_map(|(knob, values)| {
+                        values.iter().map(|&value| KnobChange {
+                            knob: knob.clone(),
+                            value,
+                        })
+                    })
+                    .collect();
+                self.record_trials(&overheated, TrialOutcome::Overheated);
                 Some(ConsultReason::Thermal)
             }
+            // Not a mandatory consultation by kind: that would also fail a
+            // trial, which the events around it already judge.
+            EventKind::CoolingRestored { emergency, .. } => Some(match emergency {
+                CoolingEmergency::Overheat => ConsultReason::Thermal,
+                CoolingEmergency::TemperatureUnreadable => ConsultReason::ErrorEvent,
+            }),
             kind if kind.is_mandatory_consult() => {
                 self.drop_trial(TrialOutcome::Interrupted);
                 Some(ConsultReason::ErrorEvent)

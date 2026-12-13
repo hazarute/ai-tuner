@@ -8,15 +8,20 @@
 //! - **LKG stability**: with no candidate active, an LKG applied at least
 //!   the boot-loop window ago is marked stable.
 //!
-//! A candidate that fails a check is taken back to LKG. A failed temperature
-//! check also writes the cooling knobs back to factory.
+//! A candidate that fails a check is taken back to LKG. A measured overheat,
+//! or a temperature that stays unreadable, also writes the cooling knobs back
+//! to factory.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use aituner_schema::{EventKind, MetricId, RevertReason};
+use aituner_schema::{CoolingEmergency, EventKind, MetricId, RevertReason};
 
 use crate::core::Hwd;
 use crate::store;
+
+/// Unreadable ticks in a row before the cooling knobs are restored.
+const UNREADABLE_TICKS: u32 = 3;
 
 /// What the temperature check found.
 enum Thermal {
@@ -44,9 +49,10 @@ impl Hwd {
     /// 1. With a candidate active, or a cooling knob off factory, checks
     ///    every limited temperature. A temperature above its limit is
     ///    recorded as `ThermalTrip`; either that or an unreadable temperature
-    ///    takes the candidate back to LKG and then the cooling knobs back to
-    ///    factory. A cooling restore that failed earlier is tried again,
-    ///    whatever the temperature.
+    ///    takes the candidate back to LKG. The cooling knobs go back to
+    ///    factory after a measured overheat at once, after an unreadable
+    ///    temperature only when it lasts; see `watch_temperature`. A restore
+    ///    that failed earlier is tried again, whatever the temperature.
     /// 2. With a candidate still active, takes it back to LKG if no
     ///    heartbeat came for longer than the heartbeat timeout.
     /// 3. With no candidate active, marks LKG stable once the boot-loop
@@ -58,35 +64,8 @@ impl Hwd {
     /// At most one revert happens per call. A failed revert is printed and
     /// the remaining checks still run.
     pub fn tick(&mut self, now: Instant) {
-        self.save_cooling_lkg();
-        let mut too_hot = false;
-        if self.candidate.is_some() || !self.cooling_off_factory().is_empty() {
-            match self.check_thermal() {
-                Thermal::Fine => {}
-                Thermal::Trip {
-                    metric,
-                    value_c,
-                    limit_c,
-                } => {
-                    self.log(EventKind::ThermalTrip {
-                        metric,
-                        value_c,
-                        limit_c,
-                    });
-                    too_hot = true;
-                }
-                Thermal::Unreadable(why) => {
-                    eprintln!("hwd: temperature unreadable ({why}); treating it as too hot");
-                    too_hot = true;
-                }
-            }
-        }
-        if too_hot && self.candidate.is_some() {
-            self.revert_from_tick(RevertReason::Thermal);
-        }
-        if too_hot || self.cooling_unrestored {
-            self.restore_cooling();
-        }
+        self.save_cooling_state();
+        self.watch_temperature();
 
         let timeout = Duration::from_secs(self.cfg.heartbeat_timeout_s);
         if self.candidate.is_some() && now.saturating_duration_since(self.last_heartbeat) > timeout
@@ -112,6 +91,73 @@ impl Hwd {
                 Ok(()) => self.lkg_applied_at = None,
                 Err(e) => eprintln!("hwd: cannot write {}: {e}", store::LKG_STABLE),
             }
+        }
+    }
+
+    /// The temperature part of [`Hwd::tick`].
+    ///
+    /// A measured overheat acts at once: it records the slow cooling values
+    /// as failures, takes the candidate back and restores the cooling knobs.
+    /// An unreadable temperature takes the candidate back at once too, but
+    /// restores the cooling knobs only after [`UNREADABLE_TICKS`] in a row,
+    /// none of them asleep or with a reapply pending: sensors may be missing
+    /// around sleep and boot.
+    fn watch_temperature(&mut self) {
+        let checked = self.candidate.is_some() || !self.cooling_off_factory().is_empty();
+        let mut too_hot = false;
+        let mut emergency = None;
+        let mut overheated = BTreeMap::new();
+        match checked.then(|| self.check_thermal()) {
+            None | Some(Thermal::Fine) => self.unreadable_ticks = 0,
+            Some(Thermal::Trip {
+                metric,
+                value_c,
+                limit_c,
+            }) => {
+                self.unreadable_ticks = 0;
+                overheated = self.record_overheated_cooling();
+                if self.candidate.is_some() || !self.trip_recorded {
+                    self.trip_recorded = true;
+                    self.log(EventKind::ThermalTrip {
+                        metric,
+                        value_c,
+                        limit_c,
+                        cooling: overheated.clone(),
+                    });
+                }
+                too_hot = true;
+                emergency = Some(CoolingEmergency::Overheat);
+            }
+            Some(Thermal::Unreadable(why)) => {
+                eprintln!("hwd: temperature unreadable ({why}); treating it as too hot");
+                self.unreadable_ticks = if self.sleeping || self.reapply_pending {
+                    0
+                } else {
+                    self.unreadable_ticks.saturating_add(1)
+                };
+                too_hot = true;
+                if self.unreadable_ticks >= UNREADABLE_TICKS {
+                    emergency = Some(CoolingEmergency::TemperatureUnreadable);
+                }
+            }
+        }
+        if too_hot && self.candidate.is_some() {
+            self.revert_from_tick(RevertReason::Thermal);
+        }
+        // A restore still owed for a measured overheat keeps that name, and
+        // with it the right to write without consent.
+        let emergency = match (emergency, self.cooling_owed) {
+            (Some(CoolingEmergency::Overheat), _) | (_, Some(CoolingEmergency::Overheat)) => {
+                Some(CoolingEmergency::Overheat)
+            }
+            (now, owed) => now.or(owed),
+        };
+        if let Some(emergency) = emergency {
+            self.restore_cooling(emergency, &overheated);
+        }
+        // With nothing left to check, the next overheat is a new one.
+        if !checked || self.cooling_off_factory().is_empty() {
+            self.trip_recorded = false;
         }
     }
 
@@ -178,8 +224,8 @@ mod tests {
     use aituner_hw_api::{HwError, HwModule};
     use aituner_hw_sim::{SimConfig, SimHandle, build};
     use aituner_schema::{
-        ApiError, Direction, EventKind, Goal, KnobChange, KnobId, KnobSpec, MetricId, RevertReason,
-        Sample, ThermalLimit, Unit,
+        ApiError, CoolingEmergency, Direction, EventKind, Goal, KnobChange, KnobId, KnobSpec,
+        MetricId, Rejection, RevertReason, Sample, ThermalLimit, Unit,
     };
     use tempfile::TempDir;
 
@@ -271,6 +317,7 @@ mod tests {
                     metric: "cpu.temp_c".parse().unwrap(),
                     value_c: 96.0,
                     limit_c: 95.0,
+                    cooling: BTreeMap::new(),
                 },
                 thermal_revert(),
             ]
@@ -885,18 +932,51 @@ mod tests {
         lkg[&k(knob)]
     }
 
-    fn overheat() -> EventKind {
+    /// A trip that found `cooling` below factory.
+    fn overheat(cooling: &[(&str, &[i32])]) -> EventKind {
         EventKind::ThermalTrip {
             metric: fan_metric(),
             value_c: 98.0,
             limit_c: 97.0,
+            cooling: cooling
+                .iter()
+                .map(|(knob, values)| (k(knob), values.to_vec()))
+                .collect(),
         }
     }
 
     fn cooling_restored(knobs: &[&str]) -> EventKind {
+        restored(knobs, CoolingEmergency::Overheat)
+    }
+
+    fn restored(knobs: &[&str], emergency: CoolingEmergency) -> EventKind {
         EventKind::CoolingRestored {
             knobs: knobs.iter().map(|knob| k(knob)).collect(),
+            emergency,
+            without_consent: false,
         }
+    }
+
+    fn set_temp(rack: &Shared, temp_c: f64) {
+        rack.lock().unwrap().temp_c = temp_c;
+    }
+
+    fn set_unreadable(rack: &Shared, unreadable: bool) {
+        rack.lock().unwrap().unreadable = unreadable;
+    }
+
+    /// Runs `count` watchdog ticks, one second apart from `start` on.
+    fn ticks(h: &mut Hwd, start: Instant, count: u64) {
+        for n in 0..count {
+            h.tick(start + secs(n));
+        }
+    }
+
+    fn trips(h: &Hwd, since: u64) -> usize {
+        new_kinds(h, since)
+            .iter()
+            .filter(|e| matches!(e, EventKind::ThermalTrip { .. }))
+            .count()
     }
 
     #[test]
@@ -908,7 +988,7 @@ mod tests {
         h.tick(now);
         assert_eq!(
             new_kinds(&h, s),
-            vec![overheat(), cooling_restored(&[FAN1])]
+            vec![overheat(&[(FAN1, &[120])]), cooling_restored(&[FAN1])]
         );
         assert_eq!(lkg_of(&h, FAN1), FAN_FACTORY);
         assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
@@ -931,7 +1011,11 @@ mod tests {
         h.tick(now + secs(1));
         assert_eq!(
             new_kinds(&h, s),
-            vec![overheat(), thermal_revert(), cooling_restored(&[FAN1])]
+            vec![
+                overheat(&[(FAN1, &[100, 120])]),
+                thermal_revert(),
+                cooling_restored(&[FAN1])
+            ]
         );
         assert_eq!(
             rack.lock().unwrap().writes,
@@ -948,9 +1032,16 @@ mod tests {
     fn unreadable_temperature_restores_cooling() {
         let (mut h, rack, _dir) = slowed(&[FAN1]);
         let s = seq(&h);
-        rack.lock().unwrap().unreadable = true;
-        h.tick(Instant::now());
-        assert_eq!(new_kinds(&h, s), vec![cooling_restored(&[FAN1])]);
+        set_unreadable(&rack, true);
+        let now = Instant::now();
+        ticks(&mut h, now, 2);
+        assert!(new_kinds(&h, s).is_empty());
+        assert_eq!(hw(&rack, FAN1), 120);
+        h.tick(now + secs(2));
+        assert_eq!(
+            new_kinds(&h, s),
+            vec![restored(&[FAN1], CoolingEmergency::TemperatureUnreadable)]
+        );
         assert_eq!(lkg_of(&h, FAN1), FAN_FACTORY);
         assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
     }
@@ -996,7 +1087,14 @@ mod tests {
         }
         h.tick(now);
         let new = new_kinds(&h, s);
-        assert_eq!(new[..2], [overheat(), cooling_restored(&[FAN2])], "{new:?}");
+        assert_eq!(
+            new[..2],
+            [
+                overheat(&[(FAN1, &[120]), (FAN2, &[120])]),
+                cooling_restored(&[FAN2])
+            ],
+            "{new:?}"
+        );
         assert!(
             matches!(new[2..], [EventKind::RevertFailed { .. }]),
             "{new:?}"
@@ -1053,11 +1151,232 @@ mod tests {
             (MonitorReason::RevertFailed, FAN_FACTORY),
             (MonitorReason::HardwareChanged, 120),
         ] {
-            let (mut h, rack, _dir) = slowed(&[FAN1]);
-            h.monitor = Some(reason);
-            rack.lock().unwrap().temp_c = 98.0;
-            h.tick(Instant::now());
-            assert_eq!(hw(&rack, FAN1), expected, "{reason:?}");
+            for without_consent in [false, true] {
+                let (mut h, rack, _dir) = slowed(&[FAN1]);
+                h.monitor = Some(reason);
+                h.consent_required = without_consent;
+                set_temp(&rack, 98.0);
+                h.tick(Instant::now());
+                assert_eq!(hw(&rack, FAN1), expected, "{reason:?} {without_consent}");
+            }
         }
+    }
+
+    #[test]
+    fn overheat_records_the_cooling_restore_that_the_revert_did() {
+        let (mut h, rack, _dir) = cooled();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN1, 100)], now).unwrap();
+        let s = seq(&h);
+        set_temp(&rack, 98.0);
+        h.tick(now + secs(1));
+        assert_eq!(
+            new_kinds(&h, s),
+            vec![
+                overheat(&[(FAN1, &[100])]),
+                thermal_revert(),
+                cooling_restored(&[FAN1])
+            ]
+        );
+    }
+
+    #[test]
+    fn cooling_stuck_overheat_is_recorded_once_without_a_candidate() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        rack.lock().unwrap().refused = vec![k(FAN1)];
+        set_temp(&rack, 98.0);
+        let s = seq(&h);
+        ticks(&mut h, Instant::now(), 2);
+        assert_eq!(trips(&h, s), 1, "{:?}", new_kinds(&h, s));
+    }
+
+    #[test]
+    fn overheat_is_recorded_again_in_a_later_episode() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        rack.lock().unwrap().refused = vec![k(FAN1)];
+        set_temp(&rack, 98.0);
+        ticks(&mut h, now, 2);
+        rack.lock().unwrap().refused.clear();
+        h.tick(now + secs(2));
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+
+        // A candidate that overheats is recorded and reverted as thermal.
+        set_temp(&rack, 50.0);
+        h.apply_candidate(&[ch(FAN1, 140)], now).unwrap();
+        let s = seq(&h);
+        set_temp(&rack, 98.0);
+        h.tick(now + secs(3));
+        assert_eq!(trips(&h, s), 1);
+        assert!(new_kinds(&h, s).contains(&thermal_revert()));
+
+        // So is a later overheat with no candidate.
+        set_temp(&rack, 50.0);
+        h.apply_candidate(&[ch(FAN1, 134)], now).unwrap_err();
+        h.apply_candidate(&[ch(FAN2, 140)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        let s = seq(&h);
+        set_temp(&rack, 98.0);
+        h.tick(now + secs(4));
+        assert_eq!(trips(&h, s), 1, "{:?}", new_kinds(&h, s));
+    }
+
+    #[test]
+    fn cooling_unreadable_count_restarts_after_a_readable_tick() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        set_unreadable(&rack, true);
+        ticks(&mut h, now, 2);
+        set_unreadable(&rack, false);
+        h.tick(now + secs(2));
+        set_unreadable(&rack, true);
+        ticks(&mut h, now + secs(3), 2);
+        assert_eq!(hw(&rack, FAN1), 120);
+        h.tick(now + secs(5));
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+    }
+
+    #[test]
+    fn cooling_stays_while_unreadable_during_sleep_or_reapply() {
+        for sleeping in [true, false] {
+            let (mut h, rack, _dir) = slowed(&[FAN1]);
+            let now = Instant::now();
+            set_unreadable(&rack, true);
+            ticks(&mut h, now, 2);
+            h.sleeping = sleeping;
+            h.reapply_pending = !sleeping;
+            ticks(&mut h, now + secs(2), 5);
+            assert_eq!(hw(&rack, FAN1), 120, "{sleeping}");
+            h.sleeping = false;
+            h.reapply_pending = false;
+            ticks(&mut h, now + secs(7), 2);
+            assert_eq!(hw(&rack, FAN1), 120, "{sleeping}");
+            h.tick(now + secs(9));
+            assert_eq!(hw(&rack, FAN1), FAN_FACTORY, "{sleeping}");
+        }
+    }
+
+    #[test]
+    fn measured_overheat_restores_cooling_on_the_first_tick_even_asleep() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        h.sleeping = true;
+        h.reapply_pending = true;
+        set_temp(&rack, 98.0);
+        h.tick(Instant::now());
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+    }
+
+    #[test]
+    fn unreadable_temperature_reverts_a_cooling_candidate_at_once() {
+        let (mut h, rack, _dir) = cooled();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN1, 120)], now).unwrap();
+        h.sleeping = true;
+        set_unreadable(&rack, true);
+        h.tick(now + secs(1));
+        assert!(!h.status().candidate_active);
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+    }
+
+    #[test]
+    fn owed_cooling_restore_keeps_the_overheat_exception_without_consent() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        h.consent_required = true;
+        rack.lock().unwrap().refused = vec![k(FAN1)];
+        set_temp(&rack, 98.0);
+        h.tick(now);
+        rack.lock().unwrap().refused.clear();
+        set_temp(&rack, 50.0);
+        let s = seq(&h);
+        h.tick(now + secs(1));
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+        assert_eq!(
+            new_kinds(&h, s),
+            vec![EventKind::CoolingRestored {
+                knobs: vec![k(FAN1)],
+                emergency: CoolingEmergency::Overheat,
+                without_consent: true,
+            }]
+        );
+    }
+
+    fn saved_failures(dir: &TempDir) -> BTreeMap<KnobId, Vec<i32>> {
+        let bytes = fs::read(state(dir).join(store::FAILURES)).unwrap();
+        let file: crate::store::FailuresFile = serde_json::from_slice(&bytes).unwrap();
+        file.values
+    }
+
+    #[test]
+    fn measured_overheat_records_cooling_values_below_factory_as_failures() {
+        let (mut h, rack, dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN1, 100), ch(FAN2, 200)], now)
+            .unwrap();
+        set_temp(&rack, 98.0);
+        h.tick(now + secs(1));
+        // Both what was on the hardware and what LKG held; nothing for the
+        // knob at or above factory.
+        let expected = BTreeMap::from([(k(FAN1), vec![100, 120])]);
+        assert_eq!(h.failures, expected);
+        assert_eq!(saved_failures(&dir), expected);
+
+        set_temp(&rack, 50.0);
+        for value in [100, 120, 132] {
+            assert!(
+                matches!(
+                    h.apply_candidate(&[ch(FAN1, value)], now),
+                    Err(ApiError::KnobRejected {
+                        rejection: Rejection::MarginTooSmall { failed_at: 120, .. },
+                        ..
+                    })
+                ),
+                "{value}"
+            );
+        }
+        h.apply_candidate(&[ch(FAN1, 133)], now).unwrap();
+    }
+
+    #[test]
+    fn unreadable_temperature_records_no_cooling_failure() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        set_unreadable(&rack, true);
+        ticks(&mut h, Instant::now(), 3);
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+        assert!(h.failures.is_empty());
+    }
+
+    #[test]
+    fn cooling_factory_stays_allowed_after_a_failure_next_to_it() {
+        let (mut h, rack, _dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN1, 145)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        set_temp(&rack, 98.0);
+        h.tick(now + secs(1));
+        set_temp(&rack, 50.0);
+
+        h.apply_candidate(&[ch(FAN1, 200)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        assert!(h.apply_candidate(&[ch(FAN1, 149)], now).is_err());
+        h.apply_candidate(&[ch(FAN1, FAN_FACTORY)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        assert_eq!(lkg_of(&h, FAN1), FAN_FACTORY);
+        h.factory_reset().unwrap();
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+    }
+
+    #[test]
+    fn unsaved_cooling_failures_are_saved_on_a_later_tick() {
+        let (mut h, rack, dir) = slowed(&[FAN1]);
+        let path = state(&dir).join(store::FAILURES);
+        fs::create_dir_all(path.join("in_the_way")).unwrap();
+        let now = Instant::now();
+        set_temp(&rack, 98.0);
+        h.tick(now);
+        fs::remove_dir_all(&path).unwrap();
+        set_temp(&rack, 50.0);
+        h.tick(now + secs(1));
+        assert_eq!(saved_failures(&dir)[&k(FAN1)], vec![120]);
     }
 }

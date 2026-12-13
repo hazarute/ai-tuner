@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
     AiError, BoxFuture, CompletionRequest, ConsultContext, ConsultReason, EventBrief, PlanContext,
-    Provider, Purpose, TrialOutcome, Usage,
+    Provider, Purpose, RejectReason, Rejected, TrialOutcome, TrialRecord, Usage,
 };
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
@@ -18,13 +18,14 @@ use aituner_brain::{
 };
 use aituner_platform::{Activity, KernelError, PhysicalCore};
 use aituner_schema::{
-    BrainStatus, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
+    BrainStatus, CoolingEmergency, Goal, KnobChange, KnobId, PatternKind, Plan, Rejection, Stage,
+    TestMode, WaitReason,
 };
 use tokio::sync::watch;
 
 use crate::support::{
-    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
-    clean_observation, restart_sim_hwd, run_until, spawn_executor, start_sim_hwd,
+    Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, ScriptedBench, SimHwd,
+    SimHwdOptions, clean_observation, restart_sim_hwd, run_until, spawn_executor, start_sim_hwd,
 };
 
 /// 2026-12-08 00:10 UTC, so that retries do not run into the next day.
@@ -98,6 +99,20 @@ pub(crate) fn good_model(request: &CompletionRequest) -> Answer {
     }
     let context = context_of(request);
     Ok(plan_json(context.goal, context.test_mode, 30))
+}
+
+/// Answers the first consultation with `first`, everything else like
+/// [`good_model`].
+fn first_then_good_decision(first: String) -> FakeProvider {
+    let first = Mutex::new(Some(first));
+    FakeProvider::responder(move |request| {
+        if request.purpose == Purpose::Decision
+            && let Some(answer) = first.lock().unwrap().take()
+        {
+            return Ok(answer);
+        }
+        good_model(request)
+    })
 }
 
 /// Answers `answers` in order, then like [`good_model`].
@@ -1585,4 +1600,156 @@ fn exec_config_follows_the_brain_config() {
     assert_eq!(exec.budget_recheck, Duration::from_secs(3600));
     assert_eq!(exec.no_key_retry, Duration::from_secs(60));
     assert_eq!((exec.max_calls_per_day, exec.max_invalid_answers), (48, 3));
+}
+
+fn fan() -> KnobId {
+    FAN.parse().unwrap()
+}
+
+fn fan_change(value: i32) -> Vec<KnobChange> {
+    vec![KnobChange { knob: fan(), value }]
+}
+
+async fn cooled_rig(model: FakeProvider) -> (Rig, SimHwd, Cooling) {
+    let cooling = Cooling::default();
+    let options = SimHwdOptions {
+        cooling: Some(cooling.clone()),
+        ..SimHwdOptions::default()
+    };
+    let (rig, hwd) = Rig::with_hardware(model, options).await;
+    (rig, hwd, cooling)
+}
+
+fn restored(emergency: CoolingEmergency, events: &[EventBrief]) -> bool {
+    events.iter().any(|e| {
+        matches!(e, EventBrief::CoolingRestored { knobs, emergency: why, .. }
+            if *why == emergency && knobs == &[fan()])
+    })
+}
+
+fn tripped_at(values: &[i32], events: &[EventBrief]) -> bool {
+    events.iter().any(|e| {
+        matches!(e, EventBrief::ThermalTrip { cooling, .. }
+            if cooling.get(&fan()).is_some_and(|v| v == values))
+    })
+}
+
+fn overheated(history: &[TrialRecord]) -> Vec<i32> {
+    history
+        .iter()
+        .filter(|t| t.knob == fan() && t.outcome == TrialOutcome::Overheated)
+        .map(|t| t.value)
+        .collect()
+}
+
+/// The fan is slowed and kept while the brain only watches, so no trial of
+/// its own is running when the sensor goes wrong.
+async fn monitoring_on_a_slow_fan(
+    wrong: impl FnOnce(&Cooling, &mut aituner_hwd::core::Hwd),
+) -> ConsultContext {
+    let (rig, hwd, cooling) = cooled_rig(FakeProvider::responder(good_model)).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+    let before = rig.consults().len();
+    {
+        let mut core = hwd.hwd.lock().await;
+        core.apply_candidate(&fan_change(120), Instant::now())
+            .unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+        wrong(&cooling, &mut core);
+        cooling.set_temp(50.0);
+        cooling.set_readable(true);
+    }
+    until(&mut h, |_| rig.consults().len() > before).await;
+    rig.consults().swap_remove(before)
+}
+
+#[tokio::test]
+async fn an_overheat_without_a_trial_reaches_the_next_consultation() {
+    let context = monitoring_on_a_slow_fan(|cooling, core| {
+        cooling.set_temp(98.0);
+        core.tick(Instant::now());
+    })
+    .await;
+
+    assert!(context.reasons.contains(&ConsultReason::Thermal));
+    assert!(tripped_at(&[120], &context.events), "{:?}", context.events);
+    assert!(
+        restored(CoolingEmergency::Overheat, &context.events),
+        "{:?}",
+        context.events
+    );
+    assert_eq!(overheated(&context.history), [120]);
+    let fan = context.knobs.iter().find(|k| k.spec.id == fan()).unwrap();
+    assert_eq!((fan.factory, fan.lkg), (150, 150));
+}
+
+#[tokio::test]
+async fn an_unreadable_sensor_restore_reaches_the_next_consultation() {
+    let context = monitoring_on_a_slow_fan(|cooling, core| {
+        cooling.set_readable(false);
+        for _ in 0..3 {
+            core.tick(Instant::now());
+        }
+    })
+    .await;
+
+    assert!(context.reasons.contains(&ConsultReason::ErrorEvent));
+    assert!(
+        restored(CoolingEmergency::TemperatureUnreadable, &context.events),
+        "{:?}",
+        context.events
+    );
+    assert!(overheated(&context.history).is_empty());
+}
+
+#[tokio::test]
+async fn an_overheated_fan_trial_is_told_and_not_repeated() {
+    let again = decision(&format!(r#"[{{"knob":"{FAN}","value":100}}]"#), "");
+    let (rig, hwd, cooling) = cooled_rig(first_then_good_decision(again)).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        let seq = core.status().last_event_seq;
+        core.apply_candidate(&fan_change(100), Instant::now())
+            .unwrap();
+        cooling.set_temp(98.0);
+        core.tick(Instant::now());
+        cooling.set_temp(50.0);
+        seq
+    };
+    let mut session = Session {
+        plan: Some(plan_over(&[C0, FAN])),
+        last_consult_ms: START_MS,
+        ..session_with_trial(seq)
+    };
+    let trial = session.trial.as_mut().unwrap();
+    trial.changes = fan_change(100);
+    trial.base = [(fan(), 150)].into();
+    rig.store().save_session(&session).unwrap();
+    let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+
+    let mut h = rig.spawn(Parts {
+        hwd: counting.clone(),
+        ..rig.parts(&hwd)
+    });
+    until(&mut h, |_| rig.consults().len() >= 2).await;
+
+    let first = &rig.consults()[0];
+    assert!(first.reasons.contains(&ConsultReason::Thermal));
+    assert!(tripped_at(&[100], &first.events), "{:?}", first.events);
+    assert!(restored(CoolingEmergency::Overheat, &first.events));
+    assert_eq!(overheated(&first.history), [100]);
+    let second = &rig.consults()[1];
+    assert!(
+        second.rejections.iter().any(|r| matches!(r,
+            Rejected::Action { knob, value: 100, reason: RejectReason::Limit {
+                rejection: Rejection::MarginTooSmall { .. } } } if knob == &fan())),
+        "{:?}",
+        second.rejections
+    );
+    assert_eq!(counting.count("apply_candidate"), 0);
 }

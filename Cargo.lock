@@ -63,6 +63,7 @@ dependencies = [
  "aituner-ai",
  "aituner-ai-groq",
  "aituner-ai-openrouter",
+ "aituner-hw-api",
  "aituner-hw-sim",
  "aituner-hwd",
  "aituner-platform",

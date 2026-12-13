@@ -212,7 +212,9 @@ impl Executor {
                 let reason = match knobs.iter().find(|k| k.spec.id == change.knob) {
                     None => RejectReason::UnknownKnob,
                     Some(state) => {
-                        let rejection = check_margin(&state.spec, change.value, failed_at).err()?;
+                        let rejection =
+                            check_margin(&state.spec, state.factory, change.value, failed_at)
+                                .err()?;
                         RejectReason::Limit { rejection }
                     }
                 };

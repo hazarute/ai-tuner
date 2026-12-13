@@ -18,7 +18,7 @@ pub use brain::{
 };
 pub use decision::{DECISION_SCHEMA, Decision, MarkDone};
 pub use error::{ApiError, Rejection};
-pub use event::{Event, EventKind, KernelError, KernelErrorKind, RevertReason};
+pub use event::{CoolingEmergency, Event, EventKind, KernelError, KernelErrorKind, RevertReason};
 pub use goal::{Goal, TestMode};
 pub use ids::{IdError, KnobId, MetricId};
 pub use ipc::{

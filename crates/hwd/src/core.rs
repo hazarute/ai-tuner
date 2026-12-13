@@ -22,8 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aituner_hw_api::{HwError, HwModule};
 use aituner_schema::{
-    ApiError, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState, RISK_TEXT_VERSION,
-    Rejection, RevertReason, Sample, Status,
+    ApiError, CoolingEmergency, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState,
+    RISK_TEXT_VERSION, Rejection, RevertReason, Sample, Status,
 };
 
 use crate::config::HwdConfig;
@@ -87,8 +87,9 @@ pub enum ReapplyOutcome {
 pub(crate) enum WriteIntent {
     /// Normal tuning write (boot/resume LKG, candidate, revert, snap).
     Normal,
-    /// User-requested factory reset: allowed without risk consent, only for
-    /// the capped factory value of each knob.
+    /// Allowed without risk consent, only for the capped factory value of
+    /// each knob: a user-requested factory reset, and the cooling restore
+    /// after a measured overheat.
     FactoryReset,
 }
 
@@ -238,11 +239,20 @@ pub struct Hwd {
     /// Set when a revert has just put a non-factory LKG back on the
     /// hardware; the next `tick` starts the stability window at its time.
     pub(crate) lkg_restart_pending: bool,
-    /// Set while a cooling knob could not be written back to factory: every
-    /// `tick` tries again, and candidates are refused.
-    pub(crate) cooling_unrestored: bool,
+    /// Set while a cooling knob could not be written back to factory, with
+    /// the emergency that asked for it: every `tick` tries again, and
+    /// candidates are refused.
+    pub(crate) cooling_owed: Option<CoolingEmergency>,
     /// Set while the LKG lowered to factory cooling values is not on disk.
     pub(crate) cooling_unsaved: bool,
+    /// Set while the failure points of an overheat are not on disk.
+    pub(crate) failures_unsaved: bool,
+    /// Set once the current overheat is in the event log; a `tick` with no
+    /// candidate does not record it again.
+    pub(crate) trip_recorded: bool,
+    /// Ticks in a row in which a limited temperature could not be read, not
+    /// counting sleep and pending reapply.
+    pub(crate) unreadable_ticks: u32,
     /// Set from the moment the computer goes to sleep until hwd has
     /// re-applied its values after waking; candidates are refused meanwhile.
     pub(crate) sleeping: bool,
@@ -335,8 +345,11 @@ impl Hwd {
             last_heartbeat: now,
             lkg_applied_at: None,
             lkg_restart_pending: false,
-            cooling_unrestored: false,
+            cooling_owed: None,
             cooling_unsaved: false,
+            failures_unsaved: false,
+            trip_recorded: false,
+            unreadable_ticks: 0,
             sleeping: false,
             reapply_pending: false,
             reapply_gen: 0,
@@ -580,7 +593,7 @@ impl Hwd {
                 message: "boot/resume reapply pending".into(),
             });
         }
-        if self.cooling_unrestored {
+        if self.cooling_owed.is_some() {
             return Err(ApiError::Hardware {
                 message: "cooling restore pending".into(),
             });
@@ -644,11 +657,12 @@ impl Hwd {
         };
         let promoted = differing(&candidate, &self.lkg);
         for (id, &value) in &promoted {
-            let Some((_, spec)) = self.knobs.get(id) else {
+            let (Some((_, spec)), Some(&factory)) = (self.knobs.get(id), self.factory.get(id))
+            else {
                 continue;
             };
             let failed = self.failures.get(id).map(Vec::as_slice).unwrap_or(&[]);
-            if let Err(rejection) = guard::check_margin(spec, value, failed) {
+            if let Err(rejection) = guard::check_margin(spec, factory, value, failed) {
                 let error = ApiError::KnobRejected {
                     knob: id.clone(),
                     rejection,
@@ -713,62 +727,149 @@ impl Hwd {
             .collect()
     }
 
+    /// Records, as failure points, the values below factory that cooling
+    /// knobs hold on the hardware, in LKG or in the candidate, and returns
+    /// them. Call it for a measured overheat, before anything is reverted.
+    /// Factory and values beyond it record nothing.
+    pub(crate) fn record_overheated_cooling(&mut self) -> BTreeMap<KnobId, Vec<i32>> {
+        let mut overheated = BTreeMap::new();
+        for (id, (_, spec)) in &self.knobs {
+            let (true, Some(&factory)) = (spec.factory_on_overheat, self.factory.get(id)) else {
+                continue;
+            };
+            let values: BTreeSet<i32> = [
+                Some(&self.on_hardware),
+                Some(&self.lkg),
+                self.candidate.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|values| values.get(id).copied())
+            .filter(|&value| guard::moved_away(spec, factory, value))
+            .collect();
+            if !values.is_empty() {
+                overheated.insert(id.clone(), values.into_iter().collect::<Vec<_>>());
+            }
+        }
+        let known = self.failures.clone();
+        for (id, values) in &overheated {
+            for &value in values {
+                self.add_failures(Values::from([(id.clone(), value)]));
+            }
+        }
+        if self.failures != known {
+            self.failures_unsaved = true;
+            self.save_cooling_state();
+        }
+        overheated
+    }
+
     /// Writes factory values to the cooling knobs that are off factory. LKG
-    /// becomes factory, on disk too, for each knob whose write was verified,
-    /// and `CoolingRestored` names those knobs. A knob that fails keeps its
-    /// LKG and does not stop the others; the failure is recorded once and
-    /// `cooling_unrestored` stays set until a later call succeeds.
+    /// becomes factory, on disk too, for each knob whose write was verified.
+    /// A knob that fails keeps its LKG and does not stop the others; the
+    /// failure is recorded once and `cooling_owed` stays set until a later
+    /// call succeeds.
     ///
-    /// Nothing is written without risk consent, or in monitor-only mode
-    /// unless that was entered because a revert failed, as for a factory
-    /// reset.
-    pub(crate) fn restore_cooling(&mut self) {
-        if self.consent_required
-            || self
-                .monitor
-                .is_some_and(|r| r != MonitorReason::RevertFailed)
+    /// `CoolingRestored` names the knobs written here, and those of
+    /// `overheated` (found below factory by this overheat) that a revert has
+    /// already put back.
+    ///
+    /// A measured overheat writes even without risk consent: only stored
+    /// factory values can be written that way, and the event says so. An
+    /// unreadable temperature does not. In monitor-only mode nothing is
+    /// written unless that was entered because a revert failed, as for a
+    /// factory reset: otherwise the stored factory values are unknown or
+    /// belong to other hardware.
+    pub(crate) fn restore_cooling(
+        &mut self,
+        emergency: CoolingEmergency,
+        overheated: &BTreeMap<KnobId, Vec<i32>>,
+    ) {
+        if self
+            .monitor
+            .is_some_and(|r| r != MonitorReason::RevertFailed)
         {
             return;
         }
+        let without_consent = self.consent_required;
+        let intent = match emergency {
+            CoolingEmergency::Overheat => WriteIntent::FactoryReset,
+            CoolingEmergency::TemperatureUnreadable if without_consent => return,
+            CoolingEmergency::TemperatureUnreadable => WriteIntent::Normal,
+        };
+        let off_factory = self.cooling_off_factory();
+        // Verified back at factory before this call: on the hardware and in
+        // LKG.
+        let mut back: BTreeSet<KnobId> = overheated
+            .keys()
+            .filter(|id| {
+                !off_factory.contains_key(*id) && self.on_hardware.get(*id) == self.factory.get(*id)
+            })
+            .cloned()
+            .collect();
         let mut restored = Values::new();
         let mut failures = Vec::new();
-        for (id, factory) in self.cooling_off_factory() {
-            match self.write_one(&id, factory, WriteIntent::Normal) {
+        for (id, factory) in off_factory {
+            match self.write_one(&id, factory, intent) {
                 Ok(()) => {
                     restored.insert(id, factory);
                 }
                 Err(failure) => failures.push(failure),
             }
         }
-        let already_recorded = self.cooling_unrestored;
-        self.cooling_unrestored = !failures.is_empty();
+        back.extend(restored.keys().cloned());
+        let already_recorded = self.cooling_owed.is_some();
+        self.cooling_owed = (!failures.is_empty()).then_some(emergency);
         if !restored.is_empty() {
-            self.lkg.extend(restored.clone());
+            self.lkg.extend(restored);
             if self.lkg_is_factory() {
                 self.clear_lkg_window();
             }
             self.cooling_unsaved = true;
-            self.save_cooling_lkg();
+            self.save_cooling_state();
+        }
+        if !back.is_empty() {
+            let knobs: Vec<KnobId> = back.into_iter().collect();
+            let consent = if without_consent {
+                " without risk consent"
+            } else {
+                ""
+            };
+            eprintln!(
+                "hwd: URGENT: temperature emergency, factory cooling written{consent}: {}",
+                knobs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             self.log(EventKind::CoolingRestored {
-                knobs: restored.into_keys().collect(),
+                knobs,
+                emergency,
+                without_consent,
             });
         }
         if !failures.is_empty() && !already_recorded {
             self.log_mismatches(&failures);
             let message = format!("restoring cooling failed: {}", describe(&failures));
-            eprintln!("hwd: {message}");
+            eprintln!("hwd: URGENT: {message}");
             self.log(EventKind::RevertFailed { message });
         }
     }
 
-    /// Saves LKG if `restore_cooling` still owes it to the disk.
-    pub(crate) fn save_cooling_lkg(&mut self) {
-        if !self.cooling_unsaved {
-            return;
+    /// Saves what an emergency changed and could not yet put on disk.
+    pub(crate) fn save_cooling_state(&mut self) {
+        if self.failures_unsaved {
+            match self.save_failures() {
+                Ok(()) => self.failures_unsaved = false,
+                Err(e) => eprintln!("hwd: cannot save {}: {e}", store::FAILURES),
+            }
         }
-        match self.store.write_json(store::LKG, &self.lkg) {
-            Ok(()) => self.cooling_unsaved = false,
-            Err(e) => eprintln!("hwd: cannot save {}: {e}", store::LKG),
+        if self.cooling_unsaved {
+            match self.store.write_json(store::LKG, &self.lkg) {
+                Ok(()) => self.cooling_unsaved = false,
+                Err(e) => eprintln!("hwd: cannot save {}: {e}", store::LKG),
+            }
         }
     }
 
@@ -1002,7 +1103,7 @@ impl Hwd {
                 .get(&change.knob)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            guard::check_margin(spec, change.value, failed).map_err(|rejection| {
+            guard::check_margin(spec, factory, change.value, failed).map_err(|rejection| {
                 ApiError::KnobRejected {
                     knob: change.knob.clone(),
                     rejection,

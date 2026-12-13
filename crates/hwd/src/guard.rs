@@ -164,22 +164,39 @@ mod tests {
     #[test]
     fn guard_margin() {
         assert_eq!(
-            check_margin(&co(), -26, &[-30, -28]),
+            check_margin(&co(), 0, -26, &[-30, -28]),
             Err(Rejection::MarginTooSmall {
                 failed_at: -28,
                 min_margin_steps: 3
             })
         );
-        assert_eq!(check_margin(&co(), -25, &[-30, -28]), Ok(()));
+        assert_eq!(check_margin(&co(), 0, -25, &[-30, -28]), Ok(()));
         assert_eq!(
-            check_margin(&power(), 310, &[310]),
+            check_margin(&power(), 285, 310, &[310]),
             Err(Rejection::MarginTooSmall {
                 failed_at: 310,
                 min_margin_steps: 1
             })
         );
-        assert_eq!(check_margin(&power(), 309, &[310]), Ok(()));
-        assert_eq!(check_margin(&co(), -40, &[]), Ok(()));
+        assert_eq!(check_margin(&power(), 285, 309, &[310]), Ok(()));
+        assert_eq!(check_margin(&co(), 0, -40, &[]), Ok(()));
+    }
+
+    #[test]
+    fn guard_margin_never_refuses_a_cooling_knob_at_factory() {
+        let fan = KnobSpec {
+            factory_on_overheat: true,
+            min_margin_steps: 13,
+            safe_min: 64,
+            safe_max: 255,
+            ..co()
+        };
+        // Factory, and anything further toward stability, is always allowed.
+        assert_eq!(check_margin(&fan, 150, 150, &[145]), Ok(()));
+        assert_eq!(check_margin(&fan, 150, 151, &[145]), Ok(()));
+        assert!(check_margin(&fan, 150, 149, &[145]).is_err());
+        // Other knobs keep the plain rule.
+        assert!(check_margin(&co(), 0, 0, &[-2]).is_err());
     }
 
     /// Extreme inputs must be refused, not overflow or panic.
@@ -226,7 +243,7 @@ mod tests {
             ..wide
         };
         assert_eq!(
-            check_margin(&wide_margin, i32::MAX, &[i32::MAX]),
+            check_margin(&wide_margin, 0, i32::MAX, &[i32::MAX]),
             Err(Rejection::MarginTooSmall {
                 failed_at: i32::MAX,
                 min_margin_steps: u32::MAX

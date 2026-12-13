@@ -410,6 +410,7 @@ mod tests {
                 metric: "cpu.tctl".parse().unwrap(),
                 value_c: 96.5,
                 limit_c: 95.0,
+                cooling: Default::default(),
             },
             EventKind::HeartbeatLost,
             EventKind::FactoryReset,

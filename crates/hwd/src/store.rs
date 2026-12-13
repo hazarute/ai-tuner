@@ -806,6 +806,7 @@ mod tests {
             metric: MetricId::try_from("cpu.temp.tctl").unwrap(),
             value_c,
             limit_c: 95.0,
+            cooling: BTreeMap::new(),
         }
     }
 
@@ -874,6 +875,7 @@ mod tests {
                 metric: MetricId::try_from("cpu.temp.tctl").unwrap(),
                 value_c: f64::NAN,
                 limit_c: 95.0,
+                cooling: BTreeMap::new(),
             })
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

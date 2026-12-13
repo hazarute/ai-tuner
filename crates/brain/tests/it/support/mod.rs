@@ -19,11 +19,13 @@ use aituner_ai::{BoxFuture, WindowSummary};
 use aituner_brain::{
     ActivitySource, AwakeLock, BenchError, BenchRun, CancelToken, Observation, TestBench,
 };
+use aituner_hw_api::{HwError, HwModule};
 use aituner_hw_sim::{SimConfig, SimHandle, build};
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::server::{Shared, bind, run_watchdog, serve};
 use aituner_platform::{Activity, KernelError, NoKernelLog, PlatformError};
+use aituner_schema::{Direction, KnobId, KnobSpec, Sample, ThermalLimit, Unit};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -34,6 +36,8 @@ pub struct SimHwdOptions {
     pub sim: SimConfig,
     pub heartbeat_timeout_s: u64,
     pub thermal_poll_s: u64,
+    /// A fan curve point next to the simulated hardware.
+    pub cooling: Option<Cooling>,
 }
 
 impl Default for SimHwdOptions {
@@ -42,6 +46,7 @@ impl Default for SimHwdOptions {
             sim: SimConfig::default(),
             heartbeat_timeout_s: 90,
             thermal_poll_s: 1,
+            cooling: None,
         }
     }
 }
@@ -63,7 +68,10 @@ pub async fn start_sim_hwd(dir: &Path, opts: SimHwdOptions) -> SimHwd {
         thermal_poll_s: opts.thermal_poll_s,
         ..HwdConfig::default()
     };
-    let (modules, sim) = build(&opts.sim);
+    let (mut modules, sim) = build(&opts.sim);
+    if let Some(cooling) = &opts.cooling {
+        modules.push(Box::new(cooling.clone()));
+    }
     let hwd = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).expect("hwd starts");
     let hwd: Shared = Arc::new(Mutex::new(hwd));
     let listener = bind(&cfg.socket_path, cfg.socket_mode).expect("socket binds");
@@ -108,6 +116,100 @@ pub async fn restart_sim_hwd(old: SimHwd, dir: &Path, opts: SimHwdOptions) -> Si
         .expect("the old core is released");
     drop(old.hwd);
     start_sim_hwd(dir, opts).await
+}
+
+/// The id of the knob of [`Cooling`].
+pub const FAN: &str = "fan.test.pwm2_point1";
+/// The sensor of [`Cooling`], limited to 97 degrees.
+const FAN_TEMP: &str = "fan.test.temp_c";
+
+#[derive(Debug)]
+struct CoolingState {
+    value: i32,
+    temp_c: f64,
+    readable: bool,
+}
+
+/// One fan curve point, 150 from the factory, with its own sensor. Clones
+/// share the state.
+#[derive(Debug, Clone)]
+pub struct Cooling(Arc<std::sync::Mutex<CoolingState>>);
+
+impl Default for Cooling {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(CoolingState {
+            value: 150,
+            temp_c: 50.0,
+            readable: true,
+        })))
+    }
+}
+
+impl Cooling {
+    pub fn set_temp(&self, temp_c: f64) {
+        self.0.lock().unwrap().temp_c = temp_c;
+    }
+
+    pub fn set_readable(&self, readable: bool) {
+        self.0.lock().unwrap().readable = readable;
+    }
+}
+
+impl HwModule for Cooling {
+    fn name(&self) -> &str {
+        "test-fan"
+    }
+    fn hardware_id(&self) -> String {
+        "test-fan".into()
+    }
+    fn real_hardware(&self) -> bool {
+        false
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn knobs(&self) -> Vec<KnobSpec> {
+        vec![KnobSpec {
+            id: FAN.parse().unwrap(),
+            unit: Unit::Pwm,
+            step: 1,
+            hw_min: 0,
+            hw_max: 255,
+            safe_min: 64,
+            safe_max: 255,
+            max_delta_per_change: 64,
+            stable_direction: Direction::Increase,
+            min_margin_steps: 13,
+            above_factory_requires_push_limits: false,
+            never_above_factory: false,
+            factory_on_overheat: true,
+            label: None,
+            readback: true,
+        }]
+    }
+    fn read_knob(&mut self, _id: &KnobId) -> Result<i32, HwError> {
+        Ok(self.0.lock().unwrap().value)
+    }
+    fn write_knob(&mut self, _id: &KnobId, value: i32) -> Result<(), HwError> {
+        self.0.lock().unwrap().value = value;
+        Ok(())
+    }
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        let state = self.0.lock().unwrap();
+        if !state.readable {
+            return Err(HwError::Device("no sensor".into()));
+        }
+        Ok(vec![Sample {
+            metric: FAN_TEMP.parse().unwrap(),
+            value: state.temp_c,
+        }])
+    }
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        vec![ThermalLimit {
+            metric: FAN_TEMP.parse().unwrap(),
+            max_c: 97.0,
+        }]
+    }
 }
 
 type RunHook = Box<dyn FnMut(&BenchRun) + Send>;
