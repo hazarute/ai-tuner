@@ -28,6 +28,7 @@ pub fn modules_for(
         HardwareSelect::Auto => {
             #[cfg(target_os = "linux")]
             {
+                use aituner_hw_hwmon_fan::FanModule;
                 use aituner_hw_ryzen_zen45::{RyzenModule, cores::CoreInfo, sysfs::SysfsBackend};
                 let cores = cores.map(|cores| {
                     cores
@@ -40,9 +41,15 @@ pub fn modules_for(
                         })
                         .collect()
                 });
-                let modules = RyzenModule::new(Box::new(SysfsBackend::new(root)), cores, verified)
-                    .map(|module| vec![Box::new(module) as Box<dyn HwModule>])
-                    .unwrap_or_default();
+                let mut modules: Vec<Box<dyn HwModule>> = Vec::new();
+                if let Some(module) =
+                    RyzenModule::new(Box::new(SysfsBackend::new(root)), cores, verified)
+                {
+                    modules.push(Box::new(module));
+                }
+                if let Some(module) = FanModule::detect(root) {
+                    modules.push(Box::new(module));
+                }
                 (modules, None)
             }
             #[cfg(not(target_os = "linux"))]
@@ -123,6 +130,31 @@ mod tests {
         let (modules, sim) = modules_for(&HardwareSelect::Auto, root.path(), cores, None);
         assert_eq!(modules.len(), 1);
         assert!(!modules[0].writable());
+        assert!(sim.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_loads_fan_module_from_fake_root() {
+        let root = tempfile::tempdir().unwrap();
+        let chip = root.path().join("sys/class/hwmon/hwmon0");
+        std::fs::create_dir_all(&chip).unwrap();
+        let write = |file: &str, content: &str| std::fs::write(chip.join(file), content).unwrap();
+        write("name", "nct6799\n");
+        write("temp1_input", "42000\n");
+        write("pwm1", "100\n");
+        write("pwm1_enable", "5\n");
+        write("pwm1_temp_sel", "1\n");
+        for (point, temp, pwm) in [(1, 40000, 90), (2, 60000, 150), (3, 85000, 255)] {
+            write(&format!("pwm1_auto_point{point}_temp"), &temp.to_string());
+            write(&format!("pwm1_auto_point{point}_pwm"), &pwm.to_string());
+        }
+        let cores = crate::platform_registry::cpu_cores(root.path());
+        let (modules, sim) = modules_for(&HardwareSelect::Auto, root.path(), cores, None);
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].hardware_id(), "board:unknown");
+        assert!(modules[0].writable());
+        assert_eq!(modules[0].knobs().len(), 2);
         assert!(sim.is_none());
     }
 

@@ -1,0 +1,565 @@
+//! Motherboard fan curve module on top of the Linux `hwmon` interface.
+
+pub mod floor;
+pub mod report;
+mod sysfs;
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+
+use aituner_hw_api::{HwError, HwModule};
+use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
+
+use crate::floor::{PWM_FULL, floor_pwm};
+use crate::sysfs::{Chip, SysfsError};
+
+/// Hottest a curve's sensor may get while a candidate is being tried.
+const THERMAL_LIMIT_C: f64 = 97.0;
+
+/// A curve point offered as a knob.
+struct CurvePoint {
+    chip: usize,
+    channel: u32,
+    /// Counted from 1.
+    point: usize,
+    /// The fan stood still at this point when the module was set up.
+    factory_stops: bool,
+}
+
+/// Fan curve points of the motherboard's sensor chips.
+///
+/// Only the PWM files of the offered curve points are ever written. The last
+/// point of a curve, the fan control mode, the temperature source, the point
+/// temperatures and the manual PWM value are left alone.
+pub struct FanModule {
+    hardware_id: String,
+    chips: Vec<Chip>,
+    knobs: Vec<KnobSpec>,
+    points: BTreeMap<KnobId, CurvePoint>,
+    /// Writable channels as (chip index, channel number).
+    channels: Vec<(usize, u32)>,
+}
+
+impl FanModule {
+    /// Looks for fan curves below `root`. `None` only when the system has no
+    /// `hwmon` class; without a writable curve the module still reads fans.
+    pub fn detect(root: &Path) -> Option<FanModule> {
+        let chips = sysfs::chips(root)?;
+        let mut knobs = Vec::new();
+        let mut points = BTreeMap::new();
+        let mut channels = Vec::new();
+        for (index, chip) in chips.iter().enumerate() {
+            for channel in sysfs::numbered(&chip.dir, "pwm", "") {
+                let Ok(curve) = sysfs::writable_curve(chip, channel) else {
+                    continue;
+                };
+                channels.push((index, channel));
+                // The last point has no next one to take a floor from.
+                for (i, pair) in curve.windows(2).enumerate() {
+                    let point = i + 1;
+                    let id = knob_id(&format!("fan.{}.pwm{channel}_point{point}", chip.id));
+                    let factory_stops = pair[0].pwm == 0;
+                    let floor = floor_pwm(pair[1].temp_c, factory_stops);
+                    knobs.push(point_spec(id.clone(), floor));
+                    points.insert(
+                        id,
+                        CurvePoint {
+                            chip: index,
+                            channel,
+                            point,
+                            factory_stops,
+                        },
+                    );
+                }
+            }
+        }
+        Some(FanModule {
+            hardware_id: board_id(root),
+            chips,
+            knobs,
+            points,
+            channels,
+        })
+    }
+
+    /// The curve point behind `id` and its chip, if the chip is still where it
+    /// was found.
+    fn point(&self, id: &KnobId) -> Result<(&CurvePoint, &Chip), HwError> {
+        let point = self
+            .points
+            .get(id)
+            .ok_or_else(|| HwError::UnknownKnob(id.clone()))?;
+        let chip = &self.chips[point.chip];
+        if !chip.is_present() {
+            return Err(HwError::Device(format!(
+                "{} no longer holds the chip {}",
+                chip.hwmon, chip.name
+            )));
+        }
+        Ok((point, chip))
+    }
+}
+
+/// `board:<vendor>:<name>` from DMI, or `board:unknown`.
+fn board_id(root: &Path) -> String {
+    let field = |file: &str| {
+        sysfs::read_text(&root.join("sys/class/dmi/id").join(file))
+            .ok()
+            .map(|text| sysfs::slug(&text))
+            .filter(|text| !text.is_empty())
+    };
+    match (field("board_vendor"), field("board_name")) {
+        (Some(vendor), Some(name)) => format!("board:{vendor}:{name}"),
+        _ => "board:unknown".into(),
+    }
+}
+
+fn knob_id(s: &str) -> KnobId {
+    KnobId::try_from(s).expect("valid knob id")
+}
+
+fn metric_id(s: &str) -> MetricId {
+    MetricId::try_from(s).expect("valid metric id")
+}
+
+fn temp_metric(chip: &Chip, channel: u32) -> MetricId {
+    metric_id(&format!("fan.{}.pwm{channel}_temp_c", chip.id))
+}
+
+fn point_spec(id: KnobId, floor: i32) -> KnobSpec {
+    KnobSpec {
+        id,
+        unit: Unit::Pwm,
+        step: 1,
+        hw_min: 0,
+        hw_max: PWM_FULL,
+        safe_min: floor,
+        safe_max: PWM_FULL,
+        max_delta_per_change: 64,
+        stable_direction: Direction::Increase,
+        min_margin_steps: 13,
+        above_factory_requires_push_limits: false,
+        never_above_factory: false,
+        factory_on_overheat: true,
+        label: None,
+        readback: true,
+    }
+}
+
+fn io_error(error: SysfsError) -> HwError {
+    HwError::Io(error.to_string())
+}
+
+impl HwModule for FanModule {
+    fn name(&self) -> &str {
+        "hwmon-fan"
+    }
+
+    fn hardware_id(&self) -> String {
+        self.hardware_id.clone()
+    }
+
+    fn writable(&self) -> bool {
+        !self.knobs.is_empty()
+    }
+
+    fn knobs(&self) -> Vec<KnobSpec> {
+        self.knobs.clone()
+    }
+
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        let (point, chip) = self.point(id)?;
+        let path = chip
+            .dir
+            .join(sysfs::point_pwm_file(point.channel, point.point));
+        let raw = sysfs::read_int(&path).map_err(io_error)?;
+        i32::try_from(raw).map_err(|_| HwError::Device(format!("{id} reads {raw}")))
+    }
+
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        let (point, chip) = self.point(id)?;
+        // The point temperatures may have changed since the module was set
+        // up: the floor in force now counts as well as the offered one.
+        let curve = sysfs::curve(&chip.dir, point.channel).map_err(io_error)?;
+        let next = curve
+            .get(point.point)
+            .filter(|_| sysfs::temps_rise(&curve))
+            .ok_or_else(|| HwError::Device(format!("the curve of {id} has changed shape")))?;
+        let offered = self.knobs.iter().find(|k| &k.id == id);
+        let floor = floor_pwm(next.temp_c, point.factory_stops)
+            .max(offered.map_or(PWM_FULL, |k| k.safe_min));
+        if !(floor..=PWM_FULL).contains(&value) {
+            return Err(HwError::Device(format!(
+                "value {value} outside {floor}..={PWM_FULL} for {id}"
+            )));
+        }
+        let path = chip
+            .dir
+            .join(sysfs::point_pwm_file(point.channel, point.point));
+        // The file must exist already: nothing is ever created.
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(format!("{value}\n").as_bytes()))
+            .map_err(|e| HwError::Io(format!("{}: {e}", path.display())))
+    }
+
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        let mut samples = Vec::new();
+        for (index, chip) in self.chips.iter().enumerate() {
+            if !chip.is_present() {
+                continue;
+            }
+            for fan in sysfs::numbered(&chip.dir, "fan", "_input") {
+                if let Ok(rpm) = sysfs::read_int(&chip.dir.join(format!("fan{fan}_input"))) {
+                    samples.push(Sample {
+                        metric: metric_id(&format!("fan.{}.fan{fan}_rpm", chip.id)),
+                        value: rpm as f64,
+                    });
+                }
+            }
+            for &(_, channel) in self.channels.iter().filter(|(of, _)| *of == index) {
+                // An unreadable sensor stays out, so the watchdog sees it gone.
+                if let Ok(value) = sysfs::channel_temp_c(&chip.dir, channel) {
+                    samples.push(Sample {
+                        metric: temp_metric(chip, channel),
+                        value,
+                    });
+                }
+            }
+        }
+        Ok(samples)
+    }
+
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        self.channels
+            .iter()
+            .map(|&(chip, channel)| ThermalLimit {
+                metric: temp_metric(&self.chips[chip], channel),
+                max_c: THERMAL_LIMIT_C,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use aituner_schema::{Direction, Unit};
+
+    use super::*;
+    use crate::sysfs::fake::Tree;
+
+    /// Five points as (degrees, raw PWM), all above their floors.
+    const CURVE: [(i32, i32); 5] = [(30, 90), (50, 110), (60, 150), (75, 200), (85, 255)];
+
+    fn nct(curve: &[(i32, i32)]) -> Tree {
+        let tree = Tree::new();
+        tree.chip("hwmon0", "nct6799");
+        tree.channel("hwmon0", 2, curve);
+        tree
+    }
+
+    fn module(tree: &Tree) -> FanModule {
+        FanModule::detect(tree.root()).expect("module")
+    }
+
+    fn id(s: &str) -> KnobId {
+        s.parse().unwrap()
+    }
+
+    fn ids(module: &FanModule) -> Vec<String> {
+        module.knobs().iter().map(|k| k.id.to_string()).collect()
+    }
+
+    fn safe_min(module: &FanModule, knob: &str) -> i32 {
+        module
+            .knobs()
+            .iter()
+            .find(|k| k.id == id(knob))
+            .expect("knob")
+            .safe_min
+    }
+
+    fn point_file(point: usize) -> String {
+        format!("sys/class/hwmon/hwmon0/pwm2_auto_point{point}_pwm")
+    }
+
+    fn samples(module: &mut FanModule) -> BTreeMap<String, f64> {
+        module
+            .telemetry()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.metric.to_string(), s.value))
+            .collect()
+    }
+
+    fn assert_read_only(tree: &Tree) {
+        let module = module(tree);
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
+        assert!(module.thermal_limits().is_empty());
+    }
+
+    #[test]
+    fn nuvoton_smart_fan_iv_exposes_points() {
+        let tree = nct(&CURVE);
+        let module = module(&tree);
+        assert!(module.writable());
+        assert!(module.real_hardware());
+        assert_eq!(
+            ids(&module),
+            [
+                "fan.nct6799.pwm2_point1",
+                "fan.nct6799.pwm2_point2",
+                "fan.nct6799.pwm2_point3",
+                "fan.nct6799.pwm2_point4",
+            ]
+        );
+        assert_eq!(
+            module.knobs()[0],
+            KnobSpec {
+                id: id("fan.nct6799.pwm2_point1"),
+                unit: Unit::Pwm,
+                step: 1,
+                hw_min: 0,
+                hw_max: 255,
+                safe_min: 64,
+                safe_max: 255,
+                max_delta_per_change: 64,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 13,
+                above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: true,
+                label: None,
+                readback: true,
+            }
+        );
+    }
+
+    #[test]
+    fn point_floor_uses_next_point_temperature() {
+        let tree = nct(&[(40, 200), (70, 255), (85, 255)]);
+        let module = module(&tree);
+        assert_eq!(
+            ids(&module),
+            ["fan.nct6799.pwm2_point1", "fan.nct6799.pwm2_point2"]
+        );
+        assert_eq!(safe_min(&module, "fan.nct6799.pwm2_point1"), 128);
+        assert_eq!(safe_min(&module, "fan.nct6799.pwm2_point2"), 255);
+    }
+
+    #[test]
+    fn manual_mode_channel_is_read_only() {
+        let tree = nct(&CURVE);
+        tree.write("sys/class/hwmon/hwmon0/pwm2_enable", "1\n");
+        assert_read_only(&tree);
+    }
+
+    #[test]
+    fn unknown_chip_is_read_only() {
+        let tree = nct(&CURVE);
+        tree.write("sys/class/hwmon/hwmon0/name", "it8688\n");
+        assert_read_only(&tree);
+    }
+
+    #[test]
+    fn unreadable_temp_sel_is_read_only() {
+        for sel in ["7\n", "0\n", "x\n"] {
+            let tree = nct(&CURVE);
+            tree.write("sys/class/hwmon/hwmon0/pwm2_temp_sel", sel);
+            assert_read_only(&tree);
+        }
+        let tree = nct(&CURVE);
+        tree.remove("sys/class/hwmon/hwmon0/pwm2_temp_sel");
+        assert_read_only(&tree);
+    }
+
+    #[test]
+    fn point_files_must_be_owner_writable() {
+        let tree = nct(&CURVE);
+        tree.set_mode(&point_file(3), 0o444);
+        assert_read_only(&tree);
+    }
+
+    #[test]
+    fn falling_temperatures_are_read_only() {
+        assert_read_only(&nct(&[(30, 90), (60, 110), (55, 150), (85, 255)]));
+    }
+
+    #[test]
+    fn fewer_than_three_points_are_read_only() {
+        assert_read_only(&nct(&[(40, 200), (85, 255)]));
+    }
+
+    #[test]
+    fn stop_only_at_low_temp_where_factory_stops() {
+        let knob = "fan.nct6799.pwm2_point1";
+        let stops = nct(&[(30, 0), (45, 100), (85, 255)]);
+        assert_eq!(safe_min(&module(&stops), knob), 0);
+        let too_warm = nct(&[(30, 0), (50, 100), (85, 255)]);
+        assert_eq!(safe_min(&module(&too_warm), knob), 64);
+        let spinning = nct(&[(30, 60), (40, 100), (85, 255)]);
+        assert_eq!(safe_min(&module(&spinning), knob), 51);
+    }
+
+    #[test]
+    fn write_then_read_point() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let knob = id("fan.nct6799.pwm2_point2");
+        assert_eq!(module.read_knob(&knob), Ok(110));
+        module.write_knob(&knob, 140).unwrap();
+        assert_eq!(module.read_knob(&knob), Ok(140));
+        assert_eq!(tree.read(&point_file(2)).trim(), "140");
+    }
+
+    #[test]
+    fn writes_never_touch_enable_temps_or_last_point() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let before = tree.snapshot();
+        for knob in module.knobs() {
+            module.write_knob(&knob.id, 255).unwrap();
+        }
+        for other in ["fan.nct6799.pwm2_point5", "fan.nct6799.pwm2_enable"] {
+            assert_eq!(
+                module.write_knob(&id(other), 254),
+                Err(HwError::UnknownKnob(id(other)))
+            );
+        }
+        let changed: Vec<String> = tree
+            .snapshot()
+            .into_iter()
+            .filter(|(path, content)| before.get(path) != Some(content))
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(changed, (1..=4).map(point_file).collect::<Vec<_>>());
+        assert_eq!(tree.snapshot().len(), before.len());
+    }
+
+    #[test]
+    fn values_outside_the_range_are_never_written() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let knob = id("fan.nct6799.pwm2_point1");
+        for value in [63, 0, -1, 256] {
+            assert!(
+                matches!(module.write_knob(&knob, value), Err(HwError::Device(_))),
+                "{value}"
+            );
+        }
+        assert_eq!(tree.read(&point_file(1)).trim(), "90");
+    }
+
+    #[test]
+    fn floor_follows_a_next_point_that_became_hotter() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let knob = id("fan.nct6799.pwm2_point1");
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point2_temp", "60000\n");
+        assert!(matches!(
+            module.write_knob(&knob, 70),
+            Err(HwError::Device(_))
+        ));
+        assert_eq!(tree.read(&point_file(1)).trim(), "90");
+        module.write_knob(&knob, 77).unwrap();
+    }
+
+    #[test]
+    fn another_chip_in_the_same_directory_is_not_written() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let knob = id("fan.nct6799.pwm2_point1");
+        tree.write("sys/class/hwmon/hwmon0/name", "nct6798\n");
+        assert!(matches!(
+            module.write_knob(&knob, 200),
+            Err(HwError::Device(_))
+        ));
+        assert!(matches!(module.read_knob(&knob), Err(HwError::Device(_))));
+        assert!(samples(&mut module).is_empty());
+        assert_eq!(tree.read(&point_file(1)).trim(), "90");
+    }
+
+    #[test]
+    fn chips_sharing_a_name_are_read_only() {
+        let tree = nct(&CURVE);
+        tree.chip("hwmon1", "nct6799");
+        tree.channel("hwmon1", 2, &CURVE);
+        tree.write("sys/class/hwmon/hwmon0/fan1_input", "800\n");
+        tree.write("sys/class/hwmon/hwmon1/fan1_input", "900\n");
+        assert_read_only(&tree);
+        let mut module = module(&tree);
+        let samples = samples(&mut module);
+        assert_eq!(samples["fan.nct6799.fan1_rpm"], 800.0);
+        assert_eq!(samples["fan.nct6799_2.fan1_rpm"], 900.0);
+    }
+
+    #[test]
+    fn fan_rpm_telemetry_from_read_only_chip() {
+        let tree = Tree::new();
+        tree.chip("hwmon3", "it8688");
+        tree.write("sys/class/hwmon/hwmon3/fan1_input", "1200\n");
+        tree.write("sys/class/hwmon/hwmon3/fan4_input", "0\n");
+        tree.write("sys/class/hwmon/hwmon3/fan5_input", "bad\n");
+        let mut module = module(&tree);
+        assert!(!module.writable());
+        assert_eq!(
+            samples(&mut module),
+            BTreeMap::from([
+                ("fan.it8688.fan1_rpm".to_string(), 1200.0),
+                ("fan.it8688.fan4_rpm".to_string(), 0.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn sensor_limit_is_reported() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        assert_eq!(samples(&mut module)["fan.nct6799.pwm2_temp_c"], 42.0);
+        assert_eq!(
+            module.thermal_limits(),
+            [ThermalLimit {
+                metric: "fan.nct6799.pwm2_temp_c".parse().unwrap(),
+                max_c: 97.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn unreadable_sensor_is_left_out_of_telemetry() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        tree.remove("sys/class/hwmon/hwmon0/temp1_input");
+        assert!(!samples(&mut module).contains_key("fan.nct6799.pwm2_temp_c"));
+    }
+
+    #[test]
+    fn hardware_id_from_board_dmi() {
+        let tree = nct(&CURVE);
+        assert_eq!(module(&tree).hardware_id(), "board:unknown");
+        tree.board("Test Boards Inc.", "TEST-BOARD X1 (REV-A)");
+        assert_eq!(
+            module(&tree).hardware_id(),
+            "board:test_boards_inc:test_board_x1_rev_a"
+        );
+        tree.board("Test Boards Inc.", "  ");
+        assert_eq!(module(&tree).hardware_id(), "board:unknown");
+    }
+
+    #[test]
+    fn missing_hwmon_gives_no_module() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(FanModule::detect(dir.path()).is_none());
+        fs::create_dir_all(dir.path().join("sys/class/hwmon")).unwrap();
+        let module = FanModule::detect(dir.path()).expect("module");
+        assert!(!module.writable());
+    }
+}
