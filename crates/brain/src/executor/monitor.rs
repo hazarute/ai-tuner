@@ -153,9 +153,12 @@ impl Executor {
                     kept: knob.lkg,
                     recorded: false,
                 };
-                // One not recorded yet stands for this error as well.
+                // One already owed for the same value stands for this error
+                // as well, or the list would grow for as long as it waits.
                 if let Some(session) = &mut self.session
-                    && !session.owed_step_backs.contains(&owed)
+                    && !session.owed_step_backs.iter().any(|o| {
+                        (&o.knob, o.factory, o.kept) == (&owed.knob, owed.factory, owed.kept)
+                    })
                 {
                     session.owed_step_backs.push(owed);
                 }

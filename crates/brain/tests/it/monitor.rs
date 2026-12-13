@@ -538,6 +538,43 @@ async fn a_step_back_waits_for_a_candidate_of_somebody_else() {
     assert_eq!(records(&w.rig), stepped_back_once());
 }
 
+/// An unstable value keeps raising machine checks while its step back waits:
+/// it is owed once and recorded once, not once for every look.
+#[tokio::test]
+async fn errors_that_go_on_during_a_wait_owe_one_step_back() {
+    let w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+    manual_candidate(&w.hwd, C0, -5).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let (log, clock) = (bench.log(), w.rig.clock.clone());
+    let failing = Arc::new(AtomicBool::new(true));
+    let goes_on = failing.clone();
+    // A new line in the log at every round, stamped past the mark of the
+    // look before it.
+    w.calls.on_call(
+        "status",
+        Box::new(move || {
+            if goes_on.load(Ordering::SeqCst) {
+                log.lock()
+                    .unwrap()
+                    .push(mce_at(10, clock.now_unix_ms() + 1));
+            }
+        }),
+    );
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > START_MS + 3_600_000 + 600_000
+    })
+    .await;
+
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+    assert_eq!(w.rig.session().owed_step_backs.len(), 1);
+
+    failing.store(false, Ordering::SeqCst);
+    take_off_manual_candidate(&w.hwd).await;
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
 #[tokio::test]
 async fn a_step_back_still_owed_is_taken_by_the_next_brain() {
     let w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
