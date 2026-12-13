@@ -238,6 +238,11 @@ pub struct Hwd {
     /// Set when a revert has just put a non-factory LKG back on the
     /// hardware; the next `tick` starts the stability window at its time.
     pub(crate) lkg_restart_pending: bool,
+    /// Set while a cooling knob could not be written back to factory: every
+    /// `tick` tries again, and candidates are refused.
+    pub(crate) cooling_unrestored: bool,
+    /// Set while the LKG lowered to factory cooling values is not on disk.
+    pub(crate) cooling_unsaved: bool,
     /// Set from the moment the computer goes to sleep until hwd has
     /// re-applied its values after waking; candidates are refused meanwhile.
     pub(crate) sleeping: bool,
@@ -330,6 +335,8 @@ impl Hwd {
             last_heartbeat: now,
             lkg_applied_at: None,
             lkg_restart_pending: false,
+            cooling_unrestored: false,
+            cooling_unsaved: false,
             sleeping: false,
             reapply_pending: false,
             reapply_gen: 0,
@@ -573,6 +580,11 @@ impl Hwd {
                 message: "boot/resume reapply pending".into(),
             });
         }
+        if self.cooling_unrestored {
+            return Err(ApiError::Hardware {
+                message: "cooling restore pending".into(),
+            });
+        }
         if self.guard_tripped {
             return Err(ApiError::GuardTripped);
         }
@@ -685,6 +697,79 @@ impl Hwd {
         let result = self.fall_back();
         self.log(EventKind::CandidateReverted { reason });
         result
+    }
+
+    /// Factory values of the cooling knobs (`factory_on_overheat`) whose LKG
+    /// or hardware value differs from factory.
+    pub(crate) fn cooling_off_factory(&self) -> Values {
+        self.knobs
+            .iter()
+            .filter(|(_, (_, spec))| spec.factory_on_overheat)
+            .filter_map(|(id, _)| {
+                let factory = *self.factory.get(id)?;
+                let off = |values: &Values| values.get(id).is_some_and(|&v| v != factory);
+                (off(&self.lkg) || off(&self.on_hardware)).then(|| (id.clone(), factory))
+            })
+            .collect()
+    }
+
+    /// Writes factory values to the cooling knobs that are off factory. LKG
+    /// becomes factory, on disk too, for each knob whose write was verified,
+    /// and `CoolingRestored` names those knobs. A knob that fails keeps its
+    /// LKG and does not stop the others; the failure is recorded once and
+    /// `cooling_unrestored` stays set until a later call succeeds.
+    ///
+    /// Nothing is written without risk consent, or in monitor-only mode
+    /// unless that was entered because a revert failed, as for a factory
+    /// reset.
+    pub(crate) fn restore_cooling(&mut self) {
+        if self.consent_required
+            || self
+                .monitor
+                .is_some_and(|r| r != MonitorReason::RevertFailed)
+        {
+            return;
+        }
+        let mut restored = Values::new();
+        let mut failures = Vec::new();
+        for (id, factory) in self.cooling_off_factory() {
+            match self.write_one(&id, factory, WriteIntent::Normal) {
+                Ok(()) => {
+                    restored.insert(id, factory);
+                }
+                Err(failure) => failures.push(failure),
+            }
+        }
+        let already_recorded = self.cooling_unrestored;
+        self.cooling_unrestored = !failures.is_empty();
+        if !restored.is_empty() {
+            self.lkg.extend(restored.clone());
+            if self.lkg_is_factory() {
+                self.clear_lkg_window();
+            }
+            self.cooling_unsaved = true;
+            self.save_cooling_lkg();
+            self.log(EventKind::CoolingRestored {
+                knobs: restored.into_keys().collect(),
+            });
+        }
+        if !failures.is_empty() && !already_recorded {
+            self.log_mismatches(&failures);
+            let message = format!("restoring cooling failed: {}", describe(&failures));
+            eprintln!("hwd: {message}");
+            self.log(EventKind::RevertFailed { message });
+        }
+    }
+
+    /// Saves LKG if `restore_cooling` still owes it to the disk.
+    pub(crate) fn save_cooling_lkg(&mut self) {
+        if !self.cooling_unsaved {
+            return;
+        }
+        match self.store.write_json(store::LKG, &self.lkg) {
+            Ok(()) => self.cooling_unsaved = false,
+            Err(e) => eprintln!("hwd: cannot save {}: {e}", store::LKG),
+        }
     }
 
     /// Records every candidate value that moved a knob away from its stable

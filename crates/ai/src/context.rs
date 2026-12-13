@@ -144,6 +144,9 @@ pub enum EventBrief {
         factory: i32,
         now: i32,
     },
+    CoolingRestored {
+        knobs: Vec<KnobId>,
+    },
 }
 
 impl From<&EventKind> for EventBrief {
@@ -230,6 +233,9 @@ impl From<&EventKind> for EventBrief {
                 knob: knob.clone(),
                 factory: *factory,
                 now: *now,
+            },
+            EventKind::CoolingRestored { knobs } => Self::CoolingRestored {
+                knobs: knobs.clone(),
             },
         }
     }
@@ -423,6 +429,9 @@ mod tests {
             },
             EventKind::StateForOtherHardware {
                 file: "failures.json".into(),
+            },
+            EventKind::CoolingRestored {
+                knobs: vec![knob()],
             },
         ] {
             assert_eq!(

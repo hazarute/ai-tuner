@@ -116,6 +116,11 @@ pub enum EventKind {
         factory: i32,
         now: i32,
     },
+    /// A temperature limit tripped or could not be read, and these cooling
+    /// knobs were written back to factory and verified.
+    CoolingRestored {
+        knobs: Vec<KnobId>,
+    },
 }
 
 /// Kind of hardware error found in a kernel log.
