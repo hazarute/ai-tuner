@@ -105,6 +105,9 @@ pub enum WaitReason {
     HwdUnavailable,
     HwdMonitorOnly,
     HwdGuardTripped,
+    /// A candidate the brain did not put on the hardware is there and is
+    /// left alone until it is gone.
+    CandidateActive,
     InvalidAnswer,
     /// The model failed the qualification exam. Only a new start tries again.
     ModelNotQualified,
@@ -237,6 +240,7 @@ mod tests {
             WaitReason::HwdUnavailable,
             WaitReason::HwdMonitorOnly,
             WaitReason::HwdGuardTripped,
+            WaitReason::CandidateActive,
             WaitReason::InvalidAnswer,
             WaitReason::BenchFailed,
         ] {

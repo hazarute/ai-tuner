@@ -34,6 +34,7 @@ pub use server::{
     bind, claim, run_service, serve, with_heartbeat,
 };
 pub use store::{
-    HistoryStore, MonthCost, PendingTrial, Qualification, Session, StoreError, Verdict,
+    HistoryStore, MonthCost, OwedStepBack, PendingTrial, Qualification, Session, StoreError,
+    Verdict,
 };
 pub use summary::summarize;

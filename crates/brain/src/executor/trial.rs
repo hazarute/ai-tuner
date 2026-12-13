@@ -430,12 +430,12 @@ impl Executor {
             Some(Ok(errors)) if errors.is_empty() => true,
             // Not the doing of values that were never applied.
             Some(Ok(errors)) => {
-                self.checked_log(began, &errors);
                 self.end_trial(ConsultReason::ErrorEvent);
-                if self.is_monitoring() {
-                    // Stored first, as in a round of monitoring.
-                    self.save();
-                    self.step_back(&errors).await;
+                // As in a round of monitoring.
+                if !self.is_monitoring() {
+                    self.checked_log(began, &errors);
+                } else if self.take_up_errors(began, &errors).await {
+                    let _ = self.settle_step_backs().await;
                 }
                 false
             }

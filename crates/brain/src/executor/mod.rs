@@ -281,6 +281,15 @@ impl Executor {
         if self.inbox.is_pending() {
             return Ok(());
         }
+        // A kept value that raised a machine check goes back before anything
+        // else is done.
+        if let Err(blocked) = self.settle_step_backs().await {
+            self.hold_back(blocked).await;
+            return Ok(());
+        }
+        if self.inbox.is_pending() {
+            return Ok(());
+        }
         if !planless && trial {
             // What a model that failed its exam decided is not carried out.
             match self.has_failed_exam() {

@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Direction, KnobChange, KnobState, Rejection, Stage};
+use aituner_schema::{ApiError, Direction, KnobChange, KnobState, Rejection, Stage, WaitReason};
 
 use crate::hwd_client::HwdError;
-use crate::store::CandidateCleanup;
+use crate::store::{CandidateCleanup, OwedStepBack, Session};
 
 use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
@@ -26,9 +26,18 @@ impl Executor {
     pub(super) async fn monitor(&mut self) {
         self.publish(Stage::Monitoring, None);
         let interval = self.cfg.monitor_interval;
-        let wait = self
+        let mut wait = self
             .until_consult()
             .map_or(interval, |left| left.min(interval));
+        // A value still to be stepped back is not left on the hardware until
+        // the next look.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.owed_step_backs.is_empty())
+        {
+            wait = wait.min(self.cfg.hwd_retry);
+        }
         self.sleep(wait).await;
         if self.inbox.is_pending() {
             return;
@@ -85,8 +94,11 @@ impl Executor {
                 return;
             }
         };
-        self.checked_log(started, &errors);
         if errors.is_empty() {
+            self.checked_log(started, &errors);
+            return;
+        }
+        if !self.take_up_errors(started, &errors).await {
             return;
         }
         if let Some(session) = &mut self.session {
@@ -95,17 +107,18 @@ impl Executor {
             session.take_trial();
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);
         }
-        // Stored first: a brain that ends after a step back must not find the
-        // same error and step back again.
-        if self.save() {
-            self.step_back(&errors).await;
-        }
+        self.save();
+        // What stays owed is seen to in the rounds that follow.
+        let _ = self.settle_step_backs().await;
     }
 
-    /// Takes every core that raised a machine check, and whose kept value is
-    /// beyond factory, one step back. Once per core, however many lines the
-    /// log has about it.
-    pub(super) async fn step_back(&mut self, errors: &[KernelError]) {
+    /// Marks the log as looked at and notes the step backs `errors` ask for:
+    /// one for every core that raised a machine check and whose kept value is
+    /// beyond factory, however many lines the log has about it. One save
+    /// stores both, so an error is never marked as seen without what it asks
+    /// for. `false` leaves the log unmarked because what is kept cannot be
+    /// read; the next look finds the errors again.
+    pub(super) async fn take_up_errors(&mut self, began_ms: u64, errors: &[KernelError]) -> bool {
         // Core `n` is the one of the `n`th curve-optimizer knob, which holds
         // for the simulated hardware.
         let cores: BTreeSet<usize> = errors
@@ -118,59 +131,145 @@ impl Executor {
                     .position(|c| c.logical_cpus.contains(&cpu))
             })
             .collect();
-        if cores.is_empty() {
-            return;
-        }
-        for n in cores {
+        if !cores.is_empty() {
             let knobs = match self.hwd.knobs().await {
                 Ok(knobs) => knobs,
                 Err(e) => {
                     eprintln!("brain: cannot step back: {e}");
-                    return;
+                    return false;
                 }
             };
-            let name = format!("cpu.co.core{n}");
-            let initial = knobs.iter().find(|k| k.spec.id.as_str() == name);
-            if let Some(initial) = initial
-                && moved_away(&initial.spec, initial.factory, initial.lkg)
-            {
-                // Never replace a candidate belonging to another actor.
-                if !matches!(self.hwd.status().await, Ok(status) if !status.candidate_active) {
-                    return;
-                }
-                let knobs = match self.hwd.knobs().await {
-                    Ok(knobs) => knobs,
-                    Err(e) => {
-                        eprintln!("brain: cannot step back: {e}");
-                        return;
-                    }
+            for n in cores {
+                let name = format!("cpu.co.core{n}");
+                let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name) else {
+                    continue;
                 };
-                if let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name)
-                    && (knob.factory, knob.lkg) == (initial.factory, initial.lkg)
-                    && moved_away(&knob.spec, knob.factory, knob.lkg)
-                {
-                    self.step_one_back(knob, &knobs).await;
+                if !moved_away(&knob.spec, knob.factory, knob.lkg) {
+                    continue;
                 }
+                let owed = OwedStepBack {
+                    knob: knob.spec.id.clone(),
+                    factory: knob.factory,
+                    kept: knob.lkg,
+                    recorded: false,
+                };
+                // One not recorded yet stands for this error as well.
+                if let Some(session) = &mut self.session
+                    && !session.owed_step_backs.contains(&owed)
+                {
+                    session.owed_step_backs.push(owed);
+                }
+            }
+        }
+        self.checked_log(began_ms, errors);
+        true
+    }
+
+    /// Takes the owed step backs as far as they can go now; what stays owed
+    /// is tried again in the next round. `Err` while a candidate of somebody
+    /// else is on the hardware: it is not written over, and the work waits.
+    pub(super) async fn settle_step_backs(&mut self) -> Result<(), Blocked> {
+        let mut result = Ok(());
+        let mut at = 0;
+        while let Some(owed) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.owed_step_backs.get(at))
+            .cloned()
+        {
+            if self.inbox.is_pending() {
+                break;
+            }
+            match self.settle_step_back(at, &owed).await {
+                Settled::Done => {
+                    if let Some(session) = &mut self.session {
+                        session.owed_step_backs.remove(at);
+                    }
+                    self.save();
+                }
+                Settled::Owed => at += 1,
+                Settled::Foreign => {
+                    result = Err(Blocked {
+                        reason: WaitReason::CandidateActive,
+                        hold: Hold::For(self.cfg.hwd_retry),
+                    });
+                    at += 1;
+                }
+            }
+        }
+        result
+    }
+
+    /// One try at the step back `owed`, the `at`th of the session.
+    async fn settle_step_back(&mut self, at: usize, owed: &OwedStepBack) -> Settled {
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                eprintln!("brain: cannot step back: {e}");
+                return Settled::Owed;
+            }
+        };
+        // Without the knob there is nothing to write to for now.
+        let Some(knob) = knobs.iter().find(|k| k.spec.id == owed.knob) else {
+            return Settled::Owed;
+        };
+        if !owed.recorded {
+            // What changed since the error was found is neither blamed nor
+            // written over.
+            if (knob.factory, knob.lkg) != (owed.factory, owed.kept) {
+                return Settled::Done;
+            }
+            self.record_trials(&change(knob, owed.kept), TrialOutcome::Mce);
+            if let Some(owed) = self
+                .session
+                .as_mut()
+                .and_then(|s| s.owed_step_backs.get_mut(at))
+            {
+                owed.recorded = true;
+            }
+        } else if !still_beyond(knob, knob.lkg, owed.kept) {
+            return Settled::Done;
+        }
+        // Stored before anything is written to the hardware.
+        if !self.save() {
+            return Settled::Owed;
+        }
+        let status = match self.hwd.status().await {
+            Ok(status) => status,
+            Err(e) => {
+                eprintln!("brain: cannot step back: {e}");
+                return Settled::Owed;
+            }
+        };
+        // A leftover of our own is taken off before the step is applied. A
+        // candidate without an identity is never ours.
+        let own = self.session.as_ref().and_then(Session::owned_candidate_id);
+        if status.candidate_active && (own.is_none() || status.candidate_id.as_deref() != own) {
+            return Settled::Foreign;
+        }
+        match self.step_one_back(knob, owed.kept, &knobs).await {
+            Ok(()) => Settled::Done,
+            Err(e) => {
+                eprintln!("brain: cannot step back: {e}");
+                Settled::Owed
             }
         }
     }
 
-    /// Records the kept value of `knob` as failed and keeps the one a step
-    /// nearer factory instead.
-    async fn step_one_back(&mut self, knob: &KnobState, expected: &[KnobState]) {
-        let change = |value| {
-            vec![KnobChange {
-                knob: knob.spec.id.clone(),
-                value,
-            }]
-        };
-        self.record_trials(&change(knob.lkg), TrialOutcome::Mce);
+    /// Keeps the value a step nearer factory than `failed`, which what is
+    /// kept for `knob` is at or beyond.
+    async fn step_one_back(
+        &mut self,
+        knob: &KnobState,
+        failed: i32,
+        expected: &[KnobState],
+    ) -> Result<(), HwdError> {
         let spec = &knob.spec;
-        let value = match spec.stable_direction {
-            Direction::Increase => knob.lkg.saturating_add(spec.step).min(knob.factory),
-            Direction::Decrease => knob.lkg.saturating_sub(spec.step).max(knob.factory),
+        let mut value = match spec.stable_direction {
+            Direction::Increase => failed.saturating_add(spec.step).min(knob.factory),
+            Direction::Decrease => failed.saturating_sub(spec.step).max(knob.factory),
         };
-        let mut stepped = self.apply_and_keep(change(value), expected).await;
+        let mut stepped = self.apply_and_keep(change(knob, value), expected).await;
         // The daemon keeps its own distance from values that failed on it.
         // A step inside that distance is refused; the nearest value outside
         // it is tried once, if it is within reach of one change.
@@ -185,20 +284,12 @@ impl Executor {
             && let Some(edge) = margin_edge(knob, *failed_at, *min_margin_steps)
             && edge != value
         {
-            stepped = self.apply_and_keep(change(edge), expected).await;
-            if stepped.is_ok() {
-                return self.record_trials(&change(edge), TrialOutcome::SteppedBack);
-            }
+            value = edge;
+            stepped = self.apply_and_keep(change(knob, value), expected).await;
         }
-        match stepped {
-            Ok(()) => self.record_trials(&change(value), TrialOutcome::SteppedBack),
-            Err(HwdError::Api(ApiError::StateChanged)) => {
-                eprintln!("brain: cannot step back: hardware state changed");
-            }
-            Err(e) => {
-                eprintln!("brain: cannot step back: {e}");
-            }
-        }
+        stepped?;
+        self.record_trials(&change(knob, value), TrialOutcome::SteppedBack);
+        Ok(())
     }
 
     async fn apply_and_keep(
@@ -238,6 +329,28 @@ impl Executor {
         }
         result
     }
+}
+
+/// What became of one try at an owed step back.
+enum Settled {
+    /// Taken, or nothing is left to take.
+    Done,
+    Owed,
+    /// A candidate of somebody else is on the hardware.
+    Foreign,
+}
+
+fn change(knob: &KnobState, value: i32) -> Vec<KnobChange> {
+    vec![KnobChange {
+        knob: knob.spec.id.clone(),
+        value,
+    }]
+}
+
+/// Whether keeping `value` still leaves a step back to take from `failed`:
+/// it is beyond factory, and not nearer factory than `failed` was.
+fn still_beyond(knob: &KnobState, value: i32, failed: i32) -> bool {
+    moved_away(&knob.spec, knob.factory, value) && !moved_away(&knob.spec, value, failed)
 }
 
 /// The value nearest the kept one that stays `min_margin_steps` clear of a

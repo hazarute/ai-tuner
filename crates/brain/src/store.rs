@@ -162,6 +162,10 @@ pub struct Session {
     pub pending_events: Vec<EventBrief>,
     pub pending_rejections: Vec<Rejected>,
     pub trial: Option<PendingTrial>,
+    /// Kept values that raised a machine check and are still to be stepped
+    /// back, oldest first.
+    #[serde(default)]
+    pub owed_step_backs: Vec<OwedStepBack>,
     /// An owned candidate still to be taken back, even if the trial is over.
     #[serde(default)]
     pub candidate_cleanup: Option<CandidateCleanup>,
@@ -199,6 +203,7 @@ impl Session {
             pending_events: Vec::new(),
             pending_rejections: Vec::new(),
             trial: None,
+            owed_step_backs: Vec::new(),
             candidate_cleanup: None,
             last_judged_candidate_id: None,
             invalid_answers: 0,
@@ -249,6 +254,17 @@ impl Session {
         }
         Some(trial)
     }
+}
+
+/// A kept value that raised a machine check, as it was when the error was
+/// found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedStepBack {
+    pub knob: KnobId,
+    pub factory: i32,
+    pub kept: i32,
+    /// Whether `kept` has been recorded as failed.
+    pub recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,6 +902,12 @@ mod tests {
                 candidate_id: None,
                 apply_unconfirmed: false,
             }),
+            owed_step_backs: vec![OwedStepBack {
+                knob: knob(1),
+                factory: 0,
+                kept: -10,
+                recorded: true,
+            }],
             candidate_cleanup: None,
             last_judged_candidate_id: None,
             invalid_answers: 2,
@@ -1461,6 +1483,14 @@ mod tests {
         json.as_object_mut().unwrap().remove("retry_exam");
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.retry_exam, None);
+    }
+
+    #[test]
+    fn a_session_saved_before_step_backs_were_owed_is_read_with_none() {
+        let mut json = serde_json::to_value(session()).unwrap();
+        json.as_object_mut().unwrap().remove("owed_step_backs");
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert!(old.owed_step_backs.is_empty());
     }
 
     #[test]

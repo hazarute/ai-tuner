@@ -11,7 +11,7 @@ use aituner_brain::{
     Clock, Command, HistoryStore, IdleGate, PendingTrial, Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{Goal, KnobChange, KnobId, Stage, TestMode, WaitReason};
+use aituner_schema::{Goal, KnobChange, KnobId, RevertReason, Stage, TestMode, WaitReason};
 
 use crate::executor::{
     Parts, Rig, START, START_MS, good_model, outcomes, until, until_planned, until_waiting,
@@ -482,6 +482,224 @@ async fn a_refusing_provider_is_left_alone_while_monitoring_goes_on() {
     h.send(START).await;
 
     until(&mut h, |_| w.rig.requests() == 2).await;
+}
+
+/// Puts `value` of `knob` on the hardware as somebody other than the brain
+/// does.
+async fn manual_candidate(hwd: &SimHwd, knob: &str, value: i32) {
+    let change = KnobChange {
+        knob: id(knob),
+        value,
+    };
+    let mut core = hwd.hwd.lock().await;
+    core.apply_candidate(&[change], Instant::now()).unwrap();
+}
+
+async fn take_off_manual_candidate(hwd: &SimHwd) {
+    let mut core = hwd.hwd.lock().await;
+    core.revert_to_lkg(RevertReason::Requested).unwrap();
+}
+
+/// The records of a step back of core 2 from -10 that was taken once.
+fn stepped_back_once() -> [(String, i32, TrialOutcome); 2] {
+    [
+        (C2.to_string(), -10, TrialOutcome::Mce),
+        (C2.to_string(), -9, TrialOutcome::SteppedBack),
+    ]
+}
+
+#[tokio::test]
+async fn a_step_back_waits_for_a_candidate_of_somebody_else() {
+    let w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+    manual_candidate(&w.hwd, C0, -5).await;
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::CandidateActive) || !w.rig.consults().is_empty()
+    })
+    .await;
+    let began = w.rig.clock.now_unix_ms();
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > began + 3 * 3_600_000
+    })
+    .await;
+
+    // Recorded once, and nothing of the other's is written over.
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+    assert_eq!(h.status.borrow().waiting, Some(WaitReason::CandidateActive));
+    assert_eq!(w.calls.count("apply_candidate"), 0);
+    assert!(w.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(w.hwd.sim.value(&id(C0)), -5);
+    assert!(w.rig.consults().is_empty());
+
+    take_off_manual_candidate(&w.hwd).await;
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+#[tokio::test]
+async fn a_step_back_still_owed_is_taken_by_the_next_brain() {
+    let w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+    manual_candidate(&w.hwd, C0, -5).await;
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::CandidateActive) || !w.rig.consults().is_empty()
+    })
+    .await;
+    h.close().await;
+    take_off_manual_candidate(&w.hwd).await;
+
+    // This one finds nothing in the log.
+    let mut h = w.rig.spawn(w.parts(ScriptedBench::new(Vec::new())));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+#[tokio::test]
+async fn a_newer_kept_value_nearer_factory_ends_an_owed_step_back() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    manual_candidate(&w.hwd, C2, -5).await;
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |s| {
+        s.waiting == Some(WaitReason::CandidateActive) || !w.rig.consults().is_empty()
+    })
+    .await;
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -5);
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+    assert_eq!(w.calls.count("apply_candidate"), 0);
+    assert!(w.rig.session().owed_step_backs.is_empty());
+}
+
+/// Somebody kept a value even further from factory than the one that failed:
+/// that does not end what is owed, and one change clears the failed value.
+#[tokio::test]
+async fn a_newer_kept_value_further_from_factory_is_still_stepped_back() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    manual_candidate(&w.hwd, C2, -15).await;
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |s| s.waiting == Some(WaitReason::CandidateActive)).await;
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+    assert_eq!(w.calls.count("apply_candidate"), 1);
+}
+
+#[tokio::test]
+async fn a_step_back_is_tried_again_after_the_daemon_could_not_apply_it() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    w.calls.set_failing("apply_candidate", true);
+    let tries: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (seen, clock) = (tries.clone(), w.rig.clock.clone());
+    w.calls.on_call(
+        "apply_candidate",
+        Box::new(move || seen.lock().unwrap().push(clock.now_unix_ms())),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until(&mut h, |_| {
+        !w.rig.consults().is_empty() && tries.lock().unwrap().len() >= 6
+    })
+    .await;
+    assert_eq!(lkg(&w.hwd, C2).await, -10);
+    assert!(!w.hwd.hwd.lock().await.status().candidate_active);
+    // Not left on the hardware until the next look of the hour.
+    let gap = {
+        let tries = tries.lock().unwrap();
+        tries[tries.len() - 1] - tries[tries.len() - 2]
+    };
+    assert!(gap < 10 * 60_000, "{gap}");
+
+    w.calls.set_failing("apply_candidate", false);
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+#[tokio::test]
+async fn a_step_back_is_tried_again_after_the_daemon_could_not_be_asked() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    // The daemon stops answering for its status once the step back began.
+    let calls = Arc::downgrade(&w.calls);
+    let once = AtomicBool::new(false);
+    w.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                calls.upgrade().unwrap().set_failing("status", true);
+            }
+        }),
+    );
+    let mut h = w.spawn(finding(vec![vec![mce(10)]]));
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+    assert_eq!(lkg(&w.hwd, C2).await, -10);
+    assert_eq!(records(&w.rig), [(C2.to_string(), -10, TrialOutcome::Mce)]);
+
+    w.calls.set_failing("status", false);
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+/// The mark that an error was seen must not be stored while the daemon cannot
+/// say what is kept: the next look finds the error again.
+#[tokio::test]
+async fn an_error_is_not_marked_seen_before_the_kept_value_is_read() {
+    let w = Watched::new(consulting(Vec::new()), &[C2], &[C2]).await;
+    w.calls.set_failing("knobs", true);
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(mce(10));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > START_MS + 3 * 3_600_000
+    })
+    .await;
+    assert_eq!(w.rig.session().last_check_ms, START_MS);
+    h.close().await;
+
+    w.calls.set_failing("knobs", false);
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(mce(10));
+    let mut h = w.rig.spawn(w.parts(bench));
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+/// The look before an apply owes the step back in the same way.
+#[tokio::test]
+async fn a_step_back_found_before_an_apply_is_tried_again() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C1]).await;
+    waiting_for_idle(&mut w.session);
+    w.calls.set_failing("apply_candidate", true);
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    let mut h = w.spawn_parts(gated(&w, finding(vec![vec![mce(1)]]), &user));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    assert_eq!(lkg(&w.hwd, C1).await, -10);
+
+    w.calls.set_failing("apply_candidate", false);
+    until(&mut h, |_| outcomes(&w.rig).len() == 2).await;
+
+    assert_eq!(lkg(&w.hwd, C1).await, -9);
+    assert_eq!(
+        outcomes(&w.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
 }
 
 /// `session` of a user who is only tested on while away, with -5 on `core0`
