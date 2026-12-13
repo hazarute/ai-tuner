@@ -216,6 +216,47 @@ async fn automatic_boost_rejects_intervening_manual_decrease() {
 }
 
 #[tokio::test]
+async fn reset_guarded_goal_change_passes_a_candidate_and_lowers_what_was_raised() {
+    const BOOST: &str = "cpu.boost_override_mhz";
+    let f = serve_default().await;
+    let mut brain = Client::connect(&f.path).await;
+    let mut manual = Client::connect(&f.path).await;
+    brain.ok(set_goal("push_limits")).await;
+    manual.ok(apply(BOOST, json!(25))).await;
+    manual.ok(json!({"type": "promote_candidate"})).await;
+    manual.ok(apply(C3, json!(-5))).await;
+    // Left out of the status until the first factory reset.
+    let status = brain.ok(json!({"type": "get_status"})).await;
+    let reset_id = json!(status["factory_reset_id"].as_str().unwrap_or_default());
+    let guarded = |reset_id: &Value| {
+        json!({
+            "type": "set_goal_if_reset_unchanged",
+            "goal": "cool_quiet",
+            "factory_reset_id": reset_id
+        })
+    };
+
+    let response = brain.call(guarded(&json!("another reset"))).await;
+    assert_eq!(response["err"]["code"], "state_changed", "{response}");
+    assert_eq!(f.sim.value(&BOOST.parse().unwrap()), 25);
+
+    brain.ok(guarded(&reset_id)).await;
+    let status = brain.ok(json!({"type": "get_status"})).await;
+    assert_eq!(status["goal"], "cool_quiet", "{status}");
+    assert_eq!(status["candidate_active"], true, "{status}");
+    assert_eq!(f.sim.value(&BOOST.parse().unwrap()), 0);
+    assert_eq!(f.sim.value(&C3.parse().unwrap()), -5);
+    // Also off the last-known-good setting, so no revert brings it back.
+    manual.ok(json!({"type": "revert_to_lkg"})).await;
+    assert_eq!(f.sim.value(&BOOST.parse().unwrap()), 0);
+
+    // A factory reset the caller has not heard of still refuses it.
+    manual.ok(json!({"type": "factory_reset"})).await;
+    let response = brain.call(guarded(&reset_id)).await;
+    assert_eq!(response["err"]["code"], "state_changed", "{response}");
+}
+
+#[tokio::test]
 async fn hello_and_status() {
     let f = serve_default().await;
     let mut c = Client::connect(&f.path).await;

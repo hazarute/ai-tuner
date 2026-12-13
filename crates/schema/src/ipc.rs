@@ -32,7 +32,7 @@ pub enum Request {
     SetGoalIfNoCandidate {
         goal: Goal,
     },
-    /// Sets the goal only if there is no active candidate or newer reset.
+    /// Sets the goal only if there is no newer factory reset.
     SetGoalIfResetUnchanged {
         goal: Goal,
         factory_reset_id: String,

@@ -75,7 +75,7 @@ impl Executor {
         }
         self.session = Some(session);
         // Also lets a stopped daemon go on. Reconciliation retries a goal
-        // change deferred while somebody else has a candidate on trial.
+        // change the daemon did not take here.
         if self.revert_trial_candidate().await
             && let Some(reset_id) = reset_id
             && self

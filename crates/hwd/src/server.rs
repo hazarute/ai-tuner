@@ -63,7 +63,9 @@ pub fn handle(hwd: &mut Hwd, req: Request) -> Result<Response, ApiError> {
             goal,
             factory_reset_id,
         } => {
-            if hwd.factory_reset_id != factory_reset_id || hwd.candidate.is_some() {
+            // A candidate does not stand in the way: `set_goal` lowers what
+            // the new goal does not allow in it too.
+            if hwd.factory_reset_id != factory_reset_id {
                 return Err(ApiError::StateChanged);
             }
             hwd.set_goal(goal)?;

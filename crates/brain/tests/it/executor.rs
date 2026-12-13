@@ -797,6 +797,59 @@ async fn manual_candidate_is_left_untouched_without_a_trial() {
     assert_eq!(counting.count("apply_candidate"), 0);
 }
 
+/// Leaving push-limits must lower what was raised, also while a candidate
+/// the brain did not put on is being tried: by a new start, and by one the
+/// daemon had not taken yet.
+#[tokio::test]
+async fn a_new_goal_reaches_the_daemon_past_the_candidate_of_somebody_else() {
+    for left_pending in [false, true] {
+        const BOOST: &str = "cpu.boost_override_mhz";
+        let boost: KnobId = BOOST.parse().unwrap();
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+        let status = {
+            let mut core = hwd.hwd.lock().await;
+            core.set_goal(Goal::PushLimits).unwrap();
+            let raised = [KnobChange {
+                knob: boost.clone(),
+                value: 25,
+            }];
+            core.apply_candidate(&raised, Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+            core.apply_candidate(&change(-5), Instant::now()).unwrap();
+            core.status()
+        };
+        let mut session = session_with_trial(status.last_event_seq);
+        session.trial = None;
+        session.goal = Goal::PushLimits;
+        if left_pending {
+            session.goal = Goal::CoolQuiet;
+            session.goal_pending = true;
+            session.goal_pending_reset = Some(status.factory_reset_id);
+        }
+        rig.store().save_session(&session).unwrap();
+
+        let mut h = rig.spawn(rig.parts(&hwd));
+        if !left_pending {
+            h.send(Command::Start {
+                goal: Goal::CoolQuiet,
+                test_mode: TestMode::NormalUse,
+            })
+            .await;
+        }
+        until(&mut h, |s| {
+            s.stage == Stage::Monitoring && s.goal == Some(Goal::CoolQuiet)
+        })
+        .await;
+
+        let core = hwd.hwd.lock().await;
+        assert_eq!(core.status().goal, Some(Goal::CoolQuiet), "{left_pending}");
+        assert_eq!(hwd.sim.value(&boost), 0, "{left_pending}");
+        // The candidate of the other stays.
+        assert!(core.status().candidate_active, "{left_pending}");
+        assert_eq!(hwd.sim.value(&knob()), -5, "{left_pending}");
+    }
+}
+
 #[tokio::test]
 async fn mandatory_event_drops_resumed_trial() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
@@ -1083,9 +1136,17 @@ async fn deferred_start_does_not_undo_later_factory_reset_after_restart() {
             core.apply_candidate(&change(-5), Instant::now()).unwrap();
         }
         rig.set_key(Key::Missing);
-        let mut h = rig.spawn(rig.parts(&hwd));
+        // A daemon that does not take the goal leaves the start pending.
+        let counting = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+            &hwd.socket,
+        ))));
+        counting.set_failing("set_goal", true);
+        let mut h = rig.spawn(Parts {
+            hwd: counting,
+            ..rig.parts(&hwd)
+        });
         h.send(START).await;
-        until_waiting(&mut h, WaitReason::NoApiKey).await;
+        until_waiting(&mut h, WaitReason::HwdUnavailable).await;
         assert!(rig.session().goal_pending);
         assert!(hwd.hwd.lock().await.status().candidate_active);
         assert_eq!(h.close().await, ExecOutcome::Stopped);

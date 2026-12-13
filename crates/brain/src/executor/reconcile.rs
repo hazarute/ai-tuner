@@ -104,7 +104,7 @@ impl Executor {
                 session.goal_pending_reset = None;
                 return Reconciled::Stopped;
             }
-            if (status.goal != Some(goal) || status.stopped) && !status.candidate_active {
+            if status.goal != Some(goal) || status.stopped {
                 if let Err(e) = self
                     .hwd
                     .set_goal_if_reset_unchanged(goal, reset_id.clone())
