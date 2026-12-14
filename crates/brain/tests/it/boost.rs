@@ -2,6 +2,7 @@
 //! with one core under a light load, and only as long as the clock the core
 //! reaches keeps rising.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -315,23 +316,49 @@ async fn boost_gain_is_forgotten_after_a_factory_reset() {
     assert_eq!(session.boost_best_mhz, None);
 }
 
+/// Keeps `value` by hand as soon as the brain has had a candidate promoted,
+/// before it next reads the knobs.
+fn keep_by_hand_after_the_promotion(client: &CountingHwd, hwd: &SimHwd, value: i32) {
+    let promoted = Arc::new(AtomicBool::new(false));
+    let seen = promoted.clone();
+    client.on_call(
+        "promote",
+        Box::new(move || seen.store(true, Ordering::SeqCst)),
+    );
+    let core = hwd.hwd.clone();
+    client.on_call(
+        "knobs",
+        Box::new(move || {
+            if promoted.swap(false, Ordering::SeqCst) {
+                let mut core = core.try_lock().unwrap();
+                let changes = [KnobChange {
+                    knob: id(SIM),
+                    value,
+                }];
+                core.apply_candidate(&changes, Instant::now()).unwrap();
+                core.promote_candidate(Instant::now()).unwrap();
+            }
+        }),
+    );
+}
+
 /// Whoever lowers the kept value, what the clock has shown stays: otherwise a
 /// step down and two up would climb past the point where the clock stopped.
 #[tokio::test]
-async fn boost_gain_stays_when_the_kept_boost_drops() {
+async fn boost_gain_stays_after_a_lowering_by_hand() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
     let seq = push_goal(&hwd).await;
-    // The plateau was found further up; the daemon keeps 0 again, as after a
-    // lowering by hand.
-    let mut session = boost_question(seq);
+    let mut session = boost_trial(seq, SIM, 25);
     session.boost_best_mhz = Some(5_505);
-    session.boost_plateau = true;
     rig.store().save_session(&session).unwrap();
     let client = settled(&hwd);
-    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
+    keep_by_hand_after_the_promotion(&client, &hwd, 0);
+    // The step to 25 finds no higher clock.
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_505.0, 5_505.0]));
     until_planned(&mut h).await;
 
-    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&id(SIM)), 0);
     assert_eq!(told(&rig), [refused(SIM, 25, RejectReason::BoostPlateau)]);
     let session = rig.session();
     assert_eq!(session.boost_best_mhz, Some(5_505));
@@ -358,27 +385,42 @@ async fn boost_gain_stays_for_a_waiting_step_after_a_drop() {
     assert_eq!(rig.session().boost_best_mhz, Some(5_505));
 }
 
-/// A step down neither forgets the memory nor adds to it, though its clock is
-/// lower.
 #[tokio::test]
 async fn boost_lowered_by_a_trial_keeps_the_gain() {
-    for plateau in [true, false] {
-        let (rig, hwd) = Rig::new(consulting(vec![])).await;
-        let seq = push_goal(&hwd).await;
-        keep_boost(&hwd, 25).await;
-        let mut session = boost_trial(seq, SIM, 0);
-        session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
-        session.boost_best_mhz = Some(5_505);
-        session.boost_plateau = plateau;
-        rig.store().save_session(&session).unwrap();
-        let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_300.0]));
-        until_planned(&mut h).await;
+    let (rig, hwd) = Rig::new(consulting(vec![raise(0)])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, SIM, 25);
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    // The step to 25 finds no higher clock, then the model steps back.
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_505.0, 5_300.0]));
+    until_planned(&mut h).await;
 
-        let session = rig.session();
-        assert_eq!(hwd.sim.value(&id(SIM)), 0);
-        assert_eq!(session.boost_plateau, plateau);
-        assert_eq!(session.boost_best_mhz, Some(5_505));
-    }
+    assert_eq!(client.count("apply_candidate"), 2);
+    assert_eq!(hwd.sim.value(&id(SIM)), 0);
+    let session = rig.session();
+    assert!(session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_505));
+}
+
+/// A step down is not judged for gain, though its clock is lower.
+#[tokio::test]
+async fn boost_lowering_is_not_judged_for_gain() {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    let seq = push_goal(&hwd).await;
+    keep_boost(&hwd, 25).await;
+    let mut session = boost_trial(seq, SIM, 0);
+    session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_300.0]));
+    until_planned(&mut h).await;
+
+    let session = rig.session();
+    assert_eq!(hwd.sim.value(&id(SIM)), 0);
+    assert!(!session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_505));
 }
 
 /// The plateau is reached by a trial, then the model keeps stepping down and
