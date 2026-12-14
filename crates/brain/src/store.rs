@@ -10,10 +10,8 @@ use std::path::Path;
 
 use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord, WindowSummary};
-use aituner_ai::{CallFailure, CallRecord, is_boost_knob};
-use aituner_schema::{
-    Decision, Goal, KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason,
-};
+use aituner_ai::{CallFailure, CallRecord};
+use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -181,9 +179,6 @@ pub struct Session {
     /// boost is not raised further.
     #[serde(default)]
     pub boost_plateau: bool,
-    /// The kept boost value the two above were last measured at.
-    #[serde(default)]
-    pub boost_measured_at: Option<i32>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
@@ -220,7 +215,6 @@ impl Session {
             last_judged_candidate_id: None,
             boost_best_mhz: None,
             boost_plateau: false,
-            boost_measured_at: None,
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
@@ -258,26 +252,13 @@ impl Session {
             .or_else(|| self.trial.as_ref()?.candidate_id.as_deref())
     }
 
-    /// Forgets what raising boost has shown, as under a new goal or after a
-    /// factory reset.
+    /// Forgets what raising boost has shown. Only under a new goal or after a
+    /// factory reset, which put boost back to factory. A kept value that is
+    /// lowered in another way keeps it: forgetting then would let each step
+    /// down and up again climb past the point where the clock stopped.
     pub(crate) fn forget_boost_gain(&mut self) {
         self.boost_best_mhz = None;
         self.boost_plateau = false;
-        self.boost_measured_at = None;
-    }
-
-    /// Forgets it too once the kept boost in `knobs` is below the value it
-    /// was measured at.
-    pub(crate) fn note_boost_lkg(&mut self, knobs: &[KnobState]) {
-        let Some(measured_at) = self.boost_measured_at else {
-            return;
-        };
-        let dropped = knobs
-            .iter()
-            .any(|k| is_boost_knob(&k.spec.id) && k.lkg < measured_at);
-        if dropped {
-            self.forget_boost_gain();
-        }
     }
 
     /// Ends the trial independently of its hardware cleanup.
@@ -945,7 +926,6 @@ mod tests {
             last_judged_candidate_id: None,
             boost_best_mhz: Some(5_505),
             boost_plateau: true,
-            boost_measured_at: Some(25),
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,

@@ -315,37 +315,37 @@ async fn boost_gain_is_forgotten_after_a_factory_reset() {
     assert_eq!(session.boost_best_mhz, None);
 }
 
+/// Whoever lowers the kept value, what the clock has shown stays: otherwise a
+/// step down and two up would climb past the point where the clock stopped.
 #[tokio::test]
-async fn boost_gain_is_forgotten_when_the_kept_boost_drops() {
+async fn boost_gain_stays_when_the_kept_boost_drops() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
     let seq = push_goal(&hwd).await;
-    // Measured at 25, while the daemon keeps 0 again.
+    // The plateau was found further up; the daemon keeps 0 again, as after a
+    // lowering by hand.
     let mut session = boost_question(seq);
     session.boost_best_mhz = Some(5_505);
     session.boost_plateau = true;
-    session.boost_measured_at = Some(25);
     rig.store().save_session(&session).unwrap();
     let client = settled(&hwd);
-    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_400.0]));
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
     until_planned(&mut h).await;
 
-    assert_eq!(client.count("apply_candidate"), 1);
-    assert_eq!(told(&rig), []);
-    // The first reading after that only sets the mark.
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(told(&rig), [refused(SIM, 25, RejectReason::BoostPlateau)]);
     let session = rig.session();
-    assert_eq!(session.boost_best_mhz, Some(5_400));
-    assert!(!session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_505));
+    assert!(session.boost_plateau);
 }
 
-/// A step already waiting is judged by what holds now too.
+/// A step already waiting is judged by the same memory.
 #[tokio::test]
-async fn boost_gain_is_forgotten_before_a_waiting_step() {
+async fn boost_gain_stays_for_a_waiting_step_after_a_drop() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
     let seq = push_goal(&hwd).await;
     let mut session = boost_trial(seq, REAL, 25);
     session.boost_best_mhz = Some(5_505);
     session.boost_plateau = true;
-    session.boost_measured_at = Some(25);
     rig.store().save_session(&session).unwrap();
     let client = settled(&hwd);
     client.pretend_real_hardware();
@@ -353,46 +353,57 @@ async fn boost_gain_is_forgotten_before_a_waiting_step() {
     let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_400.0]));
     until_planned(&mut h).await;
 
-    assert_eq!(client.count("apply_candidate"), 1);
-    assert_eq!(rig.session().boost_best_mhz, Some(5_400));
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert_eq!(told(&rig), [refused(REAL, 25, RejectReason::BoostPlateau)]);
+    assert_eq!(rig.session().boost_best_mhz, Some(5_505));
 }
 
+/// A step down neither forgets the memory nor adds to it, though its clock is
+/// lower.
 #[tokio::test]
-async fn boost_gain_stays_while_the_kept_boost_does() {
-    let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
+async fn boost_lowered_by_a_trial_keeps_the_gain() {
+    for plateau in [true, false] {
+        let (rig, hwd) = Rig::new(consulting(vec![])).await;
+        let seq = push_goal(&hwd).await;
+        keep_boost(&hwd, 25).await;
+        let mut session = boost_trial(seq, SIM, 0);
+        session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
+        session.boost_best_mhz = Some(5_505);
+        session.boost_plateau = plateau;
+        rig.store().save_session(&session).unwrap();
+        let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_300.0]));
+        until_planned(&mut h).await;
+
+        let session = rig.session();
+        assert_eq!(hwd.sim.value(&id(SIM)), 0);
+        assert_eq!(session.boost_plateau, plateau);
+        assert_eq!(session.boost_best_mhz, Some(5_505));
+    }
+}
+
+/// The plateau is reached by a trial, then the model keeps stepping down and
+/// up again. Every clock reading stays where it was.
+#[tokio::test]
+async fn boost_does_not_ratchet_past_the_plateau() {
+    let steps = [25, 50, 75, 50, 75, 100].map(raise).to_vec();
+    let (rig, hwd) = Rig::new(consulting(steps)).await;
     let seq = push_goal(&hwd).await;
     keep_boost(&hwd, 25).await;
-    let mut session = boost_question(seq);
-    session.boost_best_mhz = Some(5_505);
-    session.boost_plateau = true;
-    session.boost_measured_at = Some(25);
+    let mut session = boost_trial(seq, SIM, 50);
+    session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
+    session.boost_best_mhz = Some(5_500);
     rig.store().save_session(&session).unwrap();
     let client = settled(&hwd);
-    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[]));
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_500.0; 8]));
     until_planned(&mut h).await;
 
-    assert_eq!(client.count("apply_candidate"), 0);
-    assert_eq!(told(&rig), [refused(SIM, 50, RejectReason::BoostPlateau)]);
-}
-
-#[tokio::test]
-async fn boost_lowered_by_a_trial_forgets_the_gain() {
-    let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
-    keep_boost(&hwd, 25).await;
-    let mut session = boost_trial(seq, SIM, 0);
-    session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
-    session.boost_best_mhz = Some(5_505);
-    session.boost_plateau = true;
-    session.boost_measured_at = Some(25);
-    rig.store().save_session(&session).unwrap();
-    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_300.0]));
-    until_planned(&mut h).await;
-
+    // The step that found the plateau and the step down; no step up after.
+    assert_eq!(client.count("apply_candidate"), 2);
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
     let session = rig.session();
-    assert_eq!(hwd.sim.value(&id(SIM)), 0);
-    assert!(!session.boost_plateau);
-    assert_eq!(session.boost_best_mhz, None);
+    assert!(session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_500));
+    assert_eq!(told(&rig).len(), 5);
 }
 
 #[tokio::test]
@@ -626,9 +637,19 @@ fn session_without_boost_fields_loads() {
     let session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
     let mut json = serde_json::to_value(&session).unwrap();
     let fields = json.as_object_mut().unwrap();
-    for name in ["boost_best_mhz", "boost_plateau", "boost_measured_at"] {
+    for name in ["boost_best_mhz", "boost_plateau"] {
         assert!(fields.remove(name).is_some(), "{name}");
     }
+    let loaded: Session = serde_json::from_value(json).unwrap();
+    assert_eq!(loaded, session);
+}
+
+/// A session stored by an earlier version names a field that is gone.
+#[test]
+fn session_with_the_former_boost_field_loads() {
+    let session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut json = serde_json::to_value(&session).unwrap();
+    json["boost_measured_at"] = 25.into();
     let loaded: Session = serde_json::from_value(json).unwrap();
     assert_eq!(loaded, session);
 }

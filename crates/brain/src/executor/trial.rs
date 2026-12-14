@@ -257,9 +257,6 @@ impl Executor {
                 return Ok(());
             }
         };
-        if let Some(session) = &mut self.session {
-            session.note_boost_lkg(&knobs);
-        }
         // Also for a trial resumed after more failures became known.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,

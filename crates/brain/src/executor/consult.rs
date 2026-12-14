@@ -37,9 +37,6 @@ impl Executor {
                 return;
             }
         };
-        if let Some(session) = &mut self.session {
-            session.note_boost_lkg(&knobs);
-        }
         let Some(context) = self.consult_context(knobs) else {
             return;
         };

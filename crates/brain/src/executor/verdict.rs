@@ -248,8 +248,8 @@ impl Executor {
             let raised = trial.changes.iter().filter(|c| {
                 is_boost_knob(&c.knob) && trial.base.get(&c.knob).is_some_and(|&b| c.value > b)
             });
-            for change in raised {
-                note_boost_step(session, change.value, reached);
+            if raised.count() > 0 {
+                note_boost_step(session, reached);
             }
             for knob in &trial.done_after {
                 finish(session, knob.clone());
@@ -260,10 +260,9 @@ impl Executor {
     }
 }
 
-/// Takes up what a kept boost raise to `value` reached: without a higher clock
-/// than before, or without a reading, boost is not raised again.
-fn note_boost_step(session: &mut Session, value: i32, reached: Option<i32>) {
-    session.boost_measured_at = Some(value);
+/// Takes up what a kept boost raise reached: without a higher clock than
+/// before, or without a reading, boost is not raised again.
+fn note_boost_step(session: &mut Session, reached: Option<i32>) {
     match (session.boost_best_mhz, reached) {
         (_, None) => session.boost_plateau = true,
         (Some(best), Some(clock)) if clock < best.saturating_add(BOOST_GAIN_MIN_MHZ) => {
