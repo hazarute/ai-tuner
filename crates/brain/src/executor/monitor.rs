@@ -113,7 +113,7 @@ impl Executor {
             self.checked_log(started, &errors);
             return Look::Clean;
         }
-        if !self.take_up_errors(started, &errors).await {
+        if !self.take_up_errors(started, &errors, None).await {
             return Look::Unread;
         }
         if let Some(session) = &mut self.session {
@@ -135,8 +135,14 @@ impl Executor {
     /// marked as seen without its record and what it asks for, and nothing
     /// that happens to the kept value later loses it. `false` leaves the log
     /// unmarked because what is kept cannot be read; the next look finds the
-    /// errors again.
-    pub(super) async fn take_up_errors(&mut self, began_ms: u64, errors: &[KernelError]) -> bool {
+    /// errors again. With `known`, the kept values are those, and nothing is
+    /// read.
+    pub(super) async fn take_up_errors(
+        &mut self,
+        began_ms: u64,
+        errors: &[KernelError],
+        known: Option<&[KnobState]>,
+    ) -> bool {
         // Core `n` is the one of the knob `cpu.co.core{n}`. The daemon takes
         // that number from the CPU layout the brain reads too: the cores
         // sorted by package and core id, numbered by position.
@@ -151,11 +157,18 @@ impl Executor {
             })
             .collect();
         if !cores.is_empty() {
-            let knobs = match self.hwd.knobs().await {
-                Ok(knobs) => knobs,
-                Err(e) => {
-                    eprintln!("brain: cannot step back: {e}");
-                    return false;
+            let read;
+            let knobs = match known {
+                Some(known) => known,
+                None => {
+                    read = match self.hwd.knobs().await {
+                        Ok(knobs) => knobs,
+                        Err(e) => {
+                            eprintln!("brain: cannot step back: {e}");
+                            return false;
+                        }
+                    };
+                    &read
                 }
             };
             for n in cores {

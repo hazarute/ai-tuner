@@ -22,8 +22,10 @@ const BASELINE_ID: &str = "baseline";
 /// How a wait for the user to be away ended.
 pub(super) enum IdleWait {
     Held(IdleHold),
-    /// A command came, or the computer cannot be kept awake.
+    /// A command came.
     Nothing,
+    /// The computer cannot be kept awake. The wait for the retry is over.
+    Failed,
     /// The user stayed longer than the limit given.
     TooLong,
 }
@@ -88,7 +90,7 @@ impl Executor {
             Some(Err(e)) => {
                 eprintln!("brain: cannot keep the computer awake: {e}");
                 self.wait(self.bench_blocked()).await;
-                IdleWait::Nothing
+                IdleWait::Failed
             }
         }
     }
@@ -104,7 +106,7 @@ impl Executor {
         let hold = if load {
             match self.wait_for_idle("measuring the baseline", None).await {
                 IdleWait::Held(hold) => Some(hold),
-                IdleWait::Nothing | IdleWait::TooLong => return Ok(()),
+                IdleWait::Nothing | IdleWait::Failed | IdleWait::TooLong => return Ok(()),
             }
         } else {
             None

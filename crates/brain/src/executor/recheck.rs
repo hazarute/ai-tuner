@@ -7,21 +7,21 @@
 //! one. The loads are the ones that tell a wrong result, because a value that
 //! is too low can compute wrongly long before it crashes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, EventKind, KnobState, PatternKind, Sampling, Stage, WaitReason};
+use aituner_schema::{ApiError, KnobState, PatternKind, Sampling, Stage};
 
-use super::model::{Blocked, Hold};
+use super::model::Blocked;
 use super::monitor::{Look, change};
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
 use super::trial::first_cpu;
 use super::{Executor, MachineCrashed, add_reason};
-use crate::bench::{BenchRun, CancelToken, Interrupt};
+use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
 use crate::store::OwedStepBack;
@@ -35,6 +35,10 @@ struct Step {
     run: BenchRun,
 }
 
+/// Sweeps in a row cut by a failure of the bench or the daemon before the
+/// test is given up.
+const MAX_CUT_SWEEPS: u32 = 3;
+
 /// How a sweep ended.
 enum Sweep {
     /// Every run was clean and the kept values stayed as they were tested.
@@ -42,8 +46,8 @@ enum Sweep {
     /// A kept value is owed a step back. The sweep begins again once it has
     /// been taken.
     SteppedBack,
-    /// Something went wrong that no kept value can be blamed for. Another
-    /// sweep would find the same.
+    /// Something went wrong that no kept value can be blamed for, or that
+    /// keeps the test from being made. Another sweep would find the same.
     Unattributed,
     /// A consultation of the model is on its way.
     Consulted,
@@ -89,7 +93,7 @@ impl Executor {
         let knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
             Err(e) => {
-                self.hold_back(self.hwd_blocked(&e)).await;
+                self.hold_back_noting(self.hwd_blocked(&e)).await;
                 return Ok(());
             }
         };
@@ -109,7 +113,8 @@ impl Executor {
         {
             IdleWait::Held(hold) => hold,
             IdleWait::Nothing => return Ok(()),
-            IdleWait::TooLong => {
+            // Not a reason to stop looking at what is kept.
+            IdleWait::Failed | IdleWait::TooLong => {
                 self.monitor_check().await;
                 self.note_scheduled();
                 return Ok(());
@@ -139,7 +144,7 @@ impl Executor {
             Ok(knobs) => knobs,
             Err(e) => {
                 drop(hold);
-                self.hold_back(self.hwd_blocked(&e)).await;
+                self.hold_back_noting(self.hwd_blocked(&e)).await;
                 return Ok(());
             }
         };
@@ -166,7 +171,7 @@ impl Executor {
             Look::Unread => {
                 drop(hold);
                 if let Pause::Blocked(blocked) = self.log_unread() {
-                    self.hold_back(blocked).await;
+                    self.hold_back_noting(blocked).await;
                 }
                 return Ok(());
             }
@@ -178,14 +183,28 @@ impl Executor {
         if !self.save() {
             self.set_recheck_running(false);
             drop(hold);
-            self.hold_back(self.bench_blocked()).await;
+            self.hold_back_noting(self.bench_blocked()).await;
             return Ok(());
         }
         self.publish(Stage::Testing, None);
         let token = hold.cancel_token();
         // A crash writes nothing: the flag stays as stored.
-        let ended = self.sweep(&token, knobs, steps).await?;
+        let mut ended = self.sweep(&token, knobs, steps).await?;
         drop(hold);
+        // What keeps failing is not tried for ever. A sweep cut by the user
+        // or by a command says nothing about that.
+        match &ended {
+            Sweep::Cut(Pause::Blocked(_)) => {
+                self.cut_sweeps = self.cut_sweeps.saturating_add(1);
+                if self.cut_sweeps >= MAX_CUT_SWEEPS {
+                    eprintln!("brain: the kept values could not be tested {MAX_CUT_SWEEPS} times");
+                    self.cut_sweeps = 0;
+                    ended = Sweep::Unattributed;
+                }
+            }
+            Sweep::Cut(_) => {}
+            _ => self.cut_sweeps = 0,
+        }
 
         // A core that could not be tested leaves the sweep unfinished.
         let (clear, reason) = match &ended {
@@ -209,10 +228,17 @@ impl Executor {
                 // Also keeps a broken activity source from spinning.
                 self.sleep(self.cfg.hwd_retry).await;
             }
-            Sweep::Cut(Pause::Blocked(blocked)) => self.hold_back(blocked).await,
+            Sweep::Cut(Pause::Blocked(blocked)) => self.hold_back_noting(blocked).await,
             _ => {}
         }
         Ok(())
+    }
+
+    /// A wait that is a round of monitoring, which also notes the
+    /// consultation the model asked for once its time has come.
+    async fn hold_back_noting(&mut self, blocked: Blocked) {
+        self.hold_back(blocked).await;
+        self.note_scheduled();
     }
 
     fn set_recheck_running(&mut self, running: bool) {
@@ -296,7 +322,7 @@ impl Executor {
             self.checked_log(began, &errors);
             return Sweep::Clean;
         }
-        self.take_up_run_errors(&errors, None, before, began).await
+        self.take_up_run_errors(&errors, &[], before, began).await
     }
 
     /// Why the sweep may not go on with the kept values, if it may not: a
@@ -352,10 +378,14 @@ impl Executor {
         // An error seen during the run counts whatever cut the run short.
         if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
             self.record_window(&seen.window);
-            let mismatched = step.core.filter(|_| seen.mismatches > 0);
-            let errors = &seen.kernel_errors;
-            let ended = self.take_up_run_errors(errors, mismatched, before, began);
-            return Ok(Some(ended.await));
+            let wrong = self.mismatched_cores(step, &seen);
+            // Lines logged since the sweep began, which the mark that follows
+            // the errors of this run must not skip.
+            let errors = self.logged_with(&seen.kernel_errors).await;
+            return Ok(Some(
+                self.take_up_run_errors(&errors, &wrong, before, began)
+                    .await,
+            ));
         }
         match interrupted {
             Some(Interrupt::UserReturned) => return Ok(Some(Sweep::Cut(Pause::UserReturned))),
@@ -374,36 +404,66 @@ impl Executor {
             .then_some(Sweep::Consulted))
     }
 
+    /// The cores a run found to compute wrongly: the one it tested, or for
+    /// a run of all cores the ones its logical CPUs belong to.
+    fn mismatched_cores(&self, step: &Step, seen: &Observation) -> Vec<u32> {
+        if seen.mismatches == 0 {
+            return Vec::new();
+        }
+        if let Some(core) = step.core {
+            return vec![core];
+        }
+        let cores: BTreeSet<u32> = seen
+            .mismatch_cpus
+            .iter()
+            .filter_map(|cpu| self.cores.iter().position(|c| c.logical_cpus.contains(cpu)))
+            .filter_map(|core| u32::try_from(core).ok())
+            .collect();
+        cores.into_iter().collect()
+    }
+
+    /// `seen` together with what the log holds since the last look.
+    async fn logged_with(&mut self, seen: &[KernelError]) -> Vec<KernelError> {
+        let mut all = seen.to_vec();
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return all;
+        };
+        let read = self.bench.errors_since(since);
+        if let Some(Ok(logged)) = self.inbox.unless_command(read).await {
+            for error in logged {
+                if !all.contains(&error) {
+                    all.push(error);
+                }
+            }
+        }
+        all
+    }
+
     /// Takes up what a run, or the log after the runs, showed. A machine
-    /// check is blamed on the kept value of its core, a wrong computation of
-    /// a run on one core (`mismatched`) on that core's, and each is owed one
-    /// step back however many times it was seen. What no kept value can be
-    /// blamed for ends the test.
+    /// check is blamed on the kept value of its core, a wrong computation on
+    /// the kept value of each core in `wrong`, and each is owed one step back
+    /// however many times it was seen. The values are those read before the
+    /// runs, which the check before each run confirmed: a daemon that cannot
+    /// be asked now loses nothing, and no error is blamed on a value stepped
+    /// back for it. What no kept value can be blamed for ends the test.
     async fn take_up_run_errors(
         &mut self,
         errors: &[KernelError],
-        mismatched: Option<u32>,
+        wrong: &[u32],
         before: &[KnobState],
         began_ms: u64,
     ) -> Sweep {
         let owed_before = self.owed_step_backs();
-        let logged = errors.is_empty() || self.take_up_errors(began_ms, errors).await;
-        if let Some(core) = mismatched {
-            // From what was read before the run, so that a daemon that
-            // cannot be asked now does not lose it.
+        if !errors.is_empty() {
+            self.take_up_errors(began_ms, errors, Some(before)).await;
+        }
+        for &core in wrong {
             self.owe_mismatch(core, before);
         }
         if self.owed_step_backs() > owed_before {
             Sweep::SteppedBack
-        } else if logged {
-            Sweep::Unattributed
         } else {
-            // What is kept cannot be read: the log stays unmarked and the
-            // next look finds the errors again.
-            Sweep::Cut(Pause::Blocked(Blocked {
-                reason: WaitReason::HwdUnavailable,
-                hold: Hold::For(self.cfg.hwd_retry),
-            }))
+            Sweep::Unattributed
         }
     }
 
@@ -414,6 +474,10 @@ impl Executor {
         let Some(knob) = before.iter().find(|k| k.spec.id.as_str() == name) else {
             return;
         };
+        // At factory there is nothing to step back.
+        if !moved_away(&knob.spec, knob.factory, knob.lkg) {
+            return;
+        }
         let owed = OwedStepBack {
             knob: knob.spec.id.clone(),
             kept: knob.lkg,
@@ -444,9 +508,10 @@ impl Executor {
         }
     }
 
-    /// Takes up what the daemon logged during the run. `true` if it asks for
-    /// a consultation of the model, which is not something to run another
-    /// sweep over.
+    /// Takes up what the daemon logged during the run. `true` if that
+    /// leaves a reason to consult the model, which is not something to run
+    /// another sweep over: nothing was waiting to be told when the sweep
+    /// began.
     async fn consultation_demanded(&mut self) -> bool {
         let Some(since) = self.session.as_ref().and_then(|s| s.last_event_seq) else {
             return false;
@@ -460,10 +525,9 @@ impl Executor {
             }
         };
         self.take_events(&events).await;
-        events.iter().any(|event| {
-            event.kind.is_mandatory_consult()
-                && !matches!(event.kind, EventKind::GoalChanged { .. })
-        })
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.pending_reasons.is_empty())
     }
 
     /// Whether no candidate is on the hardware and the kept values are those

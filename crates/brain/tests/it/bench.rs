@@ -50,6 +50,7 @@ async fn local_bench_runs_light_and_samples() {
         seen.window.metrics
     );
     assert_eq!(seen.mismatches, 0);
+    assert!(seen.mismatch_cpus.is_empty());
     assert!(seen.window.iterations_per_s > 0.0);
     assert_eq!(seen.interrupted, None);
     assert!(seen.kernel_errors.is_empty());

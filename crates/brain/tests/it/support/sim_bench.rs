@@ -181,6 +181,7 @@ impl SimBench {
             },
             kernel_errors,
             mismatches: 0,
+            mismatch_cpus: Vec::new(),
             interrupted,
         };
         if self.crashes_now().await? {

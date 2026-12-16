@@ -2,25 +2,27 @@
 //! temperature ceiling changed: when it starts, what it runs and how each
 //! ending leaves the flag.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
 use aituner_brain::{
-    BenchRun, BrainConfig, Clock, ExecConfig, ExecOutcome, HistoryStore, IdleGate, Interrupt,
-    ManualClock, Observation, Session, SocketHwdClient,
+    AwakeLock, BenchError, BenchRun, BrainConfig, Clock, ExecConfig, ExecOutcome, HistoryStore,
+    IdleGate, Interrupt, ManualClock, Observation, Session, SocketHwdClient,
 };
-use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
 use aituner_schema::{
-    Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage, TestMode, WaitReason,
+    CoolingEmergency, Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage, TestMode,
+    WaitReason,
 };
 
 use crate::boost::{SIM, boost_trial, clocked, keep_boost, push_goal, settled, spawn_away};
 use crate::executor::{Parts, Rig, START_MS, cores, outcomes, until, until_planned, until_waiting};
 use crate::monitor::mce;
 use crate::support::{
-    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
+    Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, ScriptedBench, SimHwd,
+    SimHwdOptions, clean_observation,
 };
 use crate::trial::{consulting, goal_set, planned, with_trial};
 
@@ -109,6 +111,45 @@ fn mce_during_a_run(cpu: u32, clock: &ManualClock) -> KernelError {
     }
 }
 
+/// Run of all cores that computed wrongly on the logical CPUs `cpus`.
+fn wrong_on(cpus: &[u32]) -> Observation {
+    Observation {
+        mismatches: cpus.len() as u64,
+        mismatch_cpus: cpus.to_vec(),
+        ..seen(HEAVY, None, Vec::new(), 0)
+    }
+}
+
+/// An awake lock that never gives the computer a reason to stay awake.
+struct BrokenAwake;
+
+impl AwakeLock for BrokenAwake {
+    fn acquire<'a>(&'a self, _why: &'a str) -> BoxFuture<'a, Result<Box<dyn Send>, PlatformError>> {
+        Box::pin(async { Err(PlatformError::Io("no inhibitor".into())) })
+    }
+}
+
+/// Makes the first `knobs` call of the daemon after the flag returned is set
+/// fail, and no other.
+fn fail_knobs_once_after(k: &Kept) -> Arc<AtomicBool> {
+    let after = Arc::new(AtomicBool::new(false));
+    let (ran, calls_since, calls) = (after.clone(), AtomicUsize::new(0), k.calls.clone());
+    k.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if !ran.load(Ordering::SeqCst) {
+                return;
+            }
+            match calls_since.fetch_add(1, Ordering::SeqCst) {
+                0 => calls.set_failing("knobs", true),
+                1 => calls.set_failing("knobs", false),
+                _ => {}
+            }
+        }),
+    );
+    after
+}
+
 /// A daemon that keeps the values asked for, and a session whose plan is done
 /// and whose ceiling changed. The user is away.
 struct Kept {
@@ -122,7 +163,11 @@ struct Kept {
 
 impl Kept {
     async fn new(values: &[(&str, i32)]) -> Self {
-        let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+        Self::on(SimHwdOptions::default(), values).await
+    }
+
+    async fn on(options: SimHwdOptions, values: &[(&str, i32)]) -> Self {
+        let (rig, hwd) = Rig::with_hardware(consulting(Vec::new()), options).await;
         goal_set(&hwd).await;
         for &(knob, target) in values {
             keep(&hwd, knob, target).await;
@@ -148,10 +193,15 @@ impl Kept {
     }
 
     fn parts(&self, bench: ScriptedBench) -> Parts {
+        self.parts_with(bench, self.awake.clone())
+    }
+
+    /// Parts whose computer is kept awake by `awake`.
+    fn parts_with(&self, bench: ScriptedBench, awake: Arc<dyn AwakeLock>) -> Parts {
         Parts {
             hwd: self.calls.clone(),
             bench: Box::new(bench),
-            gate: Some(IdleGate::new(self.user.clone(), self.awake.clone())),
+            gate: Some(IdleGate::new(self.user.clone(), awake)),
             ..self.rig.parts(&self.hwd)
         }
     }
@@ -338,32 +388,46 @@ async fn a_machine_check_and_a_mismatch_of_one_core_give_one_step_back() {
     );
 }
 
+/// One event gives one step back, from the value that was tested, whatever
+/// the daemon does meanwhile.
 #[tokio::test]
-async fn a_mismatch_survives_a_daemon_that_cannot_be_asked_for_knobs() {
-    let k = Kept::new(&[(C3, -10)]).await;
-    let mut bench = ScriptedBench::new(vec![Ok(seen(LIGHT, Some(3), vec![mce(3)], 2))]);
-    // The first look at the knobs after the run fails: the errors cannot be
-    // taken up, and the log stays unmarked for the next look.
-    let (ran, fired) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
-    let (after_run, calls) = (ran.clone(), k.calls.clone());
-    k.calls.on_call(
-        "knobs",
-        Box::new(move || {
-            if after_run.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) {
-                calls.set_failing("knobs", true);
+async fn an_error_is_blamed_once_when_the_daemon_fails_once() {
+    for mismatches in [0, 2] {
+        let k = Kept::new(&[(C3, -10)]).await;
+        let mut bench =
+            ScriptedBench::new(vec![Ok(seen(LIGHT, Some(3), vec![mce(3)], mismatches))]);
+        let (log, clock) = (bench.log(), k.rig.clock.clone());
+        let ran = fail_knobs_once_after(&k);
+        let once = AtomicBool::new(false);
+        bench.on_run(Box::new(move |_| {
+            if !once.swap(true, Ordering::SeqCst) {
+                // What the bench read from the log of the same run.
+                log.lock().unwrap().push(mce_during_a_run(3, &clock));
+                ran.store(true, Ordering::SeqCst);
             }
-        }),
-    );
+        }));
+        let mut h = k.spawn(bench);
+        k.until_cleared(&mut h).await;
+
+        assert_eq!(lkg(&k.hwd, C3).await, -9, "{mismatches}");
+        assert_eq!(
+            outcomes(&k.rig),
+            [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)],
+            "{mismatches}"
+        );
+        assert!(k.rig.consults().is_empty(), "{mismatches}");
+    }
+}
+
+#[tokio::test]
+async fn a_mismatch_survives_a_daemon_that_fails_once() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let mut bench = ScriptedBench::new(vec![Ok(seen(LIGHT, Some(3), Vec::new(), 2))]);
+    let ran = fail_knobs_once_after(&k);
     bench.on_run(Box::new(move |_| ran.store(true, Ordering::SeqCst)));
     let mut h = k.spawn(bench);
-    until(&mut h, |_| !k.rig.session().owed_step_backs.is_empty()).await;
-
-    let session = k.rig.session();
-    assert_eq!(session.owed_step_backs.len(), 1);
-    assert!(session.co_recheck && !session.co_recheck_running);
-
-    k.calls.set_failing("knobs", false);
     k.until_cleared(&mut h).await;
+
     assert_eq!(lkg(&k.hwd, C3).await, -9);
     assert_eq!(
         outcomes(&k.rig),
@@ -372,6 +436,33 @@ async fn a_mismatch_survives_a_daemon_that_cannot_be_asked_for_knobs() {
             (-9, TrialOutcome::SteppedBack)
         ]
     );
+}
+
+/// A line logged between two runs is not skipped by the mark that follows
+/// the error of a later run.
+#[tokio::test]
+async fn an_error_between_two_runs_is_not_lost_when_a_later_run_has_one() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let later = KernelError {
+        at_unix_ms: START_MS + 5_000,
+        ..mce(3)
+    };
+    let mut bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(LIGHT, Some(3), vec![later], 0)),
+    ]);
+    let (log, clock, once) = (bench.log(), k.rig.clock.clone(), AtomicBool::new(false));
+    bench.on_run(Box::new(move |run| {
+        if run.cpu == Some(3) && !once.swap(true, Ordering::SeqCst) {
+            // Logged after the first run was over, and not seen by the second.
+            log.lock().unwrap().push(mce_during_a_run(1, &clock));
+        }
+    }));
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-4, -9));
+    assert!(k.rig.consults().is_empty());
 }
 
 #[tokio::test]
@@ -651,6 +742,220 @@ async fn a_core_without_a_known_cpu_does_not_end_the_sweep_clean() {
     assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
     let session = k.rig.session();
     assert!(!session.co_recheck && !session.co_recheck_running);
+}
+
+/// A load that computed wrongly in the all-core run names the CPUs. Each
+/// tuned core among them is owed a step back, the second thread of a core
+/// counting as the core.
+#[tokio::test]
+async fn an_all_core_mismatch_on_a_tuned_core_steps_it_back_and_repeats() {
+    for cpu in [3, 11] {
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        let bench = ScriptedBench::new(vec![
+            Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+            Ok(seen(LIGHT, Some(3), Vec::new(), 0)),
+            Ok(wrong_on(&[cpu])),
+        ]);
+        let runs = bench.runs();
+        let mut h = k.spawn(bench);
+        k.until_cleared(&mut h).await;
+
+        assert_eq!(runs.lock().unwrap().len(), 6, "cpu {cpu}");
+        assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-5, -9));
+        assert_eq!(
+            outcomes(&k.rig),
+            [
+                (-10, TrialOutcome::ComputeMismatch),
+                (-9, TrialOutcome::SteppedBack)
+            ],
+            "cpu {cpu}"
+        );
+        assert!(k.rig.consults().is_empty(), "cpu {cpu}");
+    }
+}
+
+#[tokio::test]
+async fn an_all_core_mismatch_on_several_cores_steps_each_back() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(LIGHT, Some(3), Vec::new(), 0)),
+        Ok(wrong_on(&[11, 1, 9])),
+    ]);
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-4, -9));
+    assert_eq!(
+        outcomes(&k.rig),
+        [
+            (-5, TrialOutcome::ComputeMismatch),
+            (-10, TrialOutcome::ComputeMismatch),
+            (-4, TrialOutcome::SteppedBack),
+            (-9, TrialOutcome::SteppedBack)
+        ]
+    );
+    assert!(k.rig.consults().is_empty());
+}
+
+/// Core 0 is at factory: there is nothing to step back, and repeating would
+/// never end.
+#[tokio::test]
+async fn an_all_core_mismatch_on_a_factory_core_ends_with_an_error_event() {
+    let k = Kept::new(&[(C1, -5)]).await;
+    let bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(wrong_on(&[0, 8])),
+    ]);
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    assert!(!k.rig.session().co_recheck);
+    assert_eq!(lkg(&k.hwd, C1).await, -5);
+    assert!(outcomes(&k.rig).is_empty());
+}
+
+/// The computer cannot be kept awake: the wait for the user is a round of
+/// monitoring all the same.
+#[tokio::test]
+async fn a_computer_that_cannot_be_kept_awake_still_steps_back() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let (log, runs) = (bench.log(), bench.runs());
+    log.lock().unwrap().push(mce(3));
+    let mut h = k.spawn_with(k.parts_with(bench, Arc::new(BrokenAwake)));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Monitoring]);
+    assert!(runs.lock().unwrap().is_empty());
+    assert!(k.rig.session().co_recheck);
+}
+
+#[tokio::test]
+async fn a_computer_that_cannot_be_kept_awake_still_gets_its_scheduled_consultation() {
+    let mut k = Kept::new(&[(C1, -5)]).await;
+    k.session.next_consult_minutes = Some(120);
+    let mut h = k.spawn_with(k.parts_with(ScriptedBench::new(Vec::new()), Arc::new(BrokenAwake)));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Scheduled]);
+}
+
+/// A log that cannot be read keeps the sweep from starting, and the
+/// consultation the model asked for comes all the same.
+#[tokio::test]
+async fn a_log_that_cannot_be_read_does_not_keep_the_scheduled_consultation() {
+    let mut k = Kept::new(&[(C1, -5)]).await;
+    k.session.next_consult_minutes = Some(30);
+    let mut bench = ScriptedBench::new(Vec::new());
+    for _ in 0..400 {
+        let broken = PlatformError::Io("no journal".into());
+        bench.push_errors_since(Err(BenchError::KernelLog(broken)));
+    }
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Scheduled]);
+    assert!(k.rig.clock.now_unix_ms() < START_MS + 3_600_000);
+}
+
+fn failing_runs(count: usize) -> Vec<Result<Observation, BenchError>> {
+    (0..count).map(|_| Err(BenchError::NeedsPeriod)).collect()
+}
+
+/// A run that never works must not load the computer for ever.
+#[tokio::test]
+async fn a_run_that_always_fails_is_given_up_after_three_sweeps() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(failing_runs(20));
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 3);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    let session = k.rig.session();
+    assert!(!session.co_recheck && !session.co_recheck_running);
+}
+
+#[tokio::test]
+async fn a_run_that_fails_once_does_not_end_the_recheck() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(failing_runs(1));
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 4);
+    assert!(k.rig.consults().is_empty());
+}
+
+/// Only sweeps cut one after the other count: a sweep that ends otherwise
+/// starts the count again.
+#[tokio::test]
+async fn a_sweep_that_ends_otherwise_starts_the_count_of_failed_sweeps_again() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut script = failing_runs(1);
+    script.push(Ok(seen(LIGHT, Some(1), Vec::new(), 0)));
+    script.push(Ok(seen(LIGHT, Some(3), vec![mce(3)], 0)));
+    script.extend(failing_runs(2));
+    let bench = ScriptedBench::new(script);
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    // Three failed sweeps in all, but never three in a row.
+    assert_eq!(runs.lock().unwrap().len(), 8);
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert!(k.rig.consults().is_empty());
+}
+
+/// A reason the daemon's events add ends the sweep, whether or not the event
+/// is one that the model must be consulted about by kind.
+#[tokio::test]
+async fn an_unreadable_sensor_restore_ends_the_sweep_and_clears_the_flag() {
+    let cooling = Cooling::default();
+    let options = SimHwdOptions {
+        cooling: Some(cooling.clone()),
+        ..SimHwdOptions::default()
+    };
+    let k = Kept::on(options, &[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let core = k.hwd.hwd.clone();
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            let slow = KnobChange {
+                knob: id(FAN),
+                value: 120,
+            };
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.apply_candidate(&[slow], Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+            cooling.set_readable(false);
+            for _ in 0..3 {
+                core.tick(Instant::now());
+            }
+            cooling.set_readable(true);
+        }
+    }));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 1);
+    let consult = &k.rig.consults()[0];
+    assert!(consult.reasons.contains(&ConsultReason::ErrorEvent));
+    assert!(consult.events.iter().any(|e| matches!(
+        e,
+        aituner_ai::EventBrief::CoolingRestored {
+            emergency: CoolingEmergency::TemperatureUnreadable,
+            ..
+        }
+    )));
+    assert!(!k.rig.session().co_recheck);
 }
 
 #[tokio::test]

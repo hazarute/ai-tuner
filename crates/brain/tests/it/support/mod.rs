@@ -287,6 +287,7 @@ pub fn clean_observation(run: &BenchRun) -> Observation {
         },
         kernel_errors: Vec::new(),
         mismatches: 0,
+        mismatch_cpus: Vec::new(),
         interrupted: None,
     }
 }

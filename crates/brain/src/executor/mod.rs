@@ -167,6 +167,9 @@ pub struct Executor {
     model_wait: Option<(Blocked, u64)>,
     /// Trials in a row that could not be carried out.
     broken_trials: u32,
+    /// Sweeps in a row of the test of the kept curve-optimizer values that
+    /// were cut by a failure of the bench or the daemon.
+    cut_sweeps: u32,
     /// What the model said about its last decision.
     last_explain: Option<String>,
     /// A passed exam whose verdict could not be written yet.
@@ -214,6 +217,7 @@ impl Executor {
             inbox: Inbox::default(),
             model_wait: None,
             broken_trials: 0,
+            cut_sweeps: 0,
             last_explain: None,
             unsaved_pass: None,
         };

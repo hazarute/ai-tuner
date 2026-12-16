@@ -1,5 +1,6 @@
 //! The test bench: runs one load pattern while sampling the hardware daemon.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -92,6 +93,10 @@ pub struct Observation {
     pub kernel_errors: Vec<KernelError>,
     /// Computations of the load that gave a wrong result.
     pub mismatches: u64,
+    /// The logical CPUs those computations ran on, each once, lowest first.
+    /// Only the first few findings of a CPU are kept by the load, so this
+    /// names CPUs, not computations. Stays on the machine like the log lines.
+    pub mismatch_cpus: Vec<u32>,
     pub interrupted: Option<Interrupt>,
 }
 
@@ -254,6 +259,13 @@ impl LocalBench {
         let cut = cancel.flag().load(Ordering::SeqCst);
         let interrupted = cancel.reason();
         let mismatches = report.mismatch_count;
+        let mismatch_cpus: Vec<u32> = report
+            .mismatches
+            .iter()
+            .map(|found| found.cpu)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let beyond_doubt = mismatches > 0 || interrupted.is_some();
 
         let kernel_errors = match self.read_kernel_log(started_unix_ms).await {
@@ -310,6 +322,7 @@ impl LocalBench {
             window,
             kernel_errors,
             mismatches,
+            mismatch_cpus,
             interrupted,
         })
     }
@@ -725,6 +738,37 @@ mod tests {
         assert_eq!(seen.mismatches, 4);
         assert_eq!(seen.window.iterations_per_s, 0.0);
         assert_eq!(seen.window.minutes, 0);
+    }
+
+    #[tokio::test]
+    async fn the_cpus_of_wrong_results_are_passed_on_and_stay_on_the_machine() {
+        let found = |cpu| Mismatch {
+            cpu,
+            workload: "heavy".into(),
+            detail: "secret-detail".into(),
+        };
+        let mut b = bench(hwd(), Arc::new(NoKernelLog), move |p, _, _| {
+            // Several findings on one CPU, and the CPUs in no order.
+            Ok(StressReport {
+                mismatches: vec![found(11), found(3), found(3)],
+                ..report(p, 200, 4, 7)
+            })
+        });
+
+        let seen = b.run(&a_run(true), CancelToken::new()).await.unwrap();
+
+        assert_eq!(seen.mismatches, 7);
+        assert_eq!(seen.mismatch_cpus, [3, 11]);
+        let window = serde_json::to_string(&seen.window).unwrap();
+        assert!(!window.contains("mismatch_cpus") && !window.contains("secret-detail"));
+
+        // A count without findings names no CPU.
+        let mut counted = bench(hwd(), Arc::new(NoKernelLog), |p, _, _| {
+            Ok(report(p, 200, 4, 2))
+        });
+        let seen = counted.run(&a_run(true), CancelToken::new()).await.unwrap();
+        assert_eq!(seen.mismatches, 2);
+        assert!(seen.mismatch_cpus.is_empty());
     }
 
     #[tokio::test]
