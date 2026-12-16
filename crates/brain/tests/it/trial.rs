@@ -26,6 +26,8 @@ use crate::executor::{
     finish_all, good_model, knob, outcomes, plan_json, plan_over, until, until_planned,
     until_stopped, until_waiting,
 };
+use crate::monitor::mce;
+use crate::recheck::BrokenAwake;
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, SimHwdOptions,
     clean_observation, restart_sim_hwd, start_sim_hwd,
@@ -2290,4 +2292,75 @@ async fn closing_forgets_when_the_candidate_was_applied() {
 
     assert!(!hwd.hwd.lock().await.status().candidate_active);
     assert_eq!(rig.session().trial.unwrap().applied_ms, None);
+}
+
+/// A daemon with `cpu.co.core3` kept at `-10`, a pending `IdleOnly` trial on
+/// `core0`, an idle user with `BrokenAwake`, and an MCE on CPU 3 in the log.
+async fn broken_awake_setup(phase_index: usize) -> (Rig, SimHwd, ScriptedBench) {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    goal_set(&hwd).await;
+    {
+        let mut core = hwd.hwd.lock().await;
+        for value in [-5, -10] {
+            let change = KnobChange {
+                knob: id("cpu.co.core3"),
+                value,
+            };
+            core.apply_candidate(&[change], Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }
+    }
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut session = with_trial(seq, &[(C0, -5)]);
+    session.phase_index = phase_index;
+    session.test_mode = TestMode::IdleOnly;
+    rig.store().save_session(&session).unwrap();
+
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(mce(3));
+    (rig, hwd, bench)
+}
+
+fn parts_with_broken_awake(rig: &Rig, hwd: &SimHwd, bench: ScriptedBench) -> Parts {
+    let user = Arc::new(FakeActivity::new(AWAY));
+    Parts {
+        bench: Box::new(bench),
+        gate: Some(IdleGate::new(user, Arc::new(BrokenAwake))),
+        ..rig.parts(hwd)
+    }
+}
+
+#[tokio::test]
+async fn monitoring_pending_trial_with_broken_awake_still_steps_back_mce() {
+    let (rig, hwd, bench) = broken_awake_setup(1).await;
+    let mut h = rig.spawn(parts_with_broken_awake(&rig, &hwd, bench));
+    until(&mut h, |_| !rig.consults().is_empty()).await;
+
+    let knobs = hwd.hwd.lock().await.knobs();
+    assert_eq!(lkg(&knobs, "cpu.co.core3"), -9);
+    assert_eq!(
+        outcomes(&rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+    assert!(
+        rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::Monitoring)
+    );
+    assert!(rig.session().trial.is_none());
+    assert_eq!(hwd.sim.value(&id(C0)), 0);
+}
+
+#[tokio::test]
+async fn non_monitoring_pending_trial_with_broken_awake_does_not_monitor_check() {
+    let (rig, hwd, bench) = broken_awake_setup(0).await;
+    let mut h = rig.spawn(parts_with_broken_awake(&rig, &hwd, bench));
+    until_waiting(&mut h, WaitReason::BenchFailed).await;
+    until(&mut h, |_| rig.clock.now_unix_ms() > START_MS + 5 * 60_000).await;
+
+    let knobs = hwd.hwd.lock().await.knobs();
+    assert_eq!(lkg(&knobs, "cpu.co.core3"), -10);
+    assert!(outcomes(&rig).is_empty());
+    assert!(rig.consults().is_empty());
+    assert!(rig.session().trial.is_some());
 }

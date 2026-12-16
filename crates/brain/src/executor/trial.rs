@@ -304,8 +304,9 @@ impl Executor {
             let limit = monitoring.then_some(self.cfg.monitor_interval);
             let hold = match self.wait_for_idle("testing a candidate", limit).await {
                 IdleWait::Held(hold) => hold,
-                IdleWait::Nothing | IdleWait::Failed => return Ok(()),
-                IdleWait::TooLong => {
+                IdleWait::Nothing => return Ok(()),
+                IdleWait::Failed if !monitoring => return Ok(()),
+                IdleWait::Failed | IdleWait::TooLong => {
                     self.monitor_check().await;
                     return Ok(());
                 }

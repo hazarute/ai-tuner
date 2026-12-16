@@ -124,7 +124,7 @@ fn wrong_on(cpus: &[u32]) -> Observation {
 }
 
 /// An awake lock that never gives the computer a reason to stay awake.
-struct BrokenAwake;
+pub(crate) struct BrokenAwake;
 
 impl AwakeLock for BrokenAwake {
     fn acquire<'a>(&'a self, _why: &'a str) -> BoxFuture<'a, Result<Box<dyn Send>, PlatformError>> {
