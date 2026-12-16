@@ -43,6 +43,12 @@ impl Executor {
             return;
         }
         self.monitor_check().await;
+        self.note_scheduled();
+    }
+
+    /// Gives the consultation the model asked for its reason once its time
+    /// has come and nothing else is waiting to be told.
+    pub(super) fn note_scheduled(&mut self) {
         if self.consult_due()
             && let Some(session) = &mut self.session
             && session.pending_reasons.is_empty()
@@ -74,7 +80,6 @@ impl Executor {
         let Some(session) = &self.session else {
             return;
         };
-        let since = session.last_check_ms;
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
                 Ok(events) => self.take_events(&events).await,
@@ -84,22 +89,32 @@ impl Executor {
             // Trials recorded for them must not be recorded again.
             self.save();
         }
+        self.look_at_log().await;
+    }
+
+    /// Reads what the kernel logged since the last look and takes up what it
+    /// finds: kept values that raised a machine check are owed a step back
+    /// and the model is to be consulted.
+    pub(super) async fn look_at_log(&mut self) -> Look {
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return Look::Unread;
+        };
         let started = self.clock.now_unix_ms();
         let read = self.bench.errors_since(since);
         let errors = match self.inbox.unless_command(read).await {
-            None => return,
+            None => return Look::Unread,
             Some(Ok(errors)) => errors,
             Some(Err(e)) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
-                return;
+                return Look::Unread;
             }
         };
         if errors.is_empty() {
             self.checked_log(started, &errors);
-            return;
+            return Look::Clean;
         }
         if !self.take_up_errors(started, &errors).await {
-            return;
+            return Look::Unread;
         }
         if let Some(session) = &mut self.session {
             // A trial still waiting is not applied over an error before the
@@ -110,6 +125,7 @@ impl Executor {
         self.save();
         // What stays owed is seen to in the rounds that follow.
         let _ = self.settle_step_backs().await;
+        Look::Errors
     }
 
     /// Marks the log as looked at, records every kept value that raised a
@@ -121,8 +137,9 @@ impl Executor {
     /// unmarked because what is kept cannot be read; the next look finds the
     /// errors again.
     pub(super) async fn take_up_errors(&mut self, began_ms: u64, errors: &[KernelError]) -> bool {
-        // Core `n` is the one of the `n`th curve-optimizer knob, which holds
-        // for the simulated hardware.
+        // Core `n` is the one of the knob `cpu.co.core{n}`. The daemon takes
+        // that number from the CPU layout the brain reads too: the cores
+        // sorted by package and core id, numbered by position.
         let cores: BTreeSet<usize> = errors
             .iter()
             .filter(|e| matches!(e.kind, KernelErrorKind::Mce))
@@ -325,6 +342,16 @@ impl Executor {
     }
 }
 
+/// What a look at the kernel log came to.
+pub(super) enum Look {
+    /// The log could not be read, or a command came first. Nothing is marked
+    /// as seen.
+    Unread,
+    Clean,
+    /// Errors were found and taken up.
+    Errors,
+}
+
 /// What became of one try at an owed step back.
 enum Settled {
     /// Taken, or nothing is left to take.
@@ -334,7 +361,7 @@ enum Settled {
     Foreign,
 }
 
-fn change(knob: &KnobState, value: i32) -> Vec<KnobChange> {
+pub(super) fn change(knob: &KnobState, value: i32) -> Vec<KnobChange> {
     vec![KnobChange {
         knob: knob.spec.id.clone(),
         value,

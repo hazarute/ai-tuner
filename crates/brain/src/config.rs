@@ -86,6 +86,12 @@ pub enum ConfigError {
     Parse(String),
     #[error("invalid config: {field} must be greater than 0")]
     Zero { field: &'static str },
+    #[error("invalid config: {field} must be between {min} and {max}")]
+    OutOfRange {
+        field: &'static str,
+        min: u32,
+        max: u32,
+    },
     #[error("invalid config: monthly_budget_usd must be a number greater than 0")]
     Budget,
     /// A default path was needed but its directory is unknown.
@@ -125,6 +131,8 @@ pub struct BrainConfig {
     pub no_connection_retry_min: u64,
     pub invalid_answer_retry_min: u64,
     pub monitor_interval_min: u64,
+    /// Length of each run of the test that follows a change of a ceiling.
+    pub co_recheck_minutes: u32,
     pub platform: PlatformSelect,
 }
 
@@ -150,10 +158,14 @@ impl Default for BrainConfig {
             no_connection_retry_min: 5,
             invalid_answer_retry_min: 30,
             monitor_interval_min: 60,
+            co_recheck_minutes: 10,
             platform: PlatformSelect::Auto,
         }
     }
 }
+
+/// The lengths `co_recheck_minutes` may have.
+const CO_RECHECK_MINUTES: std::ops::RangeInclusive<u32> = 1..=120;
 
 impl BrainConfig {
     /// Loads the file at `path`, which must exist. Without a path, loads
@@ -208,6 +220,13 @@ impl BrainConfig {
         ];
         if let Some((field, _)) = zero.into_iter().find(|(_, is_zero)| *is_zero) {
             return Err(ConfigError::Zero { field });
+        }
+        if !CO_RECHECK_MINUTES.contains(&self.co_recheck_minutes) {
+            return Err(ConfigError::OutOfRange {
+                field: "co_recheck_minutes",
+                min: *CO_RECHECK_MINUTES.start(),
+                max: *CO_RECHECK_MINUTES.end(),
+            });
         }
         match self.monthly_budget_usd {
             Some(budget) if !(budget.is_finite() && budget > 0.0) => Err(ConfigError::Budget),
@@ -316,6 +335,7 @@ mod tests {
                 no_connection_retry_min: 5,
                 invalid_answer_retry_min: 30,
                 monitor_interval_min: 60,
+                co_recheck_minutes: 10,
                 platform: PlatformSelect::Auto,
             }
         );
@@ -417,6 +437,24 @@ mod tests {
                 ),
                 "{budget}"
             );
+        }
+    }
+
+    #[test]
+    fn co_recheck_minutes_has_a_range() {
+        for minutes in [1, 10, 120] {
+            let c = load_text(&format!("co_recheck_minutes = {minutes}")).unwrap();
+            assert_eq!(c.co_recheck_minutes, minutes);
+        }
+        for minutes in [0, 121, 4_000_000_000_u32] {
+            match load_text(&format!("co_recheck_minutes = {minutes}")) {
+                Err(ConfigError::OutOfRange {
+                    field: "co_recheck_minutes",
+                    min: 1,
+                    max: 120,
+                }) => {}
+                other => panic!("{minutes}: {other:?}"),
+            }
         }
     }
 

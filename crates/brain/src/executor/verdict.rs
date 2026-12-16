@@ -7,7 +7,7 @@ use aituner_schema::{ApiError, Event, EventKind, KnobState, Rejection};
 
 use super::consult::finish;
 use super::trial::Attempt;
-use super::{Executor, add_reason};
+use super::{Executor, add_reason, is_ceiling};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::store::{PendingTrial, Session};
@@ -250,6 +250,14 @@ impl Executor {
             });
             if raised.count() > 0 {
                 note_boost_step(session, reached);
+            }
+            // A changed ceiling puts the kept curve-optimizer values, which
+            // were tested under the old one, to the test again.
+            let moved = trial.changes.iter().any(|c| {
+                is_ceiling(&c.knob) && trial.base.get(&c.knob).is_none_or(|&b| c.value != b)
+            });
+            if moved {
+                session.co_recheck = true;
             }
             for knob in &trial.done_after {
                 finish(session, knob.clone());

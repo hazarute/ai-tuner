@@ -179,6 +179,16 @@ pub struct Session {
     /// boost is not raised further.
     #[serde(default)]
     pub boost_plateau: bool,
+    /// A power, boost or temperature ceiling changed since the kept
+    /// curve-optimizer values were last tested: they are tested again, with
+    /// loads that tell a wrong result, once every phase is done and the user
+    /// is away.
+    #[serde(default)]
+    pub co_recheck: bool,
+    /// That test is under way. Stays set in the store if the computer went
+    /// down during it.
+    #[serde(default)]
+    pub co_recheck_running: bool,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
@@ -215,6 +225,8 @@ impl Session {
             last_judged_candidate_id: None,
             boost_best_mhz: None,
             boost_plateau: false,
+            co_recheck: false,
+            co_recheck_running: false,
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
@@ -926,6 +938,8 @@ mod tests {
             last_judged_candidate_id: None,
             boost_best_mhz: Some(5_505),
             boost_plateau: true,
+            co_recheck: true,
+            co_recheck_running: true,
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,

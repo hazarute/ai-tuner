@@ -1,0 +1,506 @@
+//! Testing the kept curve-optimizer values again after a ceiling changed.
+//!
+//! A power, boost or temperature ceiling decides how much headroom each core
+//! has, so a value that was stable under the old one may not be under the
+//! new one. Once every phase is done and the user is away, each tuned core is
+//! driven alone under a light load, then all cores together under a heavy
+//! one. The loads are the ones that tell a wrong result, because a value that
+//! is too low can compute wrongly long before it crashes.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_platform::KernelError;
+use aituner_schema::limits::moved_away;
+use aituner_schema::{ApiError, EventKind, KnobState, PatternKind, Sampling, Stage, WaitReason};
+
+use super::model::{Blocked, Hold};
+use super::monitor::{Look, change};
+use super::plan::IdleWait;
+use super::reconcile::Reconciled;
+use super::trial::first_cpu;
+use super::{Executor, MachineCrashed, add_reason};
+use crate::bench::{BenchRun, CancelToken, Interrupt};
+use crate::hwd_client::HwdError;
+use crate::idle_gate::IdleHold;
+use crate::store::OwedStepBack;
+
+/// The phase the runs of this test are recorded under.
+const PHASE_ID: &str = "co_recheck";
+
+/// One run of a sweep, and the core it tests (none for all cores).
+struct Step {
+    core: Option<u32>,
+    run: BenchRun,
+}
+
+/// How a sweep ended.
+enum Sweep {
+    /// Every run was clean and the kept values stayed as they were tested.
+    Clean,
+    /// A kept value is owed a step back. The sweep begins again once it has
+    /// been taken.
+    SteppedBack,
+    /// Something went wrong that no kept value can be blamed for. Another
+    /// sweep would find the same.
+    Unattributed,
+    /// A consultation of the model is on its way.
+    Consulted,
+    /// Over without a verdict: what was kept stays to be tested.
+    Cut(Pause),
+}
+
+/// What the loop waits for after a sweep that was cut.
+enum Pause {
+    /// Nothing: the loop sees to what came up.
+    Nothing,
+    UserReturned,
+    Blocked(Blocked),
+}
+
+impl Executor {
+    /// Whether the kept values are to be tested again now, as far as it can
+    /// be told without asking the daemon. Nobody else's candidate may be on
+    /// the hardware: it would be judged as what is kept. The wait for the
+    /// user needs a way to tell when they are away.
+    fn recheck_wanted(&self, candidate_active: bool) -> bool {
+        !candidate_active
+            && self.gate.is_some()
+            && self.session.as_ref().is_some_and(|s| {
+                s.co_recheck
+                    && s.is_monitoring()
+                    && s.trial.is_none()
+                    && s.pending_reasons.is_empty()
+                    && s.owed_step_backs.is_empty()
+            })
+    }
+
+    /// The test of the kept values when it is due, otherwise a round of
+    /// monitoring.
+    pub(super) async fn recheck_or_monitor(
+        &mut self,
+        candidate_active: bool,
+    ) -> Result<(), MachineCrashed> {
+        if !self.recheck_wanted(candidate_active) {
+            self.monitor().await;
+            return Ok(());
+        }
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                self.hold_back(self.hwd_blocked(&e)).await;
+                return Ok(());
+            }
+        };
+        if tuned_cores(&knobs).is_empty() {
+            self.monitor().await;
+            return Ok(());
+        }
+        // While the user is there the wait is a round of monitoring now and
+        // then, so that waiting for them does not switch the checks off.
+        let interval = self.cfg.monitor_interval;
+        let limit = self
+            .until_consult()
+            .map_or(interval, |left| left.min(interval));
+        let hold = match self
+            .wait_for_idle("testing the kept values again", Some(limit))
+            .await
+        {
+            IdleWait::Held(hold) => hold,
+            IdleWait::Nothing => return Ok(()),
+            IdleWait::TooLong => {
+                self.monitor_check().await;
+                self.note_scheduled();
+                return Ok(());
+            }
+        };
+        // The wait can take long: what happened meanwhile comes first.
+        let candidate_active = match self.reconcile().await {
+            Reconciled::Ready { candidate_active } => candidate_active,
+            Reconciled::Stopped => return Ok(()),
+            Reconciled::Blocked(blocked) => {
+                drop(hold);
+                self.wait(blocked).await;
+                return Ok(());
+            }
+        };
+        if !self.recheck_wanted(candidate_active) || self.inbox.is_pending() {
+            return Ok(());
+        }
+        if hold.cancel_token().reason().is_some() {
+            drop(hold);
+            // Also keeps a broken activity source from spinning.
+            self.sleep(self.cfg.hwd_retry).await;
+            return Ok(());
+        }
+        // What is tested is what is kept after the wait.
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                drop(hold);
+                self.hold_back(self.hwd_blocked(&e)).await;
+                return Ok(());
+            }
+        };
+        let tuned = tuned_cores(&knobs);
+        if tuned.is_empty() {
+            return Ok(());
+        }
+        self.recheck_co(hold, &knobs, &tuned).await
+    }
+
+    /// One sweep over the tuned cores, and what comes of how it ended.
+    async fn recheck_co(
+        &mut self,
+        hold: IdleHold,
+        knobs: &[KnobState],
+        tuned: &[u32],
+    ) -> Result<(), MachineCrashed> {
+        // Errors logged before this are not the doing of the test. They are
+        // looked at before the flag is set: taking them up may write to the
+        // hardware, which the flag must not cover.
+        match self.look_at_log().await {
+            Look::Clean => {}
+            Look::Errors => return Ok(()),
+            Look::Unread => {
+                drop(hold);
+                if let Pause::Blocked(blocked) = self.log_unread() {
+                    self.hold_back(blocked).await;
+                }
+                return Ok(());
+            }
+        }
+        let (steps, untestable) = self.recheck_steps(tuned);
+        // Stored before the first load, so that a crash during the test is
+        // told from one at any other time. Without it no load starts.
+        self.set_recheck_running(true);
+        if !self.save() {
+            self.set_recheck_running(false);
+            drop(hold);
+            self.hold_back(self.bench_blocked()).await;
+            return Ok(());
+        }
+        self.publish(Stage::Testing, None);
+        let token = hold.cancel_token();
+        // A crash writes nothing: the flag stays as stored.
+        let ended = self.sweep(&token, knobs, steps).await?;
+        drop(hold);
+
+        // A core that could not be tested leaves the sweep unfinished.
+        let (clear, reason) = match &ended {
+            Sweep::Clean if untestable => (true, Some(ConsultReason::ErrorEvent)),
+            Sweep::Clean | Sweep::Consulted => (true, None),
+            Sweep::Unattributed => (true, Some(ConsultReason::ErrorEvent)),
+            Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
+        };
+        if let Some(session) = &mut self.session {
+            session.co_recheck_running = false;
+            if clear {
+                session.co_recheck = false;
+            }
+            if let Some(reason) = reason {
+                add_reason(&mut session.pending_reasons, reason);
+            }
+        }
+        self.save();
+        match ended {
+            Sweep::Cut(Pause::UserReturned) => {
+                // Also keeps a broken activity source from spinning.
+                self.sleep(self.cfg.hwd_retry).await;
+            }
+            Sweep::Cut(Pause::Blocked(blocked)) => self.hold_back(blocked).await,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn set_recheck_running(&mut self, running: bool) {
+        if let Some(session) = &mut self.session {
+            session.co_recheck_running = running;
+        }
+    }
+
+    /// The runs of a sweep over `tuned`, and whether a core had to be left
+    /// out because no logical CPU of it is known.
+    fn recheck_steps(&self, tuned: &[u32]) -> (Vec<Step>, bool) {
+        let run = |kind, cpu| BenchRun {
+            phase_id: PHASE_ID.to_owned(),
+            kind,
+            cpu,
+            period_ms: None,
+            duration: self.cfg.co_recheck,
+            sampling: Duration::from_secs(Sampling::default().interval_s.into()),
+            metrics: Vec::new(),
+            load: true,
+        };
+        let mut steps = Vec::new();
+        let mut untestable = false;
+        for &core in tuned {
+            let Some(cpu) = first_cpu(&self.cores, core) else {
+                eprintln!("brain: there is no core {core} to test again");
+                untestable = true;
+                continue;
+            };
+            steps.push(Step {
+                core: Some(core),
+                run: run(PatternKind::CpuSingleCoreLight, Some(cpu)),
+            });
+        }
+        steps.push(Step {
+            core: None,
+            run: run(PatternKind::CpuAllCoreHeavy, None),
+        });
+        (steps, untestable)
+    }
+
+    /// Runs `steps` in turn on what is kept, as it was read into `before`.
+    async fn sweep(
+        &mut self,
+        token: &CancelToken,
+        before: &[KnobState],
+        steps: Vec<Step>,
+    ) -> Result<Sweep, MachineCrashed> {
+        for step in steps {
+            if let Some(cut) = self.cut_before_run(token, before).await {
+                return Ok(Sweep::Cut(cut));
+            }
+            if let Some(ended) = self.run_step(token, before, &step).await? {
+                return Ok(ended);
+            }
+        }
+        // Every run is done: only what is kept can still speak against them.
+        if let Some(cut) = self.cut_by_change(before).await {
+            return Ok(Sweep::Cut(cut));
+        }
+        Ok(self.look_after_the_runs(before).await)
+    }
+
+    /// Reads the log once more over the whole sweep, so that errors between
+    /// the runs count too. Without a reading the sweep is not clean.
+    async fn look_after_the_runs(&mut self, before: &[KnobState]) -> Sweep {
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return Sweep::Cut(Pause::Nothing);
+        };
+        let began = self.clock.now_unix_ms();
+        let read = self.bench.errors_since(since);
+        let errors = match self.inbox.unless_command(read).await {
+            None => return Sweep::Cut(Pause::Nothing),
+            Some(Ok(errors)) => errors,
+            Some(Err(e)) => {
+                eprintln!("brain: cannot look for hardware errors: {e}");
+                return Sweep::Cut(self.log_unread());
+            }
+        };
+        if errors.is_empty() {
+            self.checked_log(began, &errors);
+            return Sweep::Clean;
+        }
+        self.take_up_run_errors(&errors, None, before, began).await
+    }
+
+    /// Why the sweep may not go on with the kept values, if it may not: a
+    /// candidate is on the hardware, or what is kept is not what was tested.
+    async fn cut_by_change(&mut self, before: &[KnobState]) -> Option<Pause> {
+        match self.kept_as_tested(before).await {
+            Ok(true) => None,
+            Ok(false) => {
+                let changed = HwdError::Api(ApiError::StateChanged);
+                Some(Pause::Blocked(self.hwd_blocked(&changed)))
+            }
+            Err(e) => Some(Pause::Blocked(self.hwd_blocked(&e))),
+        }
+    }
+
+    /// Why the next run may not begin, if it may not.
+    async fn cut_before_run(&mut self, token: &CancelToken, before: &[KnobState]) -> Option<Pause> {
+        if let Some(cut) = self.cut_by_change(before).await {
+            return Some(cut);
+        }
+        if token.reason() == Some(Interrupt::UserReturned) {
+            return Some(Pause::UserReturned);
+        }
+        self.inbox.is_pending().then_some(Pause::Nothing)
+    }
+
+    /// One run of a sweep. `None` means the sweep goes on.
+    async fn run_step(
+        &mut self,
+        token: &CancelToken,
+        before: &[KnobState],
+        step: &Step,
+    ) -> Result<Option<Sweep>, MachineCrashed> {
+        // The bench reads the log during the run, so after this.
+        let began = self.clock.now_unix_ms();
+        let result = self
+            .inbox
+            .during_run(token, self.bench.run(&step.run, token.clone()))
+            .await;
+        let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
+        // Nothing is written: the daemon sees the crash at the next boot.
+        if interrupted == Some(Interrupt::Crashed) {
+            return Err(MachineCrashed);
+        }
+        let seen = match result {
+            Ok(seen) => seen,
+            // Says nothing about the values.
+            Err(e) => {
+                eprintln!("brain: test run failed: {e}");
+                return Ok(Some(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
+            }
+        };
+        // An error seen during the run counts whatever cut the run short.
+        if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
+            self.record_window(&seen.window);
+            let mismatched = step.core.filter(|_| seen.mismatches > 0);
+            let errors = &seen.kernel_errors;
+            let ended = self.take_up_run_errors(errors, mismatched, before, began);
+            return Ok(Some(ended.await));
+        }
+        match interrupted {
+            Some(Interrupt::UserReturned) => return Ok(Some(Sweep::Cut(Pause::UserReturned))),
+            Some(_) => return Ok(Some(Sweep::Cut(Pause::Nothing))),
+            None => {}
+        }
+        if self.inbox.is_pending() {
+            return Ok(Some(Sweep::Cut(Pause::Nothing)));
+        }
+        self.record_window(&seen.window);
+        // A computer that overheats on every sweep must not go back and forth
+        // between sweeps and consultations.
+        Ok(self
+            .consultation_demanded()
+            .await
+            .then_some(Sweep::Consulted))
+    }
+
+    /// Takes up what a run, or the log after the runs, showed. A machine
+    /// check is blamed on the kept value of its core, a wrong computation of
+    /// a run on one core (`mismatched`) on that core's, and each is owed one
+    /// step back however many times it was seen. What no kept value can be
+    /// blamed for ends the test.
+    async fn take_up_run_errors(
+        &mut self,
+        errors: &[KernelError],
+        mismatched: Option<u32>,
+        before: &[KnobState],
+        began_ms: u64,
+    ) -> Sweep {
+        let owed_before = self.owed_step_backs();
+        let logged = errors.is_empty() || self.take_up_errors(began_ms, errors).await;
+        if let Some(core) = mismatched {
+            // From what was read before the run, so that a daemon that
+            // cannot be asked now does not lose it.
+            self.owe_mismatch(core, before);
+        }
+        if self.owed_step_backs() > owed_before {
+            Sweep::SteppedBack
+        } else if logged {
+            Sweep::Unattributed
+        } else {
+            // What is kept cannot be read: the log stays unmarked and the
+            // next look finds the errors again.
+            Sweep::Cut(Pause::Blocked(Blocked {
+                reason: WaitReason::HwdUnavailable,
+                hold: Hold::For(self.cfg.hwd_retry),
+            }))
+        }
+    }
+
+    /// Records the kept value of `core` as one that computed wrongly and
+    /// owes its step back, unless it is owed already.
+    fn owe_mismatch(&mut self, core: u32, before: &[KnobState]) {
+        let name = format!("cpu.co.core{core}");
+        let Some(knob) = before.iter().find(|k| k.spec.id.as_str() == name) else {
+            return;
+        };
+        let owed = OwedStepBack {
+            knob: knob.spec.id.clone(),
+            kept: knob.lkg,
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.owed_step_backs.contains(&owed))
+        {
+            return;
+        }
+        self.record_trials(&change(knob, owed.kept), TrialOutcome::ComputeMismatch);
+        if let Some(session) = &mut self.session {
+            session.owed_step_backs.push(owed);
+        }
+    }
+
+    fn owed_step_backs(&self) -> usize {
+        self.session.as_ref().map_or(0, |s| s.owed_step_backs.len())
+    }
+
+    /// What follows a log that could not be read.
+    fn log_unread(&mut self) -> Pause {
+        if self.inbox.is_pending() {
+            Pause::Nothing
+        } else {
+            Pause::Blocked(self.bench_blocked())
+        }
+    }
+
+    /// Takes up what the daemon logged during the run. `true` if it asks for
+    /// a consultation of the model, which is not something to run another
+    /// sweep over.
+    async fn consultation_demanded(&mut self) -> bool {
+        let Some(since) = self.session.as_ref().and_then(|s| s.last_event_seq) else {
+            return false;
+        };
+        let events = match self.hwd.events_since(since).await {
+            Ok(events) => events,
+            // The check before the next run finds a daemon that is gone.
+            Err(e) => {
+                eprintln!("brain: {e}");
+                return false;
+            }
+        };
+        self.take_events(&events).await;
+        events.iter().any(|event| {
+            event.kind.is_mandatory_consult()
+                && !matches!(event.kind, EventKind::GoalChanged { .. })
+        })
+    }
+
+    /// Whether no candidate is on the hardware and the kept values are those
+    /// of `before`, with the tuned ones on the hardware.
+    async fn kept_as_tested(&mut self, before: &[KnobState]) -> Result<bool, HwdError> {
+        if self.hwd.status().await?.candidate_active {
+            return Ok(false);
+        }
+        let now = self.hwd.knobs().await?;
+        Ok(kept_values(before) == kept_values(&now) && on_hardware(&now))
+    }
+}
+
+/// The cores whose kept value is beyond factory, by number.
+fn tuned_cores(knobs: &[KnobState]) -> Vec<u32> {
+    let mut cores: Vec<u32> = knobs
+        .iter()
+        .filter(|k| moved_away(&k.spec, k.factory, k.lkg))
+        .filter_map(|k| k.spec.id.as_str().strip_prefix("cpu.co.core")?.parse().ok())
+        .collect();
+    cores.sort_unstable();
+    cores
+}
+
+/// The kept value of every curve-optimizer knob.
+fn kept_values(knobs: &[KnobState]) -> BTreeMap<&str, i32> {
+    knobs
+        .iter()
+        .filter(|k| k.spec.id.as_str().starts_with("cpu.co."))
+        .map(|k| (k.spec.id.as_str(), k.lkg))
+        .collect()
+}
+
+/// Whether every kept curve-optimizer value beyond factory is on the hardware.
+fn on_hardware(knobs: &[KnobState]) -> bool {
+    knobs
+        .iter()
+        .filter(|k| k.spec.id.as_str().starts_with("cpu.co."))
+        .all(|k| !moved_away(&k.spec, k.factory, k.lkg) || k.current == k.lkg)
+}

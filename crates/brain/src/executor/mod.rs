@@ -10,6 +10,7 @@ mod inbox;
 mod model;
 mod monitor;
 mod plan;
+mod recheck;
 mod reconcile;
 mod schedule;
 mod trial;
@@ -22,7 +23,7 @@ use aituner_ai::{
     BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord, WindowSummary,
 };
 use aituner_platform::{KernelError, PhysicalCore};
-use aituner_schema::{BrainStatus, Goal, KnobChange, Stage, TestMode, WaitReason};
+use aituner_schema::{BrainStatus, Goal, KnobChange, KnobId, Stage, TestMode, WaitReason};
 use tokio::sync::{mpsc, watch};
 
 use crate::bench::TestBench;
@@ -60,6 +61,8 @@ pub struct ExecConfig {
     pub no_connection_retry: Duration,
     pub invalid_answer_retry: Duration,
     pub monitor_interval: Duration,
+    /// Length of each run of the test that follows a change of a ceiling.
+    pub co_recheck: Duration,
 }
 
 impl From<&BrainConfig> for ExecConfig {
@@ -84,6 +87,7 @@ impl From<&BrainConfig> for ExecConfig {
             no_connection_retry: minutes(config.no_connection_retry_min),
             invalid_answer_retry: minutes(config.invalid_answer_retry_min),
             monitor_interval: minutes(config.monitor_interval_min),
+            co_recheck: minutes(config.co_recheck_minutes.into()),
         }
     }
 }
@@ -327,7 +331,7 @@ impl Executor {
             }
             self.consult(provider).await;
         } else if monitoring {
-            self.monitor().await;
+            return self.recheck_or_monitor(candidate_active).await;
         } else if self.consult_due() {
             self.check_for_errors().await;
         } else {
@@ -448,6 +452,13 @@ impl Executor {
             session.last_judged_candidate_id = Some(id.to_owned());
         }
     }
+}
+
+/// Whether `id` is a power, boost or temperature ceiling of the CPU: any of
+/// its knobs but a curve-optimizer one.
+fn is_ceiling(id: &KnobId) -> bool {
+    let id = id.as_str();
+    id.starts_with("cpu.") && !id.starts_with("cpu.co.")
 }
 
 fn add_reason(reasons: &mut Vec<ConsultReason>, reason: ConsultReason) {

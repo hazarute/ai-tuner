@@ -1,0 +1,802 @@
+//! Re-testing the kept curve-optimizer values after a power, boost or
+//! temperature ceiling changed: when it starts, what it runs and how each
+//! ending leaves the flag.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_brain::{
+    BenchRun, BrainConfig, Clock, ExecConfig, ExecOutcome, HistoryStore, IdleGate, Interrupt,
+    ManualClock, Observation, Session, SocketHwdClient,
+};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{
+    Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage, TestMode, WaitReason,
+};
+
+use crate::boost::{SIM, boost_trial, clocked, keep_boost, push_goal, settled, spawn_away};
+use crate::executor::{Parts, Rig, START_MS, cores, outcomes, until, until_planned, until_waiting};
+use crate::monitor::mce;
+use crate::support::{
+    CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd, clean_observation,
+};
+use crate::trial::{consulting, goal_set, planned, with_trial};
+
+const C0: &str = "cpu.co.core0";
+const C1: &str = "cpu.co.core1";
+const C3: &str = "cpu.co.core3";
+const HOURS_3: u64 = 3 * 3_600_000;
+const LIGHT: PatternKind = PatternKind::CpuSingleCoreLight;
+const HEAVY: PatternKind = PatternKind::CpuAllCoreHeavy;
+
+fn id(name: &str) -> KnobId {
+    name.parse().unwrap()
+}
+
+/// Keeps `target` of `knob` in steps the daemon accepts.
+async fn keep(hwd: &SimHwd, knob: &str, target: i32) {
+    let mut core = hwd.hwd.lock().await;
+    let mut at = 0;
+    while at != target {
+        at = (at - 5).max(target);
+        let change = KnobChange {
+            knob: id(knob),
+            value: at,
+        };
+        core.apply_candidate(&[change], Instant::now()).unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+}
+
+async fn lkg(hwd: &SimHwd, name: &str) -> i32 {
+    let knobs = hwd.hwd.lock().await.knobs();
+    knobs.iter().find(|k| k.spec.id == id(name)).unwrap().lkg
+}
+
+/// What a run of `kind` on `cpu` shows when it saw `errors` and `mismatches`.
+fn seen(
+    kind: PatternKind,
+    cpu: Option<u32>,
+    errors: Vec<KernelError>,
+    mismatches: u64,
+) -> Observation {
+    let run = BenchRun {
+        phase_id: "co_recheck".into(),
+        kind,
+        cpu,
+        period_ms: None,
+        duration: Duration::from_secs(600),
+        sampling: Duration::from_secs(1),
+        metrics: Vec::new(),
+        load: true,
+    };
+    Observation {
+        kernel_errors: errors,
+        mismatches,
+        ..clean_observation(&run)
+    }
+}
+
+/// The kind and CPU of every run made so far.
+fn shape(runs: &Mutex<Vec<BenchRun>>) -> Vec<(PatternKind, Option<u32>)> {
+    runs.lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.kind, r.cpu))
+        .collect()
+}
+
+fn mce_after(cpu: u32, clock: &dyn Clock) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: clock.now_unix_ms() + 1,
+        line: "mce".into(),
+        cpu: Some(cpu),
+    }
+}
+
+/// An error of `cpu` that was logged a second ago, as the run in progress
+/// makes the clock tell.
+fn mce_during_a_run(cpu: u32, clock: &ManualClock) -> KernelError {
+    clock.advance(Duration::from_secs(1));
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: clock.now_unix_ms(),
+        line: "mce".into(),
+        cpu: Some(cpu),
+    }
+}
+
+/// A daemon that keeps the values asked for, and a session whose plan is done
+/// and whose ceiling changed. The user is away.
+struct Kept {
+    rig: Rig,
+    hwd: SimHwd,
+    calls: Arc<CountingHwd>,
+    user: Arc<FakeActivity>,
+    awake: Arc<FakeAwake>,
+    session: Session,
+}
+
+impl Kept {
+    async fn new(values: &[(&str, i32)]) -> Self {
+        let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+        goal_set(&hwd).await;
+        for &(knob, target) in values {
+            keep(&hwd, knob, target).await;
+        }
+        let seq = hwd.hwd.lock().await.status().last_event_seq;
+        let calls = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+            &hwd.socket,
+        ))));
+        let session = Session {
+            phase_index: 1,
+            stage: Stage::Monitoring,
+            co_recheck: true,
+            ..planned(seq, &[C0, C1, C3])
+        };
+        Self {
+            rig,
+            hwd,
+            calls,
+            user: Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
+            awake: Arc::new(FakeAwake::default()),
+            session,
+        }
+    }
+
+    fn parts(&self, bench: ScriptedBench) -> Parts {
+        Parts {
+            hwd: self.calls.clone(),
+            bench: Box::new(bench),
+            gate: Some(IdleGate::new(self.user.clone(), self.awake.clone())),
+            ..self.rig.parts(&self.hwd)
+        }
+    }
+
+    fn spawn_with(&self, parts: Parts) -> ExecHarness {
+        self.rig.store().save_session(&self.session).unwrap();
+        self.rig.spawn(parts)
+    }
+
+    fn spawn(&self, bench: ScriptedBench) -> ExecHarness {
+        self.spawn_with(self.parts(bench))
+    }
+
+    /// Waits until the flag is gone.
+    async fn until_cleared(&self, h: &mut ExecHarness) {
+        until(h, |_| !self.rig.session().co_recheck).await;
+    }
+
+    /// Waits until three hours of simulated time passed.
+    async fn until_hours_passed(&self, h: &mut ExecHarness) {
+        until(h, |_| self.rig.clock.now_unix_ms() > START_MS + HOURS_3).await;
+    }
+}
+
+#[tokio::test]
+async fn ceiling_pass_sets_recheck() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = push_goal(&hwd).await;
+    rig.store()
+        .save_session(&boost_trial(seq, SIM, 25))
+        .unwrap();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_480.0]));
+    until_planned(&mut h).await;
+
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
+    assert!(rig.session().co_recheck);
+}
+
+#[tokio::test]
+async fn a_passed_curve_optimizer_trial_does_not_set_recheck() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&with_trial(seq, &[(C1, -5)]))
+        .unwrap();
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until_planned(&mut h).await;
+
+    assert_eq!(hwd.sim.value(&id(C1)), -5);
+    assert!(!rig.session().co_recheck);
+}
+
+#[tokio::test]
+async fn snap_event_sets_recheck() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    push_goal(&hwd).await;
+    keep_boost(&hwd, 25).await;
+    let seq = {
+        let mut core = hwd.hwd.lock().await;
+        let seq = core.status().last_event_seq;
+        core.set_goal(Goal::CoolQuiet).unwrap();
+        seq
+    };
+    let session = Session {
+        phase_index: 1,
+        stage: Stage::Monitoring,
+        ..planned(seq, &[C1])
+    };
+    rig.store().save_session(&session).unwrap();
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until(&mut h, |_| rig.session().co_recheck).await;
+
+    // The daemon put boost back to factory.
+    assert_eq!(hwd.sim.value(&id(SIM)), 0);
+}
+
+#[tokio::test]
+async fn recheck_runs_each_tuned_core_then_all_core() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(
+        shape(&runs),
+        [(LIGHT, Some(1)), (LIGHT, Some(3)), (HEAVY, None)]
+    );
+    assert!(
+        runs.lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.duration == Duration::from_secs(600) && r.phase_id == "co_recheck")
+    );
+}
+
+#[tokio::test]
+async fn recheck_uses_verified_loads() {
+    for mode in [TestMode::NormalUse, TestMode::IdleOnly] {
+        let mut k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        k.session.test_mode = mode;
+        let bench = ScriptedBench::new(Vec::new());
+        let runs = bench.runs();
+        let mut h = k.spawn(bench);
+        k.until_cleared(&mut h).await;
+
+        let runs = runs.lock().unwrap();
+        assert_eq!(runs.len(), 3, "{mode:?}");
+        for run in runs.iter() {
+            assert!(run.load, "{mode:?}: {run:?}");
+            assert!(matches!(run.kind, LIGHT | HEAVY), "{mode:?}: {run:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn recheck_mce_steps_core_back_and_repeats() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(LIGHT, Some(3), vec![mce(3)], 0)),
+    ]);
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    // The sweep began again from the first core, and the model was not asked.
+    assert_eq!(
+        shape(&runs),
+        [
+            (LIGHT, Some(1)),
+            (LIGHT, Some(3)),
+            (LIGHT, Some(1)),
+            (LIGHT, Some(3)),
+            (HEAVY, None)
+        ]
+    );
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(lkg(&k.hwd, C1).await, -5);
+    assert_eq!(
+        outcomes(&k.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+    assert!(k.rig.consults().is_empty());
+    assert!(k.rig.session().pending_reasons.is_empty());
+}
+
+#[tokio::test]
+async fn recheck_mismatch_on_single_core_steps_that_core_back() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(LIGHT, Some(3), Vec::new(), 2)),
+    ]);
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 5);
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(lkg(&k.hwd, C1).await, -5);
+    assert_eq!(
+        outcomes(&k.rig),
+        [
+            (-10, TrialOutcome::ComputeMismatch),
+            (-9, TrialOutcome::SteppedBack)
+        ]
+    );
+    assert!(k.rig.consults().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_check_and_a_mismatch_of_one_core_give_one_step_back() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let bench = ScriptedBench::new(vec![Ok(seen(LIGHT, Some(3), vec![mce(3)], 2))]);
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(k.calls.count("apply_candidate"), 1);
+    assert_eq!(
+        outcomes(&k.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+}
+
+#[tokio::test]
+async fn a_mismatch_survives_a_daemon_that_cannot_be_asked_for_knobs() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let mut bench = ScriptedBench::new(vec![Ok(seen(LIGHT, Some(3), vec![mce(3)], 2))]);
+    // The first look at the knobs after the run fails: the errors cannot be
+    // taken up, and the log stays unmarked for the next look.
+    let (ran, fired) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let (after_run, calls) = (ran.clone(), k.calls.clone());
+    k.calls.on_call(
+        "knobs",
+        Box::new(move || {
+            if after_run.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) {
+                calls.set_failing("knobs", true);
+            }
+        }),
+    );
+    bench.on_run(Box::new(move |_| ran.store(true, Ordering::SeqCst)));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.session().owed_step_backs.is_empty()).await;
+
+    let session = k.rig.session();
+    assert_eq!(session.owed_step_backs.len(), 1);
+    assert!(session.co_recheck && !session.co_recheck_running);
+
+    k.calls.set_failing("knobs", false);
+    k.until_cleared(&mut h).await;
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(
+        outcomes(&k.rig),
+        [
+            (-10, TrialOutcome::ComputeMismatch),
+            (-9, TrialOutcome::SteppedBack)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recheck_clean_clears_flag() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut h = k.spawn(ScriptedBench::new(Vec::new()));
+    k.until_cleared(&mut h).await;
+    h.close().await;
+
+    let session = k.rig.session();
+    assert!(!session.co_recheck && !session.co_recheck_running);
+    assert!(session.pending_reasons.is_empty());
+    assert!(k.rig.consults().is_empty());
+    assert!(outcomes(&k.rig).is_empty());
+    assert_eq!(k.calls.count("apply_candidate"), 0);
+}
+
+#[tokio::test]
+async fn recheck_user_return_keeps_flag() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let (user, once) = (k.user.clone(), AtomicBool::new(false));
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            user.set(Activity::Active);
+        }
+    }));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !runs.lock().unwrap().is_empty()).await;
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+
+    let session = k.rig.session();
+    assert!(session.co_recheck && !session.co_recheck_running);
+    assert_eq!(shape(&runs), [(LIGHT, Some(1))]);
+    assert!(outcomes(&k.rig).is_empty());
+    assert!(k.rig.consults().is_empty());
+
+    // The sweep is made again once the user is away.
+    k.user.set(Activity::Idle { since_unix_ms: 2 });
+    k.until_cleared(&mut h).await;
+    assert_eq!(runs.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn normal_use_recheck_waits_for_idle() {
+    let k = Kept::new(&[(C1, -5)]).await;
+    assert_eq!(k.session.test_mode, TestMode::NormalUse);
+    k.user.set(Activity::Active);
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    k.until_hours_passed(&mut h).await;
+
+    assert!(runs.lock().unwrap().is_empty());
+    assert!(k.rig.session().co_recheck);
+
+    k.user.set(Activity::Idle { since_unix_ms: 2 });
+    k.until_cleared(&mut h).await;
+    assert_eq!(shape(&runs), [(LIGHT, Some(1)), (HEAVY, None)]);
+}
+
+#[tokio::test]
+async fn waiting_for_idle_still_notices_errors() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    k.user.set(Activity::Active);
+    let bench = ScriptedBench::new(Vec::new());
+    let (log, runs) = (bench.log(), bench.runs());
+    let mut h = k.spawn(bench);
+    until_waiting(&mut h, WaitReason::NotIdle).await;
+    k.until_hours_passed(&mut h).await;
+
+    log.lock().unwrap().push(mce_after(3, k.rig.clock.as_ref()));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Monitoring]);
+    assert!(runs.lock().unwrap().is_empty());
+    assert!(k.rig.session().co_recheck);
+}
+
+#[tokio::test]
+async fn waiting_for_idle_does_not_stop_the_scheduled_consultation() {
+    let mut k = Kept::new(&[(C1, -5)]).await;
+    k.user.set(Activity::Active);
+    // The model asked to be consulted in two hours.
+    k.session.next_consult_minutes = Some(120);
+    let mut h = k.spawn(ScriptedBench::new(Vec::new()));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Scheduled]);
+}
+
+#[tokio::test]
+async fn no_gate_keeps_the_flag_and_goes_on_monitoring() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let (log, runs) = (bench.log(), bench.runs());
+    let mut h = k.spawn_with(Parts {
+        gate: None,
+        ..k.parts(bench)
+    });
+    k.until_hours_passed(&mut h).await;
+    assert!(runs.lock().unwrap().is_empty());
+    assert!(k.rig.session().co_recheck);
+
+    // Monitoring is not blocked by the flag.
+    log.lock().unwrap().push(mce_after(3, k.rig.clock.as_ref()));
+    until(&mut h, |_| outcomes(&k.rig).len() == 2).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert!(runs.lock().unwrap().is_empty());
+    assert!(k.rig.session().co_recheck);
+}
+
+#[tokio::test]
+async fn recheck_does_not_start_while_a_candidate_is_on_the_hardware() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let manual = KnobChange {
+        knob: id(C0),
+        value: -5,
+    };
+    k.hwd
+        .hwd
+        .lock()
+        .await
+        .apply_candidate(&[manual], Instant::now())
+        .unwrap();
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_hours_passed(&mut h).await;
+
+    // Not even the computer is kept awake for it.
+    assert!(runs.lock().unwrap().is_empty());
+    assert_eq!(k.awake.taken(), 0);
+    assert!(k.rig.session().co_recheck);
+
+    k.hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(RevertReason::Requested)
+        .unwrap();
+    k.until_cleared(&mut h).await;
+    assert_eq!(shape(&runs), [(LIGHT, Some(3)), (HEAVY, None)]);
+}
+
+#[tokio::test]
+async fn a_candidate_that_appears_between_runs_ends_the_sweep_without_a_verdict() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let core = k.hwd.hwd.clone();
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            let manual = KnobChange {
+                knob: id(C0),
+                value: -5,
+            };
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.apply_candidate(&[manual], Instant::now()).unwrap();
+        }
+    }));
+    let mut h = k.spawn(bench);
+    k.until_hours_passed(&mut h).await;
+
+    assert_eq!(shape(&runs), [(LIGHT, Some(1))]);
+    let session = k.rig.session();
+    assert!(session.co_recheck && !session.co_recheck_running);
+    assert!(session.pending_reasons.is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_value_that_changes_between_runs_ends_the_sweep_and_begins_it_again() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let core = k.hwd.hwd.clone();
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            // Somebody keeps another value for the core after it was tested.
+            let by_hand = KnobChange {
+                knob: id(C3),
+                value: -9,
+            };
+            let mut core = core.try_lock().expect("the daemon is free");
+            core.apply_candidate(&[by_hand], Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }
+    }));
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    // What the first run tested is not what is kept any more: the sweep that
+    // follows is the one that counts.
+    assert_eq!(
+        shape(&runs),
+        [
+            (LIGHT, Some(1)),
+            (LIGHT, Some(1)),
+            (LIGHT, Some(3)),
+            (HEAVY, None)
+        ]
+    );
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert!(k.rig.session().pending_reasons.is_empty());
+}
+
+/// Errors the kernel logged while no run of the sweep was under way are
+/// blamed like those of a run: the step back is owed and the sweep is made
+/// again, without a consultation of the model.
+#[tokio::test]
+async fn an_error_logged_after_the_last_run_steps_back_and_repeats() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (log, runs) = (bench.log(), bench.runs());
+    let (clock, once) = (k.rig.clock.clone(), AtomicBool::new(false));
+    bench.on_run(Box::new(move |run| {
+        if run.kind == HEAVY && !once.swap(true, Ordering::SeqCst) {
+            log.lock().unwrap().push(mce_during_a_run(3, &clock));
+        }
+    }));
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 6);
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(
+        outcomes(&k.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+    assert!(k.rig.consults().is_empty());
+    assert!(k.rig.session().pending_reasons.is_empty());
+}
+
+/// An error that no kept value can be blamed for ends the matter here too.
+#[tokio::test]
+async fn an_error_logged_after_the_last_run_of_no_tuned_core_is_not_repeated() {
+    let k = Kept::new(&[(C1, -5)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (log, runs) = (bench.log(), bench.runs());
+    let (clock, once) = (k.rig.clock.clone(), AtomicBool::new(false));
+    bench.on_run(Box::new(move |run| {
+        if run.kind == HEAVY && !once.swap(true, Ordering::SeqCst) {
+            // Core 0 is at factory.
+            log.lock().unwrap().push(mce_during_a_run(0, &clock));
+        }
+    }));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 2);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    assert!(!k.rig.session().co_recheck);
+    assert_eq!(lkg(&k.hwd, C1).await, -5);
+}
+
+/// A core with no known logical CPU cannot be tested, so the sweep over the
+/// others does not end clean.
+#[tokio::test]
+async fn a_core_without_a_known_cpu_does_not_end_the_sweep_clean() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = k.spawn_with(Parts {
+        // Cores 0 and 1 only.
+        cores: cores()[..2].to_vec(),
+        ..k.parts(bench)
+    });
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(shape(&runs), [(LIGHT, Some(1)), (HEAVY, None)]);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    let session = k.rig.session();
+    assert!(!session.co_recheck && !session.co_recheck_running);
+}
+
+#[tokio::test]
+async fn a_mismatch_in_the_all_core_run_clears_the_flag_with_an_error_event() {
+    let k = Kept::new(&[(C1, -5)]).await;
+    let bench = ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(HEAVY, None, Vec::new(), 1)),
+    ]);
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 2);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    assert!(!k.rig.session().co_recheck);
+    assert_eq!(lkg(&k.hwd, C1).await, -5);
+    assert!(outcomes(&k.rig).is_empty());
+}
+
+/// An error that no kept value can be blamed for ends the matter: repeating
+/// the sweep would never end.
+#[tokio::test]
+async fn an_error_of_no_tuned_core_does_not_repeat_the_sweep() {
+    let no_cpu = KernelError {
+        cpu: None,
+        ..mce(0)
+    };
+    // Core 0 is at factory, so there is nothing to step back.
+    for error in [mce(0), no_cpu] {
+        let k = Kept::new(&[(C1, -5)]).await;
+        let bench = ScriptedBench::new(vec![Ok(seen(LIGHT, Some(1), vec![error], 0))]);
+        let runs = bench.runs();
+        let mut h = k.spawn(bench);
+        until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+        assert_eq!(runs.lock().unwrap().len(), 1);
+        assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+        assert!(!k.rig.session().co_recheck);
+        assert_eq!(lkg(&k.hwd, C1).await, -5);
+        assert_eq!(k.calls.count("apply_candidate"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_thermal_trip_ends_the_sweep_and_clears_the_flag() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let (sim, core) = (k.hwd.sim.clone(), k.hwd.hwd.clone());
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            let manual = KnobChange {
+                knob: id(C0),
+                value: -5,
+            };
+            let mut core = core.try_lock().expect("the daemon is free");
+            // The daemon watches the temperature while a candidate is on.
+            core.apply_candidate(&[manual], Instant::now()).unwrap();
+            sim.set_metric("cpu.temp_c", 99.0);
+            core.tick(Instant::now());
+            sim.set_metric("cpu.temp_c", 50.0);
+        }
+    }));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 1);
+    assert!(
+        k.rig.consults()[0]
+            .reasons
+            .contains(&ConsultReason::Thermal)
+    );
+    let session = k.rig.session();
+    assert!(!session.co_recheck && !session.co_recheck_running);
+}
+
+#[tokio::test]
+async fn the_running_flag_is_saved_before_the_first_load_and_kept_after_a_crash() {
+    let k = Kept::new(&[(C1, -5)]).await;
+    let crashed = Observation {
+        interrupted: Some(Interrupt::Crashed),
+        ..seen(LIGHT, Some(1), Vec::new(), 0)
+    };
+    let mut bench = ScriptedBench::new(vec![Ok(crashed)]);
+    let (stored, db) = (Arc::new(Mutex::new(None)), k.rig.db());
+    let at_first_load = stored.clone();
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        *at_first_load.lock().unwrap() = session.map(|s| s.co_recheck_running);
+    }));
+    let h = k.spawn(bench);
+    // The channel stays open: only the crash may end the executor.
+    let ExecHarness { commands, task, .. } = h;
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(commands);
+
+    assert_eq!(outcome, ExecOutcome::MachineCrashed);
+    assert_eq!(*stored.lock().unwrap(), Some(true));
+    let session = k.rig.session();
+    assert!(session.co_recheck && session.co_recheck_running);
+    assert_eq!(k.calls.count("apply_candidate"), 0);
+}
+
+#[tokio::test]
+async fn a_stale_running_flag_is_cleared_without_a_crash() {
+    let mut k = Kept::new(&[(C1, -5)]).await;
+    k.session.co_recheck_running = true;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    // No gate: the flag stays and the sweep does not start.
+    let mut h = k.spawn_with(Parts {
+        gate: None,
+        ..k.parts(bench)
+    });
+    until(&mut h, |_| !k.rig.session().co_recheck_running).await;
+
+    assert!(k.rig.session().co_recheck);
+    assert!(runs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn session_without_recheck_fields_loads() {
+    let session = Session::new(Goal::CoolQuiet, TestMode::NormalUse);
+    let mut json = serde_json::to_value(&session).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    for name in ["co_recheck", "co_recheck_running"] {
+        assert!(fields.remove(name).is_some(), "{name}");
+    }
+    let loaded: Session = serde_json::from_value(json).unwrap();
+    assert_eq!(loaded, session);
+    assert!(!loaded.co_recheck && !loaded.co_recheck_running);
+}
+
+#[test]
+fn the_recheck_length_follows_the_brain_config() {
+    let config = BrainConfig {
+        co_recheck_minutes: 7,
+        ..BrainConfig::default()
+    };
+    assert_eq!(
+        ExecConfig::from(&config).co_recheck,
+        Duration::from_secs(420)
+    );
+}

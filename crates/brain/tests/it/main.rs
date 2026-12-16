@@ -10,6 +10,7 @@ mod hwd_client;
 mod idle_gate;
 mod monitor;
 mod qualification;
+mod recheck;
 mod scripted_bench;
 mod server;
 mod support;

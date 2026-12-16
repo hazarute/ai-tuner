@@ -52,9 +52,10 @@ pub async fn watch_revert(hwd: Arc<dyn HwdClient>, every: Duration, cancel: Canc
 /// The runs the patterns of a phase take, in order. A pattern for a single
 /// core runs once on every core it names, on that core's first logical CPU.
 ///
-/// Core `n` is the one of the `n`th curve-optimizer knob and `cores[n]`,
-/// which holds for the simulated hardware. A core that is not there is left
-/// out, so the result may be empty.
+/// Core `n` is the one of the knob `cpu.co.core{n}` and `cores[n]`: the daemon
+/// and the brain read the same CPU layout, sort its cores by package and core
+/// id and number them by position. A core that is not there is left out, so
+/// the result may be empty.
 pub fn expand(
     test: &PhaseTest,
     phase_id: &str,
@@ -94,7 +95,7 @@ pub fn expand(
 }
 
 /// The first logical CPU of core `n`, if there is such a core.
-fn first_cpu(cores: &[PhysicalCore], n: u32) -> Option<u32> {
+pub(super) fn first_cpu(cores: &[PhysicalCore], n: u32) -> Option<u32> {
     let core = usize::try_from(n).ok().and_then(|n| cores.get(n));
     core.and_then(|core| core.logical_cpus.first().copied())
 }

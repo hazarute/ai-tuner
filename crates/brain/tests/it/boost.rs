@@ -24,7 +24,7 @@ use crate::support::{
 use crate::trial::{consulting, planned, set, with_trial};
 
 /// The boost knob of the simulator.
-const SIM: &str = "cpu.boost_override_mhz";
+pub(crate) const SIM: &str = "cpu.boost_override_mhz";
 /// The boost knob of the real module.
 const REAL: &str = "cpu.boost_limit_mhz";
 /// Longer than the daemon waits before it counts a kept value as stable.
@@ -56,7 +56,7 @@ fn pushing(mut session: Session) -> Session {
 }
 
 /// A trial of `value` on the boost knob called `knob`.
-fn boost_trial(seq: u64, knob: &str, value: i32) -> Session {
+pub(crate) fn boost_trial(seq: u64, knob: &str, value: i32) -> Session {
     pushing(with_trial(seq, &[(knob, value)]))
 }
 
@@ -71,14 +71,14 @@ fn raise(value: i32) -> Answer {
     Ok(decision(&format!("[{}]", set(SIM, value)), ""))
 }
 
-async fn push_goal(hwd: &SimHwd) -> u64 {
+pub(crate) async fn push_goal(hwd: &SimHwd) -> u64 {
     let mut core = hwd.hwd.lock().await;
     core.set_goal(Goal::PushLimits).unwrap();
     core.status().last_event_seq
 }
 
 /// Keeps `value` of the simulator's boost knob before the brain starts.
-async fn keep_boost(hwd: &SimHwd, value: i32) {
+pub(crate) async fn keep_boost(hwd: &SimHwd, value: i32) {
     let mut core = hwd.hwd.lock().await;
     let changes = [KnobChange {
         knob: id(SIM),
@@ -91,7 +91,7 @@ async fn keep_boost(hwd: &SimHwd, value: i32) {
 
 /// A client of `hwd` that lets the daemon's stability window pass whenever it
 /// is asked for its status with no candidate on the hardware.
-fn settled(hwd: &SimHwd) -> Arc<CountingHwd> {
+pub(crate) fn settled(hwd: &SimHwd) -> Arc<CountingHwd> {
     let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
@@ -137,12 +137,12 @@ fn reading(mhz: f64) -> Observation {
 }
 
 /// A bench whose runs reach `clocks` in turn.
-fn clocked(clocks: &[f64]) -> ScriptedBench {
+pub(crate) fn clocked(clocks: &[f64]) -> ScriptedBench {
     ScriptedBench::new(clocks.iter().map(|&mhz| Ok(reading(mhz))).collect())
 }
 
 /// An executor whose user is away.
-fn spawn_away(
+pub(crate) fn spawn_away(
     rig: &Rig,
     hwd: &SimHwd,
     client: Arc<dyn HwdClient>,

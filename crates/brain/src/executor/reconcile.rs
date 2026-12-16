@@ -9,7 +9,7 @@ use aituner_schema::{
 use crate::store::PendingTrial;
 
 use super::model::{Blocked, Hold};
-use super::{Executor, add_reason};
+use super::{Executor, add_reason, is_ceiling};
 use crate::hwd_client::HwdError;
 
 /// Most events kept for the next consultation, the newest ones.
@@ -69,6 +69,13 @@ impl Executor {
             session.last_event_seq = Some(since);
         }
         self.take_events(&events).await;
+        // A test of the curve-optimizer values lasts within one step of the
+        // executor, so one still marked here was cut short by the end of the
+        // brain. The mark goes only after the events were taken up, so that
+        // handling them can still see it.
+        if let Some(session) = &mut self.session {
+            session.co_recheck_running = false;
+        }
         if owned_trial {
             // It might have been applied or promoted before the response was
             // lost. Neither is a passing verdict for the unfinished trial.
@@ -293,6 +300,15 @@ impl Executor {
                 if let Some(session) = &mut self.session {
                     session.drop_plan();
                     session.forget_boost_gain();
+                }
+                None
+            }
+            // What was kept may have been tested under a ceiling that is gone.
+            EventKind::LimitsSnappedToFactory { knobs } => {
+                if knobs.iter().any(is_ceiling)
+                    && let Some(session) = &mut self.session
+                {
+                    session.co_recheck = true;
                 }
                 None
             }
