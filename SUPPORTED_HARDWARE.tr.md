@@ -28,7 +28,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 
 - **X3D olmayan modeller — varsayılan derlemelerde açık yazma yolları:**
   - **Çekirdek başına Curve Optimizer (`cpu.co.coreN`):** yalnızca işletim sistemi işlemci topolojisi SMU CCD ve çekirdek-devre-dışı sigorta (fuse) haritasıyla eşleştiğinde (herhangi bir etkin CCD'de devre dışı çekirdek yuvası varsa yuva yoklaması da geçtiğinde) ve tüm çekirdekler donanım aralığında (`-50`..=`+50`) okunabildiğinde sunulur.
-  - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`):** yalnızca temiz açılışta okunan fabrika sınırına kadar düşürülebilir; hiçbir zaman fabrikanın üstüne çıkarılmaz.
+  - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`):** temiz açılışta okunan fabrika değerinin altına düşürülebilir (ve en çok fabrika değerine geri çıkarılabilir); hiçbir zaman fabrikanın üstüne çıkarılmaz (boost sınırı donanım aralığında `2000`..=`6500` MHz okunabildiğinde sunulur).
 - **Granite Ridge X3D modelleri (model adı `X3D` içerir):**
   - **Curve Optimizer (`cpu.co.coreN`) kapalıdır** (sunulmaz).
   - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`, hiçbir zaman fabrika üstü değil):** mevcut kod tarafından `ryzen_smu` sürücüsü mevcut olduğunda (`codename` `23`) ve boost sınırı donanım aralığında (`2000`..=`6500` MHz) okunabildiğinde sunulur.
@@ -59,7 +59,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
     - tüm ara eğri noktası PWM dosyaları (`pwmN_auto_point1_pwm` ile `pwmN_auto_point(L-1)_pwm` arası) sahip tarafından yazılabiliyorsa.
   - **Yazma sınırları ve güvenlik:**
     - Yalnızca ara eğri noktalarının PWM değerleri (`1..N-1`) yazılır. Son eğri noktası, fan denetim kipi, sıcaklık kaynağı, nokta sıcaklıkları ve elle PWM değeri hiçbir zaman değiştirilmez.
-    - Sonraki noktanın sıcaklığına göre sıcaklık tabanlı bir en düşük hız tabanı (`floor_pwm`) uygulanır (sıfır devir durdurmaya yalnızca 1. noktada, 45 °C'ye kadar ve fabrika eğrisi zaten orada duruyorsa izin verilir).
+    - Sonraki noktanın sıcaklığına göre sıcaklık tabanlı bir en düşük hız tabanı (`floor_pwm`) uygulanır (sıfır devir durdurmaya yalnızca fabrika eğrisinin zaten durduğu ve sonraki noktanın sıcaklığının en çok 45 °C olduğu eğri noktalarında izin verilir).
     - Ölçülmüş bir aşırı ısınma durumunda soğutma düğmeleri saklanan fabrika değerlerine döndürülür (risk onayı olmadan bile).
 - **Diğer tüm algılayıcı çipler ve kanallar:** salt okunur (yalnızca fan RPM izlemesi).
 

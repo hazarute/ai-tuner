@@ -28,7 +28,7 @@ Requires `ryzen_smu` `codename` `23`.
 
 - **Non-X3D models — enabled write paths in default builds:**
   - **Per-core Curve Optimizer (`cpu.co.coreN`):** exposed only when the OS CPU topology matches the SMU CCD and core-disable fuse map (including a slot probe whenever any active CCD has disabled core slots) and every core reads within hardware range (`-50`..=`+50`).
-  - **Boost clock limit downward only (`cpu.boost_limit_mhz`):** may only be lowered up to the factory value read at clean boot, never raised above factory.
+  - **Boost clock limit downward only (`cpu.boost_limit_mhz`):** may be lowered below the factory value read at clean boot (and raised back at most to factory), never raised above factory (exposed when the boost limit reads within hardware range `2000`..=`6500` MHz).
 - **Granite Ridge X3D models (model name contains `X3D`):**
   - **Curve Optimizer (`cpu.co.coreN`) is closed** (not exposed).
   - **Boost clock limit downward only (`cpu.boost_limit_mhz`, never above factory):** exposed by the current code when the `ryzen_smu` driver is present (`codename` `23`) and the boost limit reads within hardware range (`2000`..=`6500` MHz).
@@ -59,7 +59,7 @@ Requires `ryzen_smu` `codename` `23`.
     - all intermediate curve point PWM files (`pwmN_auto_point1_pwm` through `pwmN_auto_point(L-1)_pwm`) are owner-writable.
   - **Write boundaries and safety:**
     - Only intermediate curve point PWM values (`1..N-1`) are written. The last curve point, fan control mode, temperature source, point temperatures, and manual PWM value are never changed.
-    - A temperature-based minimum speed floor (`floor_pwm`) is enforced from the next point's temperature (zero-RPM stop is only permitted at point 1 up to 45 °C when the factory curve already stops there).
+    - A temperature-based minimum speed floor (`floor_pwm`) is enforced from the next point's temperature (zero-RPM stop is only permitted at a curve point where the factory curve already stops and the next point's temperature is at most 45 °C).
     - On a measured overheat trip, cooling knobs are restored to stored factory values (even without risk consent).
 - **All other sensor chips and channels:** read-only (fan RPM monitoring only).
 
