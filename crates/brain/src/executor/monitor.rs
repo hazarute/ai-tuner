@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Direction, KnobChange, KnobState, Rejection, Stage, WaitReason};
+use aituner_schema::{
+    ApiError, Direction, KnobChange, KnobId, KnobState, Rejection, Stage, WaitReason,
+};
 
 use crate::hwd_client::HwdError;
 use crate::store::{CandidateCleanup, OwedStepBack, Session};
@@ -83,10 +85,9 @@ impl Executor {
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
                 Ok(events) => {
-                    if self.take_events(&events, false).await.is_ok() {
-                        // Trials recorded for them must not be recorded again.
-                        self.save();
-                    }
+                    self.take_events(&events, false).await;
+                    // Trials recorded for them must not be recorded again.
+                    self.save();
                 }
                 // They stay in the log for the next look.
                 Err(e) => eprintln!("brain: {e}"),
@@ -176,32 +177,49 @@ impl Executor {
             };
             for n in cores {
                 let name = format!("cpu.co.core{n}");
-                let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name) else {
-                    continue;
-                };
-                if !moved_away(&knob.spec, knob.factory, knob.lkg) {
-                    continue;
-                }
-                let owed = OwedStepBack {
-                    knob: knob.spec.id.clone(),
-                    kept: knob.lkg,
-                };
-                // One already owed for the same value stands for this error
-                // as well, or the list would grow for as long as it waits.
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| !s.owed_step_backs.contains(&owed))
-                {
-                    self.record_trials(&change(knob, owed.kept), TrialOutcome::Mce);
-                    if let Some(session) = &mut self.session {
-                        session.owed_step_backs.push(owed);
-                    }
+                if let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name) {
+                    self.owe_kept_value(knob, TrialOutcome::Mce);
                 }
             }
         }
         self.checked_log(began_ms, errors);
         true
+    }
+
+    /// Records the kept value of `knob` as failed with `outcome` and owes its
+    /// step back. At factory there is nothing to step back.
+    pub(super) fn owe_kept_value(&mut self, knob: &KnobState, outcome: TrialOutcome) {
+        if moved_away(&knob.spec, knob.factory, knob.lkg) {
+            self.owe_step_back(&knob.spec.id, knob.lkg, outcome);
+        }
+    }
+
+    /// Records `kept` of `knob` as failed with `outcome` and owes its step
+    /// back, unless that is owed already: one owed for the same value stands
+    /// for every later failure of it, or the list would grow for as long as
+    /// it waits.
+    pub(super) fn owe_step_back(&mut self, knob: &KnobId, kept: i32, outcome: TrialOutcome) {
+        let owed = OwedStepBack {
+            knob: knob.clone(),
+            kept,
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.owed_step_backs.contains(&owed))
+        {
+            return;
+        }
+        self.record_trials(
+            &[KnobChange {
+                knob: knob.clone(),
+                value: kept,
+            }],
+            outcome,
+        );
+        if let Some(session) = &mut self.session {
+            session.owed_step_backs.push(owed);
+        }
     }
 
     /// Takes the owed step backs as far as they can go now; what stays owed

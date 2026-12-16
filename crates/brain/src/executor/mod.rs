@@ -203,8 +203,7 @@ impl Executor {
                 (s.co_recheck_boot.as_deref(), bench.boot_id().as_deref())
             && then == now
         {
-            s.co_recheck_running = false;
-            s.co_recheck_boot = None;
+            s.clear_recheck_mark();
         }
         let durable_candidate_id = session
             .as_ref()

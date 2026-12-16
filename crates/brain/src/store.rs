@@ -162,8 +162,8 @@ pub struct Session {
     pub pending_events: Vec<EventBrief>,
     pub pending_rejections: Vec<Rejected>,
     pub trial: Option<PendingTrial>,
-    /// Kept values that raised a machine check and are still to be stepped
-    /// back, oldest first.
+    /// Kept values that failed (a machine check, a wrong computation or a
+    /// crash of the computer) and are still to be stepped back, oldest first.
     #[serde(default)]
     pub owed_step_backs: Vec<OwedStepBack>,
     /// An owned candidate still to be taken back, even if the trial is over.
@@ -192,6 +192,10 @@ pub struct Session {
     /// The boot in which `co_recheck_running` was set, where it can be told.
     #[serde(default)]
     pub co_recheck_boot: Option<String>,
+    /// The kept values that test is loading, stored with the mark. A crash
+    /// during it is blamed on these, whatever the daemon offers afterwards.
+    #[serde(default)]
+    pub co_recheck_kept: Vec<KnobChange>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
@@ -231,6 +235,7 @@ impl Session {
             co_recheck: false,
             co_recheck_running: false,
             co_recheck_boot: None,
+            co_recheck_kept: Vec::new(),
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
@@ -238,6 +243,21 @@ impl Session {
             stage: Stage::Stopped,
             waiting: None,
         }
+    }
+
+    /// Sets the mark of a test of the kept values that is under way, with
+    /// the values it loads.
+    pub(crate) fn mark_recheck_running(&mut self, boot: Option<String>, kept: Vec<KnobChange>) {
+        self.co_recheck_running = true;
+        self.co_recheck_boot = boot;
+        self.co_recheck_kept = kept;
+    }
+
+    /// Clears the mark of the test, with what belongs to it.
+    pub(crate) fn clear_recheck_mark(&mut self) {
+        self.co_recheck_running = false;
+        self.co_recheck_boot = None;
+        self.co_recheck_kept.clear();
     }
 
     /// Forgets the plan and the progress made on it. What was learned from
@@ -290,8 +310,9 @@ impl Session {
     }
 }
 
-/// A kept value that raised a machine check. It is on record as failed from
-/// the save that first holds this.
+/// A kept value that failed: it raised a machine check or computed wrongly,
+/// or the computer crashed while it was under test. It is on record as failed
+/// from the save that first holds this.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwedStepBack {
     pub knob: KnobId,
@@ -945,6 +966,10 @@ mod tests {
             co_recheck: true,
             co_recheck_running: true,
             co_recheck_boot: Some("boot-1".into()),
+            co_recheck_kept: vec![KnobChange {
+                knob: knob(0),
+                value: -10,
+            }],
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,
@@ -1534,16 +1559,27 @@ mod tests {
     }
 
     #[test]
-    fn a_session_saved_before_co_recheck_boot_loads() {
-        let mut json = serde_json::to_value(session()).unwrap();
-        assert!(
-            json.as_object_mut()
-                .unwrap()
-                .remove("co_recheck_boot")
-                .is_some()
-        );
+    fn a_session_saved_before_the_values_under_test_were_stored_loads() {
+        let full = session();
+        assert!(!full.co_recheck_kept.is_empty());
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        // A missing list is an error unless the field has a default, which a
+        // missing optional value would not show.
+        for name in ["co_recheck_boot", "co_recheck_kept"] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.co_recheck_boot, None);
+        assert!(old.co_recheck_kept.is_empty());
+        assert_eq!(
+            old,
+            Session {
+                co_recheck_boot: None,
+                co_recheck_kept: Vec::new(),
+                ..full
+            }
+        );
     }
 
     #[test]

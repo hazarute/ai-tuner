@@ -218,6 +218,20 @@ impl Kept {
         self.spawn_with(self.parts(bench))
     }
 
+    /// The session of a brain whose test was cut short by a crash of the
+    /// computer: the mark is set and `kept` is what was under test.
+    fn crashed_during_recheck(&mut self, kept: &[(&str, i32)]) {
+        self.session.co_recheck_running = true;
+        self.session.co_recheck_boot = Some("boot-1".into());
+        self.session.co_recheck_kept = kept
+            .iter()
+            .map(|&(knob, value)| KnobChange {
+                knob: id(knob),
+                value,
+            })
+            .collect();
+    }
+
     /// Waits until the flag is gone.
     async fn until_cleared(&self, h: &mut ExecHarness) {
         until(h, |_| !self.rig.session().co_recheck).await;
@@ -1129,8 +1143,7 @@ fn trial_records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
 #[tokio::test]
 async fn recheck_crash_does_not_repeat() {
     let mut k = crash_reboot(Kept::new(&[(C3, -10), (C5, -6)]).await).await;
-    k.session.co_recheck_running = true;
-    k.session.co_recheck_boot = Some("boot-1".into());
+    k.crashed_during_recheck(&[(C3, -10), (C5, -6)]);
     let mut bench = ScriptedBench::new(Vec::new());
     bench.set_boot("boot-2");
     let runs = bench.runs();
@@ -1175,23 +1188,18 @@ async fn unclean_boot_without_recheck_keeps_old_behaviour() {
 }
 
 #[tokio::test]
-async fn recheck_crash_waits_when_knobs_unreadable() {
+async fn recheck_crash_is_stepped_back_once_when_knobs_are_unreadable_at_first() {
     let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
-    k.session.co_recheck_running = true;
-    k.session.co_recheck_boot = Some("boot-1".into());
+    k.crashed_during_recheck(&[(C3, -10)]);
     let ran = fail_knobs_once_after(&k);
     ran.store(true, Ordering::SeqCst);
     let mut bench = ScriptedBench::new(Vec::new());
     bench.set_boot("boot-2");
+    let runs = bench.runs();
     let mut h = k.spawn(bench);
-    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
-
-    let waiting = k.rig.session();
-    assert!(waiting.co_recheck_running);
-    assert_eq!(waiting.co_recheck_boot.as_deref(), Some("boot-1"));
-    assert_eq!(waiting.last_event_seq, k.session.last_event_seq);
-
     until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
     assert_eq!(lkg(&k.hwd, C3).await, -9);
     assert_eq!(
         trial_records(&k.rig),
@@ -1204,14 +1212,131 @@ async fn recheck_crash_waits_when_knobs_unreadable() {
     assert!(!session.co_recheck);
     assert!(!session.co_recheck_running);
     assert_eq!(session.co_recheck_boot, None);
+    assert!(session.co_recheck_kept.is_empty());
+    assert!(session.owed_step_backs.is_empty());
     assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+    assert!(runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_crash_with_the_co_knobs_absent_is_stepped_back_when_they_return() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
+    k.crashed_during_recheck(&[(C3, -10)]);
+    k.calls.hide_co_knobs(true);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.session().owed_step_backs.is_empty()).await;
+
+    // The crash was told while the knob could not be seen.
+    let absent = k.rig.session();
+    assert!(!absent.co_recheck);
+    assert!(!absent.co_recheck_running);
+    assert!(absent.co_recheck_kept.is_empty());
+    assert_eq!(
+        trial_records(&k.rig),
+        [(C3.into(), -10, TrialOutcome::Crashed)]
+    );
+    assert_eq!(lkg(&k.hwd, C3).await, -10);
+
+    k.calls.hide_co_knobs(false);
+    until(&mut h, |_| trial_records(&k.rig).len() == 2).await;
+    until(&mut h, |_| k.rig.session().owed_step_backs.is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(
+        trial_records(&k.rig),
+        [
+            (C3.into(), -10, TrialOutcome::Crashed),
+            (C3.into(), -9, TrialOutcome::SteppedBack),
+        ]
+    );
+    assert!(!k.rig.session().co_recheck);
+    assert!(runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_crash_blames_the_values_stored_not_the_ones_kept_since() {
+    // The kept value is nearer factory than the stored one by now.
+    let mut k = crash_reboot(Kept::new(&[(C3, -5)]).await).await;
+    k.crashed_during_recheck(&[(C3, -10)]);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -5);
+    assert_eq!(
+        trial_records(&k.rig),
+        [(C3.into(), -10, TrialOutcome::Crashed)]
+    );
+    assert!(k.rig.session().owed_step_backs.is_empty());
+}
+
+/// Every session the store held, oldest first, with the number of trial
+/// records the store had at that save.
+fn saved_sessions(rig: &Rig) -> Vec<(Session, i64)> {
+    let conn = rusqlite::Connection::open(rig.db()).unwrap();
+    let mut query = conn
+        .prepare("SELECT json, trials FROM saved_sessions ORDER BY id")
+        .unwrap();
+    query
+        .query_map([], |row| {
+            let json: String = row.get(0)?;
+            Ok((serde_json::from_str(&json).unwrap(), row.get(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Makes the store keep every session saved from now on.
+fn keep_saved_sessions(rig: &Rig) {
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE saved_sessions (
+                 id INTEGER PRIMARY KEY, json TEXT NOT NULL, trials INTEGER NOT NULL);
+             CREATE TRIGGER saved_insert AFTER INSERT ON session BEGIN
+                 INSERT INTO saved_sessions (json, trials)
+                 VALUES (NEW.json, (SELECT count(*) FROM trials));
+             END;
+             CREATE TRIGGER saved_update AFTER UPDATE ON session BEGIN
+                 INSERT INTO saved_sessions (json, trials)
+                 VALUES (NEW.json, (SELECT count(*) FROM trials));
+             END;",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_flags_cleared_by_a_crash_are_saved_with_the_debts_and_records() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10), (C5, -6)]).await).await;
+    k.crashed_during_recheck(&[(C3, -10), (C5, -6)]);
+    k.rig.store().save_session(&k.session).unwrap();
+    keep_saved_sessions(&k.rig);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.rig.spawn(k.parts(bench));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+    let saved = saved_sessions(&k.rig);
+    let (first_cleared, records) = saved
+        .iter()
+        .find(|(session, _)| !session.co_recheck_running)
+        .expect("the flags were cleared");
+    assert_eq!(first_cleared.owed_step_backs.len(), 2);
+    assert!(first_cleared.co_recheck_kept.is_empty());
+    assert_eq!(*records, 2);
 }
 
 #[tokio::test]
 async fn recheck_crash_debt_survives_brain_restart_before_step_back() {
     let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
-    k.session.co_recheck_running = true;
-    k.session.co_recheck_boot = Some("boot-1".into());
+    k.crashed_during_recheck(&[(C3, -10)]);
     k.calls.set_failing("reserve_candidate", true);
     k.rig.set_key(Key::Missing);
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1316,8 +1441,7 @@ async fn stale_recheck_mark_uses_boot_id() {
 #[tokio::test]
 async fn recheck_crash_does_not_blame_factory_cores() {
     let mut k = crash_reboot(Kept::new(&[]).await).await;
-    k.session.co_recheck_running = true;
-    k.session.co_recheck_boot = Some("boot-1".into());
+    k.crashed_during_recheck(&[]);
     let mut bench = ScriptedBench::new(Vec::new());
     bench.set_boot("boot-2");
     let mut h = k.spawn(bench);
@@ -1352,8 +1476,7 @@ async fn recheck_crash_later_ceiling_snap_rearms_recheck() {
     let mut k = crash_reboot(k).await;
     k.hwd.hwd.lock().await.set_goal(Goal::CoolQuiet).unwrap();
     k.session.co_recheck = true;
-    k.session.co_recheck_running = true;
-    k.session.co_recheck_boot = Some("boot-1".into());
+    k.crashed_during_recheck(&[(C3, -10)]);
     let mut bench = ScriptedBench::new(Vec::new());
     bench.set_boot("boot-2");
     let mut h = k.spawn_with(Parts {
@@ -1497,4 +1620,60 @@ async fn recheck_saves_boot_id_before_first_load_and_clears_on_finish() {
     assert!(stopped.co_recheck);
     assert!(!stopped.co_recheck_running);
     assert_eq!(stopped.co_recheck_boot, None);
+}
+
+#[tokio::test]
+async fn the_values_under_test_are_stored_with_the_mark_and_stay_after_a_crash() {
+    let k = Kept::new(&[(C3, -10), (C5, -6)]).await;
+    let crashed = Observation {
+        interrupted: Some(Interrupt::Crashed),
+        ..seen(LIGHT, Some(3), Vec::new(), 0)
+    };
+    let mut bench = ScriptedBench::new(vec![Ok(crashed)]);
+    let (stored, db) = (Arc::new(Mutex::new(None)), k.rig.db());
+    let at_first_load = stored.clone();
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        *at_first_load.lock().unwrap() = session.map(|s| s.co_recheck_kept);
+    }));
+    let ExecHarness { commands, task, .. } = k.spawn(bench);
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(commands);
+
+    let tested = [
+        KnobChange {
+            knob: id(C3),
+            value: -10,
+        },
+        KnobChange {
+            knob: id(C5),
+            value: -6,
+        },
+    ];
+    assert_eq!(outcome, ExecOutcome::MachineCrashed);
+    assert_eq!(stored.lock().unwrap().as_deref(), Some(&tested[..]));
+    assert_eq!(k.rig.session().co_recheck_kept, tested);
+}
+
+#[tokio::test]
+async fn a_finished_sweep_forgets_the_values_under_test() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (stored, db) = (Arc::new(Mutex::new(Vec::new())), k.rig.db());
+    let during = stored.clone();
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        during
+            .lock()
+            .unwrap()
+            .push(session.map(|s| s.co_recheck_kept.len()));
+    }));
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(*stored.lock().unwrap(), [Some(1), Some(1)]);
+    assert!(k.rig.session().co_recheck_kept.is_empty());
 }

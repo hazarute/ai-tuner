@@ -99,6 +99,7 @@ pub struct CountingHwd {
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
     real_hardware: Mutex<Option<bool>>,
     ryzen_boost: Mutex<bool>,
+    co_hidden: Mutex<bool>,
     lkg_stable_in: Mutex<Option<u64>>,
     injected_events: Mutex<Vec<EventKind>>,
 }
@@ -114,6 +115,7 @@ impl CountingHwd {
             hooks: Mutex::default(),
             real_hardware: Mutex::default(),
             ryzen_boost: Mutex::default(),
+            co_hidden: Mutex::default(),
             lkg_stable_in: Mutex::default(),
             injected_events: Mutex::default(),
         }
@@ -135,6 +137,12 @@ impl CountingHwd {
 
     pub fn pretend_real_hardware(&self) {
         *self.real_hardware.lock().unwrap() = Some(true);
+    }
+
+    /// Leaves the curve-optimizer knobs out of the list the daemon gives, as
+    /// a boot without its driver does, or puts them back.
+    pub fn hide_co_knobs(&self, hidden: bool) {
+        *self.co_hidden.lock().unwrap() = hidden;
     }
 
     pub fn pretend_ryzen_boost(&self) {
@@ -223,6 +231,9 @@ impl HwdClient for CountingHwd {
                         knob.spec.id = "cpu.boost_limit_mhz".parse().unwrap();
                     }
                 }
+            }
+            if *self.co_hidden.lock().unwrap() {
+                knobs.retain(|knob| !knob.spec.id.as_str().starts_with("cpu.co."));
             }
             Ok(knobs)
         })

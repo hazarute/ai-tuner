@@ -13,10 +13,10 @@ use std::time::Duration;
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, KnobState, PatternKind, Sampling, Stage};
+use aituner_schema::{ApiError, KnobChange, KnobId, KnobState, PatternKind, Sampling, Stage};
 
 use super::model::Blocked;
-use super::monitor::{Look, change};
+use super::monitor::Look;
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
 use super::trial::first_cpu;
@@ -24,7 +24,6 @@ use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
-use crate::store::OwedStepBack;
 
 /// The phase the runs of this test are recorded under.
 const PHASE_ID: &str = "co_recheck";
@@ -177,11 +176,12 @@ impl Executor {
             }
         }
         let (steps, untestable) = self.recheck_steps(tuned);
-        // Stored before the first load, so that a crash during the test is
-        // told from one at any other time. Without it no load starts.
-        self.set_recheck_running(true);
+        // Stored before the first load, with the values that are loaded, so
+        // that a crash during the test is told from one at any other time and
+        // blamed on them. Without it no load starts.
+        self.mark_recheck_running(tuned_changes(knobs));
         if !self.save() {
-            self.set_recheck_running(false);
+            self.clear_recheck_mark();
             drop(hold);
             self.hold_back_noting(self.bench_blocked()).await;
             return Ok(());
@@ -214,8 +214,7 @@ impl Executor {
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
         if let Some(session) = &mut self.session {
-            session.co_recheck_running = false;
-            session.co_recheck_boot = None;
+            session.clear_recheck_mark();
             if clear {
                 session.co_recheck = false;
             }
@@ -242,11 +241,16 @@ impl Executor {
         self.note_scheduled();
     }
 
-    fn set_recheck_running(&mut self, running: bool) {
-        let boot = running.then(|| self.bench.boot_id()).flatten();
+    fn mark_recheck_running(&mut self, kept: Vec<KnobChange>) {
+        let boot = self.bench.boot_id();
         if let Some(session) = &mut self.session {
-            session.co_recheck_running = running;
-            session.co_recheck_boot = boot;
+            session.mark_recheck_running(boot, kept);
+        }
+    }
+
+    fn clear_recheck_mark(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.clear_recheck_mark();
         }
     }
 
@@ -474,27 +478,8 @@ impl Executor {
     /// owes its step back, unless it is owed already.
     fn owe_mismatch(&mut self, core: u32, before: &[KnobState]) {
         let name = format!("cpu.co.core{core}");
-        let Some(knob) = before.iter().find(|k| k.spec.id.as_str() == name) else {
-            return;
-        };
-        // At factory there is nothing to step back.
-        if !moved_away(&knob.spec, knob.factory, knob.lkg) {
-            return;
-        }
-        let owed = OwedStepBack {
-            knob: knob.spec.id.clone(),
-            kept: knob.lkg,
-        };
-        if self
-            .session
-            .as_ref()
-            .is_none_or(|s| s.owed_step_backs.contains(&owed))
-        {
-            return;
-        }
-        self.record_trials(&change(knob, owed.kept), TrialOutcome::ComputeMismatch);
-        if let Some(session) = &mut self.session {
-            session.owed_step_backs.push(owed);
+        if let Some(knob) = before.iter().find(|k| k.spec.id.as_str() == name) {
+            self.owe_kept_value(knob, TrialOutcome::ComputeMismatch);
         }
     }
 
@@ -527,9 +512,7 @@ impl Executor {
                 return false;
             }
         };
-        if self.take_events(&events, false).await.is_err() {
-            return false;
-        }
+        self.take_events(&events, false).await;
         self.session
             .as_ref()
             .is_some_and(|s| !s.pending_reasons.is_empty())
@@ -546,15 +529,35 @@ impl Executor {
     }
 }
 
-/// The cores whose kept value is beyond factory, by number.
-fn tuned_cores(knobs: &[KnobState]) -> Vec<u32> {
-    let mut cores: Vec<u32> = knobs
+/// The number of the core a curve-optimizer knob belongs to, if it is one of
+/// the per-core knobs.
+fn co_core(id: &KnobId) -> Option<u32> {
+    id.as_str().strip_prefix("cpu.co.core")?.parse().ok()
+}
+
+/// The per-core knobs whose kept value is beyond factory, with their cores.
+fn tuned_knobs(knobs: &[KnobState]) -> impl Iterator<Item = (u32, &KnobState)> {
+    knobs
         .iter()
         .filter(|k| moved_away(&k.spec, k.factory, k.lkg))
-        .filter_map(|k| k.spec.id.as_str().strip_prefix("cpu.co.core")?.parse().ok())
-        .collect();
+        .filter_map(|k| Some((co_core(&k.spec.id)?, k)))
+}
+
+/// The cores whose kept value is beyond factory, by number.
+fn tuned_cores(knobs: &[KnobState]) -> Vec<u32> {
+    let mut cores: Vec<u32> = tuned_knobs(knobs).map(|(core, _)| core).collect();
     cores.sort_unstable();
     cores
+}
+
+/// The kept values beyond factory, as a test of them loads them.
+fn tuned_changes(knobs: &[KnobState]) -> Vec<KnobChange> {
+    tuned_knobs(knobs)
+        .map(|(_, k)| KnobChange {
+            knob: k.spec.id.clone(),
+            value: k.lkg,
+        })
+        .collect()
 }
 
 /// The kept value of every curve-optimizer knob.
