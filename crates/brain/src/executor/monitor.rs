@@ -83,7 +83,7 @@ impl Executor {
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
                 Ok(events) => {
-                    if self.take_events(&events).await.is_ok() {
+                    if self.take_events(&events, false).await.is_ok() {
                         // Trials recorded for them must not be recorded again.
                         self.save();
                     }

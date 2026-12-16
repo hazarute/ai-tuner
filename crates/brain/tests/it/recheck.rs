@@ -13,8 +13,8 @@ use aituner_brain::{
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
 use aituner_schema::{
-    CoolingEmergency, Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage, TestMode,
-    WaitReason,
+    CoolingEmergency, EventKind, Goal, KnobChange, KnobId, PatternKind, RevertReason, Stage,
+    TestMode, WaitReason,
 };
 
 use crate::boost::{SIM, boost_trial, clocked, keep_boost, push_goal, settled, spawn_away};
@@ -1375,4 +1375,126 @@ async fn recheck_crash_later_ceiling_snap_rearms_recheck() {
     assert_eq!(session.co_recheck_boot, None);
     assert!(session.co_recheck);
     assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+}
+
+#[tokio::test]
+async fn hwd_restart_mid_sweep_does_not_blame_tuned_cores() {
+    let k = Kept::new(&[(C3, -10), (C5, -6)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-1");
+    let runs = bench.runs();
+    let calls = k.calls.clone();
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            calls.inject_event(EventKind::UncleanBootAtLkg {
+                lkg_is_factory: false,
+            });
+        }
+    }));
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+    assert_eq!(runs.lock().unwrap().len(), 1);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+    assert!(outcomes(&k.rig).is_empty());
+    assert_eq!(lkg(&k.hwd, C3).await, -10);
+    assert_eq!(lkg(&k.hwd, C5).await, -6);
+    let session = k.rig.session();
+    assert!(!session.co_recheck);
+    assert!(!session.co_recheck_running);
+    assert_eq!(session.co_recheck_boot, None);
+}
+
+#[tokio::test]
+async fn recheck_saves_boot_id_before_first_load_and_clears_on_finish() {
+    // Part 1: Crash during first load preserves co_recheck_running and co_recheck_boot.
+    let k = Kept::new(&[(C1, -5)]).await;
+    let crashed = Observation {
+        interrupted: Some(Interrupt::Crashed),
+        ..seen(LIGHT, Some(1), Vec::new(), 0)
+    };
+    let mut bench = ScriptedBench::new(vec![Ok(crashed)]);
+    bench.set_boot("boot-1");
+    let (seen_at_load, db) = (Arc::new(Mutex::new(None)), k.rig.db());
+    let at_load = seen_at_load.clone();
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        *at_load.lock().unwrap() = session.map(|s| (s.co_recheck_running, s.co_recheck_boot));
+    }));
+    let ExecHarness { commands, task, .. } = k.spawn(bench);
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(commands);
+
+    assert_eq!(outcome, ExecOutcome::MachineCrashed);
+    assert_eq!(
+        *seen_at_load.lock().unwrap(),
+        Some((true, Some("boot-1".into())))
+    );
+    let crashed_session = k.rig.session();
+    assert!(crashed_session.co_recheck);
+    assert!(crashed_session.co_recheck_running);
+    assert_eq!(crashed_session.co_recheck_boot.as_deref(), Some("boot-1"));
+
+    // Part 2: Clean sweep saves co_recheck_boot before load and clears it on finish.
+    let k = Kept::new(&[(C1, -5)]).await;
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-1");
+    let (seen_during_sweep, db) = (Arc::new(Mutex::new(Vec::new())), k.rig.db());
+    let at_sweep = seen_during_sweep.clone();
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        at_sweep
+            .lock()
+            .unwrap()
+            .push(session.and_then(|s| s.co_recheck_boot));
+    }));
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(
+        *seen_during_sweep.lock().unwrap(),
+        vec![Some("boot-1".into()), Some("boot-1".into())]
+    );
+    let finished = k.rig.session();
+    assert!(!finished.co_recheck);
+    assert!(!finished.co_recheck_running);
+    assert_eq!(finished.co_recheck_boot, None);
+
+    // Part 3: Stopping mid-sweep avoids reconcile() and still clears co_recheck_boot in recheck_co.
+    let k = Kept::new(&[(C1, -5)]).await;
+    k.rig.store().save_session(&k.session).unwrap();
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-1");
+    let db = k.rig.db();
+    let seen_before_stop = Arc::new(Mutex::new(None));
+    let seen_clone = seen_before_stop.clone();
+    let (commands, inbox) = tokio::sync::mpsc::channel(8);
+    let stop_tx = Mutex::new(Some(commands.clone()));
+    bench.on_run(Box::new(move |_| {
+        let session = HistoryStore::open(&db).unwrap().load_session().unwrap();
+        *seen_clone.lock().unwrap() = session.and_then(|s| s.co_recheck_boot);
+        if let Some(tx) = stop_tx.lock().unwrap().take() {
+            tx.try_send(Command::Stop).unwrap();
+        }
+    }));
+    let mut exec = k.rig.executor(k.parts(bench), k.rig.providers());
+    let mut h = ExecHarness {
+        commands,
+        status: exec.subscribe(),
+        clock: k.rig.clock.clone(),
+        task: tokio::spawn(async move { exec.run(inbox).await }),
+    };
+    until_stopped(&mut h).await;
+    h.close().await;
+
+    assert_eq!(*seen_before_stop.lock().unwrap(), Some("boot-1".into()));
+    let stopped = k.rig.session();
+    assert!(stopped.co_recheck);
+    assert!(!stopped.co_recheck_running);
+    assert_eq!(stopped.co_recheck_boot, None);
 }

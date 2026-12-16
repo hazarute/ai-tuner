@@ -8,7 +8,9 @@ use aituner_ai::BoxFuture;
 use aituner_brain::{
     Clock, Command, ExecOutcome, Executor, HelloInfo, HwdClient, HwdError, ManualClock,
 };
-use aituner_schema::{ApiError, BrainStatus, Event, Goal, KnobChange, KnobState, Sample, Status};
+use aituner_schema::{
+    ApiError, BrainStatus, Event, EventKind, Goal, KnobChange, KnobState, Sample, Status,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -98,6 +100,7 @@ pub struct CountingHwd {
     real_hardware: Mutex<Option<bool>>,
     ryzen_boost: Mutex<bool>,
     lkg_stable_in: Mutex<Option<u64>>,
+    injected_events: Mutex<Vec<EventKind>>,
 }
 
 impl CountingHwd {
@@ -112,7 +115,12 @@ impl CountingHwd {
             real_hardware: Mutex::default(),
             ryzen_boost: Mutex::default(),
             lkg_stable_in: Mutex::default(),
+            injected_events: Mutex::default(),
         }
+    }
+
+    pub fn inject_event(&self, kind: EventKind) {
+        self.injected_events.lock().unwrap().push(kind);
     }
 
     /// How often `method` was called.
@@ -327,6 +335,21 @@ impl HwdClient for CountingHwd {
         self.call("heartbeat", self.inner.heartbeat())
     }
     fn events_since(&self, seq: u64) -> BoxFuture<'_, Result<Vec<Event>, HwdError>> {
-        self.call("events_since", self.inner.events_since(seq))
+        Box::pin(async move {
+            let mut events = self
+                .call("events_since", self.inner.events_since(seq))
+                .await?;
+            let extra: Vec<_> = self.injected_events.lock().unwrap().drain(..).collect();
+            let start_seq = events.last().map_or(seq, |e| e.seq) + 1;
+            for (next_seq, kind) in (start_seq..).zip(extra) {
+                events.push(Event {
+                    seq: next_seq,
+                    at_unix_ms: 0,
+                    candidate_id: None,
+                    kind,
+                });
+            }
+            Ok(events)
+        })
     }
 }

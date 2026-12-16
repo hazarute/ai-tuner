@@ -150,7 +150,7 @@ impl Executor {
             session.trial = None;
         }
         for event in events {
-            self.take_event(event, knobs, Some(trial));
+            self.take_event(event, knobs, Some(trial), false);
         }
         let crashed = events.iter().any(|e| {
             matches!(

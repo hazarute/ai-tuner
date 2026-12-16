@@ -527,7 +527,7 @@ impl Executor {
                 return false;
             }
         };
-        if self.take_events(&events).await.is_err() {
+        if self.take_events(&events, false).await.is_err() {
             return false;
         }
         self.session

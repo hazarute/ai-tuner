@@ -66,7 +66,7 @@ impl Executor {
         {
             return Reconciled::Blocked(blocked);
         }
-        if let Err(blocked) = self.take_events(&events).await {
+        if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
         if events.is_empty()
@@ -220,12 +220,18 @@ impl Executor {
     }
 
     /// Notes events of the daemon, in order. The trial of the session, which
-    /// the events may end, is what a crash is blamed against.
-    pub(super) async fn take_events(&mut self, events: &[Event]) -> Result<(), Blocked> {
+    /// the events may end, is what a crash is blamed against. When
+    /// `blame_recheck` is true (reconciliation), an `UncleanBootAtLkg` while
+    /// `co_recheck_running` is set blames every tuned core.
+    pub(super) async fn take_events(
+        &mut self,
+        events: &[Event],
+        blame_recheck: bool,
+    ) -> Result<(), Blocked> {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
-        let knobs = self.knobs_for_crash(events).await?;
+        let knobs = self.knobs_for_crash(events, blame_recheck).await?;
         for event in events {
-            self.take_event(event, &knobs, trial.as_ref());
+            self.take_event(event, &knobs, trial.as_ref(), blame_recheck);
         }
         Ok(())
     }
@@ -234,8 +240,10 @@ impl Executor {
     pub(super) async fn knobs_for_crash(
         &mut self,
         events: &[Event],
+        blame_recheck: bool,
     ) -> Result<Vec<KnobState>, Blocked> {
-        let recheck_crash = self.session.as_ref().is_some_and(|s| s.co_recheck_running)
+        let recheck_crash = blame_recheck
+            && self.session.as_ref().is_some_and(|s| s.co_recheck_running)
             && events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
@@ -265,6 +273,7 @@ impl Executor {
         event: &Event,
         knobs: &[KnobState],
         trial: Option<&PendingTrial>,
+        blame_recheck: bool,
     ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
@@ -306,7 +315,7 @@ impl Executor {
                 Some(ConsultReason::Crash)
             }
             EventKind::UncleanBootAtLkg { .. } => {
-                if self.session.as_ref().is_some_and(|s| s.co_recheck_running) {
+                if blame_recheck && self.session.as_ref().is_some_and(|s| s.co_recheck_running) {
                     self.blame_recheck_crash(knobs);
                 }
                 self.forget_trial();
