@@ -189,6 +189,9 @@ pub struct Session {
     /// down during it.
     #[serde(default)]
     pub co_recheck_running: bool,
+    /// The boot in which `co_recheck_running` was set, where it can be told.
+    #[serde(default)]
+    pub co_recheck_boot: Option<String>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     pub factory_reset_seen: bool,
@@ -227,6 +230,7 @@ impl Session {
             boost_plateau: false,
             co_recheck: false,
             co_recheck_running: false,
+            co_recheck_boot: None,
             invalid_answers: 0,
             rejected_only_consults: 0,
             factory_reset_seen: false,
@@ -940,6 +944,7 @@ mod tests {
             boost_plateau: true,
             co_recheck: true,
             co_recheck_running: true,
+            co_recheck_boot: Some("boot-1".into()),
             invalid_answers: 2,
             rejected_only_consults: 1,
             factory_reset_seen: true,
@@ -1526,6 +1531,19 @@ mod tests {
         json.as_object_mut().unwrap().remove("owed_step_backs");
         let old: Session = serde_json::from_value(json).unwrap();
         assert!(old.owed_step_backs.is_empty());
+    }
+
+    #[test]
+    fn a_session_saved_before_co_recheck_boot_loads() {
+        let mut json = serde_json::to_value(session()).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("co_recheck_boot")
+                .is_some()
+        );
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(old.co_recheck_boot, None);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
 use aituner_brain::{
-    AwakeLock, BenchError, BenchRun, BrainConfig, Clock, ExecConfig, ExecOutcome, HistoryStore,
-    IdleGate, Interrupt, ManualClock, Observation, Session, SocketHwdClient,
+    AwakeLock, BenchError, BenchRun, BrainConfig, Clock, Command, ExecConfig, ExecOutcome,
+    HistoryStore, IdleGate, Interrupt, ManualClock, Observation, Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
 use aituner_schema::{
@@ -18,17 +18,20 @@ use aituner_schema::{
 };
 
 use crate::boost::{SIM, boost_trial, clocked, keep_boost, push_goal, settled, spawn_away};
-use crate::executor::{Parts, Rig, START_MS, cores, outcomes, until, until_planned, until_waiting};
+use crate::executor::{
+    Key, Parts, Rig, START_MS, cores, outcomes, until, until_planned, until_stopped, until_waiting,
+};
 use crate::monitor::mce;
 use crate::support::{
     Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, ScriptedBench, SimHwd,
-    SimHwdOptions, clean_observation,
+    SimHwdOptions, clean_observation, restart_sim_hwd,
 };
 use crate::trial::{consulting, goal_set, planned, with_trial};
 
 const C0: &str = "cpu.co.core0";
 const C1: &str = "cpu.co.core1";
 const C3: &str = "cpu.co.core3";
+const C5: &str = "cpu.co.core5";
 const HOURS_3: u64 = 3 * 3_600_000;
 const LIGHT: PatternKind = PatternKind::CpuSingleCoreLight;
 const HEAVY: PatternKind = PatternKind::CpuAllCoreHeavy;
@@ -1104,4 +1107,272 @@ fn the_recheck_length_follows_the_brain_config() {
         ExecConfig::from(&config).co_recheck,
         Duration::from_secs(420)
     );
+}
+
+async fn crash_reboot(mut k: Kept) -> Kept {
+    k.hwd = restart_sim_hwd(k.hwd, k.rig.dir.path(), SimHwdOptions::default()).await;
+    k.calls = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &k.hwd.socket,
+    ))));
+    k
+}
+
+fn trial_records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
+    rig.store()
+        .trials()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.knob.to_string(), t.value, t.outcome))
+        .collect()
+}
+
+#[tokio::test]
+async fn recheck_crash_does_not_repeat() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10), (C5, -6)]).await).await;
+    k.session.co_recheck_running = true;
+    k.session.co_recheck_boot = Some("boot-1".into());
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(lkg(&k.hwd, C5).await, -5);
+    assert_eq!(lkg(&k.hwd, C0).await, 0);
+    assert_eq!(
+        trial_records(&k.rig),
+        [
+            (C3.into(), -10, TrialOutcome::Crashed),
+            (C5.into(), -6, TrialOutcome::Crashed),
+            (C3.into(), -9, TrialOutcome::SteppedBack),
+            (C5.into(), -5, TrialOutcome::SteppedBack),
+        ]
+    );
+    let session = k.rig.session();
+    assert!(!session.co_recheck);
+    assert!(!session.co_recheck_running);
+    assert_eq!(session.co_recheck_boot, None);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+    assert!(runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unclean_boot_without_recheck_keeps_old_behaviour() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10), (C5, -6)]).await).await;
+    k.session.co_recheck_running = false;
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -10);
+    assert_eq!(lkg(&k.hwd, C5).await, -6);
+    assert!(outcomes(&k.rig).is_empty());
+    assert_eq!(k.calls.count("apply_candidate"), 0);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+}
+
+#[tokio::test]
+async fn recheck_crash_waits_when_knobs_unreadable() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
+    k.session.co_recheck_running = true;
+    k.session.co_recheck_boot = Some("boot-1".into());
+    let ran = fail_knobs_once_after(&k);
+    ran.store(true, Ordering::SeqCst);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until_waiting(&mut h, WaitReason::HwdUnavailable).await;
+
+    let waiting = k.rig.session();
+    assert!(waiting.co_recheck_running);
+    assert_eq!(waiting.co_recheck_boot.as_deref(), Some("boot-1"));
+    assert_eq!(waiting.last_event_seq, k.session.last_event_seq);
+
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(
+        trial_records(&k.rig),
+        [
+            (C3.into(), -10, TrialOutcome::Crashed),
+            (C3.into(), -9, TrialOutcome::SteppedBack),
+        ]
+    );
+    let session = k.rig.session();
+    assert!(!session.co_recheck);
+    assert!(!session.co_recheck_running);
+    assert_eq!(session.co_recheck_boot, None);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
+}
+
+#[tokio::test]
+async fn recheck_crash_debt_survives_brain_restart_before_step_back() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
+    k.session.co_recheck_running = true;
+    k.session.co_recheck_boot = Some("boot-1".into());
+    k.calls.set_failing("reserve_candidate", true);
+    k.rig.set_key(Key::Missing);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until_waiting(&mut h, WaitReason::NoApiKey).await;
+
+    let saved = k.rig.session();
+    assert!(!saved.owed_step_backs.is_empty());
+    assert!(!saved.co_recheck_running);
+    assert_eq!(lkg(&k.hwd, C3).await, -10);
+    assert_eq!(
+        trial_records(&k.rig),
+        [(C3.into(), -10, TrialOutcome::Crashed)]
+    );
+    h.close().await;
+
+    k.calls.set_failing("reserve_candidate", false);
+    k.rig.set_key(Key::Ready);
+    let mut bench2 = ScriptedBench::new(Vec::new());
+    bench2.set_boot("boot-2");
+    let mut h2 = k.rig.spawn(k.parts(bench2));
+    until(&mut h2, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert!(k.rig.session().owed_step_backs.is_empty());
+    assert_eq!(
+        trial_records(&k.rig),
+        [
+            (C3.into(), -10, TrialOutcome::Crashed),
+            (C3.into(), -9, TrialOutcome::SteppedBack),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stale_recheck_mark_uses_boot_id() {
+    async fn stop_before_reconcile(
+        k: &Kept,
+        boot_saved: Option<&str>,
+        boot_now: Option<&str>,
+    ) -> Session {
+        let mut session = k.session.clone();
+        session.co_recheck = true;
+        session.co_recheck_running = true;
+        session.co_recheck_boot = boot_saved.map(str::to_owned);
+        k.rig.store().save_session(&session).unwrap();
+
+        let mut bench = ScriptedBench::new(Vec::new());
+        if let Some(now) = boot_now {
+            bench.set_boot(now);
+        }
+        let mut exec = k.rig.executor(
+            Parts {
+                gate: None,
+                ..k.parts(bench)
+            },
+            k.rig.providers(),
+        );
+        let after_new = k.rig.session();
+        let (commands, inbox) = tokio::sync::mpsc::channel(8);
+        commands.send(Command::Stop).await.unwrap();
+        let mut h = ExecHarness {
+            commands,
+            status: exec.subscribe(),
+            clock: k.rig.clock.clone(),
+            task: tokio::spawn(async move { exec.run(inbox).await }),
+        };
+        until_stopped(&mut h).await;
+        h.close().await;
+        let after_stop = k.rig.session();
+        assert_eq!(after_new.co_recheck_running, after_stop.co_recheck_running);
+        assert_eq!(after_new.co_recheck_boot, after_stop.co_recheck_boot);
+        assert_eq!(after_new.co_recheck, after_stop.co_recheck);
+        after_stop
+    }
+
+    let k = Kept::new(&[(C1, -5)]).await;
+
+    // Same boot ID: Executor::new clears the running mark immediately while keeping co_recheck.
+    let same = stop_before_reconcile(&k, Some("boot-1"), Some("boot-1")).await;
+    assert!(!same.co_recheck_running);
+    assert_eq!(same.co_recheck_boot, None);
+    assert!(same.co_recheck);
+
+    // Different boot ID: Executor::new and Stop both preserve the running mark.
+    let diff = stop_before_reconcile(&k, Some("boot-1"), Some("boot-2")).await;
+    assert!(diff.co_recheck_running);
+    assert_eq!(diff.co_recheck_boot.as_deref(), Some("boot-1"));
+    assert!(diff.co_recheck);
+
+    // Unknown boot ID on either side: Executor::new and Stop both preserve the running mark.
+    let no_now = stop_before_reconcile(&k, Some("boot-1"), None).await;
+    assert!(no_now.co_recheck_running);
+    assert_eq!(no_now.co_recheck_boot.as_deref(), Some("boot-1"));
+
+    let no_saved = stop_before_reconcile(&k, None, Some("boot-2")).await;
+    assert!(no_saved.co_recheck_running);
+    assert_eq!(no_saved.co_recheck_boot, None);
+}
+
+#[tokio::test]
+async fn recheck_crash_does_not_blame_factory_cores() {
+    let mut k = crash_reboot(Kept::new(&[]).await).await;
+    k.session.co_recheck_running = true;
+    k.session.co_recheck_boot = Some("boot-1".into());
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert!(outcomes(&k.rig).is_empty());
+    assert!(k.rig.session().owed_step_backs.is_empty());
+    assert_eq!(k.calls.count("apply_candidate"), 0);
+    let session = k.rig.session();
+    assert!(!session.co_recheck);
+    assert!(!session.co_recheck_running);
+    assert_eq!(session.co_recheck_boot, None);
+    for core in 0..8 {
+        assert_eq!(lkg(&k.hwd, &format!("cpu.co.core{core}")).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn recheck_crash_later_ceiling_snap_rearms_recheck() {
+    let mut k = Kept::new(&[(C3, -10)]).await;
+    push_goal(&k.hwd).await;
+    k.hwd
+        .hwd
+        .lock()
+        .await
+        .tick(Instant::now() + Duration::from_secs(3_600));
+    keep_boost(&k.hwd, 25).await;
+    k.session.goal = Goal::PushLimits;
+    k.session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+    k.session.last_event_seq = Some(k.hwd.hwd.lock().await.status().last_event_seq);
+
+    let mut k = crash_reboot(k).await;
+    k.hwd.hwd.lock().await.set_goal(Goal::CoolQuiet).unwrap();
+    k.session.co_recheck = true;
+    k.session.co_recheck_running = true;
+    k.session.co_recheck_boot = Some("boot-1".into());
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn_with(Parts {
+        gate: None,
+        ..k.parts(bench)
+    });
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&k.hwd, C3).await, -9);
+    assert_eq!(
+        trial_records(&k.rig),
+        [
+            (C3.into(), -10, TrialOutcome::Crashed),
+            (C3.into(), -9, TrialOutcome::SteppedBack),
+        ]
+    );
+    let session = k.rig.session();
+    assert!(!session.co_recheck_running);
+    assert_eq!(session.co_recheck_boot, None);
+    assert!(session.co_recheck);
+    assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::Crash]);
 }

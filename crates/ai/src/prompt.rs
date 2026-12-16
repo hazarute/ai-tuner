@@ -102,6 +102,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.
 - Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
 - Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises.{co_rule}
+- When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated.
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
@@ -379,6 +380,59 @@ mod tests {
         let prompt = system_prompt(Lang::En);
         let sentence = "Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises.";
         assert!(prompt.contains(sentence), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_states_co_recheck_rule() {
+        let prompt = system_prompt(Lang::En);
+        let sentence = "When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated.";
+        assert!(prompt.contains(sentence), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_shows_label() {
+        let label = "core 0 (CCD 0, slot 0)";
+        let state = KnobState {
+            spec: KnobSpec {
+                id: knob(),
+                unit: Unit::Step,
+                step: 1,
+                hw_min: -50,
+                hw_max: 30,
+                safe_min: -40,
+                safe_max: 10,
+                max_delta_per_change: 5,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 3,
+                above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: Some(label.into()),
+                readback: true,
+            },
+            factory: 0,
+            lkg: 0,
+            current: 0,
+            effective_min: -40,
+            effective_max: 10,
+        };
+        let mut plan = plan_context();
+        plan.knobs = vec![state.clone()];
+        let mut consult = consult_context();
+        consult.knobs = vec![state];
+
+        for messages in [
+            plan_messages(Lang::En, &plan),
+            consult_messages(Lang::En, &consult),
+        ] {
+            assert!(
+                messages[1].content.contains(label),
+                "{}",
+                messages[1].content
+            );
+            let value = embedded(&messages);
+            assert_eq!(value["knobs"][0]["spec"]["label"], label);
+        }
     }
 
     #[test]

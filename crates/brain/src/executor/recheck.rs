@@ -215,6 +215,7 @@ impl Executor {
         };
         if let Some(session) = &mut self.session {
             session.co_recheck_running = false;
+            session.co_recheck_boot = None;
             if clear {
                 session.co_recheck = false;
             }
@@ -242,8 +243,10 @@ impl Executor {
     }
 
     fn set_recheck_running(&mut self, running: bool) {
+        let boot = running.then(|| self.bench.boot_id()).flatten();
         if let Some(session) = &mut self.session {
             session.co_recheck_running = running;
+            session.co_recheck_boot = boot;
         }
     }
 
@@ -524,7 +527,9 @@ impl Executor {
                 return false;
             }
         };
-        self.take_events(&events).await;
+        if self.take_events(&events).await.is_err() {
+            return false;
+        }
         self.session
             .as_ref()
             .is_some_and(|s| !s.pending_reasons.is_empty())

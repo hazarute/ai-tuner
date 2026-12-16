@@ -82,12 +82,15 @@ impl Executor {
         };
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
-                Ok(events) => self.take_events(&events).await,
+                Ok(events) => {
+                    if self.take_events(&events).await.is_ok() {
+                        // Trials recorded for them must not be recorded again.
+                        self.save();
+                    }
+                }
                 // They stay in the log for the next look.
                 Err(e) => eprintln!("brain: {e}"),
             }
-            // Trials recorded for them must not be recorded again.
-            self.save();
         }
         self.look_at_log().await;
     }

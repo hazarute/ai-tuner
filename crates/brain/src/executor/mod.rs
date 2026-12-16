@@ -191,10 +191,21 @@ impl Executor {
             cores,
         } = parts;
         // An unreadable session leaves tuning stopped until the next start.
-        let session = store.load_session().unwrap_or_else(|e| {
+        let mut session = store.load_session().unwrap_or_else(|e| {
             eprintln!("brain: cannot read the saved session: {e}");
             None
         });
+        // A running mark from the same boot means the brain ended without a
+        // machine crash, so it must not blame a later unrelated crash.
+        if let Some(s) = &mut session
+            && s.co_recheck_running
+            && let (Some(then), Some(now)) =
+                (s.co_recheck_boot.as_deref(), bench.boot_id().as_deref())
+            && then == now
+        {
+            s.co_recheck_running = false;
+            s.co_recheck_boot = None;
+        }
         let durable_candidate_id = session
             .as_ref()
             .and_then(Session::owned_candidate_id)

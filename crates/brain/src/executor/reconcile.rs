@@ -3,12 +3,13 @@
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
-    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, WaitReason,
+    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobId, KnobState, WaitReason,
 };
 
-use crate::store::PendingTrial;
+use crate::store::{OwedStepBack, PendingTrial};
 
 use super::model::{Blocked, Hold};
+use super::monitor::change;
 use super::{Executor, add_reason, is_ceiling};
 use crate::hwd_client::HwdError;
 
@@ -65,16 +66,21 @@ impl Executor {
         {
             return Reconciled::Blocked(blocked);
         }
-        if let Some(session) = &mut self.session {
+        if let Err(blocked) = self.take_events(&events).await {
+            return Reconciled::Blocked(blocked);
+        }
+        if events.is_empty()
+            && let Some(session) = &mut self.session
+        {
             session.last_event_seq = Some(since);
         }
-        self.take_events(&events).await;
         // A test of the curve-optimizer values lasts within one step of the
         // executor, so one still marked here was cut short by the end of the
         // brain. The mark goes only after the events were taken up, so that
         // handling them can still see it.
         if let Some(session) = &mut self.session {
             session.co_recheck_running = false;
+            session.co_recheck_boot = None;
         }
         if owned_trial {
             // It might have been applied or promoted before the response was
@@ -215,27 +221,36 @@ impl Executor {
 
     /// Notes events of the daemon, in order. The trial of the session, which
     /// the events may end, is what a crash is blamed against.
-    pub(super) async fn take_events(&mut self, events: &[Event]) {
+    pub(super) async fn take_events(&mut self, events: &[Event]) -> Result<(), Blocked> {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
-        let knobs = self.knobs_for_crash(events).await;
+        let knobs = self.knobs_for_crash(events).await?;
         for event in events {
             self.take_event(event, &knobs, trial.as_ref());
         }
+        Ok(())
     }
 
     /// The knobs, when `events` hold a crash that has to be blamed on values.
-    pub(super) async fn knobs_for_crash(&mut self, events: &[Event]) -> Vec<KnobState> {
-        if !events
+    pub(super) async fn knobs_for_crash(
+        &mut self,
+        events: &[Event],
+    ) -> Result<Vec<KnobState>, Blocked> {
+        let recheck_crash = self.session.as_ref().is_some_and(|s| s.co_recheck_running)
+            && events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
+        let candidate_crash = events
             .iter()
-            .any(|e| matches!(e.kind, EventKind::CandidateCrashed { .. }))
-        {
-            return Vec::new();
+            .any(|e| matches!(e.kind, EventKind::CandidateCrashed { .. }));
+        if !recheck_crash && !candidate_crash {
+            return Ok(Vec::new());
         }
         match self.hwd.knobs().await {
-            Ok(knobs) => knobs,
+            Ok(knobs) => Ok(knobs),
+            Err(e) if recheck_crash => Err(self.hwd_blocked(&e)),
             Err(e) => {
                 eprintln!("brain: cannot tell what a crash is to blame on: {e}");
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }
@@ -291,6 +306,9 @@ impl Executor {
                 Some(ConsultReason::Crash)
             }
             EventKind::UncleanBootAtLkg { .. } => {
+                if self.session.as_ref().is_some_and(|s| s.co_recheck_running) {
+                    self.blame_recheck_crash(knobs);
+                }
                 self.forget_trial();
                 Some(ConsultReason::Crash)
             }
@@ -355,6 +373,36 @@ impl Executor {
         }
     }
 
+    /// Blames a crash during the kept-value re-test on every curve-optimizer
+    /// core whose kept value is beyond factory, queuing one step back for each
+    /// and ending the re-test so it is not repeated.
+    fn blame_recheck_crash(&mut self, knobs: &[KnobState]) {
+        for knob in knobs {
+            if !is_co_core(&knob.spec.id) || !moved_away(&knob.spec, knob.factory, knob.lkg) {
+                continue;
+            }
+            let owed = OwedStepBack {
+                knob: knob.spec.id.clone(),
+                kept: knob.lkg,
+            };
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.owed_step_backs.contains(&owed))
+            {
+                self.record_trials(&change(knob, owed.kept), TrialOutcome::Crashed);
+                if let Some(session) = &mut self.session {
+                    session.owed_step_backs.push(owed);
+                }
+            }
+        }
+        if let Some(session) = &mut self.session {
+            session.co_recheck = false;
+            session.co_recheck_running = false;
+            session.co_recheck_boot = None;
+        }
+    }
+
     fn forget_trial(&mut self) {
         if let Some(session) = &mut self.session {
             session.take_trial();
@@ -368,4 +416,10 @@ impl Executor {
             self.note_verdict(trial.candidate_id.as_deref());
         }
     }
+}
+
+fn is_co_core(id: &KnobId) -> bool {
+    id.as_str()
+        .strip_prefix("cpu.co.core")
+        .is_some_and(|n| n.parse::<u32>().is_ok())
 }
