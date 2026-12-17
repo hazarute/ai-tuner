@@ -130,6 +130,13 @@ pub enum EventKind {
         factory: i32,
         now: i32,
     },
+    /// Saved last-known-good values of these knobs differ from factory, but
+    /// this run does not offer the knobs (the device or its driver is
+    /// missing, or a read failed). The values are kept aside and come back
+    /// when the knobs are offered again; a factory reset does not reach them.
+    SavedValuesNotOffered {
+        knobs: Vec<KnobId>,
+    },
     /// An emergency, never routine: a temperature limit tripped or could not
     /// be read, and these cooling knobs were written back to factory and
     /// verified.

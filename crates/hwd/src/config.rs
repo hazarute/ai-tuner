@@ -67,6 +67,11 @@ pub struct HwdConfig {
     pub event_log_max_bytes: u64,
     /// Delays in seconds between retries when hardware reports `NotReady` at boot or resume.
     pub resume_retry_delays_s: Vec<u64>,
+    /// Times a read that answers "not ready" is repeated while hwd starts,
+    /// before it gives up and the start fails.
+    pub start_read_retries: u32,
+    /// Milliseconds between those repeated reads.
+    pub start_read_pause_ms: u64,
 }
 
 impl Default for HwdConfig {
@@ -88,6 +93,8 @@ impl Default for HwdConfig {
             watchdog_timeout_s: 30,
             event_log_max_bytes: 8_388_608,
             resume_retry_delays_s: vec![1, 3, 10],
+            start_read_retries: 10,
+            start_read_pause_ms: 500,
         }
     }
 }
@@ -150,6 +157,18 @@ impl HwdConfig {
             return Err(ConfigError::Invalid {
                 field: "event_log_max_bytes",
                 reason: "must be at least 4096 bytes".into(),
+            });
+        }
+        if self.start_read_retries > 100 {
+            return Err(ConfigError::Invalid {
+                field: "start_read_retries",
+                reason: "must be at most 100".into(),
+            });
+        }
+        if self.start_read_pause_ms > 10_000 {
+            return Err(ConfigError::Invalid {
+                field: "start_read_pause_ms",
+                reason: "must be at most 10000 milliseconds".into(),
             });
         }
         if !(1..=10).contains(&self.resume_retry_delays_s.len()) {
@@ -286,6 +305,16 @@ mod tests {
         assert_eq!(c.hardware, HardwareSelect::Auto);
         assert_eq!(c.event_log_max_bytes, 8_388_608);
         assert_eq!(c.resume_retry_delays_s, vec![1, 3, 10]);
+        assert_eq!(c.start_read_retries, 10);
+        assert_eq!(c.start_read_pause_ms, 500);
+    }
+
+    #[test]
+    fn start_read_wait_is_bounded() {
+        let c = HwdConfig::parse("start_read_retries = 0\nstart_read_pause_ms = 0").unwrap();
+        assert_eq!((c.start_read_retries, c.start_read_pause_ms), (0, 0));
+        assert!(HwdConfig::parse("start_read_retries = 101").is_err());
+        assert!(HwdConfig::parse("start_read_pause_ms = 10001").is_err());
     }
 
     #[test]

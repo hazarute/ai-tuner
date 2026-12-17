@@ -460,11 +460,18 @@ mod tests {
                 reason: "factory unknown after a write this boot".into(),
             },
             EventKind::BiosLimitLowered {
-                knob,
+                knob: knob.clone(),
                 factory: 1000,
                 now: 200,
             },
+            EventKind::SavedValuesNotOffered { knobs: vec![knob] },
         ]
+    }
+
+    #[test]
+    fn protocol_version_is_two() {
+        // Requests, event kinds and rejections were added since version 1.
+        assert_eq!(crate::IPC_VERSION, 2);
     }
 
     #[test]
@@ -540,22 +547,29 @@ mod tests {
 
     #[test]
     fn accept_risk_wire_format() {
-        assert_eq!(crate::RISK_TEXT_VERSION, 1);
+        assert_eq!(crate::RISK_TEXT_VERSION, 2);
         assert!(!crate::RISK_TEXT.is_empty());
         let text_lower = crate::RISK_TEXT.to_ascii_lowercase();
         assert!(text_lower.contains("warranty"));
         assert!(text_lower.contains("risk"));
         assert!(text_lower.contains("silent"));
+        // The wording covers fan curves, and the version moved with it so
+        // that consent given to the older text is asked for again.
+        assert!(text_lower.contains("fan"));
+        assert_eq!(
+            crate::RISK_TEXT,
+            "Overclocking, undervolting and changing fan curves may affect your hardware warranty and cause instability, higher temperatures or silent computation errors. All risk is borne by you."
+        );
 
         let req = Request::AcceptRisk {
             text_version: crate::RISK_TEXT_VERSION,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
-            r#"{"type":"accept_risk","text_version":1}"#
+            r#"{"type":"accept_risk","text_version":2}"#
         );
         let env: RequestEnvelope =
-            serde_json::from_str(r#"{"v":1,"id":9,"req":{"type":"accept_risk","text_version":1}}"#)
+            serde_json::from_str(r#"{"v":2,"id":9,"req":{"type":"accept_risk","text_version":2}}"#)
                 .unwrap();
         assert_eq!(env.id, 9);
         assert_eq!(env.req, req);

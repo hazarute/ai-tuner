@@ -214,6 +214,12 @@ pub struct Hwd {
     pub(crate) events: EventLog,
     pub(crate) factory: Values,
     pub(crate) lkg: Values,
+    /// Saved last-known-good values of knobs this run does not offer. They
+    /// are written back with every save of `lkg.json`, so a knob that is
+    /// missing for one boot does not lose its kept value.
+    pub(crate) lkg_aside: Values,
+    /// The knobs among `lkg_aside` whose saved value is not factory.
+    pub(crate) aside_off_factory: Vec<KnobId>,
     /// Full set of candidate values (LKG with the tested changes on top).
     pub(crate) candidate: Option<Values>,
     /// Identity of an automatically applied candidate, also in its crash marker.
@@ -331,6 +337,8 @@ impl Hwd {
             events,
             factory: Values::new(),
             lkg: Values::new(),
+            lkg_aside: Values::new(),
+            aside_off_factory: Vec::new(),
             on_hardware: Values::new(),
             candidate: None,
             candidate_id: None,
@@ -381,16 +389,54 @@ impl Hwd {
                 error: HwError::UnknownKnob(id.clone()),
             };
             let (index, _) = self.knobs.get(id).ok_or_else(unknown)?;
-            let value =
-                self.modules[*index]
-                    .read_knob(id)
-                    .map_err(|error| SetupError::ReadKnob {
-                        knob: id.clone(),
-                        error,
-                    })?;
+            let index = *index;
+            let value = self
+                .read_waiting(index, id)
+                .map_err(|error| SetupError::ReadKnob {
+                    knob: id.clone(),
+                    error,
+                })?;
             values.insert(id.clone(), value);
         }
         Ok(values)
+    }
+
+    /// Reads one knob while hwd starts. A device that answers "not ready" is
+    /// asked again, `start_read_retries` times at most, with
+    /// `start_read_pause_ms` between the reads; any other answer ends it.
+    fn read_waiting(&mut self, index: usize, id: &KnobId) -> Result<i32, HwError> {
+        let mut tries = 0;
+        loop {
+            match self.modules[index].read_knob(id) {
+                Err(HwError::NotReady(why)) if tries < self.cfg.start_read_retries => {
+                    tries += 1;
+                    eprintln!("hwd: device not ready reading {id} at start ({why}), asking again");
+                    if self.cfg.start_read_pause_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(self.cfg.start_read_pause_ms));
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Saves `values` as `lkg.json`, with the values of the knobs this run
+    /// does not offer on top of them. This is the only place that writes the
+    /// file, so none of those values is lost by a save.
+    pub(crate) fn save_lkg(&self, values: &Values) -> io::Result<()> {
+        if self.lkg_aside.is_empty() {
+            return self.store.write_json(store::LKG, values);
+        }
+        let mut all = self.lkg_aside.clone();
+        all.extend(values.iter().map(|(id, &v)| (id.clone(), v)));
+        self.store.write_json(store::LKG, &all)
+    }
+
+    /// Forgets the values set aside, in memory; the next save leaves them
+    /// out of `lkg.json`. Returns the knobs among them that were off factory.
+    pub(crate) fn drop_lkg_aside(&mut self) -> Vec<KnobId> {
+        self.lkg_aside.clear();
+        std::mem::take(&mut self.aside_off_factory)
     }
 
     /// Accepts candidates again without touching the hardware. Used when the
@@ -680,8 +726,7 @@ impl Hwd {
                 message: format!("cannot remove {}: {e}", store::LKG_STABLE),
             })?;
         self.save_candidate_marker(&candidate, &candidate, self.candidate_id.as_deref())?;
-        self.store
-            .write_json(store::LKG, &candidate)
+        self.save_lkg(&candidate)
             .map_err(|e| save_error(store::LKG, e))?;
         self.lkg = candidate;
         let removed = self.drop_candidate();
@@ -714,7 +759,8 @@ impl Hwd {
     }
 
     /// Factory values of the cooling knobs (`factory_on_overheat`) whose LKG
-    /// or hardware value differs from factory.
+    /// or hardware value differs from factory in either direction. The
+    /// temperature check is active for every one of them.
     pub(crate) fn cooling_off_factory(&self) -> Values {
         self.knobs
             .iter()
@@ -727,9 +773,57 @@ impl Hwd {
             .collect()
     }
 
+    /// Factory values of the cooling knobs whose LKG or hardware value is
+    /// slower than factory, which is what an emergency writes back. A value
+    /// faster than factory is left alone: cooling more does not hurt.
+    pub(crate) fn cooling_to_restore(&self) -> Values {
+        self.knobs
+            .iter()
+            .filter(|(_, (_, spec))| spec.factory_on_overheat)
+            .filter_map(|(id, (_, spec))| {
+                let factory = *self.factory.get(id)?;
+                let slower = |values: &Values| {
+                    values
+                        .get(id)
+                        .is_some_and(|&v| guard::moved_away(spec, factory, v))
+                };
+                (slower(&self.lkg) || slower(&self.on_hardware)).then(|| (id.clone(), factory))
+            })
+            .collect()
+    }
+
+    /// Before LKG is written to the hardware: a cooling value that is a
+    /// recorded failure point is not written again. Factory takes its place
+    /// in LKG, on disk too, and the emergency restore that may still be owed
+    /// finds nothing left to do once the hardware holds it.
+    pub(crate) fn lower_overheated_cooling_in_lkg(&mut self) {
+        let mut lowered = Values::new();
+        for (id, (_, spec)) in &self.knobs {
+            if !spec.factory_on_overheat {
+                continue;
+            }
+            let (Some(&factory), Some(&lkg)) = (self.factory.get(id), self.lkg.get(id)) else {
+                continue;
+            };
+            let failed = self.failures.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            if lkg != factory && guard::check_margin(spec, factory, lkg, failed).is_err() {
+                lowered.insert(id.clone(), factory);
+            }
+        }
+        if lowered.is_empty() {
+            return;
+        }
+        self.lkg.extend(lowered);
+        if self.lkg_is_factory() {
+            self.clear_lkg_window();
+        }
+        self.cooling_unsaved = true;
+        self.save_cooling_state();
+    }
+
     /// Records, as failure points, the values below factory that cooling
-    /// knobs hold on the hardware, in LKG or in the candidate, and returns
-    /// them. Call it for a measured overheat, before anything is reverted.
+    /// knobs hold on the hardware, in the candidate, or in LKG when LKG was
+    /// in effect, and returns them. Call it for a measured overheat, before anything is reverted.
     /// Factory and values beyond it record nothing.
     pub(crate) fn record_overheated_cooling(&mut self) -> BTreeMap<KnobId, Vec<i32>> {
         let mut overheated = BTreeMap::new();
@@ -737,9 +831,15 @@ impl Hwd {
             let (true, Some(&factory)) = (spec.factory_on_overheat, self.factory.get(id)) else {
                 continue;
             };
+            // LKG counts only when it was in effect: with a candidate on top
+            // of it, or when the hardware holds it. A kept value that never
+            // reached the hardware (no consent, a retry still pending) is
+            // not what overheated it.
+            let lkg_in_effect =
+                self.candidate.is_some() || self.on_hardware.get(id) == self.lkg.get(id);
             let values: BTreeSet<i32> = [
                 Some(&self.on_hardware),
-                Some(&self.lkg),
+                lkg_in_effect.then_some(&self.lkg),
                 self.candidate.as_ref(),
             ]
             .into_iter()
@@ -764,8 +864,9 @@ impl Hwd {
         overheated
     }
 
-    /// Writes factory values to the cooling knobs that are off factory. LKG
-    /// becomes factory, on disk too, for each knob whose write was verified.
+    /// Writes factory values to the cooling knobs that are slower than
+    /// factory; one that is faster is left as it is. LKG becomes factory, on
+    /// disk too, for each knob whose write was verified.
     /// A knob that fails keeps its LKG and does not stop the others; the
     /// failure is recorded once and `cooling_owed` stays set until a later
     /// call succeeds.
@@ -797,7 +898,7 @@ impl Hwd {
             CoolingEmergency::TemperatureUnreadable if without_consent => return,
             CoolingEmergency::TemperatureUnreadable => WriteIntent::Normal,
         };
-        let off_factory = self.cooling_off_factory();
+        let off_factory = self.cooling_to_restore();
         // Verified back at factory before this call: on the hardware and in
         // LKG.
         let mut back: BTreeSet<KnobId> = overheated
@@ -866,7 +967,7 @@ impl Hwd {
             }
         }
         if self.cooling_unsaved {
-            match self.store.write_json(store::LKG, &self.lkg) {
+            match self.save_lkg(&self.lkg) {
                 Ok(()) => self.cooling_unsaved = false,
                 Err(e) => eprintln!("hwd: cannot save {}: {e}", store::LKG),
             }
@@ -966,9 +1067,12 @@ impl Hwd {
             return Err(ApiError::MonitorOnly);
         }
         let factory = self.factory.clone();
+        // Values set aside for knobs this run does not offer are dropped on
+        // purpose: the file then holds factory only, and the error below says
+        // which knobs the reset could not reach.
+        let unreached = self.drop_lkg_aside();
         let saved = self
-            .store
-            .write_json(store::LKG, &factory)
+            .save_lkg(&factory)
             .map_err(|e| save_error(store::LKG, e));
         self.lkg = factory.clone();
         self.clear_lkg_window();
@@ -996,7 +1100,18 @@ impl Hwd {
             });
             Err(ApiError::Hardware { message })
         };
-        both(both(both(saved, marked), written), removed)
+        let notice = if unreached.is_empty() {
+            Ok(())
+        } else {
+            let names: Vec<String> = unreached.iter().map(ToString::to_string).collect();
+            Err(ApiError::Hardware {
+                message: format!(
+                    "factory reset done for every knob offered in this run; these knobs are not offered and keep their saved values until the computer is restarted: {}; restart the computer to return them to factory",
+                    names.join(", ")
+                ),
+            })
+        };
+        both(both(both(both(saved, marked), written), removed), notice)
     }
 
     /// Records user risk consent for [`RISK_TEXT_VERSION`] and immediately
@@ -1141,9 +1256,7 @@ impl Hwd {
         }
         let mut lkg = self.lkg.clone();
         lkg.extend(raised.iter().cloned());
-        self.store
-            .write_json(store::LKG, &lkg)
-            .map_err(|e| save_error(store::LKG, e))?;
+        self.save_lkg(&lkg).map_err(|e| save_error(store::LKG, e))?;
         self.lkg = lkg;
         self.log(EventKind::LimitsSnappedToFactory {
             knobs: raised.into_iter().map(|(id, _)| id).collect(),
@@ -1164,7 +1277,9 @@ impl Hwd {
     /// Brings knobs that may exceed factory only under `push_limits` back to
     /// factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought
-    /// back too. An owned trial is reverted to the lowered LKG so it cannot
+    /// back too. While a boot or resume retry is pending only LKG (and a
+    /// manual candidate) is lowered and saved; the hardware is left to the
+    /// retry. An owned trial is reverted to the lowered LKG so it cannot
     /// keep running or be promoted with changed values. A manual candidate
     /// stays active with the lowered LKG as the base of its updated marker.
     /// A hardware failure is carried in the result.
@@ -1177,8 +1292,12 @@ impl Hwd {
                     .and_then(|v| v.get(&id))
                     .is_some_and(|&v| v > factory)
             };
-            let on_hardware_above =
-                !self.monitor_only() && self.read(&id).is_none_or(|v| v > factory);
+            // While a boot or resume retry is pending the hardware is in no
+            // state to be read or written: the lowered LKG is saved, and the
+            // pending retry writes it.
+            let on_hardware_above = !self.monitor_only()
+                && !self.reapply_pending
+                && self.read(&id).is_none_or(|v| v > factory);
             if above(Some(&self.lkg)) || above(self.candidate.as_ref()) || on_hardware_above {
                 target.insert(id, factory);
             }
@@ -1201,9 +1320,7 @@ impl Hwd {
                 .map_err(|e| save_error(store::LKG_STABLE, e))?;
             self.clear_lkg_window();
         }
-        self.store
-            .write_json(store::LKG, &lkg)
-            .map_err(|e| save_error(store::LKG, e))?;
+        self.save_lkg(&lkg).map_err(|e| save_error(store::LKG, e))?;
         self.lkg = lkg;
         let hardware = if self.candidate_id.is_some() {
             self.revert_to_lkg(RevertReason::Requested)
@@ -1215,7 +1332,7 @@ impl Hwd {
                 self.save_candidate_marker(&self.lkg, &candidate, None)?;
                 self.candidate = Some(candidate);
             }
-            if self.monitor_only() {
+            if self.monitor_only() || self.reapply_pending {
                 Ok(())
             } else {
                 self.write_verified(&target)
@@ -1376,6 +1493,7 @@ impl Hwd {
         let restored = if self.guard_tripped {
             self.restore_factory_while_tripped("restoring factory values")
         } else {
+            self.lower_overheated_cooling_in_lkg();
             let lkg = self.lkg.clone();
             let to_lkg = self.restore(&lkg, WriteIntent::Normal);
             if to_lkg.is_empty() {
@@ -1437,7 +1555,7 @@ impl Hwd {
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
-            if let Err(e) = self.store.write_json(store::LKG, &self.lkg) {
+            if let Err(e) = self.save_lkg(&self.lkg) {
                 message.push_str(&format!("; cannot save {}: {e}", store::LKG));
             }
             return Err(ApiError::Hardware { message });

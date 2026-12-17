@@ -32,10 +32,10 @@ pub use plan::{
 pub use telemetry::{Sample, ThermalLimit};
 
 /// Version of the hwd IPC protocol.
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
 
 /// Version of [`RISK_TEXT`]. Bump when the wording changes materially.
-pub const RISK_TEXT_VERSION: u32 = 1;
+pub const RISK_TEXT_VERSION: u32 = 2;
 
 /// Warning shown before enabling writes to real hardware.
-pub const RISK_TEXT: &str = "Overclocking and undervolting may affect your hardware warranty and cause instability or silent computation errors. All risk is borne by you.";
+pub const RISK_TEXT: &str = "Overclocking, undervolting and changing fan curves may affect your hardware warranty and cause instability, higher temperatures or silent computation errors. All risk is borne by you.";

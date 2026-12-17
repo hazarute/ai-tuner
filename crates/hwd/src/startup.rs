@@ -60,7 +60,8 @@ impl Hwd {
     /// 3. Loads LKG, goal, guard state, failure points and whether tuning
     ///    was stopped by a factory reset. Factory and LKG cover exactly the
     ///    knobs the modules expose now: LKG is factory with the saved LKG
-    ///    values of those knobs on top.
+    ///    values of those knobs on top. The saved values of other knobs are
+    ///    kept aside and saved again with every `lkg.json`.
     /// 4. Notes whether the previous run ended without a clean shutdown.
     /// 5. Records a crashed candidate as failed, counts quick crashes of a
     ///    new LKG and trips the boot-loop guard after two of them.
@@ -74,10 +75,16 @@ impl Hwd {
     ///    to every knob and verifies it, falling back to factory.
     /// 8. Starts the heartbeat clock at `now`.
     ///
+    /// Every read of a knob at start waits for a device that answers "not
+    /// ready": it is asked again for a bounded time (`start_read_retries`,
+    /// `start_read_pause_ms`).
+    ///
     /// Fails only if the state directory cannot be used, a knob is exposed
-    /// twice, the factory values cannot be read on first start, or it cannot
-    /// be told whether a candidate was on the hardware; nothing is written
-    /// to hardware in those cases.
+    /// twice, a knob cannot be read at start (also on a later start, when
+    /// the values of this boot are read before the first write, and also
+    /// when the device is still not ready after the bounded wait), or it
+    /// cannot be told whether a candidate was on the hardware; nothing is
+    /// written to hardware in those cases.
     pub fn start(
         cfg: &HwdConfig,
         modules: Vec<Box<dyn HwModule>>,
@@ -100,10 +107,25 @@ impl Hwd {
         let mut plain_base = saved_factory.clone();
         plain_base.extend(saved_lkg.clone());
         h.lkg = h.factory.clone();
+        // Saved values of knobs this run does not offer are kept aside and
+        // go back into `lkg.json` with every save, so a knob that is missing
+        // for one boot keeps its tuned value.
+        h.lkg_aside = saved_lkg
+            .iter()
+            .filter(|(id, _)| !h.knobs.contains_key(*id))
+            .map(|(id, &v)| (id.clone(), v))
+            .collect();
+        h.aside_off_factory = h
+            .lkg_aside
+            .iter()
+            .filter(|(id, v)| saved_factory.get(*id) != Some(*v))
+            .map(|(id, _)| id.clone())
+            .collect();
         h.lkg.extend(
             saved_lkg
-                .into_iter()
-                .filter(|(id, _)| h.knobs.contains_key(id)),
+                .iter()
+                .filter(|(id, _)| h.knobs.contains_key(*id))
+                .map(|(id, &v)| (id.clone(), v)),
         );
         h.goal = h.load::<Goal>(store::GOAL);
         let guard = h.load::<GuardFile>(store::GUARD).unwrap_or_default();
@@ -136,7 +158,19 @@ impl Hwd {
                 h.lower_raised_lkg_at_boot()
                     .map_err(|e| io::Error::other(e.to_string()))?;
             }
-            h.validate_startup_ranges()?;
+            h.validate_startup_ranges(&saved_lkg)?;
+        }
+        if !h.aside_off_factory.is_empty() && !h.factory_unknown() {
+            let knobs = h.aside_off_factory.clone();
+            eprintln!(
+                "hwd: saved values of knobs not offered in this run are kept aside: {}",
+                knobs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            h.log(EventKind::SavedValuesNotOffered { knobs });
         }
 
         h.read_cooling_hardware();
@@ -207,9 +241,12 @@ impl Hwd {
             return Err(ApiError::GuardNotTripped);
         }
         let factory = self.factory.clone();
-        self.store
-            .write_json(store::LKG, &factory)
+        // The values set aside are the kept ones that kept crashing: they
+        // are dropped on purpose, like the rest of LKG.
+        let dropped = self.drop_lkg_aside();
+        self.save_lkg(&factory)
             .map_err(|e| save_error(store::LKG, e))?;
+        drop(dropped);
         self.lkg = factory;
         self.clear_lkg_window();
         self.store
@@ -430,7 +467,10 @@ impl Hwd {
 
     /// Per-knob factory and LKG range checks at startup, before any hardware
     /// write.
-    fn validate_startup_ranges(&mut self) -> Result<(), StartError> {
+    ///
+    /// `saved_lkg` is every value of the saved `lkg.json`: a knob hidden here
+    /// keeps its saved value aside.
+    fn validate_startup_ranges(&mut self, saved_lkg: &Values) -> Result<(), StartError> {
         let mut bad_factory = Vec::new();
         for (id, (_, spec)) in &self.knobs {
             let Some(&factory) = self.factory.get(id) else {
@@ -450,6 +490,9 @@ impl Hwd {
             self.knobs.remove(&id);
             self.factory.remove(&id);
             self.lkg.remove(&id);
+            if let Some(&saved) = saved_lkg.get(&id) {
+                self.lkg_aside.insert(id.clone(), saved);
+            }
             self.on_hardware.remove(&id);
             self.log(EventKind::FactoryOutOfRange {
                 knob: id,
@@ -498,7 +541,7 @@ impl Hwd {
             for (id, factory, _) in &bad_lkg {
                 next_lkg.insert(id.clone(), *factory);
             }
-            self.store.write_json(store::LKG, &next_lkg)?;
+            self.save_lkg(&next_lkg)?;
             self.lkg = next_lkg;
             for (id, _, lkg) in bad_lkg {
                 self.log(EventKind::LkgOutOfRange { knob: id, lkg });
@@ -586,7 +629,9 @@ impl Hwd {
     ///
     /// While the factory values are unknown hwd writes nothing, so a crash
     /// cannot be blamed on its settings: no crash is counted and the guard
-    /// is not tripped (a trip saved earlier stays on disk).
+    /// is not tripped (a trip saved earlier stays on disk). The same holds
+    /// while risk consent is missing: nothing is written then either, so no
+    /// crash is counted and the count stays as it was.
     ///
     /// The candidate marker says which values the candidate itself changed
     /// (see [`CandidateMarker::own_changes`]), so what is blamed does not
@@ -651,7 +696,11 @@ impl Hwd {
             self.store.remove(store::CANDIDATE)?;
         }
 
-        if unclean && !had_candidate {
+        // Without valid consent hwd writes nothing, so the kept values were
+        // not on the hardware in this or the earlier boots: an unclean boot
+        // says nothing about them.
+        let consent_missing = self.consent_required;
+        if unclean && !had_candidate && !consent_missing {
             let lkg_is_factory = self.lkg_is_factory();
             self.log(EventKind::UncleanBootAtLkg { lkg_is_factory });
         }
@@ -660,6 +709,14 @@ impl Hwd {
             guard.quick_crash_count = 0;
             self.store.write_json(store::GUARD, &guard)?;
             self.guard_tripped = false;
+            return Ok(());
+        }
+
+        if consent_missing {
+            // Not counted, and nothing trips: the count and a trip saved
+            // earlier stay as they are.
+            self.store.write_json(store::GUARD, &guard)?;
+            self.guard_tripped = guard.tripped;
             return Ok(());
         }
 
@@ -726,6 +783,7 @@ impl Hwd {
             return ReapplyOutcome::Done;
         }
 
+        self.lower_overheated_cooling_in_lkg();
         let lkg = self.lkg.clone();
         let failures = self.restore(&lkg, WriteIntent::Normal);
         if failures.is_empty() {
@@ -4021,6 +4079,502 @@ mod tests {
                 h.apply_candidate(&[ch(C3, -5)], t0),
                 Err(ApiError::MonitorOnly)
             );
+        }
+    }
+
+    /// Tests of the final-review fixes: busy devices at start, saved values
+    /// of knobs that are not offered, goal changes while a retry is pending,
+    /// and boots without consent.
+    mod aftercare {
+        use super::*;
+        use aituner_schema::{Direction, Unit};
+
+        fn boost_spec() -> KnobSpec {
+            KnobSpec {
+                id: k("cpu.boost_limit_mhz"),
+                unit: Unit::Mhz,
+                step: 25,
+                hw_min: 2000,
+                hw_max: 6500,
+                safe_min: 3000,
+                safe_max: 6500,
+                max_delta_per_change: 25,
+                stable_direction: Direction::Decrease,
+                min_margin_steps: 2,
+                above_factory_requires_push_limits: true,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: None,
+                readback: true,
+            }
+        }
+
+        const FAN: &str = "fan.test.pwm2_point1";
+
+        fn fan_spec() -> KnobSpec {
+            KnobSpec {
+                id: k(FAN),
+                unit: Unit::Pwm,
+                step: 1,
+                hw_min: 0,
+                hw_max: 255,
+                safe_min: 64,
+                safe_max: 255,
+                max_delta_per_change: 64,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 13,
+                above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: true,
+                label: None,
+                readback: true,
+            }
+        }
+
+        /// Not ready for the next `left` reads and writes (always, with
+        /// `u32::MAX`), then it works; counts the reads.
+        struct Busy {
+            inner: FakeHw,
+            left: Arc<AtomicU32>,
+            reads: Arc<AtomicU32>,
+            temp: Arc<Mutex<f64>>,
+        }
+
+        impl Busy {
+            fn gate(&self) -> Result<(), HwError> {
+                let left = self.left.load(Ordering::SeqCst);
+                if left > 0 {
+                    if left != u32::MAX {
+                        self.left.store(left - 1, Ordering::SeqCst);
+                    }
+                    return Err(HwError::NotReady("busy".into()));
+                }
+                Ok(())
+            }
+        }
+
+        impl HwModule for Busy {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn hardware_id(&self) -> String {
+                self.inner.hardware_id()
+            }
+            fn real_hardware(&self) -> bool {
+                self.inner.real_hardware()
+            }
+            fn writable(&self) -> bool {
+                true
+            }
+            fn knobs(&self) -> Vec<KnobSpec> {
+                self.inner.knobs()
+            }
+            fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.gate()?;
+                self.inner.read_knob(id)
+            }
+            fn write_knob(&mut self, id: &KnobId, v: i32) -> Result<(), HwError> {
+                self.gate()?;
+                self.inner.write_knob(id, v)
+            }
+            fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+                Ok(vec![Sample {
+                    metric: "t.temp_c".parse().unwrap(),
+                    value: *self.temp.lock().unwrap(),
+                }])
+            }
+            fn thermal_limits(&self) -> Vec<ThermalLimit> {
+                vec![ThermalLimit {
+                    metric: "t.temp_c".parse().unwrap(),
+                    max_c: 97.0,
+                }]
+            }
+        }
+
+        struct Rig {
+            module: Box<dyn HwModule>,
+            left: Arc<AtomicU32>,
+            reads: Arc<AtomicU32>,
+            temp: Arc<Mutex<f64>>,
+            vals: Arc<Mutex<BTreeMap<KnobId, i32>>>,
+            writes: WriteLog,
+        }
+
+        fn busy(knobs: Vec<(KnobSpec, i32)>) -> Rig {
+            let (hw, vals, writes) = FakeHw::new("real-ryzen", true, knobs);
+            let left = Arc::new(AtomicU32::new(0));
+            let reads = Arc::new(AtomicU32::new(0));
+            let temp = Arc::new(Mutex::new(50.0));
+            Rig {
+                module: Box::new(Busy {
+                    inner: hw,
+                    left: left.clone(),
+                    reads: reads.clone(),
+                    temp: temp.clone(),
+                }),
+                left,
+                reads,
+                temp,
+                vals,
+                writes,
+            }
+        }
+
+        fn fast_cfg(dir: &TempDir) -> HwdConfig {
+            HwdConfig {
+                start_read_retries: 20,
+                start_read_pause_ms: 0,
+                ..real_cfg(dir)
+            }
+        }
+
+        fn boot_id(n: u32) -> BootIdLog {
+            BootIdLog(Some(format!("boot-{n}")))
+        }
+
+        fn co_and_fan() -> Vec<(KnobSpec, i32)> {
+            vec![(co_spec(C3), 0), (fan_spec(), 150)]
+        }
+
+        /// Boot 1: core 3 kept at -10 (through -5), fan at factory.
+        fn keep_co(dir: &TempDir) {
+            write_consent(dir);
+            let t0 = Instant::now();
+            let rig = busy(co_and_fan());
+            let mut h = Hwd::start(&fast_cfg(dir), vec![rig.module], &boot_id(1), t0).unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            for value in [-5, -10] {
+                h.apply_candidate(&[ch(C3, value)], t0).unwrap();
+                h.promote_candidate(t0).unwrap();
+            }
+            h.shutdown();
+        }
+
+        /// Boot 2: only the fan is offered; the fan is kept at 140.
+        fn boot_without_co(dir: &TempDir) -> Hwd {
+            let t0 = Instant::now();
+            let rig = busy(vec![(fan_spec(), 150)]);
+            Hwd::start(&fast_cfg(dir), vec![rig.module], &boot_id(2), t0).unwrap()
+        }
+
+        fn lkg_on_disk(dir: &TempDir) -> BTreeMap<KnobId, i32> {
+            file(dir, store::LKG)
+        }
+
+        #[test]
+        fn reads_that_are_busy_at_start_are_retried() {
+            let dir = tempfile::tempdir().unwrap();
+            keep_co(&dir);
+            let rig = busy(co_and_fan());
+            rig.left.store(7, Ordering::SeqCst);
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![rig.module],
+                &boot_id(2),
+                Instant::now(),
+            )
+            .expect("a few busy reads do not stop the start");
+            assert_eq!(knob(&h, C3).lkg, -10);
+            assert!(!h.status().monitor_only);
+            assert_eq!(rig.vals.lock().unwrap()[&k(C3)], -10);
+        }
+
+        #[test]
+        fn first_start_waits_for_a_busy_device_too() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let rig = busy(co_and_fan());
+            rig.left.store(5, Ordering::SeqCst);
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![rig.module],
+                &boot_id(1),
+                Instant::now(),
+            )
+            .expect("start");
+            assert_eq!(knob(&h, FAN).factory, 150);
+        }
+
+        #[test]
+        fn reads_that_stay_busy_give_up_after_the_bound() {
+            let dir = tempfile::tempdir().unwrap();
+            keep_co(&dir);
+            let rig = busy(co_and_fan());
+            rig.left.store(u32::MAX, Ordering::SeqCst);
+            let cfg = HwdConfig {
+                start_read_retries: 3,
+                ..fast_cfg(&dir)
+            };
+            let error = Hwd::start(&cfg, vec![rig.module], &boot_id(2), Instant::now())
+                .err()
+                .expect("a device that never gets ready stops the start");
+            assert!(error.to_string().contains("not ready"), "{error}");
+            // The first read and its three retries, nothing more.
+            assert_eq!(rig.reads.load(Ordering::SeqCst), 4);
+            assert!(rig.writes.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn saved_values_of_knobs_not_offered_survive_other_saves() {
+            let dir = tempfile::tempdir().unwrap();
+            keep_co(&dir);
+            let t0 = Instant::now();
+            let mut h = boot_without_co(&dir);
+            assert!(kinds(&h).contains(&EventKind::SavedValuesNotOffered { knobs: vec![k(C3)] }));
+            h.apply_candidate(&[ch(FAN, 140)], t0).unwrap();
+            h.promote_candidate(t0).unwrap();
+            assert_eq!(lkg_on_disk(&dir)[&k(C3)], -10);
+            h.shutdown();
+            drop(h);
+
+            let rig = busy(co_and_fan());
+            let h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(3), t0).unwrap();
+            assert_eq!(knob(&h, C3).lkg, -10);
+            assert_eq!(knob(&h, FAN).lkg, 140);
+            assert_eq!(rig.vals.lock().unwrap()[&k(C3)], -10);
+        }
+
+        #[test]
+        fn no_event_when_the_value_not_offered_is_factory() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let rig = busy(co_and_fan());
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![rig.module],
+                &boot_id(1),
+                Instant::now(),
+            )
+            .unwrap();
+            drop(h);
+            let h = boot_without_co(&dir);
+            assert!(
+                !kinds(&h)
+                    .iter()
+                    .any(|e| matches!(e, EventKind::SavedValuesNotOffered { .. }))
+            );
+        }
+
+        #[test]
+        fn factory_reset_names_the_knobs_it_could_not_reach_once() {
+            let dir = tempfile::tempdir().unwrap();
+            keep_co(&dir);
+            let mut h = boot_without_co(&dir);
+            let first = h.factory_reset();
+            let Err(ApiError::Hardware { message }) = first else {
+                panic!("expected an error naming the knob: {first:?}");
+            };
+            assert!(message.contains(C3), "{message}");
+            assert!(message.contains("restart"), "{message}");
+            // Everything offered was reset all the same.
+            assert_eq!(knob(&h, FAN).lkg, 150);
+            // The set-aside value is dropped on purpose, so the next reset is clean.
+            assert_eq!(h.factory_reset(), Ok(()));
+            h.shutdown();
+            drop(h);
+
+            let rig = busy(co_and_fan());
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![rig.module],
+                &boot_id(3),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(knob(&h, C3).lkg, 0);
+        }
+
+        #[test]
+        fn guard_acknowledgement_drops_the_values_set_aside() {
+            let dir = tempfile::tempdir().unwrap();
+            keep_co(&dir);
+            let tripped = GuardFile {
+                quick_crash_count: 2,
+                tripped: true,
+            };
+            state(&dir).write_json(store::GUARD, &tripped).unwrap();
+            let mut h = boot_without_co(&dir);
+            assert!(h.status().guard_tripped);
+            h.acknowledge_guard().unwrap();
+            assert!(!lkg_on_disk(&dir).contains_key(&k(C3)) || lkg_on_disk(&dir)[&k(C3)] == 0);
+            h.shutdown();
+            drop(h);
+
+            let rig = busy(co_and_fan());
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![rig.module],
+                &boot_id(3),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(knob(&h, C3).lkg, 0);
+        }
+
+        #[test]
+        fn a_returning_value_meets_the_goals_ceiling_rule() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            let knobs = || vec![(boost_spec(), 5400), (fan_spec(), 150)];
+            let rig = busy(knobs());
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
+            h.set_goal(Goal::PushLimits).unwrap();
+            h.apply_candidate(&[ch("cpu.boost_limit_mhz", 5425)], t0)
+                .unwrap();
+            h.promote_candidate(t0).unwrap();
+            h.shutdown();
+            drop(h);
+
+            // The goal is no longer push_limits when the knob is missing ...
+            let rig = busy(vec![(fan_spec(), 150)]);
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(2), t0).unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            h.apply_candidate(&[ch(FAN, 140)], t0).unwrap();
+            h.promote_candidate(t0).unwrap();
+            assert_eq!(lkg_on_disk(&dir)[&k("cpu.boost_limit_mhz")], 5425);
+            h.shutdown();
+            drop(h);
+
+            // ... so the value that returns is lowered at once.
+            let rig = busy(knobs());
+            let h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(3), t0).unwrap();
+            assert_eq!(knob(&h, "cpu.boost_limit_mhz").lkg, 5400);
+            assert!(
+                kinds(&h)
+                    .iter()
+                    .any(|e| matches!(e, EventKind::LimitsSnappedToFactory { .. }))
+            );
+        }
+
+        #[test]
+        fn a_goal_change_while_a_retry_is_pending_only_lowers_and_saves() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            let rig = busy(vec![
+                (boost_spec(), 5400),
+                (co_spec(C3), 0),
+                (co_spec(C4), 0),
+            ]);
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
+            h.set_goal(Goal::PushLimits).unwrap();
+            h.apply_candidate(&[ch("cpu.boost_limit_mhz", 5425), ch(C3, -5)], t0)
+                .unwrap();
+            h.promote_candidate(t0).unwrap();
+            h.prepare_for_sleep();
+            rig.vals.lock().unwrap().insert(k(C3), 0);
+            rig.left.store(u32::MAX, Ordering::SeqCst);
+            assert_eq!(
+                h.resume_after_sleep(t0),
+                crate::core::ReapplyOutcome::RetryLater
+            );
+            assert!(h.reapply_pending());
+
+            // The device recovers during the call: nothing is written or read.
+            rig.left.store(6, Ordering::SeqCst);
+            rig.writes.lock().unwrap().clear();
+            let reads_before = rig.reads.load(Ordering::SeqCst);
+            h.set_goal(Goal::CoolQuiet).unwrap();
+            assert!(rig.writes.lock().unwrap().is_empty());
+            assert_eq!(rig.reads.load(Ordering::SeqCst), reads_before);
+            assert!(h.reapply_pending());
+            assert!(!h.status().monitor_only);
+            assert_eq!(knob(&h, "cpu.boost_limit_mhz").lkg, 5400);
+            assert_eq!(knob(&h, C3).lkg, -5);
+            let saved = lkg_on_disk(&dir);
+            assert_eq!(saved[&k("cpu.boost_limit_mhz")], 5400);
+            assert_eq!(saved[&k(C3)], -5);
+
+            // The pending retry then writes the lowered values.
+            rig.left.store(0, Ordering::SeqCst);
+            assert_eq!(
+                h.reapply(t0 + Duration::from_secs(1), false),
+                crate::core::ReapplyOutcome::Done
+            );
+            let hw = rig.vals.lock().unwrap().clone();
+            assert_eq!(hw[&k("cpu.boost_limit_mhz")], 5400);
+            assert_eq!(hw[&k(C3)], -5);
+            assert!(!h.status().monitor_only);
+        }
+
+        #[test]
+        fn an_overheat_does_not_blame_a_kept_value_that_never_reached_the_hardware() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            let rig = busy(vec![(fan_spec(), 150)]);
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            h.apply_candidate(&[ch(FAN, 120)], t0).unwrap();
+            h.promote_candidate(t0).unwrap();
+            h.shutdown();
+            drop(h);
+
+            // No consent now: the fan stays at the 150 the boot found.
+            std::fs::remove_file(state(&dir).path(store::CONSENT)).unwrap();
+            let rig = busy(vec![(fan_spec(), 150)]);
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(2), t0).unwrap();
+            assert_eq!(rig.vals.lock().unwrap()[&k(FAN)], 150);
+            *rig.temp.lock().unwrap() = 98.0;
+            h.tick(t0);
+            // A measured overheat with the fan at factory blames nothing.
+            if exists(&dir, store::FAILURES) {
+                let failed: FailuresFile = file(&dir, store::FAILURES);
+                assert!(
+                    !failed.values.get(&k(FAN)).is_some_and(|v| v.contains(&120)),
+                    "{failed:?}"
+                );
+            }
+            assert!(h.failures.get(&k(FAN)).is_none_or(|v| !v.contains(&120)));
+        }
+
+        #[test]
+        fn boots_without_consent_are_not_crashes_of_the_kept_values() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            let rig = busy(vec![(boost_spec(), 5400), (co_spec(C3), 0)]);
+            let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            h.apply_candidate(&[ch(C3, -5)], t0).unwrap();
+            h.promote_candidate(t0).unwrap();
+            h.tick(t0 + Duration::from_secs(700));
+            assert!(exists(&dir, store::LKG_STABLE));
+            h.shutdown();
+            drop(h);
+
+            // A new risk text: the old consent no longer counts.
+            state(&dir)
+                .write_json(
+                    store::CONSENT,
+                    &store::ConsentFile {
+                        text_version: 0,
+                        accepted_at_unix_ms: 1,
+                    },
+                )
+                .unwrap();
+            for n in 2..=5 {
+                let rig = busy(vec![(boost_spec(), 5400), (co_spec(C3), 0)]);
+                let h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(n), t0).unwrap();
+                assert!(!h.status().guard_tripped, "boot {n}");
+                assert!(rig.writes.lock().unwrap().is_empty(), "boot {n}");
+                let events = kinds(&h);
+                assert!(
+                    !events.iter().any(|e| matches!(
+                        e,
+                        EventKind::UncleanBootAtLkg {
+                            lkg_is_factory: false
+                        } | EventKind::BootLoopGuardTripped
+                    )),
+                    "boot {n}: {events:?}"
+                );
+                // Dropped without a clean shutdown, like a crash.
+            }
+            let guard: GuardFile = file(&dir, store::GUARD);
+            assert_eq!(guard.quick_crash_count, 0);
+            assert!(!guard.tripped);
         }
     }
 }

@@ -328,7 +328,18 @@ async fn exchange(
         .map_err(|_| HwdError::Unavailable(format!("no answer within {limit:?}")))?
         .map_err(|e| HwdError::Unavailable(format!("{}: {e}", path.display())))?;
 
-    let envelope: ResponseEnvelope = serde_json::from_slice(&answer)
+    let value: serde_json::Value = serde_json::from_slice(&answer)
+        .map_err(|e| HwdError::Protocol(format!("unreadable answer: {e}")))?;
+    // Checked before the answer is decoded: another protocol version may
+    // carry events or answers this one does not know.
+    if let Some(v) = value.get("v").and_then(serde_json::Value::as_u64)
+        && v != u64::from(IPC_VERSION)
+    {
+        return Err(HwdError::Protocol(format!(
+            "protocol version {v}, expected {IPC_VERSION}"
+        )));
+    }
+    let envelope: ResponseEnvelope = serde_json::from_value(value)
         .map_err(|e| HwdError::Protocol(format!("unreadable answer: {e}")))?;
     if envelope.v != IPC_VERSION {
         return Err(HwdError::Protocol(format!(

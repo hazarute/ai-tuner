@@ -111,15 +111,15 @@ impl Client {
         self.read_line().await.expect("a response")
     }
 
-    /// Sends `req` in a v1 envelope and returns the response, checking the
+    /// Sends `req` in a current-version envelope and returns the response, checking the
     /// id is echoed.
     async fn call(&mut self, req: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let resp = self
-            .raw(&json!({"v": 1, "id": id, "req": req}).to_string())
+            .raw(&json!({"v": 2, "id": id, "req": req}).to_string())
             .await;
-        assert_eq!(resp["v"], 1, "{resp}");
+        assert_eq!(resp["v"], 2, "{resp}");
         assert_eq!(resp["id"], id, "{resp}");
         resp
     }
@@ -263,7 +263,7 @@ async fn hello_and_status() {
 
     let hello = c.ok(json!({"type": "hello"})).await;
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["version"], 1);
+    assert_eq!(hello["version"], 2);
     assert_eq!(hello["daemon_version"], env!("CARGO_PKG_VERSION"));
 
     let status = c.ok(json!({"type": "get_status"})).await;
@@ -339,7 +339,7 @@ async fn malformed_line_keeps_connection() {
     let mut c = Client::connect(&f.path).await;
 
     let resp = c.raw("{bozuk").await;
-    assert_eq!(resp["v"], 1, "{resp}");
+    assert_eq!(resp["v"], 2, "{resp}");
     assert!(resp["id"].is_null(), "{resp}");
     assert_eq!(resp["err"]["code"], "malformed", "{resp}");
 
@@ -349,7 +349,7 @@ async fn malformed_line_keeps_connection() {
     assert_eq!(resp["err"]["code"], "malformed", "{resp}");
 
     // A numeric id is echoed even when the request itself is unknown.
-    let resp = c.raw(r#"{"v":1,"id":77,"req":{"type":"no_such"}}"#).await;
+    let resp = c.raw(r#"{"v":2,"id":77,"req":{"type":"no_such"}}"#).await;
     assert_eq!(resp["id"], 77, "{resp}");
     assert_eq!(resp["err"]["code"], "malformed", "{resp}");
 
@@ -362,32 +362,32 @@ async fn version_mismatch() {
     let f = serve_default().await;
     let mut c = Client::connect(&f.path).await;
 
-    let resp = c.raw(r#"{"v":2,"id":5,"req":{"type":"hello"}}"#).await;
+    let resp = c.raw(r#"{"v":3,"id":5,"req":{"type":"hello"}}"#).await;
     assert_eq!(resp["id"], 5, "{resp}");
     assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
-    assert_eq!(resp["err"]["expected"], 1, "{resp}");
+    assert_eq!(resp["err"]["expected"], 2, "{resp}");
 
     // A later protocol version may carry requests this one does not know.
     let resp = c
-        .raw(r#"{"v":2,"id":6,"req":{"type":"from_the_future"}}"#)
+        .raw(r#"{"v":3,"id":6,"req":{"type":"from_the_future"}}"#)
         .await;
     assert_eq!(resp["id"], 6, "{resp}");
     assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
 
     // The envelope may also arrive in array form `[v, id, req]`; the
     // version must be checked there too, before anything is executed.
-    let resp = c.raw(r#"[2,7,{"type":"hello"}]"#).await;
+    let resp = c.raw(r#"[3,7,{"type":"hello"}]"#).await;
     assert_eq!(resp["id"], 7, "{resp}");
     assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
-    assert_eq!(resp["err"]["expected"], 1, "{resp}");
-    let resp = c.raw(r#"[2,8,{"type":"factory_reset"}]"#).await;
+    assert_eq!(resp["err"]["expected"], 2, "{resp}");
+    let resp = c.raw(r#"[3,8,{"type":"factory_reset"}]"#).await;
     assert_eq!(resp["id"], 8, "{resp}");
     assert_eq!(resp["err"]["code"], "version_mismatch", "{resp}");
     let status = c.ok(json!({"type": "get_status"})).await;
-    assert_eq!(status["stopped"], false, "v2 request was executed");
+    assert_eq!(status["stopped"], false, "v3 request was executed");
 
-    // A v1 envelope in array form is accepted, like the object form.
-    let resp = c.raw(r#"[1,9,{"type":"hello"}]"#).await;
+    // A current-version envelope in array form is accepted, like the object form.
+    let resp = c.raw(r#"[2,9,{"type":"hello"}]"#).await;
     assert_eq!(resp["id"], 9, "{resp}");
     assert_eq!(resp["ok"]["type"], "hello", "{resp}");
 
@@ -416,7 +416,7 @@ async fn oversized_line_closes_connection() {
 
     // Exactly at the limit is still accepted.
     let mut c = Client::connect(&f.path).await;
-    let base = json!({"v": 1, "id": 1, "req": {"type": "hello"}}).to_string();
+    let base = json!({"v": 2, "id": 1, "req": {"type": "hello"}}).to_string();
     let padded = format!("{base}{}", " ".repeat(1024 - base.len()));
     assert_eq!(padded.len(), 1024);
     let resp = c.raw(&padded).await;
@@ -431,7 +431,7 @@ async fn oversized_line_closes_connection() {
 async fn last_line_without_newline_is_answered() {
     let f = serve_default().await;
     let mut c = Client::connect(&f.path).await;
-    c.send_raw(br#"{"v":1,"id":9,"req":{"type":"hello"}}"#)
+    c.send_raw(br#"{"v":2,"id":9,"req":{"type":"hello"}}"#)
         .await;
     c.writer.shutdown().await.unwrap();
     let resp = c.read_line().await.expect("a response");
@@ -522,7 +522,7 @@ fn handle_maps_requests() {
     assert_eq!(
         handle(&mut h, Request::Hello),
         Ok(Response::Hello {
-            version: 1,
+            version: 2,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
         })
     );
@@ -616,7 +616,7 @@ async fn client_eof_mid_session_does_not_stop_server() {
     let f = serve_default().await;
     {
         let mut c = Client::connect(&f.path).await;
-        c.send_raw(b"{\"v\":1,").await;
+        c.send_raw(b"{\"v\":2,").await;
         // Dropped with half a request on the wire.
     }
     let mut c = Client::connect(&f.path).await;
@@ -691,7 +691,7 @@ async fn panicking_request_affects_only_its_connection() {
     armed.store(true, Ordering::SeqCst);
     let mut victim = Client::connect(&cfg.socket_path).await;
     victim
-        .send_raw(b"{\"v\":1,\"id\":1,\"req\":{\"type\":\"read_telemetry\"}}\n")
+        .send_raw(b"{\"v\":2,\"id\":1,\"req\":{\"type\":\"read_telemetry\"}}\n")
         .await;
     assert!(victim.read_line().await.is_none(), "panicked task answered");
     armed.store(false, Ordering::SeqCst);
@@ -862,7 +862,7 @@ async fn watchdog_request_does_not_hold_core_lock() {
     // Warm-up, so connection setup is not part of the measured time.
     quick.ok(json!({"type": "hello"})).await;
 
-    slow.send_raw(b"{\"v\":1,\"id\":1,\"req\":{\"type\":\"set_watchdog\",\"enabled\":true}}\n")
+    slow.send_raw(b"{\"v\":2,\"id\":1,\"req\":{\"type\":\"set_watchdog\",\"enabled\":true}}\n")
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 

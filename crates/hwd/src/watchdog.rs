@@ -1017,13 +1017,11 @@ mod tests {
                 cooling_restored(&[FAN1])
             ]
         );
+        // The revert does not put the kept 120 back: it is a failure point
+        // by now, so factory goes in its place and is written once.
         assert_eq!(
             rack.lock().unwrap().writes,
-            vec![
-                (k(FAN1), 120),
-                (k(FAN2), FAN_FACTORY),
-                (k(FAN1), FAN_FACTORY)
-            ]
+            vec![(k(FAN1), FAN_FACTORY), (k(FAN2), FAN_FACTORY)]
         );
         assert_eq!(lkg_of(&h, FAN1), FAN_FACTORY);
     }
@@ -1378,5 +1376,111 @@ mod tests {
         set_temp(&rack, 50.0);
         h.tick(now + secs(1));
         assert_eq!(saved_failures(&dir)[&k(FAN1)], vec![120]);
+    }
+
+    /// An hwd that keeps FAN1 at `value` and everything else at factory.
+    fn keeping(value: i32) -> (Hwd, Shared, TempDir) {
+        let (mut h, rack, dir) = cooled();
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN1, value)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        rack.lock().unwrap().writes.clear();
+        (h, rack, dir)
+    }
+
+    #[test]
+    fn a_refused_restore_is_not_undone_by_the_resume() {
+        let (mut h, rack, dir) = slowed(&[FAN1]);
+        let now = Instant::now();
+        {
+            let mut rack = rack.lock().unwrap();
+            rack.refused = vec![k(FAN1)];
+            rack.temp_c = 98.0;
+        }
+        h.tick(now);
+        assert_eq!(hw(&rack, FAN1), 120);
+        assert_eq!(lkg_of(&h, FAN1), 120);
+        assert!(h.cooling_owed.is_some());
+
+        // Asleep, the firmware puts its own curve back; awake again the
+        // device takes writes and it is still hot.
+        h.prepare_for_sleep();
+        {
+            let mut rack = rack.lock().unwrap();
+            rack.refused.clear();
+            rack.values.insert(k(FAN1), FAN_FACTORY);
+            rack.writes.clear();
+        }
+        h.resume_after_sleep(now + secs(2));
+        // The 120 that overheated is never written again.
+        assert!(
+            rack.lock()
+                .unwrap()
+                .writes
+                .iter()
+                .all(|(_, v)| *v == FAN_FACTORY),
+            "{:?}",
+            rack.lock().unwrap().writes
+        );
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+        assert_eq!(lkg_of(&h, FAN1), FAN_FACTORY);
+        assert_eq!(saved_lkg(&dir, FAN1), FAN_FACTORY);
+        // The restore stays owed until the next tick has verified it.
+        assert!(h.cooling_owed.is_some());
+        h.tick(now + secs(3));
+        assert!(h.cooling_owed.is_none());
+        assert_eq!(hw(&rack, FAN1), FAN_FACTORY);
+    }
+
+    #[test]
+    fn a_raised_fan_is_not_slowed_by_an_overheat() {
+        let (mut h, rack, _dir) = keeping(214);
+        let s = seq(&h);
+        set_temp(&rack, 98.0);
+        let now = Instant::now();
+        ticks(&mut h, now, 3);
+        assert_eq!(hw(&rack, FAN1), 214);
+        assert_eq!(lkg_of(&h, FAN1), 214);
+        assert!(rack.lock().unwrap().writes.is_empty());
+        // The temperature check still ran, and the trip is on record.
+        let new = new_kinds(&h, s);
+        assert_eq!(new, vec![overheat(&[])], "{new:?}");
+        assert!(rack.lock().unwrap().reads > 0);
+        assert!(h.failures.is_empty());
+    }
+
+    #[test]
+    fn a_raised_fan_is_not_slowed_when_the_temperature_stays_unreadable() {
+        let (mut h, rack, _dir) = keeping(214);
+        set_unreadable(&rack, true);
+        ticks(&mut h, Instant::now(), 5);
+        assert_eq!(hw(&rack, FAN1), 214);
+        assert!(rack.lock().unwrap().writes.is_empty());
+    }
+
+    #[test]
+    fn only_the_slow_point_is_restored_next_to_a_raised_one() {
+        let (mut h, rack, _dir) = keeping(214);
+        let now = Instant::now();
+        h.apply_candidate(&[ch(FAN2, 120)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        rack.lock().unwrap().writes.clear();
+        {
+            let mut rack = rack.lock().unwrap();
+            rack.refused = vec![k(FAN2)];
+            rack.temp_c = 98.0;
+        }
+        h.tick(now + secs(1));
+        assert!(h.cooling_owed.is_some());
+        // The restore still owed, in its own form, leaves the raised point alone.
+        {
+            let mut rack = rack.lock().unwrap();
+            rack.refused.clear();
+            rack.temp_c = 50.0;
+        }
+        h.tick(now + secs(2));
+        assert_eq!((hw(&rack, FAN1), hw(&rack, FAN2)), (214, FAN_FACTORY));
+        assert_eq!(rack.lock().unwrap().writes, vec![(k(FAN2), FAN_FACTORY)]);
+        assert!(h.cooling_owed.is_none());
     }
 }

@@ -745,6 +745,7 @@ impl Backend for DeadWindowFromCore0Write {
 
 fn plain_cfg(dir: &TempDir, boot: u32) -> HwdConfig {
     HwdConfig {
+        start_read_pause_ms: 0,
         state_dir: dir.path().join("state"),
         runtime_dir: dir.path().join(format!("runtime{boot}")),
         hardware_root: dir.path().join("hardware"),
@@ -828,4 +829,70 @@ fn ryzen_x3d_with_consent_sends_no_write_command() {
         "{:?}",
         write_calls(&handle)
     );
+}
+
+fn plain_start(cfg: &HwdConfig, backend: impl Backend + 'static) -> Hwd {
+    let module = RyzenModule::new(Box::new(backend), Ok(cores()), None).unwrap();
+    Hwd::start(cfg, vec![Box::new(module)], &NoKernelLog, Instant::now()).unwrap()
+}
+
+/// Boot 1: core 0 kept at -5.
+fn keep_core_zero(dir: &TempDir) {
+    let cfg = plain_cfg(dir, 1);
+    plain_consent(&cfg);
+    let mut h = plain_start(&cfg, FakeSmu::new().0);
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&[ch(CO, -5)], Instant::now()).unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+}
+
+fn lkg_of_core_zero(h: &Hwd) -> i32 {
+    h.knobs()
+        .into_iter()
+        .find(|k| k.spec.id == id(CO))
+        .unwrap()
+        .lkg
+}
+
+/// The SMU is busy for a while after the module was built: the daemon asks
+/// again instead of failing to start.
+#[test]
+fn ryzen_start_waits_for_a_busy_smu() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero(&dir);
+    let (fake, handle) = FakeSmu::new();
+    handle.driver_style(true);
+    let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
+    // Longer than the module's own four tries: its first read says not ready.
+    handle.busy_for(6);
+    let h = Hwd::start(
+        &plain_cfg(&dir, 2),
+        vec![Box::new(module)],
+        &NoKernelLog,
+        Instant::now(),
+    )
+    .expect("a busy SMU does not stop the start");
+    assert_eq!(lkg_of_core_zero(&h), -5);
+    assert!(!h.status().monitor_only);
+}
+
+/// The SMU is busy while the module is built: the CO knobs stay offered, so
+/// a later save does not lose the kept values.
+#[test]
+fn ryzen_busy_while_building_keeps_the_co_values() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero(&dir);
+    let (fake, handle) = FakeSmu::new();
+    handle.driver_style(true);
+    handle.busy_for(10);
+    let mut h = plain_start(&plain_cfg(&dir, 2), fake);
+    assert_eq!(lkg_of_core_zero(&h), -5);
+    h.apply_candidate(&[ch(BOOST, 4950)], Instant::now())
+        .unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    drop(h);
+    let h = plain_start(&plain_cfg(&dir, 3), FakeSmu::new().0);
+    assert_eq!(lkg_of_core_zero(&h), -5);
 }
