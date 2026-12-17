@@ -408,8 +408,10 @@ async fn boost_lowered_by_a_trial_keeps_the_gain() {
 #[tokio::test]
 async fn boost_lowering_is_not_judged_for_gain() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
+    push_goal(&hwd).await;
     keep_boost(&hwd, 25).await;
+    // The raise to 25 was kept and judged before this session's last look.
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut session = boost_trial(seq, SIM, 0);
     session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
     session.boost_best_mhz = Some(5_505);
@@ -510,10 +512,12 @@ impl Real {
     /// is met; `kept` is the boost value the daemon keeps beforehand.
     async fn new(kept: i32, value: i32, change: impl FnOnce(&mut Session)) -> Self {
         let (rig, hwd) = Rig::new(consulting(vec![])).await;
-        let seq = push_goal(&hwd).await;
+        push_goal(&hwd).await;
         if kept != 0 {
             keep_boost(&hwd, kept).await;
         }
+        // What is kept was kept, and judged, before this session's last look.
+        let seq = hwd.hwd.lock().await.status().last_event_seq;
         let mut session = boost_trial(seq, REAL, value);
         session.trial.as_mut().unwrap().base = [(id(REAL), kept)].into();
         change(&mut session);

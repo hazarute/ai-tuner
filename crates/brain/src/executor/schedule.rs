@@ -49,24 +49,33 @@ impl Executor {
         else {
             return;
         };
-        let Some(session) = &mut self.session else {
-            return;
-        };
         let reason = match errors {
+            Ok(errors) if errors.is_empty() => {
+                self.checked_log(now, &errors);
+                ConsultReason::Scheduled
+            }
+            // A kept value that raised a machine check is recorded and owed
+            // a step back, as in a round of monitoring.
             Ok(errors) => {
-                session.last_check_ms = now.saturating_add(1);
-                if errors.is_empty() {
-                    ConsultReason::Scheduled
-                } else {
-                    ConsultReason::ErrorEvent
+                if !self.take_up_errors(now, &errors, None).await {
+                    // What is kept cannot be read: the log stays unmarked,
+                    // nothing is told to the model, and the next look finds
+                    // the errors again.
+                    self.sleep(self.cfg.hwd_retry).await;
+                    return;
                 }
+                ConsultReason::ErrorEvent
             }
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
                 ConsultReason::Scheduled
             }
         };
-        add_reason(&mut session.pending_reasons, reason);
+        if let Some(session) = &mut self.session {
+            add_reason(&mut session.pending_reasons, reason);
+        }
+        // One save stores the look, the records and the step back owed.
+        self.save();
     }
 
     /// Waits for the time of the next consultation. In normal use the wait

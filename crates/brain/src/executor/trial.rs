@@ -514,10 +514,8 @@ impl Executor {
             // Not the doing of values that were never applied.
             Some(Ok(errors)) => {
                 self.end_trial(ConsultReason::ErrorEvent);
-                // As in a round of monitoring.
-                if !self.is_monitoring() {
-                    self.checked_log(began, &errors);
-                } else if self.take_up_errors(began, &errors, None).await {
+                // As in a round of monitoring, whatever phase is open.
+                if self.take_up_errors(began, &errors, None).await {
                     let _ = self.settle_step_backs().await;
                 }
                 false

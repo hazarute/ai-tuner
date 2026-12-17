@@ -170,7 +170,15 @@ impl Kept {
     }
 
     async fn on(options: SimHwdOptions, values: &[(&str, i32)]) -> Self {
-        let (rig, hwd) = Rig::with_hardware(consulting(Vec::new()), options).await;
+        Self::with_model(consulting(Vec::new()), options, values).await
+    }
+
+    async fn with_model(
+        model: aituner_ai::testing::FakeProvider,
+        options: SimHwdOptions,
+        values: &[(&str, i32)],
+    ) -> Self {
+        let (rig, hwd) = Rig::with_hardware(model, options).await;
         goal_set(&hwd).await;
         for &(knob, target) in values {
             keep(&hwd, knob, target).await;
@@ -255,6 +263,71 @@ async fn ceiling_pass_sets_recheck() {
 
     assert_eq!(hwd.sim.value(&id(SIM)), 25);
     assert!(rig.session().co_recheck);
+}
+
+/// A ceiling raised and kept whose reply was lost is neither tested again
+/// nor judged by the clock it reached, but it is not forgotten either.
+#[tokio::test]
+async fn a_kept_ceiling_whose_reply_was_lost_sets_recheck_and_the_plateau() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    push_goal(&hwd).await;
+    keep(&hwd, C3, -10).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    rig.store()
+        .save_session(&boost_trial(seq, SIM, 25))
+        .unwrap();
+    let client = settled(&hwd);
+    client.lose_next_reply("promote");
+    let mut h = spawn_away(&rig, &hwd, client, clocked(&[5_480.0]));
+    until(&mut h, |_| rig.session().co_recheck).await;
+
+    // The daemon kept the raise.
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
+    assert!(rig.session().boost_plateau);
+}
+
+/// The raise that was judged by the clock it reached is not stopped for lack
+/// of a judgement.
+#[tokio::test]
+async fn a_kept_ceiling_that_was_judged_does_not_set_the_plateau() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    push_goal(&hwd).await;
+    keep(&hwd, C3, -10).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    rig.store()
+        .save_session(&boost_trial(seq, SIM, 25))
+        .unwrap();
+    let mut h = spawn_away(&rig, &hwd, settled(&hwd), clocked(&[5_480.0]));
+    until(&mut h, |_| rig.session().co_recheck).await;
+    // Let the brain read the daemon's event of the promote too.
+    until(&mut h, |_| rig.session().last_event_seq != Some(seq)).await;
+
+    assert_eq!(rig.session().boost_best_mhz, Some(5_480));
+    assert!(!rig.session().boost_plateau);
+}
+
+/// A ceiling kept by hand puts the kept values to the test again as well.
+#[tokio::test]
+async fn a_ceiling_promoted_by_hand_sets_recheck() {
+    let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+    push_goal(&hwd).await;
+    keep(&hwd, C3, -10).await;
+    // Long enough for the kept values to count as stable.
+    hwd.hwd
+        .lock()
+        .await
+        .tick(Instant::now() + Duration::from_secs(3_600));
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let session = Session {
+        phase_index: 1,
+        stage: Stage::Monitoring,
+        ..planned(seq, &[C3])
+    };
+    rig.store().save_session(&session).unwrap();
+    keep_boost(&hwd, 25).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    until(&mut h, |_| rig.session().co_recheck).await;
+    assert_eq!(hwd.sim.value(&id(SIM)), 25);
 }
 
 #[tokio::test]
@@ -594,6 +667,29 @@ async fn no_gate_keeps_the_flag_and_goes_on_monitoring() {
     assert_eq!(lkg(&k.hwd, C3).await, -9);
     assert!(runs.lock().unwrap().is_empty());
     assert!(k.rig.session().co_recheck);
+}
+
+/// The test of the kept values needs no model, so a provider that refuses
+/// does not hold it back, even with a consultation waiting to be made.
+#[tokio::test]
+async fn the_recheck_goes_on_while_the_model_is_refused() {
+    let refused = (0..500).map(|_| Err(aituner_ai::AiError::Auth)).collect();
+    let mut k = Kept::with_model(consulting(refused), SimHwdOptions::default(), &[(C3, -10)]).await;
+    k.session.pending_reasons = vec![ConsultReason::TrialPassed];
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = k.spawn(bench);
+    k.until_cleared(&mut h).await;
+
+    assert_eq!(shape(&runs), [(LIGHT, Some(3)), (HEAVY, None)]);
+    // The consultation it did not make is still to be made.
+    assert!(
+        k.rig
+            .session()
+            .pending_reasons
+            .contains(&ConsultReason::TrialPassed)
+    );
+    assert_eq!(k.rig.session().waiting, Some(WaitReason::ProviderRefused));
 }
 
 #[tokio::test]
@@ -1138,6 +1234,31 @@ fn trial_records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
         .into_iter()
         .map(|t| (t.knob.to_string(), t.value, t.outcome))
         .collect()
+}
+
+/// A ceiling that the daemon put back to factory because its saved value was
+/// out of range asks for a new test of the kept values, as a snapped one does.
+#[tokio::test]
+async fn a_ceiling_found_out_of_range_sets_recheck() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    // Under another goal the daemon would lower the value as a raised one.
+    push_goal(&k.hwd).await;
+    // Saved by an earlier run: a boost value that is no longer within range.
+    let path = k.rig.dir.path().join("state/lkg.json");
+    let mut saved: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved.insert(SIM.into(), 9_999.into());
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut k = crash_reboot(k).await;
+    k.session.co_recheck = false;
+    let bench = ScriptedBench::new(Vec::new());
+    // No gate: the test itself does not start and clear the flag again.
+    let mut h = k.spawn_with(Parts {
+        gate: None,
+        ..k.parts(bench)
+    });
+    until(&mut h, |_| k.rig.session().co_recheck).await;
+    assert_eq!(k.hwd.sim.value(&id(SIM)), 0);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! Bringing the session in line with what the daemon says before any work.
 
-use aituner_ai::{ConsultReason, EventBrief, TrialOutcome};
+use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
     ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, WaitReason,
@@ -259,6 +259,14 @@ impl Executor {
     ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
+            // The daemon put a ceiling back to factory because its saved
+            // value was out of range, as it does for a raised one under
+            // another goal: what was kept was tested under the old ceiling.
+            if let EventKind::LkgOutOfRange { knob, .. } = &event.kind
+                && is_ceiling(knob)
+            {
+                session.co_recheck = true;
+            }
         }
         let reason = match &event.kind {
             EventKind::CandidateCrashed { .. }
@@ -318,6 +326,29 @@ impl Executor {
                     && let Some(session) = &mut self.session
                 {
                     session.co_recheck = true;
+                }
+                None
+            }
+            // What the daemon keeps is what the brain's own verdict did not
+            // reach if the reply of the promote was lost, or somebody kept it
+            // by hand. A kept ceiling puts the kept values to the test again,
+            // and a boost raise nobody judged by the clock it reached stops
+            // the climb, as one without a reading does.
+            EventKind::CandidatePromoted { values } => {
+                if let Some(session) = &mut self.session {
+                    if values.keys().any(is_ceiling) {
+                        session.co_recheck = true;
+                    }
+                    let judged = session
+                        .judged_promotes
+                        .iter()
+                        .position(|promoted| promoted == values);
+                    if let Some(at) = judged {
+                        session.judged_promotes.remove(at);
+                    }
+                    if judged.is_none() && values.keys().any(is_boost_knob) {
+                        session.boost_plateau = true;
+                    }
                 }
                 None
             }

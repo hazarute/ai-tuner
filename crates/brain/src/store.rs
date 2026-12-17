@@ -172,6 +172,12 @@ pub struct Session {
     /// The last owned attempt with a verdict, even if a late crash is reported.
     #[serde(default)]
     pub last_judged_candidate_id: Option<String>,
+    /// The values of the trials that passed and were kept, whose promote the
+    /// daemon has not been heard to report yet: the event of such a promote
+    /// was judged already. A kept raise of a ceiling the daemon reports
+    /// without one of these is a raise nobody judged.
+    #[serde(default)]
+    pub judged_promotes: Vec<BTreeMap<KnobId, i32>>,
     /// The highest clock a tested boost raise has reached.
     #[serde(default)]
     pub boost_best_mhz: Option<i32>,
@@ -230,6 +236,7 @@ impl Session {
             owed_step_backs: Vec::new(),
             candidate_cleanup: None,
             last_judged_candidate_id: None,
+            judged_promotes: Vec::new(),
             boost_best_mhz: None,
             boost_plateau: false,
             co_recheck: false,
@@ -961,6 +968,7 @@ mod tests {
             }],
             candidate_cleanup: None,
             last_judged_candidate_id: None,
+            judged_promotes: Vec::new(),
             boost_best_mhz: Some(5_505),
             boost_plateau: true,
             co_recheck: true,

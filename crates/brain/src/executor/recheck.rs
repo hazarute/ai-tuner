@@ -66,15 +66,17 @@ impl Executor {
     /// Whether the kept values are to be tested again now, as far as it can
     /// be told without asking the daemon. Nobody else's candidate may be on
     /// the hardware: it would be judged as what is kept. The wait for the
-    /// user needs a way to tell when they are away.
-    fn recheck_wanted(&self, candidate_active: bool) -> bool {
+    /// user needs a way to tell when they are away. The test needs no model:
+    /// a consultation waiting to be made holds it back only while the model
+    /// can be asked (`model_blocked` false).
+    pub(super) fn recheck_wanted(&self, candidate_active: bool, model_blocked: bool) -> bool {
         !candidate_active
             && self.gate.is_some()
             && self.session.as_ref().is_some_and(|s| {
                 s.co_recheck
                     && s.is_monitoring()
                     && s.trial.is_none()
-                    && s.pending_reasons.is_empty()
+                    && (s.pending_reasons.is_empty() || model_blocked)
                     && s.owed_step_backs.is_empty()
             })
     }
@@ -85,7 +87,8 @@ impl Executor {
         &mut self,
         candidate_active: bool,
     ) -> Result<(), MachineCrashed> {
-        if !self.recheck_wanted(candidate_active) {
+        let blocked = self.model_still_blocked().is_some();
+        if !self.recheck_wanted(candidate_active, blocked) {
             self.monitor().await;
             return Ok(());
         }
@@ -129,7 +132,8 @@ impl Executor {
                 return Ok(());
             }
         };
-        if !self.recheck_wanted(candidate_active) || self.inbox.is_pending() {
+        let blocked = self.model_still_blocked().is_some();
+        if !self.recheck_wanted(candidate_active, blocked) || self.inbox.is_pending() {
             return Ok(());
         }
         if hold.cancel_token().reason().is_some() {
@@ -189,7 +193,14 @@ impl Executor {
         self.publish(Stage::Testing, None);
         let token = hold.cancel_token();
         // A crash writes nothing: the flag stays as stored.
-        let mut ended = self.sweep(&token, knobs, steps).await?;
+        // What was waiting to be told when the sweep began, which a refused
+        // model could not be told, is not a reason to end it.
+        let told = self
+            .session
+            .as_ref()
+            .map(|s| s.pending_reasons.clone())
+            .unwrap_or_default();
+        let mut ended = self.sweep(&token, knobs, steps, &told).await?;
         drop(hold);
         // What keeps failing is not tried for ever. A sweep cut by the user
         // or by a command says nothing about that.
@@ -293,12 +304,13 @@ impl Executor {
         token: &CancelToken,
         before: &[KnobState],
         steps: Vec<Step>,
+        told: &[ConsultReason],
     ) -> Result<Sweep, MachineCrashed> {
         for step in steps {
             if let Some(cut) = self.cut_before_run(token, before).await {
                 return Ok(Sweep::Cut(cut));
             }
-            if let Some(ended) = self.run_step(token, before, &step).await? {
+            if let Some(ended) = self.run_step(token, before, &step, told).await? {
                 return Ok(ended);
             }
         }
@@ -362,6 +374,7 @@ impl Executor {
         token: &CancelToken,
         before: &[KnobState],
         step: &Step,
+        told: &[ConsultReason],
     ) -> Result<Option<Sweep>, MachineCrashed> {
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
@@ -406,7 +419,7 @@ impl Executor {
         // A computer that overheats on every sweep must not go back and forth
         // between sweeps and consultations.
         Ok(self
-            .consultation_demanded()
+            .consultation_demanded(told)
             .await
             .then_some(Sweep::Consulted))
     }
@@ -497,10 +510,9 @@ impl Executor {
     }
 
     /// Takes up what the daemon logged during the run. `true` if that
-    /// leaves a reason to consult the model, which is not something to run
-    /// another sweep over: nothing was waiting to be told when the sweep
-    /// began.
-    async fn consultation_demanded(&mut self) -> bool {
+    /// leaves a reason to consult the model that was not there when the sweep
+    /// began (`told`), which is not something to run another sweep over.
+    async fn consultation_demanded(&mut self, told: &[ConsultReason]) -> bool {
         let Some(since) = self.session.as_ref().and_then(|s| s.last_event_seq) else {
             return false;
         };
@@ -515,7 +527,7 @@ impl Executor {
         self.take_events(&events, false).await;
         self.session
             .as_ref()
-            .is_some_and(|s| !s.pending_reasons.is_empty())
+            .is_some_and(|s| s.pending_reasons.iter().any(|r| !told.contains(r)))
     }
 
     /// Whether no candidate is on the hardware and the kept values are those

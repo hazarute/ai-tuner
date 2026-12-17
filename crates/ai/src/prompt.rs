@@ -50,6 +50,7 @@ The user chose the goal and the test mode; you cannot change either.
 - `cool_performance`: performance must not fall below the baseline; lower temperature and power.
 - `push_limits`: performance first, with temperatures inside the safety limits.
 Test modes: `idle_only` (test only while the user is away) and `normal_use` (test while the user works).
+In `normal_use` mode the service runs no artificial load of its own: a window whose `load` field is off is normal there, and such windows of the real use of the computer are the evidence to decide on.
 
 # Tuning plan, `schema` "{PLAN_SCHEMA}"
 - `schema`
@@ -383,6 +384,13 @@ mod tests {
     }
 
     #[test]
+    fn prompt_states_what_normal_use_runs() {
+        let prompt = system_prompt(Lang::En);
+        let sentence = "In `normal_use` mode the service runs no artificial load of its own: a window whose `load` field is off is normal there, and such windows of the real use of the computer are the evidence to decide on.";
+        assert!(prompt.contains(sentence), "{prompt}");
+    }
+
+    #[test]
     fn prompt_states_co_recheck_rule() {
         let prompt = system_prompt(Lang::En);
         let sentence = "When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated.";
@@ -667,6 +675,18 @@ mod tests {
         };
         let mut plan_context = plan_context();
         plan_context.knobs = vec![state.clone()];
+        // A window the context carries, so that its fields are known too.
+        plan_context.baseline = vec![crate::context::WindowSummary {
+            phase_id: "baseline".into(),
+            pattern: aituner_schema::PatternKind::Idle,
+            cpu: None,
+            minutes: 1,
+            load: false,
+            metrics: Vec::new(),
+            iterations_per_s: 0.0,
+            mismatches: 0,
+            kernel_errors: Vec::new(),
+        }];
         let mut consult_context = consult_context();
         consult_context.knobs = vec![state];
 

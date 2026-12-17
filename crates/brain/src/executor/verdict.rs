@@ -3,7 +3,7 @@
 use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Event, EventKind, KnobState, Rejection};
+use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection};
 
 use super::consult::finish;
 use super::trial::Attempt;
@@ -199,6 +199,11 @@ impl Executor {
             });
         self.record_trials(&others, TrialOutcome::Interrupted);
         self.record_trials(&blamed, outcome);
+        // A machine check that names a kept core outside the trial was not
+        // raised by the trial: that kept value is recorded and owed a step
+        // back, and the trial's own values are blamed as above.
+        let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
+        self.owe_named_cores(errors, knobs, &under_test);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         self.checked_log(look_began_ms, errors);
@@ -245,6 +250,16 @@ impl Executor {
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         if let Some(session) = &mut self.session {
+            // The daemon's report of this promote is not news to the verdict.
+            session.judged_promotes.push(
+                trial
+                    .changes
+                    .iter()
+                    .map(|c| (c.knob.clone(), c.value))
+                    .collect(),
+            );
+            let surplus = session.judged_promotes.len().saturating_sub(8);
+            session.judged_promotes.drain(..surplus);
             let raised = trial.changes.iter().filter(|c| {
                 is_boost_knob(&c.knob) && trial.base.get(&c.knob).is_some_and(|&b| c.value > b)
             });

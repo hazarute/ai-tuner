@@ -329,6 +329,10 @@ impl Executor {
         }
         if planless || reasons {
             if monitoring && let Some(blocked) = self.model_still_blocked() {
+                // The test of the kept values needs no model.
+                if self.recheck_wanted(candidate_active, true) {
+                    return self.recheck_or_monitor(candidate_active).await;
+                }
                 self.hold_back(blocked).await;
                 return Ok(());
             }

@@ -147,20 +147,8 @@ impl Executor {
         errors: &[KernelError],
         known: Option<&[KnobState]>,
     ) -> bool {
-        // Core `n` is the one of the knob `cpu.co.core{n}`. The daemon takes
-        // that number from the CPU layout the brain reads too: the cores
-        // sorted by package and core id, numbered by position.
-        let cores: BTreeSet<usize> = errors
-            .iter()
-            .filter(|e| matches!(e.kind, KernelErrorKind::Mce))
-            .filter_map(|e| e.cpu)
-            .filter_map(|cpu| {
-                self.cores
-                    .iter()
-                    .position(|c| c.logical_cpus.contains(&cpu))
-            })
-            .collect();
-        if !cores.is_empty() {
+        let named = !self.cores_named(errors).is_empty();
+        if named {
             let read;
             let knobs = match known {
                 Some(known) => known,
@@ -175,15 +163,47 @@ impl Executor {
                     &read
                 }
             };
-            for n in cores {
-                let name = format!("cpu.co.core{n}");
-                if let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name) {
-                    self.owe_kept_value(knob, TrialOutcome::Mce);
-                }
-            }
+            self.owe_named_cores(errors, knobs, &[]);
         }
         self.checked_log(began_ms, errors);
         true
+    }
+
+    /// The cores that machine checks of `errors` name. Core `n` is the one of
+    /// the knob `cpu.co.core{n}`. The daemon takes that number from the CPU
+    /// layout the brain reads too: the cores sorted by package and core id,
+    /// numbered by position.
+    fn cores_named(&self, errors: &[KernelError]) -> BTreeSet<usize> {
+        errors
+            .iter()
+            .filter(|e| matches!(e.kind, KernelErrorKind::Mce))
+            .filter_map(|e| e.cpu)
+            .filter_map(|cpu| {
+                self.cores
+                    .iter()
+                    .position(|c| c.logical_cpus.contains(&cpu))
+            })
+            .collect()
+    }
+
+    /// Records the kept value of every core that machine checks of `errors`
+    /// name as failed and owes its step back, except for the knobs in
+    /// `except`: a value under test is blamed in its own way.
+    pub(super) fn owe_named_cores(
+        &mut self,
+        errors: &[KernelError],
+        knobs: &[KnobState],
+        except: &[KnobId],
+    ) {
+        for n in self.cores_named(errors) {
+            let name = format!("cpu.co.core{n}");
+            if let Some(knob) = knobs
+                .iter()
+                .find(|k| k.spec.id.as_str() == name && !except.contains(&k.spec.id))
+            {
+                self.owe_kept_value(knob, TrialOutcome::Mce);
+            }
+        }
     }
 
     /// Records the kept value of `knob` as failed with `outcome` and owes its

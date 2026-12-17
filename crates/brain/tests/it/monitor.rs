@@ -26,6 +26,7 @@ use crate::trial::{act, consulting, goal_set, planned};
 const C0: &str = "cpu.co.core0";
 const C1: &str = "cpu.co.core1";
 const C2: &str = "cpu.co.core2";
+const C3: &str = "cpu.co.core3";
 
 fn id(name: &str) -> KnobId {
     name.parse().unwrap()
@@ -1146,4 +1147,171 @@ async fn an_error_logged_during_a_read_is_not_skipped() {
 
         assert_eq!(lkg(&w.hwd, C1).await, -9, "before apply: {before_apply}");
     }
+}
+
+/// `w` with the phase of its plan still open, as in a session that has not
+/// gone through every phase yet.
+fn in_open_phase(w: &mut Watched, mode: TestMode) {
+    w.session.phase_index = 0;
+    w.session.stage = Stage::Testing;
+    w.session.test_mode = mode;
+    w.session.plan.as_mut().unwrap().phases[0].test.mode = mode;
+}
+
+/// A kept value that raises a machine check while a phase is open is
+/// recorded and stepped back, as it is while monitoring.
+#[tokio::test]
+async fn an_error_found_in_an_open_phase_owes_the_kept_value_a_step_back() {
+    for mode in [TestMode::IdleOnly, TestMode::NormalUse] {
+        let mut w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+        in_open_phase(&mut w, mode);
+        let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+        // The look at the end of the wait finds the error of core 2.
+        let mut h = w.spawn_parts(gated(&w, finding(vec![vec![mce(10)]]), &user));
+        until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+        assert_eq!(lkg(&w.hwd, C2).await, -9, "{mode:?}");
+        assert_eq!(records(&w.rig), stepped_back_once(), "{mode:?}");
+        assert!(
+            w.rig.consults()[0]
+                .reasons
+                .contains(&ConsultReason::ErrorEvent),
+            "{mode:?}: {:?}",
+            w.rig.consults()[0].reasons
+        );
+    }
+}
+
+/// The look before an apply, with a phase open, owes the step back too.
+#[tokio::test]
+async fn an_error_before_an_apply_in_an_open_phase_owes_the_kept_value_a_step_back() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C1], &[C1]).await;
+    in_open_phase(&mut w, TestMode::IdleOnly);
+    waiting_for_idle(&mut w.session);
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    let mut h = w.spawn_parts(gated(&w, finding(vec![vec![mce(1)]]), &user));
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(lkg(&w.hwd, C1).await, -9);
+    assert_eq!(
+        outcomes(&w.rig),
+        [(-10, TrialOutcome::Mce), (-9, TrialOutcome::SteppedBack)]
+    );
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+}
+
+/// With a phase open, an error is not marked as seen before the kept value
+/// is read, and no consultation is made about it until it is taken up.
+#[tokio::test]
+async fn an_error_in_an_open_phase_is_not_marked_seen_before_the_kept_value_is_read() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C2], &[C2]).await;
+    in_open_phase(&mut w, TestMode::NormalUse);
+    w.calls.set_failing("knobs", true);
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(mce(10));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| {
+        w.rig.clock.now_unix_ms() > START_MS + 3 * 3_600_000
+    })
+    .await;
+    assert_eq!(w.rig.session().last_check_ms, START_MS);
+    assert!(w.rig.consults().is_empty());
+    assert!(
+        !w.rig
+            .session()
+            .pending_reasons
+            .contains(&ConsultReason::ErrorEvent)
+    );
+    h.close().await;
+
+    w.calls.set_failing("knobs", false);
+    let bench = ScriptedBench::new(Vec::new());
+    bench.log().lock().unwrap().push(mce(10));
+    let mut h = w.rig.spawn(w.parts(bench));
+    until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+    assert_eq!(lkg(&w.hwd, C2).await, -9);
+    assert_eq!(records(&w.rig), stepped_back_once());
+}
+
+/// A machine check of a kept core that is not under test is not blamed on the
+/// trial of another core; the trial's own value is blamed as before, and the
+/// kept value of the other core is recorded and stepped back.
+#[tokio::test]
+async fn an_error_naming_a_kept_core_outside_the_trial_owes_that_core_a_step_back() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C0, C3], &[C3]).await;
+    w.session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C0),
+            value: -5,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C0), 0)].into(),
+        interruptions: 0,
+        applied_ms: None,
+        applied_boot: None,
+        candidate_id: None,
+        apply_unconfirmed: false,
+    });
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (log, clock) = (bench.log(), w.rig.clock.clone());
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            log.lock().unwrap().push(mce_at(3, clock.now_unix_ms()));
+        }
+    }));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| records(&w.rig).len() >= 3).await;
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    let records = records(&w.rig);
+    // The trial's own value stays blamed.
+    assert!(
+        records.contains(&(C0.to_string(), -5, TrialOutcome::Mce)),
+        "{records:?}"
+    );
+    // The kept value of the core the error names is recorded and stepped back.
+    assert!(
+        records.contains(&(C3.to_string(), -10, TrialOutcome::Mce)),
+        "{records:?}"
+    );
+    assert!(
+        records.contains(&(C3.to_string(), -9, TrialOutcome::SteppedBack)),
+        "{records:?}"
+    );
+    assert_eq!(lkg(&w.hwd, C3).await, -9);
+    assert_eq!(lkg(&w.hwd, C0).await, 0);
+}
+
+/// An error that names the core under test only blames the trial.
+#[tokio::test]
+async fn an_error_naming_the_core_under_test_owes_no_step_back_to_its_kept_value() {
+    let mut w = Watched::new(consulting(Vec::new()), &[C3], &[C3]).await;
+    w.session.trial = Some(PendingTrial {
+        changes: vec![KnobChange {
+            knob: id(C3),
+            value: -15,
+        }],
+        done_after: Vec::new(),
+        base: [(id(C3), -10)].into(),
+        interruptions: 0,
+        applied_ms: None,
+        applied_boot: None,
+        candidate_id: None,
+        apply_unconfirmed: false,
+    });
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (log, clock) = (bench.log(), w.rig.clock.clone());
+    let once = AtomicBool::new(false);
+    bench.on_run(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            log.lock().unwrap().push(mce_at(3, clock.now_unix_ms()));
+        }
+    }));
+    let mut h = w.spawn(bench);
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(outcomes(&w.rig), [(-15, TrialOutcome::Mce)]);
+    assert_eq!(lkg(&w.hwd, C3).await, -10);
 }
