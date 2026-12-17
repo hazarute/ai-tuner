@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::access::{AccessError, Backend, Mailbox};
 use crate::cores::CoreAddr;
-use crate::table::NEVER_SENT;
+use crate::table::ALLOWED_COMMANDS;
 
 /// Settle delay after SMU writes before reading back telemetry or registers.
 pub const SMU_SETTLE: Duration = Duration::from_millis(150);
@@ -14,6 +14,13 @@ pub const RETRY_PAUSE: Duration = Duration::from_millis(20);
 
 /// Maximum number of retries after an initial `RejectedBusy` or `Timeout` status.
 pub const MAX_RETRIES: usize = 3;
+
+/// Pause between the bounded waits while the device is not ready at start.
+pub const READY_WAIT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Number of bounded waits (after the first read) before a device that is
+/// still not ready is given up on for this read.
+pub const READY_WAIT_ATTEMPTS: usize = 30;
 
 /// Status returned by the SMU mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,16 +72,16 @@ impl From<u32> for SmuStatus {
     }
 }
 
-/// Sends an SMU command, refusing [`crate::table::NEVER_SENT`] and retrying `RejectedBusy`/`Timeout`.
+/// Sends an SMU command from [`crate::table::ALLOWED_COMMANDS`] only, retrying `RejectedBusy`/`Timeout`.
 pub fn send(
     backend: &mut dyn Backend,
     mailbox: Mailbox,
     cmd: u32,
     args: [u32; 6],
 ) -> Result<[u32; 6], AccessError> {
-    if NEVER_SENT.contains(&(mailbox, cmd)) {
+    if !ALLOWED_COMMANDS.contains(&(mailbox, cmd)) {
         return Err(AccessError::Malformed(format!(
-            "command {cmd:#x} on {mailbox:?} is forbidden by safety table"
+            "command {cmd:#x} on {mailbox:?} is not on the allow list"
         )));
     }
 
@@ -209,6 +216,31 @@ mod tests {
             assert!(matches!(err, AccessError::Malformed(_)));
         }
         assert!(handle.log().is_empty());
+    }
+
+    #[test]
+    fn send_refuses_every_command_not_on_the_allow_list() {
+        let (mut fake, handle) = FakeSmu::new();
+        // Write numbers the repository's own notes name, never sent today.
+        let mut unlisted: Vec<(Mailbox, u32)> = vec![(Mailbox::Rsmu, 0x07), (Mailbox::Mp1, 0x35)];
+        unlisted.extend((0x50..=0x55).map(|c| (Mailbox::Rsmu, c)));
+        unlisted.extend((0x50..=0x57).map(|c| (Mailbox::Mp1, c)));
+        // A listed number on the other mailbox is a different command.
+        unlisted.push((Mailbox::Mp1, CO_READ));
+        for (mailbox, cmd) in unlisted {
+            let err = send(&mut fake, mailbox, cmd, [0; 6]).unwrap_err();
+            assert!(
+                matches!(err, AccessError::Malformed(_)),
+                "{mailbox:?} {cmd:#x}"
+            );
+        }
+        assert!(handle.log().is_empty());
+        for &(mailbox, cmd) in crate::table::ALLOWED_COMMANDS {
+            assert!(!matches!(
+                send(&mut fake, mailbox, cmd, [0; 6]),
+                Err(AccessError::Malformed(_))
+            ));
+        }
     }
 
     #[test]

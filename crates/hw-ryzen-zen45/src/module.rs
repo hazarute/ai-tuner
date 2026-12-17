@@ -158,16 +158,54 @@ fn floor_pm_limit(val: f32) -> Result<i32, HwError> {
     Ok(floored as i32)
 }
 
+/// Waits (bounded) while the SMU is shown not to answer: a boost limit of 0
+/// is the form of a command the driver did not hand to the SMU.
+fn read_boost_raw(backend: &mut dyn Backend) -> Result<u32, HwError> {
+    for attempt in 0..=smu::MAX_RETRIES {
+        let out = smu::send(backend, Mailbox::Rsmu, table::BOOST_READ, [0; 6])
+            .map_err(map_access_error)?;
+        if out[0] != 0 {
+            return Ok(out[0]);
+        }
+        if attempt < smu::MAX_RETRIES {
+            backend.pause(smu::RETRY_PAUSE);
+        }
+    }
+    Err(HwError::NotReady(
+        "SMU did not process BOOST_READ (limit read as 0)".into(),
+    ))
+}
+
 fn read_co(backend: &mut dyn Backend, addr: CoreAddr) -> Result<i32, HwError> {
     let arg = smu::co_read_arg(addr);
-    let out = smu::send(backend, Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
-        .map_err(map_access_error)?;
-    if smu::echo_suspect(arg, out[0]) {
-        return Err(HwError::Device(format!(
-            "SMU echoed CO_READ argument {arg:#010x}"
-        )));
+    // The argument word of slot 0 of CCD 0 is 0, so a command the SMU did not
+    // process (answer: the argument, unchanged) looks like a margin of 0. That
+    // answer counts only when the SMU is shown to answer, before and after.
+    let ambiguous = arg == 0;
+    if ambiguous {
+        read_boost_raw(backend)?;
     }
-    let val = smu::decode_co(out[0]);
+    let mut answer = None;
+    for attempt in 0..=smu::MAX_RETRIES {
+        let out = smu::send(backend, Mailbox::Rsmu, table::CO_READ, [arg, 0, 0, 0, 0, 0])
+            .map_err(map_access_error)?;
+        if !smu::echo_suspect(arg, out[0]) {
+            answer = Some(out[0]);
+            break;
+        }
+        if attempt < smu::MAX_RETRIES {
+            backend.pause(smu::RETRY_PAUSE);
+        }
+    }
+    let Some(raw) = answer else {
+        return Err(HwError::NotReady(format!(
+            "SMU did not process CO_READ (argument {arg:#010x} echoed)"
+        )));
+    };
+    if ambiguous && raw == 0 {
+        read_boost_raw(backend)?;
+    }
+    let val = smu::decode_co(raw);
     if !(CO_HW_MIN..=CO_HW_MAX).contains(&val) {
         return Err(HwError::Device(format!(
             "CO value {val} outside hardware range {CO_HW_MIN}..={CO_HW_MAX}"
@@ -176,14 +214,26 @@ fn read_co(backend: &mut dyn Backend, addr: CoreAddr) -> Result<i32, HwError> {
     Ok(val)
 }
 
-fn read_boost(backend: &mut dyn Backend) -> Result<i32, HwError> {
-    let out =
-        smu::send(backend, Mailbox::Rsmu, table::BOOST_READ, [0; 6]).map_err(map_access_error)?;
-    if out[0] == 0 {
-        return Err(HwError::Device("SMU returned 0 for boost limit".into()));
+/// Repeats `read` while it answers [`HwError::NotReady`], for a bounded time.
+fn wait_until_ready<T>(
+    backend: &mut dyn Backend,
+    mut read: impl FnMut(&mut dyn Backend) -> Result<T, HwError>,
+) -> Result<T, HwError> {
+    let mut last = read(backend);
+    for _ in 0..smu::READY_WAIT_ATTEMPTS {
+        if !matches!(last, Err(HwError::NotReady(_))) {
+            break;
+        }
+        backend.pause(smu::READY_WAIT_PAUSE);
+        last = read(backend);
     }
-    let val = i32::try_from(out[0])
-        .map_err(|_| HwError::Device(format!("boost limit {} overflows i32", out[0])))?;
+    last
+}
+
+fn read_boost(backend: &mut dyn Backend) -> Result<i32, HwError> {
+    let raw = read_boost_raw(backend)?;
+    let val = i32::try_from(raw)
+        .map_err(|_| HwError::Device(format!("boost limit {raw} overflows i32")))?;
     if !(BOOST_HW_MIN..=BOOST_HW_MAX).contains(&val) {
         return Err(HwError::Device(format!(
             "boost limit {val} outside hardware range {BOOST_HW_MIN}..={BOOST_HW_MAX}"
@@ -272,18 +322,22 @@ fn pm_spec(def: &PmKnobDef) -> KnobSpec {
     }
 }
 
+/// Write families are offered only on a part whose model name says `Ryzen`
+/// and not `X3D`: the X3D write path has not been measured, and a part with
+/// the same CPUID but another brand (a server part) is not a desktop Ryzen.
+pub fn writes_allowed(model_name: &str) -> bool {
+    let upper = model_name.to_ascii_uppercase();
+    upper.contains("RYZEN") && !upper.contains("X3D")
+}
+
 fn probe_co(
     backend: &mut dyn Backend,
     family: Family,
-    model_name: &str,
     cores_res: &Result<Vec<CoreInfo>, String>,
     verified: Verified,
 ) -> Result<Vec<(u32, CoreAddr)>, &'static str> {
     if !verified.co {
         return Err("co (unverified)");
-    }
-    if model_name.to_ascii_uppercase().contains("X3D") {
-        return Err("co (X3D)");
     }
     let core_list = match cores_res {
         Ok(list) if !list.is_empty() => list,
@@ -296,9 +350,21 @@ fn probe_co(
 
     if let Ok(ref fuses) = fuse_res
         && fuses.ccds.iter().any(|&(_, mask)| mask != 0)
-        && cores::probe_slots(backend, fuses).is_err()
     {
-        return Err("co (slot probe failed)");
+        let mut probe = cores::probe_slots(backend, fuses);
+        for _ in 0..smu::READY_WAIT_ATTEMPTS {
+            if !matches!(probe, Err(cores::SlotProbeError::NotReady(_))) {
+                break;
+            }
+            backend.pause(smu::READY_WAIT_PAUSE);
+            probe = cores::probe_slots(backend, fuses);
+        }
+        match probe {
+            Ok(()) => {}
+            // The mapping is not proven while the slots cannot be probed.
+            Err(cores::SlotProbeError::NotReady(_)) => return Err("co (slot probe not ready)"),
+            Err(cores::SlotProbeError::Mismatch(_)) => return Err("co (slot probe failed)"),
+        }
     }
 
     let mut indices: Vec<u32> = core_list.iter().map(|c| c.index).collect();
@@ -306,8 +372,11 @@ fn probe_co(
 
     let mut entries = Vec::with_capacity(indices.len());
     for (index, addr) in indices.into_iter().zip(addrs) {
-        if read_co(backend, addr).is_err() {
-            return Err("co (unreadable or out of range)");
+        // The mapping is known here: a device that stays not ready keeps its
+        // knob, and the not-ready answer reaches the daemon's own retry.
+        match wait_until_ready(backend, |b| read_co(b, addr)) {
+            Ok(_) | Err(HwError::NotReady(_)) => {}
+            Err(_) => return Err("co (unreadable or out of range)"),
         }
         entries.push((index, addr));
     }
@@ -398,12 +467,29 @@ impl RyzenModule {
             });
         }
 
+        if !writes_allowed(&id.model_name) {
+            eprintln!(
+                "ryzen-zen45: monitor only: the write path of this model is not measured (X3D, or not a Ryzen model name)"
+            );
+            return Some(RyzenModule {
+                backend,
+                family,
+                hardware_id,
+                driver_ok: true,
+                knobs: Vec::new(),
+                co_addrs: BTreeMap::new(),
+                pm_knobs: BTreeMap::new(),
+                boost_id,
+                freq_sources,
+            });
+        }
+
         let mut knobs = Vec::new();
         let mut co_addrs = BTreeMap::new();
         let mut pm_knobs = BTreeMap::new();
         let mut closed_families: Vec<&'static str> = Vec::new();
 
-        match probe_co(&mut *backend, family, &id.model_name, &cores, verified) {
+        match probe_co(&mut *backend, family, &cores, verified) {
             Ok(entries) => {
                 let mut labels = Vec::with_capacity(entries.len());
                 for (n, addr) in entries {
@@ -420,7 +506,10 @@ impl RyzenModule {
 
         if !verified.boost_down {
             closed_families.push("boost (unverified)");
-        } else if read_boost(&mut *backend).is_ok() {
+        } else if matches!(
+            wait_until_ready(&mut *backend, read_boost),
+            Ok(_) | Err(HwError::NotReady(_))
+        ) {
             knobs.push(boost_spec(!verified.boost_up));
         } else {
             closed_families.push("boost (unreadable or out of range)");
@@ -1197,28 +1286,6 @@ mod tests {
     }
 
     #[test]
-    fn x3d_hides_co() {
-        let (fake, handle) = FakeSmu::new();
-        handle.set_identity(CpuIdentity {
-            family: 0x1A,
-            model: 0x44,
-            stepping: 0,
-            model_name: "AMD Ryzen Test 8-Core X3D Processor".into(),
-            cores: 8,
-        });
-        let module =
-            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
-        let ids: Vec<String> = module
-            .knobs()
-            .into_iter()
-            .map(|k| k.id.as_str().to_owned())
-            .collect();
-        assert!(!ids.iter().any(|s| s.starts_with("cpu.co.")));
-        assert!(ids.iter().any(|s| s == "cpu.boost_limit_mhz"));
-        assert!(ids.iter().any(|s| s == "cpu.ppt_w"));
-    }
-
-    #[test]
     fn co_closed_when_fuses_disagree() {
         let (fake, handle) = FakeSmu::new();
         // Topology says 8 cores, fuses say 6 active slots.
@@ -1311,8 +1378,9 @@ mod tests {
             Err(HwError::Device(_))
         ));
 
+        // An argument echoed for good is a command the SMU did not process.
         handle.echo_reads(true);
-        assert!(matches!(module.read_knob(&id), Err(HwError::Device(_))));
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
     }
 
     #[test]
@@ -1335,8 +1403,9 @@ mod tests {
             Err(HwError::Device(_))
         ));
 
+        // A boost limit of 0 is a command the SMU did not process.
         handle.echo_reads(true);
-        assert!(matches!(module.read_knob(&id), Err(HwError::Device(_))));
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
     }
 
     #[test]
@@ -1516,5 +1585,286 @@ mod tests {
             c,
             SmuCall::Command { mailbox: Mailbox::Rsmu, cmd: CO_WRITE, args } if args[0] == expected_arg5
         )));
+    }
+
+    fn knob_ids(module: &RyzenModule) -> Vec<String> {
+        module
+            .knobs()
+            .into_iter()
+            .map(|k| k.id.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn unprocessed_co_read_is_retried_then_not_ready() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core3").unwrap();
+        handle.driver_style(true);
+
+        // Three unprocessed answers are retried like a busy reject.
+        handle.busy_for(3);
+        assert_eq!(module.read_knob(&id), Ok(0));
+
+        // Four in a row exhaust the tries and the knob reports not ready.
+        handle.busy_for(4);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+
+        // An answer that echoes the argument for good is not ready either.
+        handle.echo_reads(true);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+    }
+
+    #[test]
+    fn unprocessed_boost_read_is_retried_then_not_ready() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.boost_limit_mhz").unwrap();
+        handle.driver_style(true);
+
+        handle.busy_for(3);
+        assert_eq!(module.read_knob(&id), Ok(5000));
+
+        handle.busy_for(4);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+    }
+
+    #[test]
+    fn read_back_after_write_that_was_not_processed_is_not_ready() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core3").unwrap();
+        handle.driver_style(true);
+        module.write_knob(&id, -7).expect("write is accepted");
+        handle.busy_for(4);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+        assert_eq!(module.read_knob(&id), Ok(-7));
+    }
+
+    #[test]
+    fn negative_co_values_survive_the_drivers_sign_extension() {
+        let (fake, _handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core5").unwrap();
+        module.write_knob(&id, -12).unwrap();
+        assert_eq!(module.read_knob(&id), Ok(-12));
+    }
+
+    /// Lets the first `healthy` boost reads through, then echoes the argument.
+    struct BoostDiesAfter {
+        inner: FakeSmu,
+        healthy: usize,
+    }
+
+    impl Backend for BoostDiesAfter {
+        fn identity(&self) -> Result<CpuIdentity, AccessError> {
+            self.inner.identity()
+        }
+        fn codename(&self) -> Result<u32, AccessError> {
+            self.inner.codename()
+        }
+        fn command(
+            &mut self,
+            mailbox: Mailbox,
+            cmd: u32,
+            args: [u32; 6],
+        ) -> Result<[u32; 6], AccessError> {
+            if cmd == table::BOOST_READ {
+                if self.healthy == 0 {
+                    return Ok(args);
+                }
+                self.healthy -= 1;
+            }
+            self.inner.command(mailbox, cmd, args)
+        }
+        fn pm_table(&mut self) -> Result<PmTable, AccessError> {
+            self.inner.pm_table()
+        }
+        fn smn_read(&mut self, addr: u32) -> Result<u32, AccessError> {
+            self.inner.smn_read(addr)
+        }
+        fn tctl_c(&mut self) -> Result<f64, AccessError> {
+            self.inner.tctl_c()
+        }
+        fn core_freq_mhz(&mut self, cpu: u32) -> Result<f64, AccessError> {
+            self.inner.core_freq_mhz(cpu)
+        }
+        fn pause(&mut self, d: Duration) {
+            self.inner.pause(d);
+        }
+    }
+
+    #[test]
+    fn core_zero_answer_zero_counts_only_with_a_live_smu_before_and_after() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core0").unwrap();
+
+        // A healthy SMU: a boost read, the CO read, a boost read.
+        handle.clear_log();
+        assert_eq!(module.read_knob(&id), Ok(0));
+        let cmds: Vec<u32> = handle
+            .log()
+            .into_iter()
+            .filter_map(|c| match c {
+                SmuCall::Command { cmd, .. } => Some(cmd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![table::BOOST_READ, table::CO_READ, table::BOOST_READ]
+        );
+
+        // An SMU that answers nothing: the zero is not an answer.
+        handle.echo_reads(true);
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+    }
+
+    #[test]
+    fn core_zero_answer_zero_needs_the_smu_alive_after_the_read_too() {
+        let (fake, _handle) = FakeSmu::new();
+        // Construction reads boost twice around the core 0 read and once for
+        // the knob; the fourth read is the one before this read, the fifth
+        // (after it) gets no answer.
+        let backend = BoostDiesAfter {
+            inner: fake,
+            healthy: 4,
+        };
+        let mut module = RyzenModule::new(Box::new(backend), Ok(cores8()), None).expect("module");
+        let id = KnobId::try_from("cpu.co.core0").unwrap();
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+    }
+
+    #[test]
+    fn busy_start_keeps_the_co_and_boost_knobs() {
+        let (fake, handle) = FakeSmu::new();
+        handle.driver_style(true);
+        // Longer than the module's own tries, shorter than its bounded wait.
+        handle.busy_for(10);
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let ids = knob_ids(&module);
+        for i in 0..8 {
+            assert!(ids.contains(&format!("cpu.co.core{i}")), "core {i}");
+        }
+        assert!(ids.contains(&"cpu.boost_limit_mhz".to_owned()));
+        let id = KnobId::try_from("cpu.co.core3").unwrap();
+        assert_eq!(module.read_knob(&id), Ok(0));
+    }
+
+    #[test]
+    fn start_that_stays_busy_keeps_the_knobs_and_gives_up_in_bounded_time() {
+        let (fake, handle) = FakeSmu::new();
+        handle.driver_style(true);
+        handle.busy_for(1_000_000);
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        let ids = knob_ids(&module);
+        assert!(ids.contains(&"cpu.co.core3".to_owned()));
+        assert!(ids.contains(&"cpu.boost_limit_mhz".to_owned()));
+        let id = KnobId::try_from("cpu.co.core3").unwrap();
+        assert!(matches!(module.read_knob(&id), Err(HwError::NotReady(_))));
+        // 9 reads, each at most 30 waits of 4 tries; far fewer than the 1e6.
+        assert!(
+            handle.log().len() < 9 * 30 * 4 + 100,
+            "{}",
+            handle.log().len()
+        );
+    }
+
+    #[test]
+    fn start_does_not_keep_a_knob_that_reads_out_of_range() {
+        let (fake, mut observer) = {
+            let (f, _h) = FakeSmu::new();
+            (f.clone(), f)
+        };
+        // BIOS left core 2 at -45: a permanent condition, not a busy SMU.
+        observer
+            .command(
+                Mailbox::Rsmu,
+                table::CO_WRITE,
+                [
+                    smu::co_write_arg(CoreAddr { ccd: 0, slot: 2 }, -60),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert!(!knob_ids(&module).iter().any(|s| s.starts_with("cpu.co.")));
+    }
+
+    #[test]
+    fn slot_zero_fused_off_still_opens_co_on_the_remaining_cores() {
+        let (fake, handle) = FakeSmu::new();
+        handle.driver_style(true);
+        handle.set_disabled_slots(0, 0b0000_0001);
+        let cores7: Vec<CoreInfo> = (0..7u32)
+            .map(|i| CoreInfo {
+                index: i,
+                logical_cpus: vec![i * 2, i * 2 + 1],
+                core_id: i + 1,
+                l3_id: Some(0),
+            })
+            .collect();
+        let module = RyzenModule::new(Box::new(fake), Ok(cores7), None).expect("module");
+        let ids = knob_ids(&module);
+        assert!(ids.contains(&"cpu.co.core0".to_owned()));
+        assert!(ids.contains(&"cpu.co.core6".to_owned()));
+        let core0 = module
+            .knobs()
+            .into_iter()
+            .find(|k| k.id.as_str() == "cpu.co.core0")
+            .unwrap();
+        assert_eq!(core0.label.as_deref(), Some("core 0 (CCD 0, slot 1)"));
+    }
+
+    #[test]
+    fn x3d_is_monitor_only_in_every_build() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x1A,
+            model: 0x44,
+            stepping: 0,
+            model_name: "AMD Ryzen Test 8-Core X3D Processor".into(),
+            cores: 8,
+        });
+        handle.clear_log();
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+        assert!(matches!(
+            module.write_knob(&ppt, 100),
+            Err(HwError::NotWritable)
+        ));
+        let samples = module.telemetry().expect("monitoring still works");
+        assert!(samples.iter().any(|s| s.metric.as_str() == "cpu.temp_c"));
+        assert!(samples.iter().any(|s| s.metric.as_str() == "cpu.package_w"));
+        assert!(
+            !handle
+                .log()
+                .iter()
+                .any(|c| matches!(c, SmuCall::Command { cmd, .. } if table::WRITE_COMMANDS.iter().any(|(_, w)| w == cmd)))
+        );
+    }
+
+    #[test]
+    fn a_model_name_without_ryzen_is_monitor_only() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x1A,
+            model: 0x44,
+            stepping: 0,
+            model_name: "AMD EPYC Test 8-Core Processor".into(),
+            cores: 8,
+        });
+        let module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).expect("module");
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
     }
 }

@@ -673,3 +673,159 @@ fn ryzen_without_driver_is_monitor_only() {
     assert_eq!(r.apply(CO, -5), Err(ApiError::MonitorOnly));
     assert!(write_calls(&r.handle).is_empty());
 }
+
+/// A rejected command as the real driver shows it: status OK, argument
+/// unchanged, nothing carried out.
+#[test]
+fn ryzen_resume_retries_when_the_driver_reports_rejects_as_ok() {
+    let mut r = Rig::standard();
+    r.goal(Goal::CoolPerformance);
+    r.apply("cpu.co.core3", -5).unwrap();
+    r.h.promote_candidate(r.now).unwrap();
+    r.h.prepare_for_sleep();
+    r.handle.driver_style(true);
+    r.handle.echo_reads(true);
+    r.handle.ignore_writes(true);
+    assert_eq!(r.h.resume_after_sleep(r.now), ReapplyOutcome::RetryLater);
+    assert!(r.h.reapply_pending());
+    assert!(!r.h.status().monitor_only);
+    r.handle.echo_reads(false);
+    r.handle.ignore_writes(false);
+    assert_eq!(
+        r.h.reapply(r.now + Duration::from_secs(1), false),
+        ReapplyOutcome::Done
+    );
+    assert!(!r.h.reapply_pending());
+}
+
+/// The SMU stops answering for a while: from the next write to core 0 on,
+/// `lies` commands of any kind come back as the driver shows a reject (status
+/// OK, argument unchanged, nothing carried out).
+struct DeadWindowFromCore0Write {
+    inner: FakeSmu,
+    lies: Arc<Mutex<usize>>,
+    started: bool,
+}
+
+type Acc<T> = Result<T, aituner_hw_ryzen_zen45::access::AccessError>;
+
+impl Backend for DeadWindowFromCore0Write {
+    fn identity(&self) -> Acc<aituner_hw_ryzen_zen45::access::CpuIdentity> {
+        self.inner.identity()
+    }
+    fn codename(&self) -> Acc<u32> {
+        self.inner.codename()
+    }
+    fn command(&mut self, m: Mailbox, c: u32, a: [u32; 6]) -> Acc<[u32; 6]> {
+        let mut lies = self.lies.lock().unwrap();
+        if *lies > 0 && (self.started || (c == table::CO_WRITE && a[0] >> 20 == 0)) {
+            self.started = true;
+            *lies -= 1;
+            return Ok(a);
+        }
+        drop(lies);
+        self.inner.command(m, c, a)
+    }
+    fn pm_table(&mut self) -> Acc<aituner_hw_ryzen_zen45::access::PmTable> {
+        self.inner.pm_table()
+    }
+    fn smn_read(&mut self, addr: u32) -> Acc<u32> {
+        self.inner.smn_read(addr)
+    }
+    fn tctl_c(&mut self) -> Acc<f64> {
+        self.inner.tctl_c()
+    }
+    fn core_freq_mhz(&mut self, cpu: u32) -> Acc<f64> {
+        self.inner.core_freq_mhz(cpu)
+    }
+    fn pause(&mut self, d: Duration) {
+        self.inner.pause(d);
+    }
+}
+
+fn plain_cfg(dir: &TempDir, boot: u32) -> HwdConfig {
+    HwdConfig {
+        state_dir: dir.path().join("state"),
+        runtime_dir: dir.path().join(format!("runtime{boot}")),
+        hardware_root: dir.path().join("hardware"),
+        ..Default::default()
+    }
+}
+
+fn plain_consent(cfg: &HwdConfig) {
+    Store::open(&cfg.state_dir)
+        .unwrap()
+        .write_json(
+            store::CONSENT,
+            &ConsentFile {
+                text_version: RISK_TEXT_VERSION,
+                accepted_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn ryzen_core_zero_restore_is_never_verified_by_a_rejected_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = plain_cfg(&dir, 1);
+    plain_consent(&cfg);
+    let (fake, _) = FakeSmu::new();
+    let mut observer = fake.clone();
+    let lies = Arc::new(Mutex::new(0));
+    let module = RyzenModule::new(
+        Box::new(DeadWindowFromCore0Write {
+            inner: fake,
+            lies: lies.clone(),
+            started: false,
+        }),
+        Ok(cores()),
+        None,
+    )
+    .unwrap();
+    let mut h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, Instant::now()).unwrap();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&[ch(CO, -5)], Instant::now()).unwrap();
+    // The window starts with the write that restores core 0 and covers the next read.
+    *lies.lock().unwrap() = 2;
+    let reverted = h.revert_to_lkg(RevertReason::Requested);
+    let out = observer
+        .command(Mailbox::Rsmu, table::CO_READ, [0; 6])
+        .unwrap();
+    let chip = smu::decode_co(out[0]);
+    let told = h
+        .knobs()
+        .into_iter()
+        .find(|k| k.spec.id == id(CO))
+        .unwrap()
+        .current;
+    assert!(
+        reverted.is_err() || told == chip,
+        "{reverted:?}: hwd says {told}, chip holds {chip}"
+    );
+}
+
+#[test]
+fn ryzen_x3d_with_consent_sends_no_write_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = plain_cfg(&dir, 1);
+    plain_consent(&cfg);
+    let (fake, handle) = FakeSmu::new();
+    let mut cpu = fake.identity().unwrap();
+    cpu.model_name = "AMD Ryzen Test 8-Core X3D Processor".into();
+    handle.set_identity(cpu);
+    let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
+    let mut h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, Instant::now()).unwrap();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    assert!(h.knobs().is_empty());
+    assert!(h.status().monitor_only);
+    assert_eq!(
+        h.apply_candidate(&[ch(BOOST, 5000)], Instant::now()),
+        Err(ApiError::MonitorOnly)
+    );
+    assert!(
+        write_calls(&handle).is_empty(),
+        "{:?}",
+        write_calls(&handle)
+    );
+}

@@ -31,6 +31,7 @@ struct FakeState {
     present: bool,
     ignore_writes: bool,
     echo_reads: bool,
+    driver_style: bool,
     busy_remaining: usize,
     timeout_remaining: usize,
     fail_smn: bool,
@@ -119,6 +120,7 @@ impl FakeSmu {
             present: true,
             ignore_writes: false,
             echo_reads: false,
+            driver_style: false,
             busy_remaining: 0,
             timeout_remaining: 0,
             fail_smn: false,
@@ -157,6 +159,12 @@ impl FakeSmuHandle {
 
     pub fn echo_reads(&self, echo: bool) {
         lock(&self.state).echo_reads = echo;
+    }
+
+    /// Answers a busy or timed-out command like the real driver does: status
+    /// OK, the argument registers unchanged, and the command not carried out.
+    pub fn driver_style(&self, on: bool) {
+        lock(&self.state).driver_style = on;
     }
 
     pub fn busy_for(&self, count: usize) {
@@ -305,6 +313,9 @@ impl Backend for FakeSmu {
 
         if st.busy_remaining > 0 {
             st.busy_remaining -= 1;
+            if st.driver_style {
+                return Ok(args);
+            }
             return Err(AccessError::Status {
                 mailbox,
                 cmd,
@@ -313,6 +324,9 @@ impl Backend for FakeSmu {
         }
         if st.timeout_remaining > 0 {
             st.timeout_remaining -= 1;
+            if st.driver_style {
+                return Ok(args);
+            }
             return Err(AccessError::Status {
                 mailbox,
                 cmd,
@@ -329,6 +343,9 @@ impl Backend for FakeSmu {
                 let ccd = (args[0] >> 28) & 0xF;
                 let slot = (args[0] >> 20) & 0xF;
                 if is_slot_disabled(&st, ccd, slot) {
+                    if st.driver_style {
+                        return Ok(args);
+                    }
                     return Err(AccessError::Status {
                         mailbox,
                         cmd,
@@ -337,7 +354,8 @@ impl Backend for FakeSmu {
                 }
                 let val = st.co.get(&(ccd, slot)).copied().unwrap_or(0);
                 let mut out = args;
-                out[0] = u32::from((val as i16) as u16);
+                // The driver returns the 16-bit margin sign-extended to 32 bits.
+                out[0] = i32::from(val as i16) as u32;
                 Ok(out)
             }
             (Mailbox::Rsmu, CO_WRITE) => {

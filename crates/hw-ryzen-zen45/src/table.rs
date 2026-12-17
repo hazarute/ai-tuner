@@ -51,6 +51,20 @@ pub const NEVER_SENT: &[(Mailbox, u32)] = &[
     (Mailbox::Mp1, 0x3F),
 ];
 
+/// The only commands the module sends: the reads and the six writes in use.
+/// Everything else, including write numbers this list does not name, is
+/// refused by [`crate::smu::send`].
+pub const ALLOWED_COMMANDS: &[(Mailbox, u32)] = &[
+    (Mailbox::Rsmu, CO_READ),
+    (Mailbox::Rsmu, CO_WRITE),
+    (Mailbox::Rsmu, BOOST_READ),
+    (Mailbox::Rsmu, BOOST_WRITE),
+    (Mailbox::Rsmu, PPT_WRITE),
+    (Mailbox::Rsmu, TDC_WRITE),
+    (Mailbox::Rsmu, EDC_WRITE),
+    (Mailbox::Rsmu, TCTL_WRITE),
+];
+
 /// Write commands plus all [`NEVER_SENT`] commands.
 pub const WRITE_COMMANDS: &[(Mailbox, u32)] = &[
     (Mailbox::Rsmu, CO_WRITE),
@@ -327,5 +341,55 @@ mod tests {
         let all = Verified::all();
         assert!(all.co && all.boost_down && all.boost_up && all.power_limits && all.temp_limit);
         assert_eq!(all.pm_versions.len(), 6);
+    }
+
+    #[test]
+    fn core_disable_fuse_addresses_are_pinned() {
+        assert_eq!(core_disable_fuse(Family::GraniteRidge, 0), 0x304A_03DC);
+        assert_eq!(core_disable_fuse(Family::GraniteRidge, 1), 0x324A_03DC);
+        assert_eq!(core_disable_fuse(Family::Raphael, 0), 0x3008_1CD0);
+        assert_eq!(core_disable_fuse(Family::Raphael, 1), 0x3208_1CD0);
+        assert_eq!(CCD_FUSE_PRESENT, 0x5D3BC);
+        assert_eq!(CCD_FUSE_DOWN_EXT, 0x5D3C0);
+    }
+
+    #[test]
+    fn command_lists_are_pinned() {
+        let writes = [
+            (Mailbox::Rsmu, 0x06),
+            (Mailbox::Rsmu, 0x70),
+            (Mailbox::Rsmu, 0x56),
+            (Mailbox::Rsmu, 0x57),
+            (Mailbox::Rsmu, 0x58),
+            (Mailbox::Rsmu, 0x59),
+        ];
+        let reads = [(Mailbox::Rsmu, 0xD5), (Mailbox::Rsmu, 0x6E)];
+        let mut allowed: Vec<_> = writes.iter().chain(&reads).copied().collect();
+        allowed.sort_by_key(|&(m, c)| (m as u8, c));
+        let mut listed = ALLOWED_COMMANDS.to_vec();
+        listed.sort_by_key(|&(m, c)| (m as u8, c));
+        assert_eq!(listed, allowed);
+
+        for w in writes {
+            assert!(is_write_command(w.0, w.1), "{w:?}");
+        }
+        for r in reads {
+            assert!(!is_write_command(r.0, r.1), "{r:?}");
+        }
+        let never = [
+            (Mailbox::Rsmu, 0x6D),
+            (Mailbox::Rsmu, 0x5B),
+            (Mailbox::Mp1, 0x2F),
+            (Mailbox::Mp1, 0x3E),
+            (Mailbox::Mp1, 0x3C),
+            (Mailbox::Mp1, 0x3D),
+            (Mailbox::Mp1, 0x3F),
+        ];
+        assert_eq!(NEVER_SENT, never);
+        for n in never {
+            assert!(is_write_command(n.0, n.1), "{n:?}");
+            assert!(!ALLOWED_COMMANDS.contains(&n), "{n:?}");
+        }
+        assert_eq!(WRITE_COMMANDS.len(), writes.len() + never.len());
     }
 }

@@ -204,8 +204,30 @@ fn fallback_single_ccd(cores: &[CoreInfo], fuse_err: &str) -> Result<Vec<CoreAdd
         .collect())
 }
 
+/// Why [`probe_slots`] did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotProbeError {
+    /// The SMU did not answer (busy, timed out, or did not process the
+    /// command); asking again later may pass.
+    NotReady(String),
+    /// A slot behaved differently from what the fuses say.
+    Mismatch(String),
+}
+
+impl std::fmt::Display for SlotProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotReady(m) | Self::Mismatch(m) => f.write_str(m),
+        }
+    }
+}
+
+fn is_busy(status: SmuStatus) -> bool {
+    matches!(status, SmuStatus::RejectedBusy | SmuStatus::Timeout)
+}
+
 /// Probes all 8 slots on any harvested CCD (`disabled_mask != 0`) with read-only `CO_READ`.
-pub fn probe_slots(b: &mut dyn Backend, fuses: &FuseMap) -> Result<(), String> {
+pub fn probe_slots(b: &mut dyn Backend, fuses: &FuseMap) -> Result<(), SlotProbeError> {
     for &(ccd, disabled_mask) in &fuses.ccds {
         if disabled_mask == 0 {
             continue;
@@ -218,32 +240,45 @@ pub fn probe_slots(b: &mut dyn Backend, fuses: &FuseMap) -> Result<(), String> {
 
             if is_disabled {
                 match res {
-                    Err(AccessError::Status { status, .. })
-                        if !matches!(status, SmuStatus::RejectedBusy | SmuStatus::Timeout) => {}
+                    Err(AccessError::Status { status, .. }) if !is_busy(status) => {}
                     Ok(out) if smu::echo_suspect(arg, out[0]) => {}
+                    // The argument word of slot 0 of CCD 0 is 0, so the
+                    // driver's answer to a rejected read (the argument,
+                    // unchanged) is a 0 there.
+                    Ok(out) if arg == 0 && out[0] == 0 => {}
                     Ok(_) => {
-                        return Err(format!(
+                        return Err(SlotProbeError::Mismatch(format!(
                             "disabled slot (CCD {ccd}, slot {slot}) unexpectedly responded to CO_READ"
-                        ));
+                        )));
+                    }
+                    Err(AccessError::Status { .. }) => {
+                        return Err(SlotProbeError::NotReady(format!(
+                            "slot probe on disabled (CCD {ccd}, slot {slot}): SMU busy"
+                        )));
                     }
                     Err(err) => {
-                        return Err(format!(
+                        return Err(SlotProbeError::Mismatch(format!(
                             "slot probe failed on disabled (CCD {ccd}, slot {slot}): {err}"
-                        ));
+                        )));
                     }
                 }
             } else {
                 match res {
                     Ok(out) if !smu::echo_suspect(arg, out[0]) => {}
                     Ok(_) => {
-                        return Err(format!(
+                        return Err(SlotProbeError::NotReady(format!(
                             "enabled slot (CCD {ccd}, slot {slot}) echoed CO_READ argument"
-                        ));
+                        )));
+                    }
+                    Err(AccessError::Status { status, .. }) if is_busy(status) => {
+                        return Err(SlotProbeError::NotReady(format!(
+                            "enabled slot (CCD {ccd}, slot {slot}) CO_READ: SMU busy"
+                        )));
                     }
                     Err(err) => {
-                        return Err(format!(
+                        return Err(SlotProbeError::Mismatch(format!(
                             "enabled slot (CCD {ccd}, slot {slot}) failed CO_READ: {err}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -261,7 +296,7 @@ pub fn co_label(n: u32, addr: CoreAddr) -> String {
 mod tests {
     use super::*;
     use crate::fake::{FakeSmu, SmuCall};
-    use crate::table::{CCD_FUSE_DOWN_EXT, CCD_FUSE_PRESENT, CO_READ, core_disable_fuse};
+    use crate::table::{CCD_FUSE_DOWN_EXT, CCD_FUSE_PRESENT, CO_READ, CO_WRITE, core_disable_fuse};
 
     fn make_core(index: u32, core_id: u32, l3_id: Option<u32>) -> CoreInfo {
         CoreInfo {
@@ -361,6 +396,55 @@ mod tests {
         handle2.set_disabled_slots(0, 0b0000_0001);
         handle2.timeout_for(4);
         assert!(probe_slots(&mut fake2, &fuses).is_err());
+    }
+
+    #[test]
+    fn slot_zero_fused_off_passes_the_probe_with_the_drivers_reject_form() {
+        let fuses = FuseMap {
+            ccds: vec![(0, 0b0000_0001)],
+        };
+        // The driver answers a rejected read with status OK and the argument
+        // unchanged, which is a 0 for slot 0 of CCD 0.
+        let (mut fake, handle) = FakeSmu::new();
+        handle.driver_style(true);
+        handle.set_disabled_slots(0, 0b0000_0001);
+        assert_eq!(probe_slots(&mut fake, &fuses), Ok(()));
+    }
+
+    #[test]
+    fn probe_slots_tells_not_ready_from_mismatch() {
+        let fuses = FuseMap {
+            ccds: vec![(0, 0b0000_0001)],
+        };
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_disabled_slots(0, 0b0000_0001);
+        handle.busy_for(4);
+        assert!(matches!(
+            probe_slots(&mut fake, &fuses),
+            Err(SlotProbeError::NotReady(_))
+        ));
+
+        let (mut fake2, handle2) = FakeSmu::new();
+        handle2.set_disabled_slots(0, 0b0000_0001);
+        handle2.force_slot_ok(0, 0, true);
+        fake2
+            .command(
+                Mailbox::Rsmu,
+                CO_WRITE,
+                [
+                    smu::co_write_arg(CoreAddr { ccd: 0, slot: 0 }, -5),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap();
+        assert!(matches!(
+            probe_slots(&mut fake2, &fuses),
+            Err(SlotProbeError::Mismatch(_))
+        ));
     }
 
     #[test]

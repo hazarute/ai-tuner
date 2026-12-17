@@ -15,7 +15,8 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "aituner-ryzen-probe",
     version,
-    about = "Read-only AMD Ryzen SMU diagnostic probe"
+    about = "Read-only AMD Ryzen SMU diagnostic probe",
+    after_help = "Stop aituner-hwd first. The ryzen_smu driver has one shared argument buffer, so a probe that runs beside the daemon can change what the daemon's command carries."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -121,6 +122,13 @@ mod tests {
 
         assert!(Cli::try_parse_from(["aituner-ryzen-probe", "write"]).is_err());
         assert!(Cli::try_parse_from(["aituner-ryzen-probe"]).is_err());
+    }
+
+    #[test]
+    fn probe_help_says_to_stop_the_daemon_first() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Stop aituner-hwd first"), "{help}");
     }
 
     #[test]

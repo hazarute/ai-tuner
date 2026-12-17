@@ -2,9 +2,9 @@
 
 use serde::Serialize;
 
-use crate::access::{Backend, Mailbox};
+use crate::access::{AccessError, Backend, Mailbox};
 use crate::cores::{self, CoreAddr, CoreInfo, FuseMap};
-use crate::module::{CO_HW_MAX, CO_HW_MIN};
+use crate::module::{CO_HW_MAX, CO_HW_MIN, writes_allowed};
 use crate::smu;
 use crate::table::{self, PmLayout, Verified};
 
@@ -169,7 +169,23 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
 
     let codename = backend.codename().map_err(|e| e.to_string());
 
-    let pm_res = backend.pm_table();
+    // SMU commands, SMN reads and PM table reads go to the driver only on a
+    // CPU this module knows and whose driver codename matches: on any other
+    // part the meaning of these numbers is not known.
+    let skip_reason: Option<String> = match (&identity_res, family_opt, &codename) {
+        (Err(e), _, _) => Some(format!("not read: CPU identity unreadable ({e})")),
+        (Ok(id), None, _) => Some(format!(
+            "not read: unsupported CPUID family {:#x} model {:#x}",
+            id.family, id.model
+        )),
+        (Ok(_), Some(fam), Ok(c)) if *c == fam.codename() => None,
+        (Ok(_), Some(_), _) => Some("not read: driver missing or codename mismatch".into()),
+    };
+
+    let pm_res = match &skip_reason {
+        Some(reason) => Err(AccessError::NotPresent(reason.clone())),
+        None => backend.pm_table(),
+    };
     let pm_version = pm_res
         .as_ref()
         .map(|pm| pm.version)
@@ -207,12 +223,18 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         })
         .map_err(ToString::to_string);
 
-    let present_raw = backend
-        .smn_read(table::CCD_FUSE_PRESENT)
-        .map_err(|e| e.to_string());
-    let down_ext_raw = backend
-        .smn_read(table::CCD_FUSE_DOWN_EXT)
-        .map_err(|e| e.to_string());
+    let present_raw = match &skip_reason {
+        Some(reason) => Err(reason.clone()),
+        None => backend
+            .smn_read(table::CCD_FUSE_PRESENT)
+            .map_err(|e| e.to_string()),
+    };
+    let down_ext_raw = match &skip_reason {
+        Some(reason) => Err(reason.clone()),
+        None => backend
+            .smn_read(table::CCD_FUSE_DOWN_EXT)
+            .map_err(|e| e.to_string()),
+    };
     let mut core_disable_raw = Vec::new();
     if let (Ok(p), Ok(d), Some(fam)) = (&present_raw, &down_ext_raw, family_opt)
         && *p != 0xFFFF_FFFF
@@ -237,9 +259,10 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         core_disable: core_disable_raw,
     };
 
-    let fuse_map_res: Result<FuseMap, String> = match family_opt {
-        Some(fam) => cores::read_fuse_map(backend, fam),
-        None => Err("CPU family unknown; cannot read per-CCD fuses".into()),
+    let fuse_map_res: Result<FuseMap, String> = match (&skip_reason, family_opt) {
+        (None, Some(fam)) => cores::read_fuse_map(backend, fam),
+        (Some(reason), _) => Err(reason.clone()),
+        (None, None) => Err("CPU family unknown; cannot read per-CCD fuses".into()),
     };
     let fuses_decoded = fuse_map_res
         .as_ref()
@@ -271,6 +294,7 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         .map_err(ToString::to_string);
 
     let mapped_cores_res: Result<Vec<(u32, CoreAddr)>, String> = match cores {
+        _ if skip_reason.is_some() => Err(skip_reason.clone().unwrap_or_default()),
         Err(e) => Err(e.to_string()),
         Ok([]) => Err("topology reports zero cores".into()),
         Ok(core_list) => {
@@ -307,7 +331,7 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         }
         Ok(fm) => match cores::probe_slots(backend, fm) {
             Ok(()) => SlotProbeStatus::Passed,
-            Err(e) => SlotProbeStatus::Failed(e),
+            Err(e) => SlotProbeStatus::Failed(e.to_string()),
         },
     };
 
@@ -346,6 +370,11 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         Some("co (unverified)".into())
     } else if x3d == Some(true) {
         Some("co (X3D)".into())
+    } else if identity_res
+        .as_ref()
+        .is_ok_and(|id| !writes_allowed(&id.model_name))
+    {
+        Some("co (model name is not a Ryzen model)".into())
     } else if let Err(e) = cores {
         Some(format!("co (topology unavailable: {e})"))
     } else if cores.is_ok_and(<[CoreInfo]>::is_empty) {
@@ -379,9 +408,12 @@ pub fn probe_report(backend: &mut dyn Backend, cores: Result<&[CoreInfo], &str>)
         Vec::new()
     };
 
-    let boost_mhz = smu::send(backend, Mailbox::Rsmu, table::BOOST_READ, [0; 6])
-        .map(|out| out[0])
-        .map_err(|e| e.to_string());
+    let boost_mhz = match &skip_reason {
+        Some(reason) => Err(reason.clone()),
+        None => smu::send(backend, Mailbox::Rsmu, table::BOOST_READ, [0; 6])
+            .map(|out| out[0])
+            .map_err(|e| e.to_string()),
+    };
 
     let tctl_c = backend.tctl_c().map_err(|e| e.to_string()).and_then(|v| {
         if v.is_finite() {
@@ -447,7 +479,18 @@ mod tests {
         assert_eq!(report.co_labels.len(), 8);
         assert_eq!(report.co_labels[0], "core 0 (CCD 0, slot 0)");
 
-        for call in handle.log() {
+        let log = handle.log();
+        assert!(
+            log.iter().any(|c| matches!(
+                c,
+                SmuCall::Command {
+                    cmd: table::CO_READ,
+                    ..
+                }
+            )),
+            "the probe must have read something on a supported CPU: {log:?}"
+        );
+        for call in log {
             if let SmuCall::Command { mailbox, cmd, .. } = call {
                 assert!(
                     !WRITE_COMMANDS.contains(&(mailbox, cmd)),
@@ -455,6 +498,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn probe_on_unsupported_family_touches_neither_smu_nor_smn() {
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x19,
+            model: 0x21,
+            stepping: 0,
+            model_name: "Unsupported 8-Core".into(),
+            cores: 8,
+        });
+        handle.set_codename(12);
+        let cores = make_cores(8, Some(0));
+        let report = probe_report(&mut fake, Ok(&cores));
+        assert!(report.family.is_err());
+        assert!(handle.log().is_empty(), "{:?}", handle.log());
+        assert!(report.co_reads.is_err());
+        assert!(report.boost_mhz.is_err());
+        assert!(report.fuses_raw.present.is_err());
+        assert!(report.pm_version.is_err());
+        let reason = report.co_closed_reason.as_deref().unwrap();
+        assert!(reason.contains("unsupported cpu family"), "{reason}");
+    }
+
+    #[test]
+    fn probe_with_wrong_codename_touches_neither_smu_nor_smn() {
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_codename(99);
+        let cores = make_cores(8, Some(0));
+        let report = probe_report(&mut fake, Ok(&cores));
+        assert_eq!(report.codename, Ok(99));
+        assert!(handle.log().is_empty(), "{:?}", handle.log());
+        assert!(report.co_reads.is_err());
+        assert!(report.boost_mhz.is_err());
+        assert!(report.pm_limits.is_err());
+        assert!(report.fuses_decoded.is_err());
+    }
+
+    #[test]
+    fn probe_names_a_non_ryzen_model_as_closed() {
+        let (mut fake, handle) = FakeSmu::new();
+        handle.set_identity(CpuIdentity {
+            family: 0x1A,
+            model: 0x44,
+            stepping: 0,
+            model_name: "AMD EPYC Test 8-Core Processor".into(),
+            cores: 8,
+        });
+        let cores = make_cores(8, Some(0));
+        let report = probe_report(&mut fake, Ok(&cores));
+        assert!(report.co_labels.is_empty());
+        assert!(
+            report
+                .co_closed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("not a Ryzen"))
+        );
     }
 
     #[test]
