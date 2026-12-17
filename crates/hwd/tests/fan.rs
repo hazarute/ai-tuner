@@ -279,3 +279,35 @@ fn overheated_curve_leaves_factory_usable_after_a_restart() {
     h.factory_reset().unwrap();
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
 }
+
+#[test]
+fn restore_is_accepted_when_the_next_point_became_hotter_meanwhile() {
+    let board = Board::new();
+    let mut h = board.slowed();
+    // Another program moves the later points up: the floor of the point
+    // that was slowed is now far above its factory value.
+    board.write("pwm2_auto_point5_temp", "85000");
+    board.write("pwm2_auto_point4_temp", "80000");
+    board.write("pwm2_auto_point3_temp", "78000");
+    let seq = h.status().last_event_seq;
+    board.write("temp1_input", "98000");
+    for n in 1..4 {
+        h.tick(Instant::now() + Duration::from_secs(n));
+    }
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    assert!(!h.status().monitor_only);
+    let kinds: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::RevertFailed { .. })),
+        "{kinds:?}"
+    );
+    assert!(kinds.iter().any(|k| matches!(
+        k,
+        EventKind::CoolingRestored {
+            emergency: CoolingEmergency::Overheat,
+            ..
+        }
+    )));
+}

@@ -190,14 +190,20 @@ impl HwModule for FanModule {
         let offered = self.knobs.iter().find(|k| &k.id == id);
         let floor = floor_pwm(next.temp_c, point.factory_stops)
             .max(offered.map_or(PWM_FULL, |k| k.safe_min));
-        if !(floor..=PWM_FULL).contains(&value) {
-            return Err(HwError::Device(format!(
-                "value {value} outside {floor}..={PWM_FULL} for {id}"
-            )));
-        }
         let path = chip
             .dir
             .join(sysfs::point_pwm_file(point.channel, point.point));
+        // A write at least as fast as what the point holds now is always
+        // accepted: it cannot slow the fan, and it is how factory comes
+        // back when the next point has become hotter since.
+        let holds = sysfs::read_int(&path).map_err(io_error)?;
+        let not_slower = i64::from(value) >= holds;
+        let wanted = if not_slower { 0 } else { floor };
+        if !(wanted..=PWM_FULL).contains(&value) {
+            return Err(HwError::Device(format!(
+                "value {value} outside {wanted}..={PWM_FULL} for {id}"
+            )));
+        }
         // The file must exist already: nothing is ever created.
         OpenOptions::new()
             .write(true)
@@ -394,6 +400,33 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_whose_speeds_fall_anywhere_is_read_only() {
+        // Falling in the middle, where a chip that interpolates would drop
+        // the fan far below the floor of the point before it.
+        assert_read_only(&nct(&[
+            (30, 255),
+            (50, 40),
+            (60, 255),
+            (70, 255),
+            (75, 255),
+        ]));
+        // Falling at the very end.
+        assert_read_only(&nct(&[
+            (30, 90),
+            (50, 110),
+            (60, 150),
+            (75, 200),
+            (85, 100),
+        ]));
+    }
+
+    #[test]
+    fn a_flat_stretch_of_speeds_is_writable() {
+        let tree = nct(&[(30, 90), (50, 90), (60, 150), (85, 255)]);
+        assert!(module(&tree).writable());
+    }
+
+    #[test]
     fn fewer_than_three_points_are_read_only() {
         assert_read_only(&nct(&[(40, 200), (85, 255)]));
     }
@@ -470,6 +503,34 @@ mod tests {
         ));
         assert_eq!(tree.read(&point_file(1)).trim(), "90");
         module.write_knob(&knob, 77).unwrap();
+    }
+
+    #[test]
+    fn a_write_at_least_as_fast_as_the_point_holds_is_always_accepted() {
+        let tree = nct(&CURVE);
+        let mut module = module(&tree);
+        let knob = id("fan.nct6799.pwm2_point1");
+        // The point was slowed, then another program made the next point
+        // hotter: the floor is now above the factory value of 90.
+        module.write_knob(&knob, 70).unwrap();
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point2_temp", "80000\n");
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point3_temp", "82000\n");
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point4_temp", "84000\n");
+        // Slower than it holds and under the floor: refused.
+        assert!(matches!(
+            module.write_knob(&knob, 69),
+            Err(HwError::Device(_))
+        ));
+        assert_eq!(tree.read(&point_file(1)).trim(), "70");
+        // Factory (faster than the 70 it holds) and the same value: accepted.
+        module.write_knob(&knob, 70).unwrap();
+        module.write_knob(&knob, 90).unwrap();
+        assert_eq!(tree.read(&point_file(1)).trim(), "90");
+        // Still within the hardware range.
+        assert!(matches!(
+            module.write_knob(&knob, 256),
+            Err(HwError::Device(_))
+        ));
     }
 
     #[test]
