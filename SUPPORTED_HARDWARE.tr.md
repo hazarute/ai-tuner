@@ -6,12 +6,12 @@
 
 > **Durum ve güvenlik bildirimi:** Henüz gerçek donanımda normal derlemeyle uçtan uca bir ayar denemesi yapılmadı. Gerçek donanımda ayarlamayı denenmiş, kararlı ya da güvenli saymayın.
 >
-> `aituner-hwd`, `aituner-hwctl accept-risk` ile kaydedilmiş açık risk onayı olmadan gerçek donanıma hiçbir şey yazmaz. Yalnızca **iki istisna**, risk onayı olmadan yalnızca saklanan fabrika değerlerini yazabilir:
+> `aituner-hwd`, `aituner-hwctl accept-risk` ile kaydedilmiş açık risk onayı olmadan gerçek donanıma hiçbir ayar değeri yazmaz. (İsteğe bağlı donanım bekçisi anahtarı `aituner-hwctl watchdog on` bir ayar değeri değildir ve bu onayı gerektirmez.) Yalnızca **iki istisna**, risk onayı olmadan yalnızca saklanan fabrika değerlerini yazabilir:
 >
 > 1. `aituner-hwctl factory-reset`
-> 2. **Ölçülmüş** bir aşırı ısınma durumunda soğutma düğmelerinin saklanan fabrika değerlerine döndürülmesi (okunamayan sıcaklık bu istisnadan yararlanmaz).
+> 2. **Ölçülmüş** bir aşırı ısınma durumunda fabrikadan yavaş çalışan soğutma düğmelerinin saklanan fabrika değerlerine döndürülmesi (okunamayan sıcaklık bu istisnadan yararlanmaz).
 
-Donanım desteği işlemci ailesi, düğme ailesi ve algılayıcı çip başına açılır. **Listede olmayan donanım yalnız izlenir.**
+Donanım desteği işlemci ailesi, düğme ailesi ve algılayıcı çip başına açılır. **Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur** (ondan sıcaklık, hız ya da güç alınmaz ve kendi sıcaklık sınırı olmaz). **Anakart fan eğrilerine ayrıca karar verilir**: işlemcisi listede olmayan bir bilgisayarda, aşağıdaki koşulları sağlayan bir fan eğrisi yazılabilir kalır ve yalnızca her eğrinin izlediği algılayıcı izlenir (bkz. fan bölümü).
 
 ## İşletim sistemi
 
@@ -26,12 +26,11 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 
 `ryzen_smu` `codename` `23` gerektirir.
 
-- **X3D olmayan modeller — varsayılan derlemelerde açık yazma yolları:**
-  - **Çekirdek başına Curve Optimizer (`cpu.co.coreN`):** yalnızca işletim sistemi işlemci topolojisi SMU CCD ve çekirdek-devre-dışı sigorta (fuse) haritasıyla eşleştiğinde (herhangi bir etkin CCD'de devre dışı çekirdek yuvası varsa yuva yoklaması da geçtiğinde) ve tüm çekirdekler donanım aralığında (`-50`..=`+50`) okunabildiğinde sunulur.
-  - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`):** temiz açılışta okunan fabrika değerinin altına düşürülebilir (ve en çok fabrika değerine geri çıkarılabilir); hiçbir zaman fabrikanın üstüne çıkarılmaz (boost sınırı donanım aralığında `2000`..=`6500` MHz okunabildiğinde sunulur).
-- **Granite Ridge X3D modelleri (model adı `X3D` içerir):**
-  - **Curve Optimizer (`cpu.co.coreN`) kapalıdır** (sunulmaz).
-  - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`, hiçbir zaman fabrika üstü değil):** mevcut kod tarafından `ryzen_smu` sürücüsü mevcut olduğunda (`codename` `23`) ve boost sınırı donanım aralığında (`2000`..=`6500` MHz) okunabildiğinde sunulur.
+- **X3D olmayan modeller (model adı `Ryzen` içerir ve `X3D` içermez) — varsayılan derlemelerde açık yazma yolları:**
+  - **Çekirdek başına Curve Optimizer (`cpu.co.coreN`):** işletim sistemi işlemci topolojisi SMU CCD ve çekirdek-devre-dışı sigorta (fuse) haritasıyla eşleştiğinde (herhangi bir etkin CCD'de devre dışı çekirdek yuvası varsa yuva yoklaması da geçtiğinde) ve tüm çekirdekler donanım aralığında (`-50`..=`+50`) okunabildiğinde sunulur. Sigorta haritası okunamıyorsa, tek tam 8 çekirdekli CCD'ye sahip bir işlemcide Curve Optimizer yine sunulur ve işletim sisteminin çekirdek numaraları kullanılır; sigorta haritası okunabilip topolojiyle çelişiyorsa Curve Optimizer kapalı kalır. Ayarlanabilen aralık okunabilen aralıktan dardır: `-40`..=`+10`. Fabrika değeri bu aralığın dışında olan çekirdek sunulmaz.
+  - **Yalnızca aşağı yönde boost hız sınırı (`cpu.boost_limit_mhz`):** temiz açılışta okunan fabrika değerinin altına düşürülebilir (ve en çok fabrika değerine geri çıkarılabilir); hiçbir zaman fabrikanın üstüne çıkarılmaz (boost sınırı donanım aralığında `2000`..=`6500` MHz okunabildiğinde sunulur; ayarlanabilen en düşük değer `3000` MHz'dir ve fabrika değeri `3000`..=`6500` MHz dışındaysa düğme kapanır).
+  - SMU bir okumayı işlemezse (isteği değişmeden geri verir ya da boost sınırını `0` döndürür), modül yeniden sorar ve sonra hata yerine "hazır değil" bildirir. İlk CCD'nin ilk çekirdeği için `0` Curve Optimizer değeri yalnızca SMU'nun yanıt verdiği gösterildiği sürece sayılır.
+- **Granite Ridge X3D modelleri (model adı `X3D` içerir) ve adında `Ryzen` geçmeyen her model: her derlemede yalnız izleme** (isteğe bağlı elle deneme derlemesi dahil). **Nedeni:** bu parçaların yazma yolu gerçek donanımda ölçülmedi. Orada hiçbir şey sunulmaz ya da yazılmaz (Curve Optimizer, boost, güç ya da sıcaklık sınırı yok); sıcaklık, hız ve güç okunur.
 - **Varsayılan derlemelerde kapalı olanlar (yazma yolları henüz gerçek donanımda ölçülmedi):**
   - `cpu.boost_limit_mhz` değerini fabrikanın üstüne çıkarma
   - Güç ve akım sınırlarını düşürme (`cpu.ppt_w` / PPT, `cpu.tdc_a` / TDC, `cpu.edc_a` / EDC)
@@ -47,6 +46,8 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 - **Yalnız izleme** (yalnızca telemetri; hiçbir yazma yolu açık değildir).
 - **Nedeni:** SMU yazma komut yolları ve PM tablosu yerleşimleri henüz gerçek donanımda ölçülmedi.
 
+`aituner-ryzen-probe` tanılama aracı SMU'ya komut gönderir ve sigorta yazmaçlarını yalnızca bu modülün tanıdığı ve sürücü kod adı eşleşen bir işlemcide okur; başka bir parçada neden hiçbir şey okumadığını bildirir. Çalıştırmadan önce `aituner-hwd` durdurulmalıdır: sürücünün tek bir ortak argüman tamponu vardır.
+
 ## Anakart fanları (`aituner-hw-hwmon-fan`, Linux `hwmon`)
 
 - **Yazılabilir fan eğrileri:** yalnızca Nuvoton Smart Fan IV algılayıcı çipleri:
@@ -55,12 +56,16 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
     - algılayıcı çip adı sistemde benzersizse (aynı `name` değerini paylaşan çipler, `hwmon` dizin numaraları açılışlar arasında değişebildiği için salt okunur kalır),
     - kanal otomatik çok noktalı eğri kipindeyse (`pwmN_enable = 5`),
     - okunabilir bir sıcaklık kaynağına sahipse (`pwmN_temp_sel`, okunabilir bir `tempM_input` dosyasına işaret ediyorsa),
-    - eğride azalmayan sıcaklıklara sahip en az 3 nokta varsa ve
-    - tüm ara eğri noktası PWM dosyaları (`pwmN_auto_point1_pwm` ile `pwmN_auto_point(L-1)_pwm` arası) sahip tarafından yazılabiliyorsa.
+    - eğride azalmayan sıcaklıklara sahip en az 3 nokta varsa,
+    - fabrika eğrisinin fan hızları bir noktadan ötekine hiçbir yerde düşmüyorsa (hızı herhangi bir yerde düşen eğri salt okunurdur) ve
+    - son noktanınki dışındaki tüm eğri noktası PWM dosyaları (`L` noktalı bir eğri için `pwmN_auto_point1_pwm` ile `pwmN_auto_point(L-1)_pwm` arası) sahip tarafından yazılabiliyorsa.
   - **Yazma sınırları ve güvenlik:**
-    - Yalnızca ara eğri noktalarının PWM değerleri (`1..N-1`) yazılır. Son eğri noktası, fan denetim kipi, sıcaklık kaynağı, nokta sıcaklıkları ve elle PWM değeri hiçbir zaman değiştirilmez.
-    - Sonraki noktanın sıcaklığına göre sıcaklık tabanlı bir en düşük hız tabanı (`floor_pwm`) uygulanır (sıfır devir durdurmaya yalnızca fabrika eğrisinin zaten durduğu ve sonraki noktanın sıcaklığının en çok 45 °C olduğu eğri noktalarında izin verilir).
-    - Ölçülmüş bir aşırı ısınma durumunda soğutma düğmeleri saklanan fabrika değerlerine döndürülür (risk onayı olmadan bile).
+    - Yalnızca son nokta dışındaki her eğri noktasının PWM değeri yazılır. Son eğri noktası, fan denetim kipi, sıcaklık kaynağı, nokta sıcaklıkları ve elle PWM değeri hiçbir zaman değiştirilmez.
+    - Sonraki noktanın sıcaklığına göre sıcaklık tabanlı bir en düşük hız tabanı (`floor_pwm`) uygulanır. Noktanın şu anda tuttuğundan yavaş olmayan bir yazma her zaman kabul edilir; böylece sonraki nokta ısınmış olsa bile fabrika değeri geri yazılabilir. Sıfır devir durdurmaya yalnızca modül başlarken `0` tutan ve sonraki noktasının sıcaklığı en çok 45 °C olan eğri noktalarında izin verilir (yeniden başlatmadan önce başka bir programın yazdığı durdurma, fabrika durdurması sayılır).
+    - Fabrika değeri tabanın altında olan nokta olduğu gibi bırakılır ve sunulmaz.
+    - Ölçülmüş bir aşırı ısınma durumunda fabrikadan yavaş çalışan soğutma düğmeleri saklanan fabrika değerlerine döndürülür (risk onayı olmadan bile). Modelin fabrikadan hızlı yaptığı noktaya dokunulmaz; sıcaklık denetimi onu yine de kapsar.
+  - **Henüz gerçek bir çipte denenmedi:** fan yazma yolunun gerçek donanımda uçtan uca bir denemesi yoktur (yazılan eğrinin yeniden başlatmadan sonra kalıp kalmadığı da denetlenmedi). Daha yavaş bir fan parçaların daha sıcak çalışmasına yol açabilir.
+  - **Neyin izlendiği:** yalnızca yazılabilir her eğrinin izlediği sıcaklık algılayıcısı (ve listelenmiş bir Ryzen'de işlemci sıcaklığı), ikisi de 97 °C'ye karşı. Bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir.
 - **Diğer tüm algılayıcı çipler ve kanallar:** salt okunur (yalnızca fan RPM izlemesi).
 
 ## NVIDIA ekran kartları
@@ -69,4 +74,4 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 
 ## Listede olmayan donanım
 
-Listede olmayan donanım yalnız izlenir.
+Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur. Yukarıdaki koşulları sağlayan fan eğrileri böyle bir bilgisayarda da yazılabilir kalır ve yalnızca her eğrinin izlediği algılayıcı üzerinden izlenir. Listede olmayan geri kalan her şey yalnız izlenir.

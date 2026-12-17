@@ -6,12 +6,12 @@ English | [Türkçe](SUPPORTED_HARDWARE.tr.md)
 
 > **Status & safety notice:** No end-to-end tuning run has been performed on real hardware with a normal build yet. Do not treat real-hardware tuning as tested, stable, or safe.
 >
-> `aituner-hwd` writes nothing to real hardware without explicit risk consent recorded via `aituner-hwctl accept-risk`. Only **two exceptions** may write stored factory values without risk consent:
+> `aituner-hwd` writes no tuning value to real hardware without explicit risk consent recorded via `aituner-hwctl accept-risk`. (The optional hardware watchdog switch, `aituner-hwctl watchdog on`, is not a tuning value and does not need that consent.) Only **two exceptions** may write stored factory values without risk consent:
 >
 > 1. `aituner-hwctl factory-reset`
-> 2. Restoring cooling knobs to stored factory values on a **measured** overheat trip (an unreadable temperature does not qualify for this exception).
+> 2. Restoring cooling knobs that run slower than factory to stored factory values on a **measured** overheat trip (an unreadable temperature does not qualify for this exception).
 
-Hardware support is enabled per CPU family, knob family, and sensor chip. **Hardware not on this list is monitored only.**
+Hardware support is enabled per CPU family, knob family, and sensor chip. **An unlisted CPU or GPU is neither tuned nor read** (no temperature, clock or power is taken from it, and it has no temperature limit of its own). **Motherboard fan curves are decided separately**: on a computer whose CPU is unlisted, a fan curve that qualifies below stays writable, and only the sensor each curve follows is watched (see the fan section).
 
 ## Operating system
 
@@ -26,12 +26,11 @@ Ryzen support requires the separately installed [`ryzen_smu`](https://github.com
 
 Requires `ryzen_smu` `codename` `23`.
 
-- **Non-X3D models — enabled write paths in default builds:**
-  - **Per-core Curve Optimizer (`cpu.co.coreN`):** exposed only when the OS CPU topology matches the SMU CCD and core-disable fuse map (including a slot probe whenever any active CCD has disabled core slots) and every core reads within hardware range (`-50`..=`+50`).
-  - **Boost clock limit downward only (`cpu.boost_limit_mhz`):** may be lowered below the factory value read at clean boot (and raised back at most to factory), never raised above factory (exposed when the boost limit reads within hardware range `2000`..=`6500` MHz).
-- **Granite Ridge X3D models (model name contains `X3D`):**
-  - **Curve Optimizer (`cpu.co.coreN`) is closed** (not exposed).
-  - **Boost clock limit downward only (`cpu.boost_limit_mhz`, never above factory):** exposed by the current code when the `ryzen_smu` driver is present (`codename` `23`) and the boost limit reads within hardware range (`2000`..=`6500` MHz).
+- **Non-X3D models (the model name contains `Ryzen` and does not contain `X3D`) — enabled write paths in default builds:**
+  - **Per-core Curve Optimizer (`cpu.co.coreN`):** exposed when the OS CPU topology matches the SMU CCD and core-disable fuse map (including a slot probe whenever any active CCD has disabled core slots) and every core reads within hardware range (`-50`..=`+50`). If the fuse map cannot be read, Curve Optimizer is still offered on a CPU with one complete 8-core CCD, using the core numbers of the operating system; if the fuse map can be read and disagrees with the topology, Curve Optimizer stays closed. The range that may be tuned is narrower than the range that may be read: `-40`..=`+10`. A core whose factory value lies outside that range is not offered.
+  - **Boost clock limit downward only (`cpu.boost_limit_mhz`):** may be lowered below the factory value read at clean boot (and raised back at most to factory), never raised above factory (exposed when the boost limit reads within hardware range `2000`..=`6500` MHz; the lowest value that may be tuned is `3000` MHz, and a factory value outside `3000`..=`6500` MHz closes the knob).
+  - If the SMU does not process a read (it answers with the request unchanged, or a boost limit of `0`), the module asks again and then reports "not ready" instead of an error. A Curve Optimizer value of `0` for the first core of the first CCD counts only while the SMU is shown to be answering.
+- **Granite Ridge X3D models (model name contains `X3D`) and any model name without `Ryzen`: monitor-only, in every build** (also the experimental manual-test build). **Reason:** the write path of these parts has not been measured on real hardware. Nothing is offered or written there (no Curve Optimizer, no boost, no power or temperature limit); temperatures, clocks and power are read.
 - **Closed in default builds (write paths have not yet been measured on real hardware):**
   - Raising `cpu.boost_limit_mhz` above factory
   - Lowering power and current limits (`cpu.ppt_w` / PPT, `cpu.tdc_a` / TDC, `cpu.edc_a` / EDC)
@@ -47,6 +46,8 @@ Requires `ryzen_smu` `codename` `23`.
 - **Monitor-only** (telemetry only; no write paths enabled).
 - **Reason:** its SMU write command paths and PM table layouts have not yet been measured on real hardware.
 
+The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fuse registers only on a CPU this module knows and whose driver codename matches; on any other part it reports why it read nothing. Stop `aituner-hwd` before running it: the driver has one shared argument buffer.
+
 ## Motherboard fans (`aituner-hw-hwmon-fan`, Linux `hwmon`)
 
 - **Writable fan curves:** Nuvoton Smart Fan IV sensor chips only:
@@ -55,12 +56,16 @@ Requires `ryzen_smu` `codename` `23`.
     - its sensor chip name is unique on the system (chips sharing a `name` are read-only because `hwmon` directory numbers can change across boots),
     - the channel is in automatic multi-point curve mode (`pwmN_enable = 5`),
     - it has a readable temperature source (`pwmN_temp_sel` pointing to a readable `tempM_input`),
-    - its curve has at least 3 points with non-decreasing temperatures, and
-    - all intermediate curve point PWM files (`pwmN_auto_point1_pwm` through `pwmN_auto_point(L-1)_pwm`) are owner-writable.
+    - its curve has at least 3 points with non-decreasing temperatures,
+    - the fan speeds of its factory curve never fall from one point to the next (a curve whose speeds fall anywhere is read-only), and
+    - all curve point PWM files except the last one's (`pwmN_auto_point1_pwm` through `pwmN_auto_point(L-1)_pwm` for a curve of `L` points) are owner-writable.
   - **Write boundaries and safety:**
-    - Only intermediate curve point PWM values (`1..N-1`) are written. The last curve point, fan control mode, temperature source, point temperatures, and manual PWM value are never changed.
-    - A temperature-based minimum speed floor (`floor_pwm`) is enforced from the next point's temperature (zero-RPM stop is only permitted at a curve point where the factory curve already stops and the next point's temperature is at most 45 °C).
-    - On a measured overheat trip, cooling knobs are restored to stored factory values (even without risk consent).
+    - Only the PWM values of every curve point except the last are written. The last curve point, fan control mode, temperature source, point temperatures, and manual PWM value are never changed.
+    - A temperature-based minimum speed floor (`floor_pwm`) is enforced from the next point's temperature. A write that is not slower than what the point holds now is always accepted, so the factory value can be written back even when the next point has become hotter. Zero-RPM stop is only permitted at a curve point that holds `0` when the module starts (a stop another program wrote before a restart counts as the factory stop) and whose next point's temperature is at most 45 °C.
+    - A point whose factory value is below its floor is left as it is and not offered.
+    - On a measured overheat trip, cooling knobs that run slower than factory are restored to stored factory values (even without risk consent). A point the model made faster than factory is left alone; the temperature check itself still covers it.
+  - **Not yet tried on a real chip:** the fan write path has no end-to-end run on real hardware (and whether a written curve survives a restart has not been checked either). A slower fan can let parts run hotter.
+  - **What is watched:** only the temperature sensor each writable curve follows (and the CPU temperature on a listed Ryzen), both against 97 °C. A curve that follows a board sensor may never see that limit even while the CPU is hot.
 - **All other sensor chips and channels:** read-only (fan RPM monitoring only).
 
 ## NVIDIA GPUs
@@ -69,4 +74,4 @@ Requires `ryzen_smu` `codename` `23`.
 
 ## Unlisted hardware
 
-Hardware not on this list is monitored only.
+An unlisted CPU or GPU is neither tuned nor read. Fan curves that qualify above stay writable on such a computer, watched only through the sensor each curve follows. Everything else not on this list is monitored only.
