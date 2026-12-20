@@ -164,7 +164,7 @@ impl Hwd {
                 h.lower_raised_lkg_at_boot()
                     .map_err(|e| io::Error::other(e.to_string()))?;
             }
-            h.validate_startup_ranges(&saved_lkg)?;
+            h.validate_startup_ranges(&saved_lkg, &saved_factory)?;
         }
         if !h.aside_off_factory.is_empty() && !h.factory_unknown() {
             let knobs = h.aside_off_factory.clone();
@@ -475,8 +475,15 @@ impl Hwd {
     /// write.
     ///
     /// `saved_lkg` is every value of the saved `lkg.json`: a knob hidden here
-    /// keeps its saved value aside.
-    fn validate_startup_ranges(&mut self, saved_lkg: &Values) -> Result<(), StartError> {
+    /// keeps its saved value aside. If that value differs from the factory
+    /// value stored in `factory.json` (not the one lowered for this boot),
+    /// the knob is also listed in `aside_off_factory`, so the event is logged
+    /// and a factory reset names it.
+    fn validate_startup_ranges(
+        &mut self,
+        saved_lkg: &Values,
+        saved_factory: &Values,
+    ) -> Result<(), StartError> {
         let mut bad_factory = Vec::new();
         for (id, (_, spec)) in &self.knobs {
             let Some(&factory) = self.factory.get(id) else {
@@ -498,6 +505,9 @@ impl Hwd {
             self.lkg.remove(&id);
             if let Some(&saved) = saved_lkg.get(&id) {
                 self.lkg_aside.insert(id.clone(), saved);
+                if saved_factory.get(&id) != Some(&saved) && !self.aside_off_factory.contains(&id) {
+                    self.aside_off_factory.push(id.clone());
+                }
             }
             self.on_hardware.remove(&id);
             self.log(EventKind::FactoryOutOfRange {

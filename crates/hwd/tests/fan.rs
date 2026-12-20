@@ -393,3 +393,43 @@ fn a_curve_hwd_raised_above_the_next_point_stays_watched_after_a_restart() {
     h.factory_reset().unwrap();
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
 }
+
+#[test]
+fn a_kept_point_hidden_as_out_of_range_is_named_by_the_factory_reset() {
+    let board = Board::new();
+    let mut h = board.slowed();
+    h.shutdown();
+    drop(h);
+    // Another program moves the later points up and makes them faster: the
+    // floor of the slowed point is now above its factory value of 150, while
+    // the point after it still holds that floor.
+    board.write("pwm2_auto_point5_temp", "85000");
+    board.write("pwm2_auto_point4_temp", "80000");
+    board.write("pwm2_auto_point3_temp", "78000");
+    board.write("pwm2_auto_point3_pwm", "200");
+
+    let mut h = board.start();
+    let kinds: Vec<EventKind> = h.events_since(0).into_iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            EventKind::FactoryOutOfRange { knob, factory: 150, .. } if *knob == id(POINT)
+        )),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&EventKind::SavedValuesNotOffered {
+            knobs: vec![id(POINT)]
+        }),
+        "{kinds:?}"
+    );
+    let first = h.factory_reset();
+    let Err(ApiError::Hardware { message }) = first else {
+        panic!("expected an error naming the point: {first:?}");
+    };
+    assert!(message.contains(POINT), "{message}");
+    assert!(message.contains("restart"), "{message}");
+    // The point was not touched, and the next reset is clean.
+    assert_eq!(board.curve(), [90, 120, 200, 200, 255]);
+    assert_eq!(h.factory_reset(), Ok(()));
+}
