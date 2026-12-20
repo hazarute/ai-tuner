@@ -311,3 +311,85 @@ fn restore_is_accepted_when_the_next_point_became_hotter_meanwhile() {
         }
     )));
 }
+
+fn offered(h: &Hwd) -> Vec<String> {
+    h.knobs().iter().map(|k| k.spec.id.to_string()).collect()
+}
+
+const ALL_POINTS: [&str; 4] = [
+    "fan.nct6799.pwm2_point1",
+    "fan.nct6799.pwm2_point2",
+    "fan.nct6799.pwm2_point3",
+    "fan.nct6799.pwm2_point4",
+];
+
+/// Moves [`POINT`] to `values` one after the other and keeps the last one.
+fn keep_in_steps(h: &mut Hwd, values: &[i32]) {
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    for &value in values {
+        h.apply_candidate(&change(value), Instant::now()).unwrap();
+        h.promote_candidate(Instant::now()).unwrap();
+    }
+}
+
+#[test]
+fn a_curve_hwd_slowed_below_the_point_before_it_stays_watched_after_a_restart() {
+    let board = Board::new();
+    let mut h = board.start();
+    // 80 is under the 90 of the point before it: the column now falls.
+    keep_in_steps(&mut h, &[100, 80]);
+    assert_eq!(board.curve(), [90, 80, 160, 200, 255]);
+    h.shutdown();
+    drop(h);
+
+    // The same boot: the daemon restarts on the curve it left.
+    let mut h = board.start();
+    assert_eq!(offered(&h), ALL_POINTS);
+    assert!(!h.status().monitor_only);
+    let seq = h.status().last_event_seq;
+    board.write("temp1_input", "98000");
+    h.tick(Instant::now() + Duration::from_secs(1));
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    let new: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
+    assert!(
+        new.iter()
+            .any(|k| matches!(k, EventKind::ThermalTrip { value_c, .. } if *value_c == 98.0)),
+        "{new:?}"
+    );
+    assert!(new.iter().any(|k| matches!(
+        k,
+        EventKind::CoolingRestored {
+            emergency: CoolingEmergency::Overheat,
+            ..
+        }
+    )));
+    board.write("temp1_input", "42000");
+    h.factory_reset().unwrap();
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+}
+
+#[test]
+fn a_curve_hwd_raised_above_the_next_point_stays_watched_after_a_restart() {
+    let board = Board::new();
+    let mut h = board.start();
+    // 250 is above the 160 of the point after it: the column now falls.
+    keep_in_steps(&mut h, &[210, 250]);
+    assert_eq!(board.curve(), [90, 250, 160, 200, 255]);
+    h.shutdown();
+    drop(h);
+
+    let mut h = board.start();
+    assert_eq!(offered(&h), ALL_POINTS);
+    let seq = h.status().last_event_seq;
+    board.write("temp1_input", "98000");
+    h.tick(Instant::now() + Duration::from_secs(1));
+    let new: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
+    assert!(
+        new.iter()
+            .any(|k| matches!(k, EventKind::ThermalTrip { value_c, .. } if *value_c == 98.0)),
+        "{new:?}"
+    );
+    board.write("temp1_input", "42000");
+    h.factory_reset().unwrap();
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+}

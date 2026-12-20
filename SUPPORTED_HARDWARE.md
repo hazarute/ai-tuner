@@ -57,7 +57,7 @@ The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fu
     - the channel is in automatic multi-point curve mode (`pwmN_enable = 5`),
     - it has a readable temperature source (`pwmN_temp_sel` pointing to a readable `tempM_input`),
     - its curve has at least 3 points with non-decreasing temperatures,
-    - the fan speeds of its factory curve never fall from one point to the next (a curve whose speeds fall anywhere is read-only), and
+    - a point is offered only when the next point holds a speed at or above the floor of that point (a curve whose speeds fall is not read-only as a whole: the points that would let the fan dip under the floor between two points are left out, and the channel's sensor is still watched), and
     - all curve point PWM files except the last one's (`pwmN_auto_point1_pwm` through `pwmN_auto_point(L-1)_pwm` for a curve of `L` points) are owner-writable.
   - **Write boundaries and safety:**
     - Only the PWM values of every curve point except the last are written. The last curve point, fan control mode, temperature source, point temperatures, and manual PWM value are never changed.

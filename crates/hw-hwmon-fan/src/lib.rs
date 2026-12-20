@@ -62,6 +62,14 @@ impl FanModule {
                     let id = knob_id(&format!("fan.{}.pwm{channel}_point{point}", chip.id));
                     let factory_stops = pair[0].pwm == 0;
                     let floor = floor_pwm(pair[1].temp_c, factory_stops);
+                    // A floor taken from the next point's temperature holds
+                    // up to that point for a chip that steps, and for one
+                    // that interpolates only if the next point holds at least
+                    // the floor too. The channel stays in `channels` even if
+                    // no point is offered, so its sensor is always watched.
+                    if pair[1].pwm < floor {
+                        continue;
+                    }
                     knobs.push(point_spec(id.clone(), floor));
                     points.insert(
                         id,
@@ -399,25 +407,56 @@ mod tests {
         assert_read_only(&nct(&[(30, 90), (60, 110), (55, 150), (85, 255)]));
     }
 
+    /// The point number a knob id names, counted from 1.
+    fn point_number(knob: &KnobId) -> usize {
+        knob.to_string()
+            .rsplit_once("_point")
+            .and_then(|(_, n)| n.parse().ok())
+            .expect("point number")
+    }
+
+    fn offered_points(module: &FanModule) -> Vec<usize> {
+        module.knobs().iter().map(|k| point_number(&k.id)).collect()
+    }
+
     #[test]
-    fn a_curve_whose_speeds_fall_anywhere_is_read_only() {
-        // Falling in the middle, where a chip that interpolates would drop
-        // the fan far below the floor of the point before it.
-        assert_read_only(&nct(&[
-            (30, 255),
-            (50, 40),
-            (60, 255),
-            (70, 255),
-            (75, 255),
-        ]));
-        // Falling at the very end.
-        assert_read_only(&nct(&[
-            (30, 90),
-            (50, 110),
-            (60, 150),
-            (75, 200),
-            (85, 100),
-        ]));
+    fn a_falling_factory_curve_offers_no_point_that_could_dip_under_its_floor() {
+        // Point 1 would be followed by a point at 40, under the floor of 64
+        // at 50 degrees, so a chip that interpolates would drop the fan far
+        // below the floor between them.
+        let curve = [255, 40, 255, 255, 255];
+        let pairs: Vec<(i32, i32)> = [30, 50, 60, 70, 75].into_iter().zip(curve).collect();
+        let tree = nct(&pairs);
+        let module = module(&tree);
+        assert_eq!(offered_points(&module), [2, 3, 4]);
+        // The channel is still watched and the factory reset can reach it.
+        assert!(module.writable());
+        assert_eq!(module.thermal_limits().len(), 1);
+        // Whatever is offered is followed by a point at or above its floor.
+        for knob in module.knobs() {
+            assert!(
+                curve[point_number(&knob.id)] >= knob.safe_min,
+                "{}",
+                knob.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_curve_falling_at_the_very_end_hides_only_the_last_offered_point() {
+        let tree = nct(&[(30, 90), (50, 110), (60, 150), (75, 200), (85, 100)]);
+        let module = module(&tree);
+        assert_eq!(offered_points(&module), [1, 2, 3]);
+        assert_eq!(module.thermal_limits().len(), 1);
+    }
+
+    #[test]
+    fn a_curve_hwd_made_fall_keeps_every_point_offered() {
+        // Point 2 slowed to its floor of 77, below point 1; point 3 raised to
+        // full speed, above point 4. Both are writes the module itself allows.
+        let tree = nct(&[(30, 90), (50, 77), (60, 255), (70, 200), (75, 255)]);
+        let module = module(&tree);
+        assert_eq!(offered_points(&module), [1, 2, 3, 4]);
     }
 
     #[test]

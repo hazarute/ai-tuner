@@ -223,11 +223,6 @@ pub(crate) fn writable_curve(chip: &Chip, channel: u32) -> Result<Vec<Point>, St
     if !temps_rise(&points) {
         return Err("curve temperatures fall".into());
     }
-    // A floor taken from the next point's temperature holds for a chip that
-    // steps, and for one that interpolates only if speeds never fall.
-    if points.windows(2).any(|p| p[1].pwm < p[0].pwm) {
-        return Err("curve speeds fall".into());
-    }
     let locked = (1..points.len())
         .any(|point| !owner_can_write(&chip.dir.join(point_pwm_file(channel, point))));
     if locked {

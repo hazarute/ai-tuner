@@ -57,7 +57,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
     - kanal otomatik çok noktalı eğri kipindeyse (`pwmN_enable = 5`),
     - okunabilir bir sıcaklık kaynağına sahipse (`pwmN_temp_sel`, okunabilir bir `tempM_input` dosyasına işaret ediyorsa),
     - eğride azalmayan sıcaklıklara sahip en az 3 nokta varsa,
-    - fabrika eğrisinin fan hızları bir noktadan ötekine hiçbir yerde düşmüyorsa (hızı herhangi bir yerde düşen eğri salt okunurdur) ve
+    - bir nokta yalnızca sonraki nokta o noktanın tabanına eşit ya da daha yüksek bir hız tutuyorsa sunulur (hızı düşen bir eğri bütünüyle salt okunur olmaz: iki nokta arasında fanın tabanın altına inmesine yol açabilecek noktalar dışarıda bırakılır, kanalın algılayıcısı yine izlenir) ve
     - son noktanınki dışındaki tüm eğri noktası PWM dosyaları (`L` noktalı bir eğri için `pwmN_auto_point1_pwm` ile `pwmN_auto_point(L-1)_pwm` arası) sahip tarafından yazılabiliyorsa.
   - **Yazma sınırları ve güvenlik:**
     - Yalnızca son nokta dışındaki her eğri noktasının PWM değeri yazılır. Son eğri noktası, fan denetim kipi, sıcaklık kaynağı, nokta sıcaklıkları ve elle PWM değeri hiçbir zaman değiştirilmez.
