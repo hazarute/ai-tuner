@@ -50,7 +50,8 @@ enum Cmd {
     /// Stop tuning.
     Stop,
     /// Set how often the model is asked again while asking leads to nothing:
-    /// `frequent` (as often as it wanted, at least every 15 minutes),
+    /// `frequent` (as often as it wanted; while asking leads to nothing, not
+    /// more often than every 15 minutes),
     /// `gradual` (longer after each time in a row, the default) or `rare`
     /// (a long wait, longer still after each time in a row). The setting is
     /// kept and applies to the wait in progress.

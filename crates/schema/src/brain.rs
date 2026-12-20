@@ -38,8 +38,9 @@ pub enum BrainRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsultPace {
-    /// Asks as often as the model wanted, at least every 15 minutes, and
-    /// never less often.
+    /// Asks as often as the model wanted. While consultations lead to
+    /// nothing it does not ask more often than every 15 minutes; after a
+    /// trial, a refusal or an error it can ask again sooner.
     Frequent,
     /// Waits longer after each consultation in a row that led to nothing.
     #[default]
