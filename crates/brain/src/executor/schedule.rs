@@ -59,16 +59,9 @@ impl Executor {
             .is_some_and(|at| at <= self.clock.now_unix_ms())
     }
 
-    pub(super) fn until_consult(&self) -> Option<Duration> {
-        let at = self.consult_at()?;
-        Some(Duration::from_millis(
-            at.saturating_sub(self.clock.now_unix_ms()),
-        ))
-    }
-
     /// The time until the next look, which is also the time until the
     /// consultation if that comes first.
-    fn until_look(&self) -> Option<Duration> {
+    pub(super) fn until_look(&self) -> Option<Duration> {
         let at = self.look_at()?;
         Some(Duration::from_millis(
             at.saturating_sub(self.clock.now_unix_ms()),

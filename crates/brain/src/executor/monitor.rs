@@ -28,8 +28,10 @@ impl Executor {
     pub(super) async fn monitor(&mut self) {
         self.publish(Stage::Monitoring, None);
         let interval = self.cfg.monitor_interval;
+        // Until the next look: the interval the model asked for, whatever
+        // the pace makes of the wait for the consultation.
         let mut wait = self
-            .until_consult()
+            .until_look()
             .map_or(interval, |left| left.min(interval));
         // A value still to be stepped back is not left on the hardware until
         // the next look.
@@ -94,6 +96,14 @@ impl Executor {
             }
         }
         self.look_at_log().await;
+        // Noted also when the log could not be read, or the next look would
+        // be due at once and the loop would spin.
+        if !self.inbox.is_pending() {
+            let now = self.clock.now_unix_ms();
+            if let Some(session) = &mut self.session {
+                session.last_look_ms = now;
+            }
+        }
     }
 
     /// Reads what the kernel logged since the last look and takes up what it

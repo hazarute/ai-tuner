@@ -7,16 +7,18 @@ use std::time::Duration;
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{CompletionRequest, ConsultContext, ConsultReason, Purpose};
-use aituner_brain::{BenchError, Clock, Command, HistoryStore, IdleGate, ManualClock, PaceSetting};
+use aituner_brain::{
+    BenchError, Clock, Command, HistoryStore, IdleGate, ManualClock, PaceSetting, Session,
+};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{ConsultPace, Goal, TestMode};
+use aituner_schema::{ConsultPace, Goal, Stage, TestMode};
 use tokio::sync::mpsc;
 
 use crate::executor::{
     Answer, C0, Parts, Rig, START_MS, consult_of, decision, plan_json, plan_over,
 };
 use crate::support::{ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
-use crate::trial::act;
+use crate::trial::{act, goal_set, planned};
 
 const MINUTE: u64 = 60_000;
 const ASKED: u64 = 30;
@@ -609,4 +611,113 @@ async fn the_observation_goes_on_in_slices_of_the_asked_interval_during_a_long_w
     // The consultations are at minutes 0, 30, 150 and 390: all of the time
     // up to the last of them is watched.
     assert!(total >= Duration::from_secs(380 * 60), "{total:?}");
+}
+
+/// The answer of a model that does nothing and asks again in `asked` minutes.
+fn asking(asked: u32) -> Option<Answer> {
+    Some(Ok(decision(
+        "[]",
+        &format!(r#","next_consult_minutes":{asked}"#),
+    )))
+}
+
+/// A session whose plan is finished, as the model last asked to be consulted
+/// again in `asked` minutes, saved in the store of `rig`.
+async fn monitoring_since_now(rig: &Rig, hwd: &SimHwd, asked: u32) {
+    let seq = goal_set(hwd).await;
+    let session = Session {
+        next_consult_minutes: Some(asked),
+        phase_index: 1,
+        stage: Stage::Monitoring,
+        done_knobs: vec![C0.parse().unwrap()],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+}
+
+#[tokio::test]
+async fn a_kernel_error_while_monitoring_is_consulted_within_the_asked_interval() {
+    for asked in [5u32, 15, 30] {
+        let recorder = Recorder::default();
+        let mut bench = ScriptedBench::new(Vec::new());
+        let log = bench.log();
+        let injected = Arc::new(Mutex::new(None));
+        let (clock, flag) = (recorder.clone(), injected.clone());
+        bench.on_look(Box::new(move |_| {
+            let mut at = flag.lock().unwrap();
+            if at.is_none() && clock.now() >= START_MS + 400 * MINUTE {
+                *at = Some(clock.now());
+                log.lock().unwrap().push(kernel_error(clock.now() + 1));
+            }
+        }));
+        let model = recorder.model(TestMode::NormalUse, move |_, _| asking(asked));
+        let (rig, hwd, parts) = rig_with(&recorder, TestMode::NormalUse, model, bench).await;
+        monitoring_since_now(&rig, &hwd, asked).await;
+        let h = rig.spawn(parts);
+        run_to(&h, START_MS, 16 * 60).await;
+        h.close().await;
+
+        let error_at = injected.lock().unwrap().expect("the error was logged");
+        let times = recorder.times();
+        let found = times.iter().position(|t| *t > error_at).expect("consulted");
+        let late = (times[found] - error_at) / MINUTE;
+        eprintln!("monitoring, asked {asked}: consulted {late} minutes after the error");
+        assert!(late <= u64::from(asked), "asked {asked}: {late} minutes");
+        assert_eq!(rig.consults()[found].reasons, [ConsultReason::Monitoring]);
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_pace_while_monitoring_is_taken_up_at_a_look_within_the_asked_interval() {
+    let recorder = Recorder::default();
+    let mut bench = ScriptedBench::new(Vec::new());
+    let (clock, slot) = (recorder.clone(), recorder.pace.clone());
+    let changed = Arc::new(Mutex::new(None));
+    let at = changed.clone();
+    let looks = Arc::new(Mutex::new(Vec::new()));
+    let seen = looks.clone();
+    bench.on_look(Box::new(move |_| {
+        seen.lock().unwrap().push(clock.now());
+        let mut at = at.lock().unwrap();
+        if at.is_none() && clock.now() >= START_MS + 255 * MINUTE {
+            *at = Some(clock.now());
+            let pace = slot.lock().unwrap().clone().expect("running");
+            pace.set(ConsultPace::Frequent).unwrap();
+        }
+    }));
+    let model = recorder.model(TestMode::NormalUse, |_, _| asking(30));
+    let (rig, hwd, mut parts) = rig_with(&recorder, TestMode::NormalUse, model, bench).await;
+    // The rounds of monitoring are far apart: the asked interval, not this,
+    // must decide when it looks.
+    parts.cfg.monitor_interval = Duration::from_secs(100 * 60);
+    rig.pace_in_advance(ConsultPace::Rare);
+    monitoring_since_now(&rig, &hwd, 30).await;
+    let h = rig.spawn(parts);
+    *recorder.pace.lock().unwrap() = Some(rig.pace());
+    run_to(&h, START_MS, 8 * 60).await;
+    h.close().await;
+
+    let changed_at = changed.lock().unwrap().expect("the pace was changed");
+    let times = recorder.times();
+    let offs: Vec<u64> = times.iter().map(|t| (t - START_MS) / MINUTE).collect();
+    eprintln!(
+        "monitoring, consultations at {offs:?}, changed at {}",
+        (changed_at - START_MS) / MINUTE
+    );
+    // Rare: minute 30, then 120 and 240 minutes after; the change is made
+    // inside the wait that ends at 390 and is taken up at once.
+    assert_eq!(&offs[..2], [30, 150]);
+    assert!(
+        times[2] >= changed_at && times[2] - changed_at <= 30 * MINUTE,
+        "{offs:?}"
+    );
+    // Every look is within the asked interval of the one before, however
+    // long the rounds of monitoring would be.
+    let looks = looks.lock().unwrap().clone();
+    let widest = looks
+        .windows(2)
+        .map(|w| (w[1] - w[0]) / MINUTE)
+        .max()
+        .unwrap();
+    assert!(widest <= 30, "widest gap between looks {widest} minutes");
 }
