@@ -181,6 +181,8 @@ impl Executor {
         // A consultation for no other reason than the time that leads to
         // nothing is an idle one.
         let only_scheduled = session.pending_reasons == [ConsultReason::Scheduled];
+        // The quick repeat that follows a refusal.
+        let only_repeating = session.pending_reasons == [ConsultReason::Rejected];
         // A knob already finished, or a plan equal to the one in force,
         // changes nothing.
         let finished_a_knob = review
@@ -245,14 +247,15 @@ impl Executor {
             add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
         }
         let refused = !rejected.is_empty();
-        let idle = only_scheduled
-            && session.trial.is_none()
-            && !finished_a_knob
-            && !moved
-            && !revised_the_plan
-            && !refused;
-        session.idle_consults = if idle {
+        // A refusal alone does not make a consultation worth more: the model
+        // that keeps proposing what is refused is asked less often too.
+        let nothing_came_of_it =
+            session.trial.is_none() && !finished_a_knob && !moved && !revised_the_plan;
+        session.idle_consults = if only_scheduled && nothing_came_of_it {
             session.idle_consults.saturating_add(1)
+        } else if only_repeating && nothing_came_of_it {
+            // The quick repeats do not add to the count, nor end it.
+            session.idle_consults
         } else {
             0
         };

@@ -320,9 +320,12 @@ async fn the_count_goes_back_to_zero_on_a_trial() {
 }
 
 #[tokio::test]
-async fn the_count_goes_back_to_zero_on_a_refusal() {
-    let (recorder, _rig) = after_four_idle(None, |_| Some(act(-41))).await;
-    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 0]);
+async fn a_refusal_at_a_scheduled_consultation_counts_as_idle_and_its_quick_repeats_do_not_count() {
+    let (recorder, rig) = after_four_idle(None, |_| Some(act(-41))).await;
+    // The fifth consultation was refused; the quick repeat that follows
+    // neither adds to the count nor takes it back to zero.
+    assert_eq!(&recorder.idle()[..7], [0, 0, 1, 2, 3, 4, 4]);
+    assert_eq!(rig.consults()[5].reasons, [ConsultReason::Rejected]);
 }
 
 #[tokio::test]
@@ -847,5 +850,57 @@ async fn a_revision_equal_to_the_plan_is_still_an_idle_consultation() {
             9,
             "monitoring {monitoring}"
         );
+    }
+}
+
+/// Consultations in the 24 hours after the first one, of a model that always
+/// answers with `answer`, in a phase that asks again after 30 minutes.
+async fn consultations_in_a_phase(answer: fn() -> Answer, pace: ConsultPace) -> (usize, Vec<u64>) {
+    let recorder = Recorder::default();
+    let model = recorder.model(TestMode::NormalUse, move |_, _| Some(answer()));
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    rig.pace_in_advance(pace);
+    let h = day_of(&rig, parts, TestMode::NormalUse, 26 * 60).await;
+    h.close().await;
+    let times = recorder.times();
+    let within = times
+        .iter()
+        .filter(|t| **t < times[0] + 24 * 60 * MINUTE)
+        .count();
+    (within, offsets(&times))
+}
+
+fn refused_value() -> Answer {
+    act(-41)
+}
+
+fn refused_wait() -> Answer {
+    Ok(decision("[]", r#","next_consult_minutes":720"#))
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_being_refused_is_asked_less_often_too() {
+    // The quick repeats right after a refusal are three in the first round
+    // and do not count; every scheduled consultation that ends in a refusal
+    // does.
+    for (name, answer) in [
+        ("a refused value", refused_value as fn() -> Answer),
+        ("a refused wait", refused_wait),
+    ] {
+        for (pace, expected) in [
+            (ConsultPace::Frequent, 50),
+            (ConsultPace::Gradual, 11),
+            (ConsultPace::Rare, 8),
+        ] {
+            let (within, offs) = consultations_in_a_phase(answer, pace).await;
+            eprintln!("{name}, {pace:?}: {within} consultations in 24 h, at minutes {offs:?}");
+            assert_eq!(within, expected, "{name}, {pace:?}");
+        }
     }
 }
