@@ -9,6 +9,7 @@ mod executor;
 mod hwd_client;
 mod idle_gate;
 mod monitor;
+mod pace;
 mod qualification;
 mod recheck;
 mod scripted_bench;

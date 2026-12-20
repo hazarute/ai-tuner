@@ -13,7 +13,7 @@ use aituner_brain::{
 use aituner_platform::SecretStore;
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
-    BrainResponseEnvelope, BrainStatus, Goal, TestMode,
+    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, TestMode,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -49,6 +49,12 @@ enum Cmd {
     },
     /// Stop tuning.
     Stop,
+    /// Set how often the model is asked again while asking leads to nothing:
+    /// `frequent` (as often as it wanted, at least every 15 minutes),
+    /// `gradual` (longer after each time in a row, the default) or `rare`
+    /// (a long wait, longer still after each time in a row). The setting is
+    /// kept and applies to the wait in progress.
+    Pace { pace: PaceArg },
     /// Store an API key in the keyring. It is typed in, not shown.
     SetKey { provider: ProviderArg },
     /// Test whether the configured model can be trusted with the hardware.
@@ -68,6 +74,13 @@ enum GoalArg {
 enum ModeArg {
     IdleOnly,
     NormalUse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PaceArg {
+    Frequent,
+    Gradual,
+    Rare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -92,6 +105,13 @@ fn request_for(cmd: &Cmd) -> Option<BrainRequest> {
             },
         },
         Cmd::Stop => BrainRequest::Stop,
+        Cmd::Pace { pace } => BrainRequest::SetConsultPace {
+            pace: match pace {
+                PaceArg::Frequent => ConsultPace::Frequent,
+                PaceArg::Gradual => ConsultPace::Gradual,
+                PaceArg::Rare => ConsultPace::Rare,
+            },
+        },
         Cmd::SetKey { .. } | Cmd::CheckModel => return None,
     })
 }
@@ -164,6 +184,7 @@ fn render_status(status: &BrainStatus) -> String {
         status.month_cost_usd, status.cost_unknown_calls
     ));
     lines.push(format!("calls today: {}", status.calls_today));
+    lines.push(format!("consult pace: {}", wire_name(&status.consult_pace)));
     lines.join("\n") + "\n"
 }
 
@@ -330,7 +351,8 @@ mod tests {
     use aituner_ai::testing::FakeProvider;
     use aituner_ai::{CallRecord, Provider};
     use aituner_brain::{
-        BrainControl, Command, MAX_LINE_BYTES, PlatformSelect, ProviderLookup, bind, serve,
+        BrainControl, Command, MAX_LINE_BYTES, PaceSetting, PlatformSelect, ProviderLookup, bind,
+        serve,
     };
     use aituner_platform::MemorySecretStore;
     use aituner_schema::{Stage, WaitReason};
@@ -371,6 +393,17 @@ mod tests {
                 );
             }
         }
+        for (name, pace) in [
+            ("frequent", ConsultPace::Frequent),
+            ("gradual", ConsultPace::Gradual),
+            ("rare", ConsultPace::Rare),
+        ] {
+            let cmd = command(&["pace", name]);
+            assert_eq!(
+                request_for(&cmd),
+                Some(BrainRequest::SetConsultPace { pace })
+            );
+        }
         assert_eq!(request_for(&Cmd::Status), Some(BrainRequest::GetStatus));
         assert_eq!(request_for(&Cmd::Stop), Some(BrainRequest::Stop));
         assert_eq!(request_for(&Cmd::CheckModel), None);
@@ -397,6 +430,10 @@ mod tests {
             &["start", "--goal", "cool-quiet"],
             &["start", "--goal", "faster", "--mode", "idle-only"],
             &["reboot"],
+            // A pace is one of three names, never minutes.
+            &["pace"],
+            &["pace", "30"],
+            &["pace", "sometimes"],
         ] {
             assert_eq!(parse(args).unwrap_err(), 2, "{args:?}");
         }
@@ -453,6 +490,7 @@ mod tests {
             cost_unknown_calls: 0,
             calls_today: 0,
             waiting: None,
+            consult_pace: ConsultPace::Gradual,
         }
     }
 
@@ -460,6 +498,10 @@ mod tests {
     fn status_is_readable() {
         let stopped = render_status(&status());
         assert!(stopped.lines().any(|l| l == "stage: stopped"), "{stopped}");
+        assert!(
+            stopped.lines().any(|l| l == "consult pace: gradual"),
+            "{stopped}"
+        );
         let full = render_status(&BrainStatus {
             stage: Stage::Waiting,
             goal: Some(Goal::CoolQuiet),
@@ -471,6 +513,7 @@ mod tests {
             cost_unknown_calls: 2,
             calls_today: 3,
             waiting: Some(WaitReason::NoApiKey),
+            consult_pace: ConsultPace::Rare,
         });
         for line in [
             "stage: waiting",
@@ -481,6 +524,7 @@ mod tests {
             "last explanation: lower [2J core",
             "cost this month: $1.5000 (2 calls of unknown price)",
             "calls today: 3",
+            "consult pace: rare",
         ] {
             assert!(full.lines().any(|l| l == line), "{line}: {full}");
         }
@@ -507,9 +551,11 @@ mod tests {
         let socket = dir.path().join("brain.sock");
         let (commands, mut inbox) = mpsc::channel(8);
         let (_publish, watched) = watch::channel(status());
+        let pace = Arc::new(PaceSetting::in_memory());
         let control = BrainControl {
             commands,
             status: watched,
+            pace: pace.clone(),
         };
         let server = tokio::spawn(serve(bind(&socket).unwrap().0, control, MAX_LINE_BYTES));
 
@@ -521,6 +567,14 @@ mod tests {
         };
         talk(&socket, start).await.unwrap();
         talk(&socket, BrainRequest::Stop).await.unwrap();
+        // The pace is not a command: it reaches the setting, not the inbox.
+        let set = BrainRequest::SetConsultPace {
+            pace: ConsultPace::Rare,
+        };
+        talk(&socket, set).await.unwrap();
+        assert_eq!(pace.current(), ConsultPace::Rare);
+        let shown = talk(&socket, BrainRequest::GetStatus).await.unwrap();
+        assert!(shown.lines().any(|l| l == "consult pace: rare"), "{shown}");
         assert_eq!(
             inbox.recv().await,
             Some(Command::Start {

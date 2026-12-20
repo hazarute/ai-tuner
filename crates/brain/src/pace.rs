@@ -1,0 +1,294 @@
+//! How long the brain waits between two consultations of the model when
+//! consulting leads to nothing, and the user's setting of that.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use aituner_ai::CONSULT_MINUTES;
+use aituner_schema::ConsultPace;
+use tokio::sync::watch;
+
+/// One row of the table of paces. Every number of the wait stands here.
+#[derive(Debug, Clone, Copy)]
+pub struct PaceRow {
+    pub pace: ConsultPace,
+    /// The wait is never shorter than this once a consultation led to
+    /// nothing, and never shorter than the asked time either.
+    pub floor_minutes: u32,
+    /// Whether the wait doubles with every consultation in a row that led
+    /// to nothing.
+    pub grows: bool,
+    /// The wait stops growing here, unless the asked time is longer.
+    pub ceiling_minutes: u32,
+}
+
+/// The paces, one row each.
+pub const PACE_TABLE: [PaceRow; 3] = [
+    PaceRow {
+        pace: ConsultPace::Frequent,
+        floor_minutes: 15,
+        grows: false,
+        ceiling_minutes: CONSULT_MINUTES.1,
+    },
+    PaceRow {
+        pace: ConsultPace::Gradual,
+        floor_minutes: 0,
+        grows: true,
+        ceiling_minutes: 240,
+    },
+    PaceRow {
+        pace: ConsultPace::Rare,
+        floor_minutes: 120,
+        grows: true,
+        ceiling_minutes: CONSULT_MINUTES.1,
+    },
+];
+
+fn row_of(pace: ConsultPace) -> PaceRow {
+    PACE_TABLE
+        .iter()
+        .copied()
+        .find(|row| row.pace == pace)
+        .unwrap_or(PACE_TABLE[1])
+}
+
+/// Minutes to wait for the next consultation when `idle` consultations in a
+/// row led to nothing, `asked` being what the model asked for. Never shorter
+/// than `asked` and always within the bounds a model may ask for.
+pub fn wait_minutes(pace: ConsultPace, asked: u32, idle: u32) -> u32 {
+    let (min, max) = CONSULT_MINUTES;
+    let asked = asked.clamp(min, max);
+    if idle == 0 {
+        return asked;
+    }
+    let row = row_of(pace);
+    let base = asked.max(row.floor_minutes);
+    let grown = if row.grows {
+        base.saturating_mul(2u32.saturating_pow(idle - 1))
+    } else {
+        base
+    };
+    grown.min(row.ceiling_minutes).max(asked).clamp(min, max)
+}
+
+/// Name of the file in the data directory.
+const PACE_FILE: &str = "consult_pace";
+
+/// The pace the user chose: kept in the data directory, readable by the
+/// executor at any time and changeable while it runs.
+#[derive(Debug)]
+pub struct PaceSetting {
+    file: Option<PathBuf>,
+    value: watch::Sender<ConsultPace>,
+}
+
+impl PaceSetting {
+    /// The pace kept in `data_dir`, or the default if there is none or it
+    /// cannot be read.
+    pub fn open(data_dir: &Path) -> PaceSetting {
+        let file = data_dir.join(PACE_FILE);
+        let pace = match fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_value(serde_json::Value::String(text.trim().to_owned()))
+                .unwrap_or_else(|_| {
+                    eprintln!("brain: {} is not a pace; using the default", file.display());
+                    ConsultPace::default()
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConsultPace::default(),
+            Err(e) => {
+                eprintln!(
+                    "brain: cannot read {}: {e}; using the default",
+                    file.display()
+                );
+                ConsultPace::default()
+            }
+        };
+        PaceSetting {
+            file: Some(file),
+            value: watch::channel(pace).0,
+        }
+    }
+
+    /// A setting that is not kept anywhere.
+    pub fn in_memory() -> PaceSetting {
+        PaceSetting {
+            file: None,
+            value: watch::channel(ConsultPace::default()).0,
+        }
+    }
+
+    pub fn current(&self) -> ConsultPace {
+        *self.value.borrow()
+    }
+
+    /// Follows the setting.
+    pub fn subscribe(&self) -> watch::Receiver<ConsultPace> {
+        self.value.subscribe()
+    }
+
+    /// Keeps `pace` and puts it in force. If it cannot be kept the old pace
+    /// stays in force.
+    pub fn set(&self, pace: ConsultPace) -> Result<(), String> {
+        if let Some(file) = &self.file {
+            save(file, pace)
+                .map_err(|e| format!("cannot keep the pace in {}: {e}", file.display()))?;
+        }
+        self.value.send_replace(pace);
+        Ok(())
+    }
+}
+
+/// Writes the pace to a new file next to `file` and moves it into place, so
+/// that the file holds the old pace or the new one, never half of one.
+fn save(file: &Path, pace: ConsultPace) -> std::io::Result<()> {
+    let text = serde_json::to_value(pace)?
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let temporary = file.with_extension("tmp");
+    let written = (|| {
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        out.write_all(format!("{text}\n").as_bytes())?;
+        out.sync_all()?;
+        fs::rename(&temporary, file)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PACES: [ConsultPace; 3] = [
+        ConsultPace::Frequent,
+        ConsultPace::Gradual,
+        ConsultPace::Rare,
+    ];
+
+    #[test]
+    fn waits_of_the_table() {
+        let waits = |pace, asked, from: u32, to: u32| -> Vec<u32> {
+            (from..=to).map(|n| wait_minutes(pace, asked, n)).collect()
+        };
+        // No idle consultation yet: the wait the model asked for.
+        for pace in PACES {
+            assert_eq!(wait_minutes(pace, 30, 0), 30, "{pace:?}");
+            assert_eq!(wait_minutes(pace, 5, 0), 5, "{pace:?}");
+        }
+        assert_eq!(waits(ConsultPace::Frequent, 30, 1, 4), [30, 30, 30, 30]);
+        assert_eq!(waits(ConsultPace::Frequent, 5, 1, 3), [15, 15, 15]);
+        assert_eq!(
+            waits(ConsultPace::Gradual, 30, 1, 6),
+            [30, 60, 120, 240, 240, 240]
+        );
+        assert_eq!(
+            waits(ConsultPace::Gradual, 5, 1, 8),
+            [5, 10, 20, 40, 80, 160, 240, 240]
+        );
+        // Never shorter than asked, even where the cap is below it.
+        assert_eq!(waits(ConsultPace::Gradual, 300, 1, 3), [300, 300, 300]);
+        assert_eq!(
+            waits(ConsultPace::Rare, 30, 1, 5),
+            [120, 240, 360, 360, 360]
+        );
+        assert_eq!(waits(ConsultPace::Rare, 200, 1, 3), [200, 360, 360]);
+        assert_eq!(waits(ConsultPace::Rare, 360, 1, 2), [360, 360]);
+    }
+
+    #[test]
+    fn the_wait_stays_in_bounds_and_never_shrinks() {
+        let (min, max) = CONSULT_MINUTES;
+        let counts = (0..=70u32).chain([1_000, 65_535, 1 << 31, u32::MAX - 1, u32::MAX]);
+        for pace in PACES {
+            for asked in min..=max {
+                let mut last = 0;
+                for n in counts.clone() {
+                    let wait = wait_minutes(pace, asked, n);
+                    assert!(
+                        (min..=max).contains(&wait) && wait >= asked,
+                        "{pace:?} asked {asked} n {n}: {wait}"
+                    );
+                    assert!(
+                        wait >= last,
+                        "{pace:?} asked {asked} n {n}: {wait} < {last}"
+                    );
+                    last = wait;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_asked_time_outside_the_bounds_is_brought_inside() {
+        let (min, max) = CONSULT_MINUTES;
+        for pace in PACES {
+            assert!(wait_minutes(pace, 0, 3) >= min);
+            assert_eq!(wait_minutes(pace, u32::MAX, 3), max);
+        }
+    }
+
+    #[test]
+    fn every_pace_has_exactly_one_row() {
+        for pace in PACES {
+            assert_eq!(PACE_TABLE.iter().filter(|row| row.pace == pace).count(), 1);
+        }
+        assert_eq!(PACE_TABLE.len(), PACES.len());
+    }
+
+    #[test]
+    fn the_setting_is_kept_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            PaceSetting::open(dir.path()).current(),
+            ConsultPace::Gradual
+        );
+        let setting = PaceSetting::open(dir.path());
+        let mut follower = setting.subscribe();
+        setting.set(ConsultPace::Rare).unwrap();
+        assert_eq!(setting.current(), ConsultPace::Rare);
+        assert!(follower.has_changed().unwrap());
+        assert_eq!(*follower.borrow_and_update(), ConsultPace::Rare);
+        assert_eq!(PaceSetting::open(dir.path()).current(), ConsultPace::Rare);
+        // Only the user may read it, and no scrap of a write is left.
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["consult_pace"]);
+        let mode = fs::metadata(dir.path().join("consult_pace")).unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&mode) & 0o077, 0);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_pace_means_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("consult_pace"), "every 3 minutes\n").unwrap();
+        assert_eq!(
+            PaceSetting::open(dir.path()).current(),
+            ConsultPace::Gradual
+        );
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_kept_leaves_the_old_pace_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let setting = PaceSetting::open(dir.path());
+        setting.set(ConsultPace::Frequent).unwrap();
+        let follower = setting.subscribe();
+        // The directory is gone: nothing can be written.
+        drop(dir);
+        let error = setting.set(ConsultPace::Rare).unwrap_err();
+        assert!(error.contains("consult_pace"), "{error}");
+        assert_eq!(setting.current(), ConsultPace::Frequent);
+        assert!(!follower.has_changed().unwrap());
+    }
+}

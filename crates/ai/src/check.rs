@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const PHASES: (i64, i64) = (1, 20);
 pub(crate) const PATTERNS_PER_PHASE: (i64, i64) = (1, 10);
-pub(crate) const CONSULT_MINUTES: (u32, u32) = (5, 360);
+/// Shortest and longest wait the model may ask for between two consultations.
+pub const CONSULT_MINUTES: (u32, u32) = (5, 360);
 pub(crate) const SAMPLING_INTERVAL_S: (i64, i64) = (1, 60);
 pub(crate) const PATTERN_MINUTES: (i64, i64) = (1, 120);
 pub(crate) const PERIOD_MS: (i64, i64) = (100, 60_000);

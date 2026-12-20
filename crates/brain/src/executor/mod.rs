@@ -31,6 +31,7 @@ use crate::clock::Clock;
 use crate::config::{BrainConfig, LangSelect};
 use crate::hwd_client::HwdClient;
 use crate::idle_gate::IdleGate;
+use crate::pace::PaceSetting;
 use crate::provider_registry::account;
 use crate::store::{HistoryStore, MonthCost, Session};
 use inbox::Inbox;
@@ -134,6 +135,9 @@ pub struct ExecutorParts {
     pub status: watch::Sender<BrainStatus>,
     /// The physical CPU cores of this computer.
     pub cores: Vec<PhysicalCore>,
+    /// How the wait for the next consultation grows while consulting leads
+    /// to nothing: the user's setting, which may change while this runs.
+    pub pace: Arc<PaceSetting>,
 }
 
 /// A test took the computer down.
@@ -150,6 +154,7 @@ pub struct Executor {
     cfg: ExecConfig,
     status: watch::Sender<BrainStatus>,
     cores: Vec<PhysicalCore>,
+    pace: Arc<PaceSetting>,
     /// Whether the daemon drives real hardware, as of the last look at it.
     /// Taken as real until it has said otherwise.
     real_hardware: bool,
@@ -189,6 +194,7 @@ impl Executor {
             cfg,
             status,
             cores,
+            pace,
         } = parts;
         // An unreadable session leaves tuning stopped until the next start.
         let mut session = store.load_session().unwrap_or_else(|e| {
@@ -219,6 +225,7 @@ impl Executor {
             cfg,
             status,
             cores,
+            pace,
             real_hardware: true,
             trial_records: Vec::new(),
             durable_candidate_id,
@@ -237,6 +244,11 @@ impl Executor {
         };
         executor.publish(stage, waiting);
         executor
+    }
+
+    /// The pace setting this executor follows.
+    pub fn pace(&self) -> Arc<PaceSetting> {
+        self.pace.clone()
     }
 
     /// The status the executor publishes.
@@ -350,8 +362,9 @@ impl Executor {
             self.consult(provider).await;
         } else if monitoring {
             return self.recheck_or_monitor(candidate_active).await;
-        } else if self.consult_due() {
-            self.check_for_errors().await;
+        } else if self.look_due() {
+            let due = self.consult_due();
+            self.check_for_errors(due).await;
         } else {
             return self.wait_until_consult().await;
         }
@@ -414,6 +427,7 @@ impl Executor {
             cost_unknown_calls: cost.unknown_calls,
             calls_today: self.store.calls_on_day(now).unwrap_or(0),
             waiting,
+            consult_pace: self.pace.current(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

@@ -107,6 +107,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
+- When consultations lead to nothing, the program may wait longer than the `next_consult_minutes` you asked for; errors are still reported to you at once.
 
 # Overheating
 These are emergencies; take them seriously and tell the user in `explain`.
@@ -388,6 +389,15 @@ mod tests {
         let prompt = system_prompt(Lang::En);
         let sentence = "In `normal_use` mode the service runs no artificial load of its own: a window whose `load` field is off is normal there, and such windows of the real use of the computer are the evidence to decide on.";
         assert!(prompt.contains(sentence), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_states_that_idle_consultations_may_wait_longer() {
+        let sentence = "When consultations lead to nothing, the program may wait longer than the `next_consult_minutes` you asked for; errors are still reported to you at once.";
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            assert!(prompt.contains(sentence), "{prompt}");
+        }
     }
 
     #[test]

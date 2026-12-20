@@ -22,6 +22,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::executor::{Command, ExecOutcome, Executor};
 use crate::hwd_client::{HwdClient, spawn_heartbeat};
+use crate::pace::PaceSetting;
 
 /// Longest request line a client may send.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -42,6 +43,9 @@ const DIRECTORY_MODE: u32 = 0o700;
 pub struct BrainControl {
     pub commands: mpsc::Sender<Command>,
     pub status: watch::Receiver<BrainStatus>,
+    /// The pace setting: changed here, never through the commands, so that
+    /// it cannot interrupt what the executor is doing.
+    pub pace: Arc<PaceSetting>,
 }
 
 /// What the running service is made of.
@@ -362,7 +366,17 @@ async fn answer(control: &BrainControl, line: &[u8]) -> BrainResponseEnvelope {
 async fn handle(control: &BrainControl, req: BrainRequest) -> Result<BrainResponse, BrainError> {
     let command = match req {
         BrainRequest::GetStatus => {
-            return Ok(BrainResponse::Status(control.status.borrow().clone()));
+            let mut status = control.status.borrow().clone();
+            // The pace may have changed since the executor last published.
+            status.consult_pace = control.pace.current();
+            return Ok(BrainResponse::Status(status));
+        }
+        BrainRequest::SetConsultPace { pace } => {
+            return control
+                .pace
+                .set(pace)
+                .map(|()| BrainResponse::Done)
+                .map_err(|message| BrainError::Internal { message });
         }
         BrainRequest::Start { goal, test_mode } => Command::Start { goal, test_mode },
         BrainRequest::Stop => Command::Stop,
@@ -430,6 +444,7 @@ pub async fn run_service(service: Service, mut stops: mpsc::Receiver<()>) -> Res
     let control = BrainControl {
         commands,
         status: executor.subscribe(),
+        pace: executor.pace(),
     };
     let mut server = tokio::spawn(serve(listener, control, MAX_LINE_BYTES));
     let task = tokio::spawn(async move { executor.run(inbox).await });

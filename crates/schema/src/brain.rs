@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::goal::{Goal, TestMode};
 
 /// Version of the brain IPC protocol.
-pub const BRAIN_IPC_VERSION: u32 = 1;
+pub const BRAIN_IPC_VERSION: u32 = 2;
 
 /// One request line sent to the brain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,8 +21,32 @@ pub struct BrainRequestEnvelope {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrainRequest {
     GetStatus,
-    Start { goal: Goal, test_mode: TestMode },
+    Start {
+        goal: Goal,
+        test_mode: TestMode,
+    },
     Stop,
+    /// Sets how often the model is asked again when asking leads to nothing.
+    /// It is a setting of the user and outlives a session.
+    SetConsultPace {
+        pace: ConsultPace,
+    },
+}
+
+/// How the wait for the next consultation grows while consultations lead to
+/// nothing. The brain turns each name into minutes, within fixed bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsultPace {
+    /// Asks as often as the model wanted, at least every 15 minutes, and
+    /// never less often.
+    Frequent,
+    /// Waits longer after each consultation in a row that led to nothing.
+    #[default]
+    Gradual,
+    /// Waits a long time, and longer still after each consultation in a row
+    /// that led to nothing.
+    Rare,
 }
 
 /// One response line from the brain. `id` is `None` when the request could
@@ -73,6 +97,10 @@ pub struct BrainStatus {
     pub cost_unknown_calls: u32,
     pub calls_today: u32,
     pub waiting: Option<WaitReason>,
+    /// How the wait for the next consultation grows while consultations lead
+    /// to nothing.
+    #[serde(default)]
+    pub consult_pace: ConsultPace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +160,7 @@ mod tests {
             cost_unknown_calls: 2,
             calls_today: 3,
             waiting: Some(WaitReason::CallLimit),
+            consult_pace: ConsultPace::Rare,
         }
     }
 
@@ -172,33 +201,33 @@ mod tests {
             req: BrainRequest::GetStatus,
         };
         let j = serde_json::to_string(&req).unwrap();
-        assert_eq!(j, r#"{"v":1,"id":4,"req":{"type":"get_status"}}"#);
+        assert_eq!(j, r#"{"v":2,"id":4,"req":{"type":"get_status"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainRequestEnvelope>(&j).unwrap(),
             req
         );
 
         let ok = BrainResponseEnvelope {
-            v: 1,
+            v: 2,
             id: Some(1),
             result: BrainResponseBody::Ok(BrainResponse::Done),
         };
         let j = serde_json::to_string(&ok).unwrap();
-        assert_eq!(j, r#"{"v":1,"id":1,"ok":{"type":"done"}}"#);
+        assert_eq!(j, r#"{"v":2,"id":1,"ok":{"type":"done"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
             ok
         );
 
         let err = BrainResponseEnvelope {
-            v: 1,
+            v: 2,
             id: None,
-            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 1 }),
+            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 2 }),
         };
         let j = serde_json::to_string(&err).unwrap();
         assert_eq!(
             j,
-            r#"{"v":1,"id":null,"err":{"code":"version_mismatch","expected":1}}"#
+            r#"{"v":2,"id":null,"err":{"code":"version_mismatch","expected":2}}"#
         );
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
@@ -209,7 +238,7 @@ mod tests {
     #[test]
     fn status_and_enums_round_trip() {
         let env = BrainResponseEnvelope {
-            v: 1,
+            v: 2,
             id: Some(2),
             result: BrainResponseBody::Ok(BrainResponse::Status(status())),
         };
@@ -250,10 +279,42 @@ mod tests {
             let j = serde_json::to_string(&w).unwrap();
             assert_eq!(serde_json::from_str::<WaitReason>(&j).unwrap(), w);
         }
-        for r in [BrainRequest::Stop, BrainRequest::GetStatus] {
+        for r in [
+            BrainRequest::Stop,
+            BrainRequest::GetStatus,
+            BrainRequest::SetConsultPace {
+                pace: ConsultPace::Frequent,
+            },
+        ] {
             let j = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<BrainRequest>(&j).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn consult_pace_wire_names_and_default() {
+        for (pace, name) in [
+            (ConsultPace::Frequent, "frequent"),
+            (ConsultPace::Gradual, "gradual"),
+            (ConsultPace::Rare, "rare"),
+        ] {
+            assert_eq!(serde_json::to_string(&pace).unwrap(), format!("\"{name}\""));
+            let request = format!(r#"{{"type":"set_consult_pace","pace":"{name}"}}"#);
+            assert_eq!(
+                serde_json::from_str::<BrainRequest>(&request).unwrap(),
+                BrainRequest::SetConsultPace { pace }
+            );
+        }
+        assert_eq!(ConsultPace::default(), ConsultPace::Gradual);
+        assert!(
+            serde_json::from_str::<BrainRequest>(r#"{"type":"set_consult_pace","pace":"minutes"}"#)
+                .is_err()
+        );
+        // A status without the field (an older brain) reads as the default.
+        let mut value = serde_json::to_value(status()).unwrap();
+        value.as_object_mut().unwrap().remove("consult_pace");
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(older.consult_pace, ConsultPace::Gradual);
     }
 
     #[test]

@@ -178,6 +178,11 @@ impl Executor {
             return;
         };
         session.invalid_answers = 0;
+        // A consultation for no other reason than the time that leads to
+        // nothing is an idle one.
+        let only_scheduled = session.pending_reasons == [ConsultReason::Scheduled];
+        let finished_a_knob = !review.done.is_empty();
+        let revised_the_plan = revision.is_some();
         session.pending_reasons.clear();
         session.pending_events.clear();
         session.last_consult_ms = now;
@@ -235,6 +240,17 @@ impl Executor {
             add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
         }
         let refused = !rejected.is_empty();
+        let idle = only_scheduled
+            && session.trial.is_none()
+            && !finished_a_knob
+            && !moved
+            && !revised_the_plan
+            && !refused;
+        session.idle_consults = if idle {
+            session.idle_consults.saturating_add(1)
+        } else {
+            0
+        };
         session.pending_rejections = rejected;
         // With a trial it is the daemon's answer to it that counts.
         if session.trial.is_none() {
@@ -259,6 +275,7 @@ pub(super) fn count_rejected(session: &mut Session) {
 pub(super) fn finish(session: &mut Session, knob: KnobId) {
     if !session.done_knobs.contains(&knob) {
         session.done_knobs.push(knob);
+        session.idle_consults = 0;
     }
 }
 

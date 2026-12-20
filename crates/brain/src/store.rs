@@ -204,6 +204,16 @@ pub struct Session {
     pub co_recheck_kept: Vec<KnobChange>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
+    /// Consultations in a row whose only reason was the time and that led to
+    /// nothing: no trial, no finished knob, no move to another phase, no
+    /// revision of the plan and no refusal. The wait for the next one grows
+    /// with it, as the user's pace says.
+    #[serde(default)]
+    pub idle_consults: u32,
+    /// When the log and the daemon's events were last looked at while the
+    /// consultation was not yet due.
+    #[serde(default)]
+    pub last_look_ms: u64,
     pub factory_reset_seen: bool,
     /// The failed verdict (its row) the user started again over, which allows
     /// one more exam while that verdict is still the latest of the pair.
@@ -245,6 +255,8 @@ impl Session {
             co_recheck_kept: Vec::new(),
             invalid_answers: 0,
             rejected_only_consults: 0,
+            idle_consults: 0,
+            last_look_ms: 0,
             factory_reset_seen: false,
             retry_exam: None,
             stage: Stage::Stopped,
@@ -275,6 +287,7 @@ impl Session {
         self.done_knobs.clear();
         self.take_trial();
         self.next_consult_minutes = None;
+        self.idle_consults = 0;
         self.factory_reset_seen = false;
         // It spoke of a phase of the dropped plan.
         self.pending_reasons
@@ -980,6 +993,8 @@ mod tests {
             }],
             invalid_answers: 2,
             rejected_only_consults: 1,
+            idle_consults: 3,
+            last_look_ms: DEC_8_NOON,
             factory_reset_seen: true,
             retry_exam: Some(7),
             stage: Stage::Waiting,
@@ -1556,6 +1571,34 @@ mod tests {
         json.as_object_mut().unwrap().remove("retry_exam");
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.retry_exam, None);
+    }
+
+    #[test]
+    fn a_session_saved_before_idle_consultations_were_counted_loads_with_none() {
+        let full = session();
+        assert_eq!((full.idle_consults, full.last_look_ms), (3, DEC_8_NOON));
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for name in ["idle_consults", "last_look_ms"] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            old,
+            Session {
+                idle_consults: 0,
+                last_look_ms: 0,
+                ..full
+            }
+        );
+    }
+
+    #[test]
+    fn dropping_the_plan_starts_the_count_of_idle_consultations_again() {
+        let mut session = session();
+        assert_eq!(session.idle_consults, 3);
+        session.drop_plan();
+        assert_eq!(session.idle_consults, 0);
     }
 
     #[test]

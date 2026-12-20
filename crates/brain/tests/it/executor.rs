@@ -14,7 +14,8 @@ use aituner_ai::{
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
     Executor, ExecutorParts, HistoryStore, HwdClient, IdleGate, Interrupt, ManualClock,
-    Observation, PendingTrial, ProviderLookup, ProviderSource, Session, SocketHwdClient, TestBench,
+    Observation, PaceSetting, PendingTrial, ProviderLookup, ProviderSource, Session,
+    SocketHwdClient, TestBench,
 };
 use aituner_platform::{Activity, KernelError, PhysicalCore};
 use aituner_schema::{
@@ -151,6 +152,9 @@ pub(crate) struct Rig {
     pub(crate) clock: Arc<ManualClock>,
     pub(crate) model: Arc<FakeProvider>,
     key: Arc<Mutex<Key>>,
+    /// The pace the latest executor follows. Kept in the directory of the
+    /// rig, so that a later executor finds it.
+    pace: Mutex<Arc<PaceSetting>>,
 }
 
 pub(crate) struct Parts {
@@ -196,6 +200,7 @@ impl Rig {
             clock: Arc::new(ManualClock::new(START_MS)),
             model: Arc::new(model),
             key: Arc::new(Mutex::new(Key::Ready)),
+            pace: Mutex::new(Arc::new(PaceSetting::in_memory())),
         };
         (rig, hwd)
     }
@@ -258,7 +263,11 @@ impl Rig {
             cost_unknown_calls: 0,
             calls_today: 0,
             waiting: None,
+            consult_pace: Default::default(),
         });
+        // Kept in the directory of the rig: the next executor finds it.
+        let pace = Arc::new(PaceSetting::open(self.dir.path()));
+        *self.pace.lock().unwrap() = pace.clone();
         Executor::new(ExecutorParts {
             hwd: parts.hwd,
             providers,
@@ -269,7 +278,19 @@ impl Rig {
             cfg: parts.cfg,
             status,
             cores: parts.cores,
+            pace,
         })
+    }
+
+    /// Keeps `pace` in the data directory, so that the next executor starts
+    /// with it.
+    pub(crate) fn pace_in_advance(&self, pace: aituner_schema::ConsultPace) {
+        PaceSetting::open(self.dir.path()).set(pace).unwrap();
+    }
+
+    /// The pace setting of the latest executor.
+    pub(crate) fn pace(&self) -> Arc<PaceSetting> {
+        self.pace.lock().unwrap().clone()
     }
 
     pub(crate) fn requests(&self) -> usize {

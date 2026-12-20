@@ -7,6 +7,7 @@ pub mod config;
 pub mod executor;
 pub mod hwd_client;
 pub mod idle_gate;
+pub mod pace;
 pub mod platform_registry;
 pub mod provider_registry;
 pub mod server;
@@ -24,6 +25,7 @@ pub use hwd_client::{
     HelloInfo, HwdClient, HwdError, SOCKET_READ_TIMEOUT, SocketHwdClient, spawn_heartbeat,
 };
 pub use idle_gate::{ActivitySource, AwakeLock, IdleGate, IdleHold};
+pub use pace::{PACE_TABLE, PaceRow, PaceSetting, wait_minutes};
 pub use platform_registry::{
     BrainPlatform, Connect, KEYRING_TIMEOUT, LazySecretStore, Prompts, TimedSecretStore,
     platform_for, secret_store_for,

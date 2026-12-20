@@ -9,13 +9,14 @@ use aituner_ai::BoxFuture;
 use aituner_ai::testing::FakeProvider;
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Env, HwdClient, Interrupt, MAX_LINE_BYTES,
-    Observation, ProviderSource, SHUTDOWN_DEADLINE, Service, SocketHwdClient, TestBench, bind,
-    provider_source, run_service, spawn_heartbeat, with_heartbeat,
+    Observation, PaceSetting, ProviderSource, SHUTDOWN_DEADLINE, Service, SocketHwdClient,
+    TestBench, bind, provider_source, run_service, spawn_heartbeat, with_heartbeat,
 };
 use aituner_platform::{KernelError, MemorySecretStore};
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainError, BrainRequest, BrainRequestEnvelope, BrainResponse,
-    BrainResponseBody, BrainResponseEnvelope, BrainStatus, Goal, Stage, TestMode, WaitReason,
+    BrainResponseBody, BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, Stage, TestMode,
+    WaitReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -145,7 +146,7 @@ async fn status_over_socket() {
     assert_eq!(now.goal, None);
 
     // One connection serves one request after another.
-    let line = br#"{"v":1,"id":1,"req":{"type":"get_status"}}"#;
+    let line = br#"{"v":2,"id":1,"req":{"type":"get_status"}}"#;
     let mut stream = BufReader::new(UnixStream::connect(&service.socket).await.unwrap());
     for _ in 0..2 {
         stream.write_all(line).await.unwrap();
@@ -185,12 +186,63 @@ async fn start_then_status_shows_waiting_no_key() {
 }
 
 #[tokio::test]
+async fn the_pace_is_set_over_the_socket_kept_and_shown() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let service = start(&rig, rig.parts(&hwd), rig.providers());
+    assert_eq!(
+        status(&service.socket).await.consult_pace,
+        ConsultPace::Gradual
+    );
+
+    let set = |pace| BrainRequest::SetConsultPace { pace };
+    assert_eq!(
+        ask(&service.socket, set(ConsultPace::Rare)).await,
+        BrainResponseBody::Ok(BrainResponse::Done)
+    );
+    assert_eq!(
+        status(&service.socket).await.consult_pace,
+        ConsultPace::Rare
+    );
+    assert_eq!(rig.pace().current(), ConsultPace::Rare);
+    // Kept in the data directory: a brain started later finds it.
+    assert_eq!(
+        PaceSetting::open(rig.dir.path()).current(),
+        ConsultPace::Rare
+    );
+    service.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pace_that_cannot_be_kept_is_an_error_and_the_old_pace_stays() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let service = start(&rig, rig.parts(&hwd), rig.providers());
+    let set = |pace| BrainRequest::SetConsultPace { pace };
+    ask(&service.socket, set(ConsultPace::Frequent)).await;
+
+    // The file cannot be replaced: a directory sits where it would go.
+    let file = rig.dir.path().join("consult_pace");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let answer = ask(&service.socket, set(ConsultPace::Rare)).await;
+    let BrainResponseBody::Err(BrainError::Internal { message }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(message.contains("consult_pace"), "{message}");
+    assert_eq!(rig.pace().current(), ConsultPace::Frequent);
+    assert_eq!(
+        status(&service.socket).await.consult_pace,
+        ConsultPace::Frequent
+    );
+    service.end().await.unwrap();
+}
+
+#[tokio::test]
 async fn version_mismatch_rejected() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let service = start(&rig, rig.parts(&hwd), rig.providers());
 
     // Another version may carry requests this one does not know.
-    let line = br#"{"v":2,"id":9,"req":{"type":"from_the_future"}}"#;
+    let line = br#"{"v":3,"id":9,"req":{"type":"from_the_future"}}"#;
     let answer = send_line(&service.socket, line).await;
 
     assert_eq!(answer.id, Some(9));
@@ -210,7 +262,7 @@ async fn malformed_requests_are_answered_as_such() {
 
     for (line, id) in [
         (&b"not json"[..], None),
-        (br#"{"v":1,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
+        (br#"{"v":2,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
     ] {
         let answer = send_line(&service.socket, line).await;
         assert_eq!(answer.id, id);

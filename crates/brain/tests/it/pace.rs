@@ -1,0 +1,612 @@
+//! How long the brain waits for the next consultation while consulting leads
+//! to nothing, with the simulated clock.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use aituner_ai::testing::FakeProvider;
+use aituner_ai::{CompletionRequest, ConsultContext, ConsultReason, Purpose};
+use aituner_brain::{BenchError, Clock, Command, HistoryStore, IdleGate, ManualClock, PaceSetting};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{ConsultPace, Goal, TestMode};
+use tokio::sync::mpsc;
+
+use crate::executor::{
+    Answer, C0, Parts, Rig, START_MS, consult_of, decision, plan_json, plan_over,
+};
+use crate::support::{ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
+use crate::trial::act;
+
+const MINUTE: u64 = 60_000;
+const ASKED: u64 = 30;
+const PACES: [ConsultPace; 3] = [
+    ConsultPace::Frequent,
+    ConsultPace::Gradual,
+    ConsultPace::Rare,
+];
+const MODES: [TestMode; 2] = [TestMode::NormalUse, TestMode::IdleOnly];
+
+/// What the model said, and when: the time of every consultation.
+#[derive(Clone, Default)]
+struct Recorder {
+    times: Arc<Mutex<Vec<u64>>>,
+    /// The number of consultations in a row that led to nothing, as the
+    /// saved session held it when each consultation was asked for: the
+    /// outcome of the one before.
+    idle: Arc<Mutex<Vec<u32>>>,
+    clock: Arc<OnceLock<Arc<ManualClock>>>,
+    db: Arc<OnceLock<PathBuf>>,
+    /// The way to send a command from inside the model's answer; used once.
+    commands: Arc<Mutex<Option<mpsc::Sender<Command>>>>,
+    /// What the model proposes as a plan, if not the usual one-phase plan.
+    plan: Arc<Mutex<Option<String>>>,
+    pace: Arc<Mutex<Option<Arc<PaceSetting>>>>,
+}
+
+impl Recorder {
+    /// Tells the recorder whose clock to read, once the rig exists.
+    fn attach(&self, rig: &Rig) {
+        let _ = self.clock.set(rig.clock.clone());
+        let _ = self.db.set(rig.db());
+    }
+
+    fn times(&self) -> Vec<u64> {
+        self.times.lock().unwrap().clone()
+    }
+
+    fn idle(&self) -> Vec<u32> {
+        self.idle.lock().unwrap().clone()
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.get().expect("attached").now_unix_ms()
+    }
+
+    /// A model whose consultations all lead to nothing, unless `script`
+    /// answers otherwise for its `n`th consultation (from 0).
+    fn model(
+        &self,
+        mode: TestMode,
+        script: impl Fn(usize, &ConsultContext) -> Option<Answer> + Send + Sync + 'static,
+    ) -> FakeProvider {
+        let recorder = self.clone();
+        FakeProvider::responder(move |request: &CompletionRequest| {
+            if request.purpose != Purpose::Decision {
+                let plan = recorder.plan.lock().unwrap().clone();
+                return Ok(plan.unwrap_or_else(|| plan_json(Goal::CoolQuiet, mode, ASKED as u32)));
+            }
+            let now = recorder.now();
+            let idle = HistoryStore::open(recorder.db.get().expect("attached"))
+                .and_then(|store| store.load_session())
+                .ok()
+                .flatten()
+                .map_or(0, |session| session.idle_consults);
+            recorder.idle.lock().unwrap().push(idle);
+            let n = {
+                let mut times = recorder.times.lock().unwrap();
+                times.push(now);
+                times.len() - 1
+            };
+            script(n, &consult_of(request)).unwrap_or_else(|| Ok(decision("[]", "")))
+        })
+    }
+}
+
+fn start(mode: TestMode) -> Command {
+    Command::Start {
+        goal: Goal::CoolQuiet,
+        test_mode: mode,
+    }
+}
+
+/// Lets the simulated clock run until it is `minutes` past `from`.
+async fn run_to(h: &ExecHarness, from: u64, minutes: u64) {
+    let end = from + minutes * MINUTE;
+    let wait = async {
+        while h.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("the clock reaches the time");
+}
+
+/// Minutes between the first consultation and each one.
+fn offsets(times: &[u64]) -> Vec<u64> {
+    times.iter().map(|t| (t - times[0]) / MINUTE).collect()
+}
+
+/// The parts of an executor in `mode`, with the daily limit lifted, so that
+/// what is counted is the wait.
+fn parts_of(rig: &Rig, hwd: &SimHwd, mode: TestMode, bench: ScriptedBench) -> Parts {
+    let mut parts = rig.parts(hwd);
+    parts.cfg.max_calls_per_day = u32::MAX;
+    parts.bench = Box::new(bench);
+    if mode == TestMode::IdleOnly {
+        // The user is away all the time.
+        let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+        parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    }
+    parts
+}
+
+/// A rig with `model`, and the parts of its first executor.
+async fn rig_with(
+    recorder: &Recorder,
+    mode: TestMode,
+    model: FakeProvider,
+    bench: ScriptedBench,
+) -> (Rig, SimHwd, Parts) {
+    let (rig, hwd) = Rig::new(model).await;
+    recorder.attach(&rig);
+    let parts = parts_of(&rig, &hwd, mode, bench);
+    (rig, hwd, parts)
+}
+
+#[tokio::test]
+async fn a_model_that_never_acts_is_asked_less_often_as_the_pace_says() {
+    // A day of a model that leads to nothing, 30 minutes asked: each pace
+    // in each test mode. The counts are what the model was asked in the 24
+    // hours after its first consultation.
+    let mut counted = Vec::new();
+    for mode in MODES {
+        for pace in PACES {
+            let recorder = Recorder::default();
+            let (rig, _hwd, parts) = rig_with(
+                &recorder,
+                mode,
+                recorder.model(mode, |_, _| None),
+                ScriptedBench::new(Vec::new()),
+            )
+            .await;
+            rig.pace_in_advance(pace);
+            let h = rig.spawn(parts);
+            h.send(start(mode)).await;
+            let started = h.clock.now_unix_ms();
+            run_to(&h, started, 25 * 60).await;
+            h.close().await;
+            let times = recorder.times();
+            let first = times[0];
+            let within = times
+                .iter()
+                .filter(|t| **t < first + 24 * 60 * MINUTE)
+                .count();
+            let offs = offsets(&times);
+            eprintln!(
+                "pace {pace:?}, {mode:?}: {within} consultations in 24 h, at minutes {offs:?}"
+            );
+            counted.push((mode, pace, within));
+        }
+    }
+    // The wait after the first idle consultation is the asked one for the
+    // often and the growing pace, and 120 minutes for the rare one.
+    let expected = |pace| match pace {
+        ConsultPace::Frequent => 48,
+        ConsultPace::Gradual => 9,
+        ConsultPace::Rare => 6,
+    };
+    for (mode, pace, within) in counted {
+        assert_eq!(within, expected(pace), "{pace:?} {mode:?}");
+    }
+}
+
+/// Runs the model through `minutes` after its first consultation in `mode`
+/// and gives what was recorded.
+async fn day_of(rig: &Rig, parts: Parts, mode: TestMode, minutes: u64) -> ExecHarness {
+    let h = rig.spawn(parts);
+    h.send(start(mode)).await;
+    run_to(&h, h.clock.now_unix_ms(), minutes).await;
+    h
+}
+
+fn kernel_error(at_unix_ms: u64) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms,
+        line: "mce".into(),
+        cpu: None,
+    }
+}
+
+#[tokio::test]
+async fn a_kernel_error_during_a_long_wait_is_consulted_at_once_within_the_asked_interval() {
+    for mode in MODES {
+        let recorder = Recorder::default();
+        let mut bench = ScriptedBench::new(Vec::new());
+        let log = bench.log();
+        // The error is logged at the first look after the wait has grown
+        // long, and is found by the next one.
+        let injected = Arc::new(Mutex::new(None));
+        let (clock, flag) = (recorder.clone(), injected.clone());
+        bench.on_look(Box::new(move |_| {
+            let mut at = flag.lock().unwrap();
+            let first = clock.times().first().copied().unwrap_or(u64::MAX);
+            if at.is_none() && clock.now() >= first.saturating_add(300 * MINUTE) {
+                *at = Some(clock.now());
+                // Stamped just after the look that is under way.
+                log.lock().unwrap().push(kernel_error(clock.now() + 1));
+            }
+        }));
+        let (rig, _hwd, parts) =
+            rig_with(&recorder, mode, recorder.model(mode, |_, _| None), bench).await;
+        rig.pace_in_advance(ConsultPace::Gradual);
+        let h = day_of(&rig, parts, mode, 12 * 60).await;
+        h.close().await;
+
+        let error_at = injected.lock().unwrap().expect("the error was logged");
+        let times = recorder.times();
+        let found = times.iter().position(|t| *t > error_at).expect("consulted");
+        let late = (times[found] - error_at) / MINUTE;
+        eprintln!(
+            "{mode:?}: error at minute {}, consulted {late} minutes later",
+            (error_at - times[0]) / MINUTE
+        );
+        assert!(late <= ASKED, "{mode:?}: {late} minutes");
+        assert_eq!(
+            rig.consults()[found].reasons,
+            [ConsultReason::ErrorEvent],
+            "{mode:?}"
+        );
+        // The wait had grown when the error came, and the error was taken
+        // up inside it; consulting about it starts the count again.
+        let idle = recorder.idle();
+        assert!(idle[found] >= 4, "{mode:?}: {idle:?}");
+        assert_eq!(idle[found + 1], 0, "{mode:?}: {idle:?}");
+    }
+}
+
+fn finish_c0_where_it_is() -> Answer {
+    Ok(decision(
+        "[]",
+        &format!(r#","mark_done":[{{"knob":"{C0}","final":0}}]"#),
+    ))
+}
+
+/// The plan the model proposes: a phase over `C0` and `core1`.
+fn two_knobs() -> String {
+    serde_json::to_string(&plan_over(&[C0, "cpu.co.core1"])).unwrap()
+}
+
+/// The plan the model proposes: a phase over `C0` and another over `core1`.
+fn two_phases() -> String {
+    let mut plan = plan_over(&[C0]);
+    let mut second = plan.phases[0].clone();
+    second.id = "next".into();
+    second.knobs = vec!["cpu.co.core1".parse().unwrap()];
+    plan.phases.push(second);
+    serde_json::to_string(&plan).unwrap()
+}
+
+fn revised() -> String {
+    let mut plan = plan_over(&[C0]);
+    plan.phases[0].consult.after_minutes = 60;
+    serde_json::to_string(&plan).unwrap()
+}
+
+/// Four consultations in a row lead to nothing, the fifth is `script`'s
+/// answer. What the executor then holds as the count shows in `idle`.
+async fn after_four_idle(
+    plan: Option<String>,
+    fifth: impl Fn(&Recorder) -> Option<Answer> + Send + Sync + 'static,
+) -> (Recorder, Rig) {
+    let recorder = Recorder::default();
+    *recorder.plan.lock().unwrap() = plan;
+    let seen = recorder.clone();
+    let model = recorder.model(TestMode::NormalUse, move |n, _| {
+        if n == 4 { fifth(&seen) } else { None }
+    });
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = day_of(&rig, parts, TestMode::NormalUse, 12 * 60).await;
+    h.close().await;
+    (recorder, rig)
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_trial() {
+    let (recorder, _rig) = after_four_idle(None, |_| Some(act(-5))).await;
+    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 0]);
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_refusal() {
+    let (recorder, _rig) = after_four_idle(None, |_| Some(act(-41))).await;
+    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 0]);
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_finished_knob() {
+    let (recorder, _rig) =
+        after_four_idle(Some(two_knobs()), |_| Some(finish_c0_where_it_is())).await;
+    let (idle, times) = (recorder.idle(), recorder.times());
+    assert_eq!(&idle[..6], [0, 0, 1, 2, 3, 0]);
+    // Nothing but the time is the reason of the next one, and it comes after
+    // the interval the model asked for.
+    assert_eq!((times[5] - times[4]) / MINUTE, ASKED);
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_move_to_another_phase() {
+    let (recorder, rig) =
+        after_four_idle(Some(two_phases()), |_| Some(finish_c0_where_it_is())).await;
+    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 0]);
+    assert_eq!(rig.consults()[5].reasons, [ConsultReason::PhaseStart]);
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_revision_of_the_plan() {
+    let (recorder, _rig) = after_four_idle(None, |_| {
+        Some(Ok(decision(
+            "[]",
+            &format!(r#","plan_revision":{}"#, revised()),
+        )))
+    })
+    .await;
+    let (idle, times) = (recorder.idle(), recorder.times());
+    assert_eq!(&idle[..6], [0, 0, 1, 2, 3, 0]);
+    // The revision asks for 60 minutes.
+    assert_eq!((times[5] - times[4]) / MINUTE, 60);
+}
+
+#[tokio::test]
+async fn the_count_goes_back_to_zero_on_a_start_by_the_user() {
+    let (recorder, _rig) = after_four_idle(None, |_| None).await;
+    // Without the start the count keeps growing.
+    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 4]);
+
+    let recorder = Recorder::default();
+    let (seen, tell) = (recorder.clone(), recorder.clone());
+    let model = recorder.model(TestMode::NormalUse, move |n, _| {
+        if n == 4
+            && let Some(commands) = seen.commands.lock().unwrap().take()
+        {
+            commands.try_send(start(TestMode::NormalUse)).unwrap();
+        }
+        None
+    });
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = rig.spawn(parts);
+    *tell.commands.lock().unwrap() = Some(h.commands.clone());
+    h.send(start(TestMode::NormalUse)).await;
+    run_to(&h, h.clock.now_unix_ms(), 12 * 60).await;
+    h.close().await;
+    assert_eq!(&recorder.idle()[..6], [0, 0, 1, 2, 3, 0]);
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_of_a_long_wait_keeps_the_count() {
+    for mode in MODES {
+        let recorder = Recorder::default();
+        let (rig, hwd, parts) = rig_with(
+            &recorder,
+            mode,
+            recorder.model(mode, |_, _| None),
+            ScriptedBench::new(Vec::new()),
+        )
+        .await;
+        rig.pace_in_advance(ConsultPace::Gradual);
+        let h = rig.spawn(parts);
+        h.send(start(mode)).await;
+        while recorder.times().len() < 5 {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+        h.close().await;
+        // Four consultations in a row led to nothing; the 240 minutes the
+        // pace asks for now have not passed.
+        assert_eq!(rig.session().idle_consults, 4, "{mode:?}");
+        assert!(rig.session().pending_reasons.is_empty());
+
+        let h = rig.spawn(parts_of(&rig, &hwd, mode, ScriptedBench::new(Vec::new())));
+        run_to(&h, h.clock.now_unix_ms(), 6 * 60).await;
+        h.close().await;
+        let (times, idle) = (recorder.times(), recorder.idle());
+        assert_eq!(idle[5], 4, "{mode:?}: {idle:?}");
+        assert_eq!((times[5] - times[4]) / MINUTE, 240, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_pace_applies_to_the_wait_in_progress_and_keeps_the_count() {
+    for mode in MODES {
+        let recorder = Recorder::default();
+        let mut bench = ScriptedBench::new(Vec::new());
+        // At the first look after minute 270, in the middle of the wait of
+        // 240 minutes that began at minute 150, the user asks for the often
+        // pace.
+        let (clock, slot) = (recorder.clone(), recorder.pace.clone());
+        let changed = Arc::new(Mutex::new(None));
+        let at = changed.clone();
+        bench.on_look(Box::new(move |_| {
+            let first = clock.times().first().copied().unwrap_or(u64::MAX);
+            let mut at = at.lock().unwrap();
+            if at.is_none() && clock.now() >= first.saturating_add(270 * MINUTE) {
+                *at = Some(clock.now());
+                let pace = slot.lock().unwrap().clone().expect("running");
+                pace.set(ConsultPace::Frequent).unwrap();
+            }
+        }));
+        let (rig, _hwd, parts) =
+            rig_with(&recorder, mode, recorder.model(mode, |_, _| None), bench).await;
+        rig.pace_in_advance(ConsultPace::Rare);
+        let h = rig.spawn(parts);
+        *recorder.pace.lock().unwrap() = Some(rig.pace());
+        h.send(start(mode)).await;
+        run_to(&h, h.clock.now_unix_ms(), 8 * 60).await;
+        h.close().await;
+
+        let changed_at = changed.lock().unwrap().expect("the pace was changed");
+        let (times, idle) = (recorder.times(), recorder.idle());
+        eprintln!("{mode:?}: consultations at {:?}", offsets(&times));
+        // The rare pace waited 120 and then 240 minutes; the often pace asks
+        // again at the next look, and the count it had goes on.
+        assert_eq!(&offsets(&times)[..3], [0, 30, 150], "{mode:?}");
+        assert!(
+            times[3] >= changed_at && times[3] - changed_at <= ASKED * MINUTE,
+            "{mode:?}"
+        );
+        assert!((times[3] - times[0]) / MINUTE < 390, "{mode:?}");
+        assert_eq!(idle[3], 2, "{mode:?}: {idle:?}");
+        assert_eq!(idle[4], 3, "{mode:?}: {idle:?}");
+        assert_eq!((times[4] - times[3]) / MINUTE, ASKED, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_pace_does_not_interrupt_a_trial_or_the_baseline() {
+    for mode in MODES {
+        let recorder = Recorder::default();
+        let mut bench = ScriptedBench::new(Vec::new());
+        let slot = recorder.pace.clone();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let seen = changes.clone();
+        bench.on_run(Box::new(move |run| {
+            // The first run of the baseline, and the first run of the phase
+            // that the trial is made in.
+            let first_of_its_kind = {
+                let mut seen = seen.lock().unwrap();
+                let new = !seen.contains(&run.phase_id);
+                if new {
+                    seen.push(run.phase_id.clone());
+                }
+                new
+            };
+            if first_of_its_kind && let Some(pace) = slot.lock().unwrap().clone() {
+                let next = if seen.lock().unwrap().len() == 1 {
+                    ConsultPace::Rare
+                } else {
+                    ConsultPace::Frequent
+                };
+                pace.set(next).unwrap();
+            }
+        }));
+        let model = recorder.model(mode, |n, _| (n == 0).then(|| act(-5)));
+        let (rig, hwd, parts) = rig_with(&recorder, mode, model, bench).await;
+        let h = rig.spawn(parts);
+        *recorder.pace.lock().unwrap() = Some(rig.pace());
+        h.send(start(mode)).await;
+        run_to(&h, h.clock.now_unix_ms(), 6 * 60).await;
+        h.close().await;
+
+        assert_eq!(
+            changes.lock().unwrap().len(),
+            2,
+            "{mode:?}: baseline and trial both ran"
+        );
+        // The baseline ended in a plan, and the trial in a kept value.
+        assert_eq!(rig.plans(), 1, "{mode:?}");
+        assert_eq!(
+            hwd.sim.value(&"cpu.co.core0".parse().unwrap()),
+            -5,
+            "{mode:?}"
+        );
+        assert_eq!(
+            rig.consults()[1].reasons,
+            [ConsultReason::TrialPassed],
+            "{mode:?}"
+        );
+        assert_eq!(rig.pace().current(), ConsultPace::Frequent);
+    }
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_be_read_between_consultations_neither_consults_nor_spins() {
+    let recorder = Recorder::default();
+    let mut bench = ScriptedBench::new(Vec::new());
+    for _ in 0..12 {
+        bench.push_errors_since(Err(BenchError::CutShort));
+    }
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        recorder.model(TestMode::NormalUse, |_, _| None),
+        bench,
+    )
+    .await;
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = day_of(&rig, parts, TestMode::NormalUse, 10 * 60).await;
+    h.close().await;
+    // As without the failures: they change nothing about when it asks.
+    assert_eq!(&offsets(&recorder.times())[..6], [0, 30, 60, 120, 240, 480]);
+}
+
+#[tokio::test]
+async fn the_daily_limit_still_holds_for_the_often_pace() {
+    let recorder = Recorder::default();
+    let (rig, hwd) = Rig::new(recorder.model(TestMode::NormalUse, |_, _| None)).await;
+    recorder.attach(&rig);
+    rig.pace_in_advance(ConsultPace::Frequent);
+    // The default limit of the config.
+    let mut parts = rig.parts(&hwd);
+    parts.bench = Box::new(ScriptedBench::new(Vec::new()));
+    assert_eq!(parts.cfg.max_calls_per_day, 48);
+    let h = rig.spawn(parts);
+    h.send(start(TestMode::NormalUse)).await;
+    // Two UTC days from the start, a little over.
+    run_to(&h, START_MS, 2 * 24 * 60).await;
+    h.close().await;
+
+    let store = rig.store();
+    let day = 86_400_000;
+    let first_day = START_MS - START_MS % day;
+    let per_day: Vec<u32> = (0..3)
+        .map(|d| store.calls_on_day(first_day + d * day).unwrap())
+        .collect();
+    eprintln!("calls per day: {per_day:?}");
+    assert!(per_day.iter().all(|calls| *calls <= 48), "{per_day:?}");
+    // It was held back, not just never reached: the often pace would have
+    // made 49 calls in the first day (the plan and 48 consultations).
+    assert!(per_day[0] >= 45 && per_day[1] >= 45, "{per_day:?}");
+}
+
+#[tokio::test]
+async fn the_observation_goes_on_in_slices_of_the_asked_interval_during_a_long_wait() {
+    let recorder = Recorder::default();
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        recorder.model(TestMode::NormalUse, |_, _| None),
+        bench,
+    )
+    .await;
+    rig.pace_in_advance(ConsultPace::Rare);
+    let h = day_of(&rig, parts, TestMode::NormalUse, 10 * 60).await;
+    h.close().await;
+
+    // Without an artificial load, in the phase the plan is in.
+    let watched: Vec<Duration> = runs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|run| run.phase_id == "co" && !run.load)
+        .map(|run| run.duration)
+        .collect();
+    let longest = watched.iter().max().copied().unwrap_or_default();
+    let total: Duration = watched.iter().sum();
+    eprintln!(
+        "{} observation runs, the longest {longest:?}, {total:?} in all",
+        watched.len()
+    );
+    assert!(longest <= Duration::from_secs(ASKED * 60), "{longest:?}");
+    // The consultations are at minutes 0, 30, 150 and 390: all of the time
+    // up to the last of them is watched.
+    assert!(total >= Duration::from_secs(380 * 60), "{total:?}");
+}

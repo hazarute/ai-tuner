@@ -2,21 +2,35 @@
 
 use std::time::Duration;
 
-use aituner_ai::ConsultReason;
+use aituner_ai::{CONSULT_MINUTES, ConsultReason};
 use aituner_schema::{Stage, TestMode};
 
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{CancelToken, Interrupt};
+use crate::pace::wait_minutes;
 
 impl Executor {
-    /// When the next scheduled consultation is. While monitoring only a time
-    /// the model asked for counts.
-    fn consult_at(&self) -> Option<u64> {
+    /// The wait the model asked for, in minutes: what it said at its last
+    /// consultation, or else what the phase says. `None` while monitoring
+    /// with no time asked for.
+    fn asked_minutes(&self) -> Option<u32> {
         let session = self.session.as_ref()?;
         let phase = session.plan.as_ref()?.phases.get(session.phase_index);
-        let minutes = session
+        session
             .next_consult_minutes
-            .or_else(|| phase.map(|phase| phase.consult.after_minutes))?;
+            .or_else(|| phase.map(|phase| phase.consult.after_minutes))
+    }
+
+    /// When the next scheduled consultation is. While monitoring only a time
+    /// the model asked for counts. The wait is the asked one, made longer as
+    /// the pace says for every consultation in a row that led to nothing.
+    fn consult_at(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        let minutes = wait_minutes(
+            self.pace.current(),
+            self.asked_minutes()?,
+            session.idle_consults,
+        );
         Some(
             session
                 .last_consult_ms
@@ -24,8 +38,24 @@ impl Executor {
         )
     }
 
+    /// When the log and the daemon's events are next looked at: every asked
+    /// interval, and at the latest when the consultation is due. Only the
+    /// consultation, which is paid for, waits longer than the asked time.
+    fn look_at(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        let (min, max) = CONSULT_MINUTES;
+        let asked = u64::from(self.asked_minutes()?.clamp(min, max)) * 60_000;
+        let looked = session.last_consult_ms.max(session.last_look_ms);
+        Some(self.consult_at()?.min(looked.saturating_add(asked)))
+    }
+
     pub(super) fn consult_due(&self) -> bool {
         self.consult_at()
+            .is_some_and(|at| at <= self.clock.now_unix_ms())
+    }
+
+    pub(super) fn look_due(&self) -> bool {
+        self.look_at()
             .is_some_and(|at| at <= self.clock.now_unix_ms())
     }
 
@@ -36,8 +66,21 @@ impl Executor {
         ))
     }
 
-    /// The time has come: gives the consultation its reason.
-    pub(super) async fn check_for_errors(&mut self) {
+    /// The time until the next look, which is also the time until the
+    /// consultation if that comes first.
+    fn until_look(&self) -> Option<Duration> {
+        let at = self.look_at()?;
+        Some(Duration::from_millis(
+            at.saturating_sub(self.clock.now_unix_ms()),
+        ))
+    }
+
+    /// Looks for what a consultation would be told about: errors in the
+    /// kernel log. A look that finds some gives the consultation its reason
+    /// at once, whenever the consultation was due. One that finds nothing
+    /// gives it the reason `scheduled` only when its time has come
+    /// (`consult_due`); until then the look is noted and the wait goes on.
+    pub(super) async fn check_for_errors(&mut self, consult_due: bool) {
         let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
             return;
         };
@@ -52,7 +95,7 @@ impl Executor {
         let reason = match errors {
             Ok(errors) if errors.is_empty() => {
                 self.checked_log(now, &errors);
-                ConsultReason::Scheduled
+                consult_due.then_some(ConsultReason::Scheduled)
             }
             // A kept value that raised a machine check is recorded and owed
             // a step back, as in a round of monitoring.
@@ -64,24 +107,30 @@ impl Executor {
                     self.sleep(self.cfg.hwd_retry).await;
                     return;
                 }
-                ConsultReason::ErrorEvent
+                Some(ConsultReason::ErrorEvent)
             }
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
-                ConsultReason::Scheduled
+                consult_due.then_some(ConsultReason::Scheduled)
             }
         };
         if let Some(session) = &mut self.session {
-            add_reason(&mut session.pending_reasons, reason);
+            match reason {
+                Some(reason) => add_reason(&mut session.pending_reasons, reason),
+                // Noted, or a look that could not be made would be made
+                // again at once.
+                None => session.last_look_ms = now,
+            }
         }
         // One save stores the look, the records and the step back owed.
         self.save();
     }
 
-    /// Waits for the time of the next consultation. In normal use the wait
-    /// is an observation of the computer as it is.
+    /// Waits for the next look, or for the consultation if it is due before.
+    /// In normal use the wait is an observation of the computer as it is,
+    /// in slices of the interval the model asked for.
     pub(super) async fn wait_until_consult(&mut self) -> Result<(), MachineCrashed> {
-        let Some(left) = self.until_consult() else {
+        let Some(left) = self.until_look() else {
             self.inbox.wait().await;
             return Ok(());
         };
@@ -127,7 +176,7 @@ impl Executor {
             }
         }
         // A bench that came back early leaves the rest to be waited out.
-        if let Some(left) = self.until_consult() {
+        if let Some(left) = self.until_look() {
             self.sleep(left).await;
         }
         Ok(())

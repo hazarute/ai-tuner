@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use aituner_brain::{
     BrainConfig, Claim, Env, ExecConfig, Executor, ExecutorParts, HistoryStore, HwdClient,
-    IdleGate, LocalBench, SHUTDOWN_DEADLINE, Service, SocketHwdClient, SystemClock, claim,
-    platform_for, provider_source, run_service,
+    IdleGate, LocalBench, PaceSetting, SHUTDOWN_DEADLINE, Service, SocketHwdClient, SystemClock,
+    claim, platform_for, provider_source, run_service,
 };
 use aituner_schema::{BrainStatus, Stage};
 use clap::Parser;
@@ -136,6 +136,7 @@ async fn run(args: Args) -> Result<(), String> {
         cost_unknown_calls: 0,
         calls_today: 0,
         waiting: None,
+        consult_pace: Default::default(),
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {
@@ -148,6 +149,7 @@ async fn run(args: Args) -> Result<(), String> {
         cfg: ExecConfig::from(&cfg),
         status,
         cores: platform.cores,
+        pace: Arc::new(PaceSetting::open(&cfg.data_dir)),
     });
     eprintln!("aituner-brain: listening on {}", cfg.socket.display());
 
