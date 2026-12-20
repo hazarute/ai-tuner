@@ -1015,3 +1015,64 @@ async fn a_blocked_model_while_monitoring_does_not_make_the_brain_look_without_w
         );
     }
 }
+
+#[tokio::test]
+async fn the_test_of_the_kept_values_waits_for_the_user_in_slices_of_the_asked_interval() {
+    // The plan is finished, the kept values are to be tested again and the
+    // user is at the computer: the wait for them is a round of monitoring
+    // at the time, and the log is looked at as often as the model asked.
+    let recorder = Recorder::default();
+    let mut bench = ScriptedBench::new(Vec::new());
+    let log = bench.log();
+    let looks = Arc::new(Mutex::new(Vec::new()));
+    let injected = Arc::new(Mutex::new(None));
+    let (clock, seen, flag) = (recorder.clone(), looks.clone(), injected.clone());
+    bench.on_look(Box::new(move |_| {
+        seen.lock().unwrap().push(clock.now());
+        let mut at = flag.lock().unwrap();
+        if at.is_none() && clock.now() >= START_MS + 400 * MINUTE {
+            *at = Some(clock.now());
+            log.lock().unwrap().push(kernel_error(clock.now() + 1));
+        }
+    }));
+    let model = recorder.model(TestMode::NormalUse, |_, _| asking(30));
+    let (rig, hwd, mut parts) = rig_with(&recorder, TestMode::NormalUse, model, bench).await;
+    let seq = goal_set(&hwd).await;
+    {
+        let mut core = hwd.hwd.lock().await;
+        let change = [KnobChange {
+            knob: C0.parse().unwrap(),
+            value: -5,
+        }];
+        core.apply_candidate(&change, Instant::now()).unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    let session = Session {
+        next_consult_minutes: Some(30),
+        phase_index: 1,
+        stage: Stage::Monitoring,
+        done_knobs: vec![C0.parse().unwrap()],
+        co_recheck: true,
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    rig.pace_in_advance(ConsultPace::Rare);
+    parts.cfg.monitor_interval = Duration::from_secs(100 * 60);
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let h = rig.spawn(parts);
+    run_to(&h, START_MS, 12 * 60).await;
+    h.close().await;
+
+    let looks = looks.lock().unwrap().clone();
+    let widest = looks
+        .windows(2)
+        .map(|w| (w[1] - w[0]) / MINUTE)
+        .max()
+        .unwrap();
+    assert!(widest <= 30, "widest gap between looks {widest} minutes");
+    let error_at = injected.lock().unwrap().expect("the error was logged");
+    let times = recorder.times();
+    let found = times.iter().position(|t| *t > error_at).expect("consulted");
+    assert!((times[found] - error_at) / MINUTE <= 30);
+}
