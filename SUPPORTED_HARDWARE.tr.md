@@ -66,6 +66,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
     - Ölçülmüş bir aşırı ısınma durumunda fabrikadan yavaş çalışan soğutma düğmeleri saklanan fabrika değerlerine döndürülür (risk onayı olmadan bile). Modelin fabrikadan hızlı yaptığı noktaya dokunulmaz; sıcaklık denetimi onu yine de kapsar.
   - **Henüz gerçek bir çipte denenmedi:** fan yazma yolunun gerçek donanımda uçtan uca bir denemesi yoktur (yazılan eğrinin yeniden başlatmadan sonra kalıp kalmadığı da denetlenmedi). Daha yavaş bir fan parçaların daha sıcak çalışmasına yol açabilir.
   - **Neyin izlendiği:** yazılabilir her eğrinin izlediği sıcaklık algılayıcısı ve işlemci sıcaklığı (eğri yalnızca listedeki bir Ryzen'de sunulur ve işlemci sıcaklığı `ryzen_smu` sürücüsü yokken de `k10temp` üzerinden okunur; okunamazsa bu, okunamayan sıcaklık sayılır), ikisi de 97 °C'ye karşı. Bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir.
+- **İşlemcisi listede olmayan bir bilgisayarda daha önce yavaşlatılmış fan:** bu programın eski bir sürümü orada bir fanı yavaşlatmışsa, donanım yazılımı eğrisini yeniden yazana kadar yavaş kalabilir. `aituner-hwd` onu ne geri yükler ne izler, çünkü böyle bir bilgisayarda hiçbir şey yazılmaz ve hiçbir algılayıcı sınırı tutulmaz; fabrika ayarına dönüş de yalnız izleme kipi olduğu için reddedilir. Yazılan bir eğrinin yeniden başlatmadan sonra kalıp kalmadığı denetlenmedi.
 - **Diğer tüm algılayıcı çipler ve kanallar:** salt okunur (yalnızca fan RPM izlemesi).
 
 ## NVIDIA ekran kartları

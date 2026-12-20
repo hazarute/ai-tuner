@@ -66,6 +66,7 @@ The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fu
     - On a measured overheat trip, cooling knobs that run slower than factory are restored to stored factory values (even without risk consent). A point the model made faster than factory is left alone; the temperature check itself still covers it.
   - **Not yet tried on a real chip:** the fan write path has no end-to-end run on real hardware (and whether a written curve survives a restart has not been checked either). A slower fan can let parts run hotter.
   - **What is watched:** the temperature sensor each writable curve follows and the CPU temperature (a curve is only offered on a listed Ryzen, and its temperature is read from `k10temp` also when the `ryzen_smu` driver is missing; if it cannot be read, that counts as an unreadable temperature), both against 97 °C. A curve that follows a board sensor may never see that limit even while the CPU is hot.
+- **A fan slowed earlier on a computer whose CPU is not on the list:** if an earlier version of this program had slowed a fan there, it may stay slow until the firmware writes its curve again. `aituner-hwd` neither restores nor watches it, because nothing is written and no sensor limit is held on such a computer, and a factory reset is refused as monitor-only. Whether a written curve survives a restart has not been checked.
 - **All other sensor chips and channels:** read-only (fan RPM monitoring only).
 
 ## NVIDIA GPUs
