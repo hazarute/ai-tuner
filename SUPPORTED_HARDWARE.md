@@ -11,7 +11,7 @@ English | [Türkçe](SUPPORTED_HARDWARE.tr.md)
 > 1. `aituner-hwctl factory-reset`
 > 2. Restoring cooling knobs that run slower than factory to stored factory values on a **measured** overheat trip (an unreadable temperature does not qualify for this exception).
 
-Hardware support is enabled per CPU family, knob family, and sensor chip. **An unlisted CPU or GPU is neither tuned nor read** (no temperature, clock or power is taken from it, and it has no temperature limit of its own). **Motherboard fan curves are decided separately**: on a computer whose CPU is unlisted, a fan curve that qualifies below stays writable, and only the sensor each curve follows is watched (see the fan section).
+Hardware support is enabled per CPU family, knob family, and sensor chip. **An unlisted CPU or GPU is neither tuned nor read** (no temperature, clock or power is taken from it, and it has no temperature limit of its own). **Motherboard fan curves follow the CPU**: on a computer whose CPU is unlisted, or whose CPU cannot be identified, the fans are monitored only and no fan curve is written (see the fan section).
 
 ## Operating system
 
@@ -50,7 +50,7 @@ The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fu
 
 ## Motherboard fans (`aituner-hw-hwmon-fan`, Linux `hwmon`)
 
-- **Writable fan curves:** Nuvoton Smart Fan IV sensor chips only:
+- **Writable fan curves, only on a listed CPU:** a fan curve is offered only when the computer's CPU is on the list above (including listed families whose own tuning is closed, such as Raphael and the X3D models). On a computer whose CPU is not on the list, or whose identity cannot be read, the fans are monitored only: no fan knob is offered, nothing is written to a fan, and fan speeds and the sensors the curves follow are still read. Fan values saved earlier on such a computer are neither applied nor dropped: they are kept and reported as not offered. Where a curve is offered, it is for Nuvoton Smart Fan IV sensor chips only:
   - `nct6775`, `nct6776`, `nct6779`, `nct6791`, `nct6792`, `nct6793`, `nct6795`, `nct6796`, `nct6797`, `nct6798`, `nct6799`.
   - A channel is writable only when:
     - its sensor chip name is unique on the system (chips sharing a `name` are read-only because `hwmon` directory numbers can change across boots),
@@ -65,7 +65,7 @@ The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fu
     - A point whose factory value is below its floor is left as it is and not offered.
     - On a measured overheat trip, cooling knobs that run slower than factory are restored to stored factory values (even without risk consent). A point the model made faster than factory is left alone; the temperature check itself still covers it.
   - **Not yet tried on a real chip:** the fan write path has no end-to-end run on real hardware (and whether a written curve survives a restart has not been checked either). A slower fan can let parts run hotter.
-  - **What is watched:** only the temperature sensor each writable curve follows (and the CPU temperature on a listed Ryzen), both against 97 °C. A curve that follows a board sensor may never see that limit even while the CPU is hot.
+  - **What is watched:** the temperature sensor each writable curve follows and the CPU temperature (a curve is only offered on a listed Ryzen, and its temperature is read from `k10temp` also when the `ryzen_smu` driver is missing; if it cannot be read, that counts as an unreadable temperature), both against 97 °C. A curve that follows a board sensor may never see that limit even while the CPU is hot.
 - **All other sensor chips and channels:** read-only (fan RPM monitoring only).
 
 ## NVIDIA GPUs
@@ -74,4 +74,4 @@ The diagnostic tool `aituner-ryzen-probe` sends commands to the SMU and reads fu
 
 ## Unlisted hardware
 
-An unlisted CPU or GPU is neither tuned nor read. Fan curves that qualify above stay writable on such a computer, watched only through the sensor each curve follows. Everything else not on this list is monitored only.
+An unlisted CPU or GPU is neither tuned nor read. On a computer whose CPU is unlisted (or cannot be identified) the motherboard fans are monitored only as well: no fan curve is written. Everything else not on this list is monitored only.

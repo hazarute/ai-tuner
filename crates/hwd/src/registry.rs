@@ -42,12 +42,27 @@ pub fn modules_for(
                         .collect()
                 });
                 let mut modules: Vec<Box<dyn HwModule>> = Vec::new();
-                if let Some(module) =
-                    RyzenModule::new(Box::new(SysfsBackend::new(root)), cores, verified)
-                {
-                    modules.push(Box::new(module));
-                }
+                // The Ryzen module exists exactly for the CPUs on the list.
+                let cpu_listed =
+                    match RyzenModule::new(Box::new(SysfsBackend::new(root)), cores, verified) {
+                        Some(module) => {
+                            modules.push(Box::new(module));
+                            true
+                        }
+                        None => false,
+                    };
                 if let Some(module) = FanModule::detect(root) {
+                    // Hardware that is not on the list is monitored only:
+                    // without a listed (or readable) CPU no fan point is
+                    // offered, so nothing is written to the fans either.
+                    let module = if cpu_listed {
+                        module
+                    } else {
+                        eprintln!(
+                            "aituner-hwd: the CPU is not on the supported list or cannot be identified; fan curves are monitored only"
+                        );
+                        module.into_read_only()
+                    };
                     modules.push(Box::new(module));
                 }
                 (modules, None)
@@ -133,15 +148,15 @@ mod tests {
         assert!(sim.is_none());
     }
 
+    /// A fake root with one supported fan chip and nothing else.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn auto_loads_fan_module_from_fake_root() {
-        let root = tempfile::tempdir().unwrap();
-        let chip = root.path().join("sys/class/hwmon/hwmon0");
+    fn board_with_fan_chip(root: &Path) {
+        let chip = root.join("sys/class/hwmon/hwmon0");
         std::fs::create_dir_all(&chip).unwrap();
         let write = |file: &str, content: &str| std::fs::write(chip.join(file), content).unwrap();
         write("name", "nct6799\n");
         write("temp1_input", "42000\n");
+        write("fan1_input", "800\n");
         write("pwm1", "100\n");
         write("pwm1_enable", "5\n");
         write("pwm1_temp_sel", "1\n");
@@ -149,13 +164,106 @@ mod tests {
             write(&format!("pwm1_auto_point{point}_temp"), &temp.to_string());
             write(&format!("pwm1_auto_point{point}_pwm"), &pwm.to_string());
         }
-        let cores = crate::platform_registry::cpu_cores(root.path());
-        let (modules, sim) = modules_for(&HardwareSelect::Auto, root.path(), cores, None);
-        assert_eq!(modules.len(), 1);
-        assert_eq!(modules[0].hardware_id(), "board:unknown");
-        assert!(modules[0].writable());
-        assert_eq!(modules[0].knobs().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cpuinfo(root: &Path, family: u32, model: u32, name: &str) {
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(
+            root.join("proc/cpuinfo"),
+            format!(
+                "cpu family : {family}\nmodel : {model}\nstepping : 0\nmodel name : {name}\ncpu cores : 8\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn auto_modules(root: &Path) -> Vec<Box<dyn HwModule>> {
+        let cores = crate::platform_registry::cpu_cores(root);
+        let (modules, sim) = modules_for(&HardwareSelect::Auto, root, cores, None);
         assert!(sim.is_none());
+        modules
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fan_of(modules: &mut [Box<dyn HwModule>]) -> &mut Box<dyn HwModule> {
+        modules
+            .iter_mut()
+            .find(|m| m.name() == "hwmon-fan")
+            .expect("fan module")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_offers_fan_points_on_a_listed_cpu() {
+        for (family, model, name) in [
+            (26, 68, "AMD Ryzen Test 8-Core Processor"),
+            (26, 68, "AMD Ryzen Test 8-Core Processor X3D"),
+            (25, 97, "AMD Ryzen Test 8-Core Processor"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            board_with_fan_chip(root.path());
+            cpuinfo(root.path(), family, model, name);
+            let mut modules = auto_modules(root.path());
+            assert_eq!(modules.len(), 2, "{name} {family}/{model}");
+            let fan = fan_of(&mut modules);
+            assert_eq!(fan.hardware_id(), "board:unknown");
+            assert!(fan.writable(), "{name} {family}/{model}");
+            assert_eq!(fan.knobs().len(), 2);
+            assert!(!fan.thermal_limits().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_with_an_unlisted_cpu_only_reads_the_fans() {
+        let root = tempfile::tempdir().unwrap();
+        board_with_fan_chip(root.path());
+        cpuinfo(root.path(), 25, 33, "AMD Ryzen Test 8-Core Processor");
+        let mut modules = auto_modules(root.path());
+        assert_eq!(modules.len(), 1);
+        let fan = fan_of(&mut modules);
+        assert!(!fan.writable());
+        assert!(fan.knobs().is_empty());
+        let metrics: Vec<String> = fan
+            .telemetry()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.metric.to_string())
+            .collect();
+        assert!(
+            metrics.contains(&"fan.nct6799.fan1_rpm".to_string()),
+            "{metrics:?}"
+        );
+        assert!(
+            metrics.contains(&"fan.nct6799.pwm1_temp_c".to_string()),
+            "{metrics:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_with_no_cpu_identity_only_reads_the_fans() {
+        let root = tempfile::tempdir().unwrap();
+        board_with_fan_chip(root.path());
+        for broken in [
+            None,
+            Some("model name : AMD Ryzen Test\n"),
+            Some("garbage\n"),
+        ] {
+            let _ = std::fs::remove_dir_all(root.path().join("proc"));
+            if let Some(text) = broken {
+                std::fs::create_dir_all(root.path().join("proc")).unwrap();
+                std::fs::write(root.path().join("proc/cpuinfo"), text).unwrap();
+            }
+            let mut modules = auto_modules(root.path());
+            assert_eq!(modules.len(), 1, "{broken:?}");
+            let fan = fan_of(&mut modules);
+            assert!(!fan.writable(), "{broken:?}");
+            assert!(fan.knobs().is_empty(), "{broken:?}");
+            assert!(!fan.telemetry().unwrap().is_empty());
+        }
     }
 
     #[cfg(all(feature = "ryzen-unverified", target_os = "linux"))]

@@ -45,7 +45,7 @@ Bugün var olanlar:
 
 ## Güvenlik uyarısı
 
-Undervolt yapmak, hız ya da güç sınırlarını ve fan eğrilerini değiştirmek sistemi kararsız ya da daha sıcak hâle getirebilir: uygulamalar kapanabilir, sistem donabilir ya da yeniden başlayabilir, kaydedilmemiş işler kaybolabilir. Fan yazma yolu henüz gerçek bir çipte denenmedi ve daha yavaş bir fan parçaların daha sıcak çalışmasına yol açabilir; yalnızca yazılabilir her eğrinin izlediği sıcaklık algılayıcısı (ve listelenmiş bir Ryzen'de işlemci sıcaklığı) 97 °C'ye karşı izlenir; bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir. Bu yazılım hiçbir garanti vermez (bkz. [Lisans](#lisans)). Kullanım sorumluluğu size aittir.
+Undervolt yapmak, hız ya da güç sınırlarını ve fan eğrilerini değiştirmek sistemi kararsız ya da daha sıcak hâle getirebilir: uygulamalar kapanabilir, sistem donabilir ya da yeniden başlayabilir, kaydedilmemiş işler kaybolabilir. Fan eğrileri yalnızca bilgisayarın işlemcisi desteklenen listede olduğunda sunulur; başka bir işlemcide ya da kimliği okunamayan bir işlemcide fanlar yalnız izlenir ve onlara hiçbir şey yazılmaz. Fan yazma yolu henüz gerçek bir çipte denenmedi ve daha yavaş bir fan parçaların daha sıcak çalışmasına yol açabilir; yalnızca yazılabilir her eğrinin izlediği sıcaklık algılayıcısı ve işlemci sıcaklığı 97 °C'ye karşı izlenir; bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir. Bu yazılım hiçbir garanti vermez (bkz. [Lisans](#lisans)). Kullanım sorumluluğu size aittir.
 
 AMD, Curve Optimizer dahil Precision Boost Overdrive ayarlarını hız aşırtma (overclock) sayar; bu, işlemcinizin garantisini etkileyebilir. Kullanmadan önce donanım üreticinizin garanti koşullarına bakın.
 

@@ -45,7 +45,7 @@ What exists today:
 
 ## Safety notice
 
-Undervolting, changing clock or power limits and changing fan curves can make a system unstable or hotter: applications may crash, the system may freeze or reboot, and unsaved work may be lost. The fan write path has not been tried on a real chip yet, and a slower fan can let parts run hotter; only the temperature sensor each writable curve follows (and the CPU temperature on a listed Ryzen) is watched, against 97 °C, and a curve that follows a board sensor may never see that limit even while the CPU is hot. This software comes with no warranty (see [License](#license)). Use it at your own risk.
+Undervolting, changing clock or power limits and changing fan curves can make a system unstable or hotter: applications may crash, the system may freeze or reboot, and unsaved work may be lost. Fan curves are offered only when the computer's CPU is on the supported list; with any other CPU, or one that cannot be identified, the fans are monitored only and nothing is written to them. The fan write path has not been tried on a real chip yet, and a slower fan can let parts run hotter; only the temperature sensor each writable curve follows and the CPU temperature are watched, against 97 °C, and a curve that follows a board sensor may never see that limit even while the CPU is hot. This software comes with no warranty (see [License](#license)). Use it at your own risk.
 
 AMD treats Precision Boost Overdrive adjustments, including Curve Optimizer, as overclocking, which may affect your processor's warranty. Check your hardware manufacturer's warranty terms before use.
 

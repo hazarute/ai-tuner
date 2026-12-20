@@ -38,8 +38,12 @@ pub struct FanModule {
     chips: Vec<Chip>,
     knobs: Vec<KnobSpec>,
     points: BTreeMap<KnobId, CurvePoint>,
-    /// Writable channels as (chip index, channel number).
+    /// Channels whose curve could be written, as (chip index, channel
+    /// number). Their sensors are read, and watched unless the module is
+    /// read-only.
     channels: Vec<(usize, u32)>,
+    /// Nothing is offered and no sensor limit is held: only readings.
+    read_only: bool,
 }
 
 impl FanModule {
@@ -89,7 +93,19 @@ impl FanModule {
             knobs,
             points,
             channels,
+            read_only: false,
         })
+    }
+
+    /// The same module with every curve point withdrawn: it keeps reading
+    /// fans and sensors, offers no knob and writes nothing. For a computer
+    /// where the caller does not want fan curves tuned; the module itself
+    /// knows nothing about why.
+    pub fn into_read_only(mut self) -> FanModule {
+        self.knobs.clear();
+        self.points.clear();
+        self.read_only = true;
+        self
     }
 
     /// The curve point behind `id` and its chip, if the chip is still where it
@@ -249,6 +265,9 @@ impl HwModule for FanModule {
     }
 
     fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        if self.read_only {
+            return Vec::new();
+        }
         self.channels
             .iter()
             .map(|&(chip, channel)| ThermalLimit {
@@ -652,6 +671,26 @@ mod tests {
         );
         tree.board("Test Boards Inc.", "  ");
         assert_eq!(module(&tree).hardware_id(), "board:unknown");
+    }
+
+    #[test]
+    fn read_only_module_offers_no_knob_but_keeps_reading() {
+        let tree = nct(&CURVE);
+        tree.write("sys/class/hwmon/hwmon0/fan1_input", "800\n");
+        let before = tree.snapshot();
+        let mut module = module(&tree).into_read_only();
+        assert!(!module.writable());
+        assert!(module.knobs().is_empty());
+        assert!(module.thermal_limits().is_empty());
+        assert!(module.real_hardware());
+        let samples = samples(&mut module);
+        assert_eq!(samples["fan.nct6799.fan1_rpm"], 800.0);
+        assert_eq!(samples["fan.nct6799.pwm2_temp_c"], 42.0);
+        assert!(matches!(
+            module.write_knob(&id("fan.nct6799.pwm2_point1"), 255),
+            Err(HwError::UnknownKnob(_))
+        ));
+        assert_eq!(tree.snapshot(), before);
     }
 
     #[test]

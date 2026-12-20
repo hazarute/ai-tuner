@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use aituner_hw_hwmon_fan::FanModule;
 use aituner_hwd::{
-    config::HwdConfig,
+    config::{HardwareSelect, HwdConfig},
     core::Hwd,
+    registry,
     store::{self, ConsentFile, FailuresFile, Store},
 };
 use aituner_platform::NoKernelLog;
@@ -432,4 +433,133 @@ fn a_kept_point_hidden_as_out_of_range_is_named_by_the_factory_reset() {
     // The point was not touched, and the next reset is clean.
     assert_eq!(board.curve(), [90, 120, 200, 200, 255]);
     assert_eq!(h.factory_reset(), Ok(()));
+}
+
+/// CPU identity lines of a computer that is on the list.
+const LISTED_CPU: &str = "cpu family : 26\nmodel : 68\nstepping : 0\nmodel name : AMD Ryzen Test 8-Core Processor\ncpu cores : 8\n";
+/// One that is not (an earlier generation).
+const UNLISTED_CPU: &str = "cpu family : 25\nmodel : 33\nstepping : 0\nmodel name : AMD Ryzen Test 8-Core Processor\ncpu cores : 8\n";
+
+impl Board {
+    fn set_cpuinfo(&self, text: Option<&str>) {
+        let proc_dir = self.0.path().join("hardware/proc");
+        let _ = fs::remove_dir_all(&proc_dir);
+        if let Some(text) = text {
+            fs::create_dir_all(&proc_dir).unwrap();
+            fs::write(proc_dir.join("cpuinfo"), text).unwrap();
+        }
+    }
+
+    /// A `k10temp` chip whose Tctl reads `milli_c`.
+    fn set_tctl(&self, milli_c: i32) {
+        let dir = self.0.path().join("hardware/sys/class/hwmon/hwmon1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("name"), "k10temp\n").unwrap();
+        fs::write(dir.join("temp1_label"), "Tctl\n").unwrap();
+        fs::write(dir.join("temp1_input"), format!("{milli_c}\n")).unwrap();
+    }
+
+    /// Starts hwd the way the daemon does: the modules come from the
+    /// registry for `hardware = "auto"`.
+    fn start_auto(&self) -> Hwd {
+        let cfg = self.config();
+        assert_eq!(cfg.hardware, HardwareSelect::Auto);
+        let cores = aituner_hwd::platform_registry::cpu_cores(&cfg.hardware_root);
+        let (modules, _) = registry::modules_for(&cfg.hardware, &cfg.hardware_root, cores, None);
+        Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap()
+    }
+}
+
+fn fan_metrics(h: &mut Hwd) -> Vec<String> {
+    h.telemetry()
+        .into_iter()
+        .map(|s| s.metric.to_string())
+        .filter(|m| m.starts_with("fan."))
+        .collect()
+}
+
+#[test]
+fn an_unlisted_cpu_gets_no_fan_knob_and_nothing_is_written_even_with_consent() {
+    for cpu in [Some(UNLISTED_CPU), None, Some("garbage\n")] {
+        let board = Board::new();
+        board.set_cpuinfo(cpu);
+        let mut h = board.start_auto();
+        assert!(offered(&h).is_empty(), "{cpu:?}");
+        assert!(h.status().monitor_only, "{cpu:?}");
+        let metrics = fan_metrics(&mut h);
+        assert!(
+            metrics.contains(&"fan.nct6799.pwm2_temp_c".to_string()),
+            "{metrics:?}"
+        );
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        let result = h.apply_candidate(&change(120), Instant::now());
+        assert!(
+            matches!(result, Err(ApiError::MonitorOnly)),
+            "{cpu:?}: {result:?}"
+        );
+        assert_eq!(board.curve(), [90, 150, 160, 200, 255], "{cpu:?}");
+    }
+}
+
+#[test]
+fn a_listed_cpu_keeps_the_fan_points_offered() {
+    // Granite Ridge, the same with X3D in its model name, and Raphael: all
+    // are on the list, also where their own tuning is closed.
+    for cpuinfo in [
+        LISTED_CPU.to_string(),
+        LISTED_CPU.replace("8-Core Processor", "8-Core Processor X3D"),
+        LISTED_CPU
+            .replace("family : 26", "family : 25")
+            .replace("model : 68", "model : 97"),
+    ] {
+        let board = Board::new();
+        board.set_cpuinfo(Some(&cpuinfo));
+        let mut h = board.start_auto();
+        assert_eq!(offered(&h), ALL_POINTS, "{cpuinfo}");
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        h.apply_candidate(&change(120), Instant::now()).unwrap();
+        assert_eq!(board.curve(), [90, 120, 160, 200, 255], "{cpuinfo}");
+    }
+}
+
+#[test]
+fn a_listed_cpu_without_the_smu_driver_still_has_its_temperature_watched() {
+    let board = Board::new();
+    board.set_cpuinfo(Some(LISTED_CPU));
+    board.set_tctl(50_000);
+    let mut h = board.start_auto();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&change(120), Instant::now()).unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
+    // Only the CPU is hot: the fan sensor stays at 42 degrees.
+    board.set_tctl(99_000);
+    h.tick(Instant::now() + Duration::from_secs(1));
+    assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
+    assert!(h.events_since(0).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::ThermalTrip { metric, value_c, .. }
+            if metric.as_str() == "cpu.temp_c" && *value_c == 99.0
+    )));
+}
+
+#[test]
+fn fan_values_saved_before_the_cpu_was_unlisted_are_kept_and_reported() {
+    let board = Board::new();
+    board.set_cpuinfo(Some(LISTED_CPU));
+    let mut h = board.start_auto();
+    keep_in_steps(&mut h, &[120]);
+    h.shutdown();
+    drop(h);
+    assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
+
+    board.set_cpuinfo(Some(UNLISTED_CPU));
+    let h = board.start_auto();
+    assert!(offered(&h).is_empty());
+    assert!(h.events_since(0).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SavedValuesNotOffered { knobs } if knobs == &[id(POINT)]
+    )));
+    // Nothing was applied or taken back.
+    assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
 }

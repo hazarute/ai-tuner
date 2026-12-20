@@ -11,7 +11,7 @@
 > 1. `aituner-hwctl factory-reset`
 > 2. **Ölçülmüş** bir aşırı ısınma durumunda fabrikadan yavaş çalışan soğutma düğmelerinin saklanan fabrika değerlerine döndürülmesi (okunamayan sıcaklık bu istisnadan yararlanmaz).
 
-Donanım desteği işlemci ailesi, düğme ailesi ve algılayıcı çip başına açılır. **Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur** (ondan sıcaklık, hız ya da güç alınmaz ve kendi sıcaklık sınırı olmaz). **Anakart fan eğrilerine ayrıca karar verilir**: işlemcisi listede olmayan bir bilgisayarda, aşağıdaki koşulları sağlayan bir fan eğrisi yazılabilir kalır ve yalnızca her eğrinin izlediği algılayıcı izlenir (bkz. fan bölümü).
+Donanım desteği işlemci ailesi, düğme ailesi ve algılayıcı çip başına açılır. **Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur** (ondan sıcaklık, hız ya da güç alınmaz ve kendi sıcaklık sınırı olmaz). **Anakart fan eğrileri işlemciyi izler**: işlemcisi listede olmayan ya da tanınamayan bir bilgisayarda fanlar yalnız izlenir ve hiçbir fan eğrisi yazılmaz (bkz. fan bölümü).
 
 ## İşletim sistemi
 
@@ -50,7 +50,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 
 ## Anakart fanları (`aituner-hw-hwmon-fan`, Linux `hwmon`)
 
-- **Yazılabilir fan eğrileri:** yalnızca Nuvoton Smart Fan IV algılayıcı çipleri:
+- **Yazılabilir fan eğrileri, yalnızca listedeki işlemcide:** fan eğrisi yalnızca bilgisayarın işlemcisi yukarıdaki listede olduğunda sunulur (kendi ayarı kapalı olan listeli aileler, örneğin Raphael ve X3D modelleri de dahil). İşlemcisi listede olmayan ya da kimliği okunamayan bir bilgisayarda fanlar yalnız izlenir: hiçbir fan düğmesi sunulmaz, fana hiçbir şey yazılmaz; fan hızları ve eğrilerin izlediği algılayıcılar yine okunur. Böyle bir bilgisayarda daha önce saklanmış fan değerleri ne uygulanır ne silinir: sunulmayan değer olarak saklanır ve bildirilir. Eğri sunulan yerde bu yalnızca Nuvoton Smart Fan IV algılayıcı çipleri içindir:
   - `nct6775`, `nct6776`, `nct6779`, `nct6791`, `nct6792`, `nct6793`, `nct6795`, `nct6796`, `nct6797`, `nct6798`, `nct6799`.
   - Bir kanal yalnızca şu koşullarda yazılabilirdir:
     - algılayıcı çip adı sistemde benzersizse (aynı `name` değerini paylaşan çipler, `hwmon` dizin numaraları açılışlar arasında değişebildiği için salt okunur kalır),
@@ -65,7 +65,7 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
     - Fabrika değeri tabanın altında olan nokta olduğu gibi bırakılır ve sunulmaz.
     - Ölçülmüş bir aşırı ısınma durumunda fabrikadan yavaş çalışan soğutma düğmeleri saklanan fabrika değerlerine döndürülür (risk onayı olmadan bile). Modelin fabrikadan hızlı yaptığı noktaya dokunulmaz; sıcaklık denetimi onu yine de kapsar.
   - **Henüz gerçek bir çipte denenmedi:** fan yazma yolunun gerçek donanımda uçtan uca bir denemesi yoktur (yazılan eğrinin yeniden başlatmadan sonra kalıp kalmadığı da denetlenmedi). Daha yavaş bir fan parçaların daha sıcak çalışmasına yol açabilir.
-  - **Neyin izlendiği:** yalnızca yazılabilir her eğrinin izlediği sıcaklık algılayıcısı (ve listelenmiş bir Ryzen'de işlemci sıcaklığı), ikisi de 97 °C'ye karşı. Bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir.
+  - **Neyin izlendiği:** yazılabilir her eğrinin izlediği sıcaklık algılayıcısı ve işlemci sıcaklığı (eğri yalnızca listedeki bir Ryzen'de sunulur ve işlemci sıcaklığı `ryzen_smu` sürücüsü yokken de `k10temp` üzerinden okunur; okunamazsa bu, okunamayan sıcaklık sayılır), ikisi de 97 °C'ye karşı. Bir anakart algılayıcısını izleyen eğri, işlemci sıcakken bile bu sınırı hiç görmeyebilir.
 - **Diğer tüm algılayıcı çipler ve kanallar:** salt okunur (yalnızca fan RPM izlemesi).
 
 ## NVIDIA ekran kartları
@@ -74,4 +74,4 @@ Ryzen desteği ayrıca kurulan [`ryzen_smu`](https://github.com/amkillam/ryzen_s
 
 ## Listede olmayan donanım
 
-Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur. Yukarıdaki koşulları sağlayan fan eğrileri böyle bir bilgisayarda da yazılabilir kalır ve yalnızca her eğrinin izlediği algılayıcı üzerinden izlenir. Listede olmayan geri kalan her şey yalnız izlenir.
+Listede olmayan bir işlemci ya da ekran kartı ne ayarlanır ne okunur. İşlemcisi listede olmayan (ya da tanınamayan) bir bilgisayarda anakart fanları da yalnız izlenir: hiçbir fan eğrisi yazılmaz. Listede olmayan geri kalan her şey yalnız izlenir.
