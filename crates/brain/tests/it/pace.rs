@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{CompletionRequest, ConsultContext, ConsultReason, Purpose};
@@ -11,7 +11,7 @@ use aituner_brain::{
     BenchError, Clock, Command, HistoryStore, IdleGate, ManualClock, PaceSetting, Session,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{ConsultPace, Goal, Stage, TestMode};
+use aituner_schema::{ConsultPace, Goal, KnobChange, Stage, TestMode};
 use tokio::sync::mpsc;
 
 use crate::executor::{
@@ -720,4 +720,70 @@ async fn a_change_of_pace_while_monitoring_is_taken_up_at_a_look_within_the_aske
         .max()
         .unwrap();
     assert!(widest <= 30, "widest gap between looks {widest} minutes");
+}
+
+#[tokio::test]
+async fn what_the_daemon_logs_without_a_reason_of_its_own_is_told_at_the_asked_interval() {
+    let recorder = Recorder::default();
+    let mut bench = ScriptedBench::new(Vec::new());
+    // The user keeps a value by hand at the first look after minute 500,
+    // in the middle of a wait of 240 minutes. The daemon logs it, and asks
+    // for no consultation.
+    let told = Arc::new(Mutex::new(None));
+    let seen = told.clone();
+    let model = recorder.model(TestMode::NormalUse, move |_, context| {
+        if !context.events.is_empty() && seen.lock().unwrap().is_none() {
+            *seen.lock().unwrap() = Some(format!("{:?}", context.events));
+        }
+        None
+    });
+    let (rig, hwd, mut parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    let _ = &mut parts;
+    let seq = goal_set(&hwd).await;
+    rig.store()
+        .save_session(&Session {
+            next_consult_minutes: Some(30),
+            ..planned(seq, &[C0])
+        })
+        .unwrap();
+    let (clock, core) = (recorder.clone(), hwd.hwd.clone());
+    let kept = Arc::new(Mutex::new(None));
+    let at = kept.clone();
+    bench.on_look(Box::new(move |_| {
+        let mut at = at.lock().unwrap();
+        if at.is_none() && clock.now() >= START_MS + 500 * MINUTE {
+            *at = Some(clock.now());
+            let mut core = core.try_lock().expect("the daemon is idle");
+            let change = [KnobChange {
+                knob: "cpu.co.core1".parse().unwrap(),
+                value: -5,
+            }];
+            core.apply_candidate(&change, Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }
+    }));
+    parts.bench = Box::new(bench);
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = rig.spawn(parts);
+    run_to(&h, START_MS, 14 * 60).await;
+    h.close().await;
+
+    let kept_at = kept.lock().unwrap().expect("the value was kept");
+    let times = recorder.times();
+    let offs: Vec<u64> = times.iter().map(|t| (t - START_MS) / MINUTE).collect();
+    eprintln!(
+        "consultations at {offs:?}, kept at {}",
+        (kept_at - START_MS) / MINUTE
+    );
+    assert!(told.lock().unwrap().is_some(), "the model was never told");
+    // The consultation after the event comes one asked interval after the
+    // one before it, not when the grown wait ends.
+    let next = times.iter().find(|t| **t >= kept_at).unwrap();
+    assert!(next - kept_at <= 30 * MINUTE, "{offs:?}");
 }

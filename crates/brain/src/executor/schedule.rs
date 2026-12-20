@@ -26,11 +26,14 @@ impl Executor {
     /// the pace says for every consultation in a row that led to nothing.
     fn consult_at(&self) -> Option<u64> {
         let session = self.session.as_ref()?;
-        let minutes = wait_minutes(
-            self.pace.current(),
-            self.asked_minutes()?,
-            session.idle_consults,
-        );
+        // What the daemon logged is told after the asked interval, whatever
+        // the wait had grown to.
+        let idle = if session.pending_events.is_empty() {
+            session.idle_consults
+        } else {
+            0
+        };
+        let minutes = wait_minutes(self.pace.current(), self.asked_minutes()?, idle);
         Some(
             session
                 .last_consult_ms
