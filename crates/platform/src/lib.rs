@@ -64,6 +64,26 @@ pub trait Topology {
     fn physical_cores(&self) -> Result<Vec<PhysicalCore>, PlatformError>;
 }
 
+/// How busy the processors were over a stretch of time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuUtilisation {
+    /// All logical CPUs together: 0.0 is all idle, 1.0 is all busy.
+    pub whole: f64,
+    /// The busiest logical CPU on its own, on the same scale.
+    pub busiest: f64,
+}
+
+/// How much the computer is used: the busy share of its processors.
+///
+/// Where a platform cannot tell, it offers no such source at all; that is
+/// different from a computer that is idle.
+pub trait CpuUsage: Send + Sync {
+    /// The utilisation since the previous call of this method on this source.
+    /// `Ok(None)` when there is nothing to compare with yet (the first call,
+    /// or counters that started over) or no time passed.
+    fn since_last_reading(&self) -> Result<Option<CpuUtilisation>, PlatformError>;
+}
+
 /// Whether the user is at the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {

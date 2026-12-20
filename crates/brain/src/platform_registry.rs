@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aituner_ai::BoxFuture;
 use aituner_platform::{
-    KernelLog, NoKernelLog, NoSecretStore, PhysicalCore, PlatformError, SecretStore,
+    CpuUsage, KernelLog, NoKernelLog, NoSecretStore, PhysicalCore, PlatformError, SecretStore,
 };
 
 use crate::config::PlatformSelect;
@@ -26,6 +26,9 @@ pub struct BrainPlatform {
     pub activity: Option<Arc<dyn ActivitySource>>,
     /// `None` where the computer cannot be kept awake.
     pub awake: Option<Arc<dyn AwakeLock>>,
+    /// `None` where it cannot be told how much the computer is used. That is
+    /// not the same as a computer nobody uses.
+    pub cpu_use: Option<Arc<dyn CpuUsage>>,
     /// Never empty.
     pub cores: Vec<PhysicalCore>,
 }
@@ -193,6 +196,7 @@ fn nothing() -> BrainPlatform {
         secrets: Arc::new(NoSecretStore),
         activity: None,
         awake: None,
+        cpu_use: None,
         cores: cores_or_fallback(Ok(Vec::new()), parallelism()),
     }
 }
@@ -228,7 +232,7 @@ fn cores_or_fallback(
 mod linux {
     use aituner_platform::{Activity, Topology};
     use aituner_platform_linux::{
-        AwakeGuard, IdleMonitor, JournalKernelLog, RealRunner, SysfsTopology,
+        AwakeGuard, IdleMonitor, JournalKernelLog, ProcStatUsage, RealRunner, SysfsTopology,
     };
     use aituner_platform_linux_secret::SecretServiceStore;
     use tokio::sync::watch;
@@ -290,6 +294,7 @@ mod linux {
             secrets: secret_store_for(PlatformSelect::Auto, Prompts::Never),
             activity,
             awake: Some(Arc::new(Awake)),
+            cpu_use: Some(Arc::new(ProcStatUsage::default())),
             cores: cores_or_fallback(SysfsTopology::default().physical_cores(), parallelism()),
         }
     }
@@ -371,6 +376,8 @@ mod tests {
         let p = platform_for(PlatformSelect::None, Duration::from_secs(300)).await;
         assert!(p.activity.is_none());
         assert!(p.awake.is_none());
+        // Not telling how much the computer is used is not an idle computer.
+        assert!(p.cpu_use.is_none());
         assert_eq!(p.kernel_log.boot_id(), None);
         assert_eq!(p.kernel_log.errors_since(0), Ok(Vec::new()));
         // A key is refused, not kept in memory and lost with the process.
