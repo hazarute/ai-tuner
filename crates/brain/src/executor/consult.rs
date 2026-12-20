@@ -7,7 +7,7 @@ use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
     ask, check_decision, check_plan, consult_messages, parse_decision,
 };
-use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Stage};
+use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
 
 use super::plan::HISTORY_LIMIT;
 use super::{Executor, add_reason};
@@ -189,7 +189,12 @@ impl Executor {
             .done
             .iter()
             .any(|mark| !session.done_knobs.contains(&mark.knob));
-        let revised_the_plan = revision.is_some() && revision != session.plan;
+        let revised_the_plan = revision.as_ref().is_some_and(|new| {
+            !session
+                .plan
+                .as_ref()
+                .is_some_and(|old| same_in_effect(old, new))
+        });
         session.pending_reasons.clear();
         session.pending_events.clear();
         session.last_consult_ms = now;
@@ -278,6 +283,21 @@ pub(super) fn count_rejected(session: &mut Session) {
     if session.rejected_only_consults < MAX_REJECTED_ONLY {
         add_reason(&mut session.pending_reasons, ConsultReason::Rejected);
     }
+}
+
+/// Whether two plans do the same: they differ at most in the free text that
+/// the model writes for the user.
+fn same_in_effect(a: &Plan, b: &Plan) -> bool {
+    let unworded = |plan: &Plan| {
+        let mut plan = plan.clone();
+        plan.rationale.clear();
+        for phase in &mut plan.phases {
+            phase.strategy.clear();
+            phase.success.clear();
+        }
+        plan
+    };
+    unworded(a) == unworded(b)
 }
 
 pub(super) fn finish(session: &mut Session, knob: KnobId) {

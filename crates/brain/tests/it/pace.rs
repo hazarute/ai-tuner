@@ -795,11 +795,19 @@ async fn what_the_daemon_logs_without_a_reason_of_its_own_is_told_at_the_asked_i
 /// decision) is consulted in the 24 hours after its first consultation, with
 /// the plan in a phase or finished, 30 minutes asked and the gradual pace.
 async fn consultations_of(extra: String, monitoring: bool) -> usize {
+    consultations_of_each(move |_| extra.clone(), monitoring).await
+}
+
+/// The same, with the fields of the `n`th answer made by `extra`.
+async fn consultations_of_each(
+    extra: impl Fn(usize) -> String + Send + Sync + 'static,
+    monitoring: bool,
+) -> usize {
     let recorder = Recorder::default();
-    let model = recorder.model(TestMode::NormalUse, move |_, _| {
+    let model = recorder.model(TestMode::NormalUse, move |n, _| {
         Some(Ok(decision(
             "[]",
-            &format!(r#"{extra},"next_consult_minutes":30"#),
+            &format!(r#"{},"next_consult_minutes":30"#, extra(n)),
         )))
     });
     let (rig, hwd, parts) = rig_with(
@@ -1075,4 +1083,27 @@ async fn the_test_of_the_kept_values_waits_for_the_user_in_slices_of_the_asked_i
     let times = recorder.times();
     let found = times.iter().position(|t| *t > error_at).expect("consulted");
     assert!((times[found] - error_at) / MINUTE <= 30);
+}
+
+#[tokio::test]
+async fn a_revision_that_only_rewords_the_plan_is_still_an_idle_consultation() {
+    // A model rarely says the same words twice: each answer words the same
+    // plan another way.
+    let reworded = |n: usize| {
+        let mut plan = plan_over(&[C0]);
+        plan.rationale = format!("the same plan, said in way {n}");
+        plan.phases[0].strategy = format!("look at the first core, version {n}");
+        plan.phases[0].success = format!("no error in the log, version {n}");
+        format!(
+            r#","plan_revision":{}"#,
+            serde_json::to_string(&plan).unwrap()
+        )
+    };
+    for monitoring in [true, false] {
+        assert_eq!(
+            consultations_of_each(reworded, monitoring).await,
+            9,
+            "monitoring {monitoring}"
+        );
+    }
 }
