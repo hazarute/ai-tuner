@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use aituner_ai::CONSULT_MINUTES;
 use aituner_schema::ConsultPace;
@@ -82,6 +83,9 @@ const PACE_FILE: &str = "consult_pace";
 pub struct PaceSetting {
     file: Option<PathBuf>,
     value: watch::Sender<ConsultPace>,
+    /// Keeping and putting in force are one step: two requests at the same
+    /// moment follow each other, so the file and the value in force agree.
+    setting: Mutex<()>,
 }
 
 impl PaceSetting {
@@ -107,6 +111,7 @@ impl PaceSetting {
         PaceSetting {
             file: Some(file),
             value: watch::channel(pace).0,
+            setting: Mutex::new(()),
         }
     }
 
@@ -115,6 +120,7 @@ impl PaceSetting {
         PaceSetting {
             file: None,
             value: watch::channel(ConsultPace::default()).0,
+            setting: Mutex::new(()),
         }
     }
 
@@ -130,6 +136,8 @@ impl PaceSetting {
     /// Keeps `pace` and puts it in force. If it cannot be kept the old pace
     /// stays in force.
     pub fn set(&self, pace: ConsultPace) -> Result<(), String> {
+        // A panic elsewhere must not make the pace unchangeable.
+        let _one_at_a_time = self.setting.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(file) = &self.file {
             save(file, pace)
                 .map_err(|e| format!("cannot keep the pace in {}: {e}", file.display()))?;
@@ -266,6 +274,24 @@ mod tests {
         assert_eq!(names, ["consult_pace"]);
         let mode = fs::metadata(dir.path().join("consult_pace")).unwrap();
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&mode) & 0o077, 0);
+    }
+
+    #[test]
+    fn requests_at_the_same_moment_leave_the_file_and_the_value_in_agreement() {
+        let dir = tempfile::tempdir().unwrap();
+        let setting = std::sync::Arc::new(PaceSetting::open(dir.path()));
+        for round in 0..20 {
+            let workers: Vec<_> = (0..8)
+                .map(|n| {
+                    let setting = setting.clone();
+                    std::thread::spawn(move || setting.set(PACES[(n + round) % 3]))
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+            assert_eq!(PaceSetting::open(dir.path()).current(), setting.current());
+        }
     }
 
     #[test]
