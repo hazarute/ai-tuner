@@ -107,7 +107,7 @@ impl Executor {
         // then, so that waiting for them does not switch the checks off.
         let interval = self.cfg.monitor_interval;
         let limit = self
-            .until_look()
+            .until_next_round()
             .map_or(interval, |left| left.min(interval));
         let hold = match self
             .wait_for_idle("testing the kept values again", Some(limit))

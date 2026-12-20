@@ -31,7 +31,7 @@ impl Executor {
         // Until the next look: the interval the model asked for, whatever
         // the pace makes of the wait for the consultation.
         let mut wait = self
-            .until_look()
+            .until_next_round()
             .map_or(interval, |left| left.min(interval));
         // A value still to be stepped back is not left on the hardware until
         // the next look.

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
-use aituner_ai::{CompletionRequest, ConsultContext, ConsultReason, Purpose};
+use aituner_ai::{AiError, CompletionRequest, ConsultContext, ConsultReason, Purpose};
 use aituner_brain::{
     BenchError, Clock, Command, HistoryStore, IdleGate, ManualClock, PaceSetting, Session,
 };
@@ -15,7 +15,7 @@ use aituner_schema::{ConsultPace, Goal, KnobChange, Stage, TestMode};
 use tokio::sync::mpsc;
 
 use crate::executor::{
-    Answer, C0, Parts, Rig, START_MS, consult_of, decision, plan_json, plan_over,
+    Answer, C0, Parts, Rig, START_MS, config, consult_of, decision, plan_json, plan_over,
 };
 use crate::support::{ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
 use crate::trial::{act, goal_set, planned};
@@ -902,5 +902,116 @@ async fn a_model_that_keeps_being_refused_is_asked_less_often_too() {
             eprintln!("{name}, {pace:?}: {within} consultations in 24 h, at minutes {offs:?}");
             assert_eq!(within, expected, "{name}, {pace:?}");
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Blocker {
+    RefusedKey,
+    FailedExam,
+}
+
+/// The plan is finished, a consultation is overdue, the kept values are to be
+/// tested again, and the model cannot be asked until the user starts again.
+/// Gives how often the log was looked at in six simulated hours, and
+/// whether the model was asked at once after the start.
+async fn looks_while_blocked(blocker: Blocker, tuned_core: bool, user_present: bool) -> usize {
+    let model = FakeProvider::responder(|request: &CompletionRequest| {
+        if request.purpose == Purpose::Plan {
+            return crate::executor::good_model(request);
+        }
+        Err(AiError::Http {
+            status: 402,
+            body: "pay".into(),
+        })
+    });
+    let (rig, hwd) = Rig::new(model).await;
+    let seq = goal_set(&hwd).await;
+    if tuned_core {
+        let mut core = hwd.hwd.lock().await;
+        let change = [KnobChange {
+            knob: C0.parse().unwrap(),
+            value: -5,
+        }];
+        core.apply_candidate(&change, Instant::now()).unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    let session = Session {
+        next_consult_minutes: Some(30),
+        phase_index: 1,
+        stage: Stage::Monitoring,
+        done_knobs: vec![C0.parse().unwrap()],
+        co_recheck: true,
+        pending_reasons: vec![ConsultReason::Scheduled],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    if let Blocker::FailedExam = blocker {
+        let cfg = config();
+        rig.store()
+            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .unwrap();
+    }
+    let mut bench = ScriptedBench::new(Vec::new());
+    let looks = Arc::new(Mutex::new(0usize));
+    let counted = looks.clone();
+    bench.on_look(Box::new(move |_| *counted.lock().unwrap() += 1));
+    let mut parts = rig.parts(&hwd);
+    parts.bench = Box::new(bench);
+    let user = Arc::new(FakeActivity::new(if user_present {
+        Activity::Active
+    } else {
+        Activity::Idle { since_unix_ms: 1 }
+    }));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let h = rig.spawn(parts);
+
+    // Six simulated hours, or an executor that does not let time pass.
+    let end = START_MS + 6 * 60 * MINUTE;
+    let counting = looks.clone();
+    let wait = async {
+        while h.clock.now_unix_ms() < end && *counting.lock().unwrap() < 2_000 {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("six hours or two thousand looks");
+    let counted = *looks.lock().unwrap();
+    let asked_before = rig.requests();
+
+    // A start asks the model at once.
+    h.send(start(TestMode::NormalUse)).await;
+    let wait = async {
+        while rig.requests() == asked_before {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{blocker:?}: the model was not asked after the start"));
+    h.close().await;
+    counted
+}
+
+#[tokio::test]
+async fn a_blocked_model_while_monitoring_does_not_make_the_brain_look_without_waiting() {
+    let mut all = Vec::new();
+    for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+        for (tuned_core, user_present) in [(false, false), (true, true)] {
+            let looks = looks_while_blocked(blocker, tuned_core, user_present).await;
+            eprintln!(
+                "{blocker:?}, tuned core {tuned_core}, user present {user_present}: {looks} looks in six hours"
+            );
+            all.push((blocker, tuned_core, user_present, looks));
+        }
+    }
+    // One every asked interval, which is 30 minutes, and none without a wait.
+    for (blocker, tuned_core, user_present, looks) in all {
+        assert!(
+            (5..=14).contains(&looks),
+            "{blocker:?}, tuned core {tuned_core}, user present {user_present}: {looks} looks"
+        );
     }
 }

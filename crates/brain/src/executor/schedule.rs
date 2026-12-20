@@ -62,6 +62,26 @@ impl Executor {
             .is_some_and(|at| at <= self.clock.now_unix_ms())
     }
 
+    /// How long the rounds of monitoring wait before they look again. While
+    /// the model cannot be asked, a consultation that is overdue is not a
+    /// reason to look at once: only the asked interval since the last look
+    /// is, or the loop would not wait at all until the user starts again.
+    pub(super) fn until_next_round(&mut self) -> Option<Duration> {
+        if self.model_still_blocked().is_none() {
+            return self.until_look();
+        }
+        let session = self.session.as_ref()?;
+        let (min, max) = CONSULT_MINUTES;
+        let asked = u64::from(self.asked_minutes()?.clamp(min, max)) * 60_000;
+        let at = session
+            .last_consult_ms
+            .max(session.last_look_ms)
+            .saturating_add(asked);
+        Some(Duration::from_millis(
+            at.saturating_sub(self.clock.now_unix_ms()),
+        ))
+    }
+
     /// The time until the next look, which is also the time until the
     /// consultation if that comes first.
     pub(super) fn until_look(&self) -> Option<Duration> {
