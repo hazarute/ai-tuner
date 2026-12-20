@@ -62,20 +62,55 @@ impl Executor {
     }
 
     /// Waits because of `blocked`. While monitoring the wait is a round of
-    /// monitoring, so that the checks go on.
+    /// monitoring, so that the checks go on: it ends at the next look, which
+    /// is on the interval the model asked for and at the latest after a
+    /// monitoring interval, or when the block ends if that is sooner.
     pub(super) async fn hold_back(&mut self, blocked: Blocked) {
         if !self.is_monitoring() {
             return self.wait(blocked).await;
         }
         self.publish(Stage::Waiting, Some(blocked.reason));
-        let interval = self.cfg.monitor_interval;
+        let look = self.until_blocked_look();
         self.sleep(match blocked.hold {
-            Hold::For(delay) => delay.min(interval),
-            Hold::UntilCommand => interval,
+            Hold::For(delay) => delay.min(look),
+            Hold::UntilCommand => look,
         })
         .await;
         if !self.inbox.is_pending() {
             self.monitor_check().await;
+        }
+    }
+
+    /// Waits because the model cannot be asked. With a phase still open the
+    /// wait is cut into the same rounds as while monitoring: the kernel log
+    /// is looked at on the interval the model asked for, and at the latest
+    /// after a monitoring interval, and what it finds is taken up as usual
+    /// (a kept value that raised an error is stepped back, and the model is
+    /// told when it can be asked). A retry that is due is not put off by the
+    /// looks. Without a plan there is nothing to watch over yet.
+    pub(super) async fn hold_for_model(&mut self, blocked: Blocked) {
+        let watching = self.session.as_ref().is_some_and(|s| s.plan.is_some());
+        if self.is_monitoring() || !watching {
+            return self.hold_back(blocked).await;
+        }
+        self.publish(Stage::Waiting, Some(blocked.reason));
+        let look = self.until_blocked_look();
+        self.sleep(match blocked.hold {
+            Hold::For(delay) => delay.min(look),
+            Hold::UntilCommand => look,
+        })
+        .await;
+        if self.inbox.is_pending() || !self.until_blocked_look().is_zero() {
+            return;
+        }
+        // The consultation stays unmade: its time is no reason of its own
+        // while the model cannot be asked.
+        self.check_for_errors(false).await;
+        if !self.inbox.is_pending() {
+            let now = self.clock.now_unix_ms();
+            if let Some(session) = &mut self.session {
+                session.last_look_ms = now;
+            }
         }
     }
 

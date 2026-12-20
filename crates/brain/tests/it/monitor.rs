@@ -1315,3 +1315,135 @@ async fn an_error_naming_the_core_under_test_owes_no_step_back_to_its_kept_value
     assert_eq!(outcomes(&w.rig), [(-15, TrialOutcome::Mce)]);
     assert_eq!(lkg(&w.hwd, C3).await, -10);
 }
+
+/// What stops the model from being asked while the brain keeps watching.
+#[derive(Debug, Clone, Copy)]
+enum Blocker {
+    /// The provider refuses the key at the first question.
+    RefusedKey,
+    /// The model failed its exam.
+    FailedExam,
+}
+
+/// A model that refuses every decision with a payment error.
+fn refusing_model() -> FakeProvider {
+    FakeProvider::responder(|request: &CompletionRequest| {
+        if request.purpose == Purpose::Decision {
+            return Err(AiError::Http {
+                status: 402,
+                body: "pay".into(),
+            });
+        }
+        good_model(request)
+    })
+}
+
+/// `w` with a phase open, a consultation waiting to be made and a model that
+/// cannot be asked until the user starts again.
+fn blocked_in_open_phase(w: &mut Watched, mode: TestMode, blocker: Blocker) {
+    in_open_phase(w, mode);
+    w.session.pending_reasons = vec![ConsultReason::Scheduled];
+    w.session.next_consult_minutes = Some(30);
+    if let Blocker::FailedExam = blocker {
+        let cfg = crate::executor::config();
+        w.rig
+            .store()
+            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .unwrap();
+    }
+}
+
+/// Notes the simulated time of every call to `method` of the daemon.
+fn times_of(w: &Watched, method: &'static str) -> Arc<Mutex<Vec<u64>>> {
+    let times: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (seen, clock) = (times.clone(), w.rig.clock.clone());
+    w.calls.on_call(
+        method,
+        Box::new(move || seen.lock().unwrap().push(clock.now_unix_ms())),
+    );
+    times
+}
+
+/// With a phase open and the model unable to be asked, a kept value that
+/// raised a machine check is stepped back within the asked interval, and no
+/// question is paid for meanwhile.
+#[tokio::test]
+async fn a_blocked_model_in_an_open_phase_still_steps_back_a_kept_value_that_raised_an_error() {
+    for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+        for mode in [TestMode::NormalUse, TestMode::IdleOnly] {
+            let mut w = Watched::new(refusing_model(), &[C0, C2], &[C2]).await;
+            blocked_in_open_phase(&mut w, mode, blocker);
+            let written = times_of(&w, "apply_candidate");
+            let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+            let bench = ScriptedBench::new(Vec::new());
+            bench.log().lock().unwrap().push(mce(10));
+            let mut h = w.spawn_parts(gated(&w, bench, &user));
+            until(&mut h, |_| records(&w.rig).len() == 2).await;
+
+            let label = format!("{blocker:?}, {mode:?}");
+            assert_eq!(lkg(&w.hwd, C2).await, -9, "{label}");
+            assert_eq!(records(&w.rig), stepped_back_once(), "{label}");
+            let late = written.lock().unwrap()[0] - START_MS;
+            assert!(late <= 30 * 60_000, "{label}: {late} ms after the start");
+            // Nothing was paid for beyond the one question that was refused.
+            let asked = match blocker {
+                Blocker::RefusedKey => 1,
+                Blocker::FailedExam => 0,
+            };
+            assert_eq!(
+                w.rig.model.requests().len() - w.rig.plans(),
+                asked,
+                "{label}"
+            );
+            h.close().await;
+        }
+    }
+}
+
+/// What the daemon logs while the model cannot be asked is taken up at the
+/// asked interval in an open phase too.
+#[tokio::test]
+async fn a_blocked_model_in_an_open_phase_still_takes_up_what_the_daemon_logs() {
+    for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+        let mut w = Watched::new(refusing_model(), &[C0], &[]).await;
+        blocked_in_open_phase(&mut w, TestMode::NormalUse, blocker);
+        let mut h = w.spawn(ScriptedBench::new(Vec::new()));
+        until_waiting_any(&mut h).await;
+        w.calls
+            .inject_event(aituner_schema::EventKind::HeartbeatLost);
+        until(&mut h, |_| !w.rig.session().pending_events.is_empty()).await;
+        h.close().await;
+    }
+}
+
+/// The wait a failed call asked for is not made longer by the looks at the
+/// log: a retry that is due comes on time.
+#[tokio::test]
+async fn a_blocked_model_in_an_open_phase_is_retried_when_the_retry_is_due() {
+    let clock = Arc::new(Mutex::new(None));
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let model = unreachable_while(
+        Arc::new(AtomicBool::new(true)),
+        AiError::Unreachable("down".into()),
+        clock.clone(),
+        asked.clone(),
+    );
+    let mut w = Watched::new(model, &[C0], &[]).await;
+    blocked_in_open_phase(&mut w, TestMode::NormalUse, Blocker::RefusedKey);
+    *clock.lock().unwrap() = Some(w.rig.clock.clone());
+    let mut parts = w.parts(ScriptedBench::new(Vec::new()));
+    parts.cfg.no_connection_retry = Duration::from_secs(7 * 60);
+    let mut h = w.spawn_parts(parts);
+    until(&mut h, |_| asked.lock().unwrap().len() >= 6).await;
+    h.close().await;
+
+    let asked = asked.lock().unwrap().clone();
+    for pair in asked.windows(2) {
+        assert_eq!(pair[1] - pair[0], 7 * 60_000, "{asked:?}");
+    }
+}
+
+/// Waits until the executor waits for whatever reason.
+async fn until_waiting_any(h: &mut ExecHarness) {
+    until(h, |s| s.stage == Stage::Waiting).await;
+}

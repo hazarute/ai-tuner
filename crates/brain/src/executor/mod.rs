@@ -340,19 +340,19 @@ impl Executor {
             return self.run_trial(candidate_active).await;
         }
         if planless || reasons {
-            if monitoring && let Some(blocked) = self.model_still_blocked() {
+            if !planless && let Some(blocked) = self.model_still_blocked() {
                 // The test of the kept values needs no model.
-                if self.recheck_wanted(candidate_active, true) {
+                if monitoring && self.recheck_wanted(candidate_active, true) {
                     return self.recheck_or_monitor(candidate_active).await;
                 }
-                self.hold_back(blocked).await;
+                self.hold_for_model(blocked).await;
                 return Ok(());
             }
             let provider = match self.gates().await {
                 Ok(Some(provider)) => provider,
                 Ok(None) => return Ok(()),
                 Err(blocked) => {
-                    self.hold_back(blocked).await;
+                    self.hold_for_model(blocked).await;
                     return Ok(());
                 }
             };

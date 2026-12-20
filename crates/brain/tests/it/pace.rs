@@ -1107,3 +1107,119 @@ async fn a_revision_that_only_rewords_the_plan_is_still_an_idle_consultation() {
         );
     }
 }
+
+/// How often the log was looked at in six simulated hours by a brain that
+/// cannot ask the model, with `asked` minutes asked for and `interval`
+/// minutes of monitoring. The plan is finished, or a phase is still open.
+/// Also checks that a start asks the model at once.
+async fn looks_of_a_blocked_brain(
+    blocker: Blocker,
+    open_phase: bool,
+    asked: u32,
+    interval: u64,
+) -> usize {
+    let model = FakeProvider::responder(|request: &CompletionRequest| {
+        if request.purpose == Purpose::Plan {
+            return crate::executor::good_model(request);
+        }
+        Err(AiError::Http {
+            status: 402,
+            body: "pay".into(),
+        })
+    });
+    let (rig, hwd) = Rig::new(model).await;
+    let seq = goal_set(&hwd).await;
+    let session = Session {
+        next_consult_minutes: Some(asked),
+        phase_index: usize::from(!open_phase),
+        stage: if open_phase {
+            Stage::Testing
+        } else {
+            Stage::Monitoring
+        },
+        done_knobs: if open_phase {
+            Vec::new()
+        } else {
+            vec![C0.parse().unwrap()]
+        },
+        pending_reasons: vec![ConsultReason::Scheduled],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    if let Blocker::FailedExam = blocker {
+        let cfg = config();
+        rig.store()
+            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .unwrap();
+    }
+    let mut bench = ScriptedBench::new(Vec::new());
+    let looks = Arc::new(Mutex::new(0usize));
+    let counted = looks.clone();
+    bench.on_look(Box::new(move |_| *counted.lock().unwrap() += 1));
+    let mut parts = rig.parts(&hwd);
+    parts.bench = Box::new(bench);
+    parts.cfg.monitor_interval = Duration::from_secs(interval * 60);
+    let h = rig.spawn(parts);
+
+    let end = START_MS + 6 * 60 * MINUTE;
+    let counting = looks.clone();
+    let wait = async {
+        while h.clock.now_unix_ms() < end && *counting.lock().unwrap() < 2_000 {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("six hours or two thousand looks");
+    let counted = *looks.lock().unwrap();
+    let asked_before = rig.requests();
+
+    h.send(start(TestMode::NormalUse)).await;
+    let wait = async {
+        while rig.requests() == asked_before {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{blocker:?}: the model was not asked after the start"));
+    h.close().await;
+    counted
+}
+
+#[tokio::test]
+async fn a_blocked_model_with_a_phase_open_looks_at_the_log_at_the_asked_interval() {
+    for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+        let looks = looks_of_a_blocked_brain(blocker, true, 30, 60).await;
+        eprintln!("{blocker:?}, phase open: {looks} looks in six hours");
+        // One every 30 minutes, and none without a wait.
+        assert!((11..=14).contains(&looks), "{blocker:?}: {looks} looks");
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_model_while_monitoring_with_a_consultation_waiting_looks_at_the_asked_interval()
+{
+    for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+        let looks = looks_of_a_blocked_brain(blocker, false, 10, 60).await;
+        eprintln!("{blocker:?}, monitoring: {looks} looks in six hours");
+        // One every 10 minutes, where it used to be one every 60.
+        assert!((34..=38).contains(&looks), "{blocker:?}: {looks} looks");
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_brain_looks_at_least_every_monitoring_interval() {
+    for open_phase in [true, false] {
+        for blocker in [Blocker::RefusedKey, Blocker::FailedExam] {
+            // Two hours asked for, an hour of monitoring.
+            let looks = looks_of_a_blocked_brain(blocker, open_phase, 120, 60).await;
+            eprintln!("{blocker:?}, phase open {open_phase}: {looks} looks in six hours");
+            assert!(
+                (5..=8).contains(&looks),
+                "{blocker:?}, phase open {open_phase}: {looks} looks"
+            );
+        }
+    }
+}

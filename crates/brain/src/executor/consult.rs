@@ -76,7 +76,7 @@ impl Executor {
             }
         };
         self.model_wait = Some((blocked, self.clock.now_unix_ms()));
-        self.hold_back(blocked).await;
+        self.hold_for_model(blocked).await;
     }
 
     /// What the model is told. `None` without a plan.

@@ -70,16 +70,28 @@ impl Executor {
         if self.model_still_blocked().is_none() {
             return self.until_look();
         }
-        let session = self.session.as_ref()?;
+        self.asked_minutes()?;
+        Some(self.until_blocked_look())
+    }
+
+    /// The time until a brain that cannot ask the model looks at the kernel
+    /// log and the daemon's events again: the interval the model asked for
+    /// since the last look, and never more than a monitoring interval. It
+    /// does not depend on when the consultation is due, which is overdue for
+    /// as long as the model cannot be asked. Without a time asked for it is
+    /// the monitoring interval.
+    pub(super) fn until_blocked_look(&self) -> Duration {
+        let interval = self.cfg.monitor_interval;
+        let (Some(session), Some(asked)) = (self.session.as_ref(), self.asked_minutes()) else {
+            return interval;
+        };
         let (min, max) = CONSULT_MINUTES;
-        let asked = u64::from(self.asked_minutes()?.clamp(min, max)) * 60_000;
+        let asked = Duration::from_millis(u64::from(asked.clamp(min, max)) * 60_000).min(interval);
         let at = session
             .last_consult_ms
             .max(session.last_look_ms)
-            .saturating_add(asked);
-        Some(Duration::from_millis(
-            at.saturating_sub(self.clock.now_unix_ms()),
-        ))
+            .saturating_add(u64::try_from(asked.as_millis()).unwrap_or(u64::MAX));
+        Duration::from_millis(at.saturating_sub(self.clock.now_unix_ms()))
     }
 
     /// The time until the next look, which is also the time until the
