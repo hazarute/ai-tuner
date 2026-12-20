@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aituner_ai::testing::FakeProvider;
-use aituner_ai::{CompletionRequest, ConsultReason, Purpose};
+use aituner_ai::{CompletionRequest, ConsultReason, ObservationBrief, Purpose, WindowBrief};
 use aituner_brain::{Clock, Command, IdleGate, ManualClock, Session};
 use aituner_platform::{Activity, CpuUsage, CpuUtilisation, PlatformError};
 use aituner_schema::{ConsultPace, EventKind, Goal, KnobChange, Stage, TestMode, WaitReason};
 
 use crate::executor::{C0, Parts, Rig, START_MS, decision, plan_json, until};
 use crate::support::{CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
-use crate::trial::{goal_set, planned};
+use crate::trial::{act, consulting, goal_set, planned};
 
 const MINUTE: u64 = 60_000;
 const ASKED: u32 = 30;
@@ -545,4 +545,142 @@ async fn the_brains_own_load_is_not_use() {
         "the test of the kept value ran"
     );
     assert!(asked.times.lock().unwrap().is_empty());
+}
+
+/// The windows the `n`th question was told, as the model reads them.
+fn told_windows(rig: &Rig, n: usize) -> Vec<WindowBrief> {
+    rig.consults()[n].windows.clone()
+}
+
+fn observation(brief: &WindowBrief) -> &ObservationBrief {
+    match brief {
+        WindowBrief::Observation(seen) => seen,
+        WindowBrief::Load(window) => panic!("a window with a load: {window:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_model_is_told_observations_of_normal_use_with_their_busy_minutes() {
+    // Two busy minutes in every ten: the two half hours before the
+    // consultation at minute 60 were watched one after the other, and six
+    // minutes of each were used.
+    let asked = Asked::default();
+    let (rig, _hwd, mut parts) = rig_asking(&asked, ConsultPace::Gradual).await;
+    parts.cpu_use = Some(FakeUse::new(&rig.clock, |minute| {
+        if minute % 10 < 2 {
+            Reading::Busy
+        } else {
+            Reading::Idle
+        }
+    }));
+    let h = rig.spawn(parts);
+    h.send(START).await;
+    run_to(&h, START_MS, 90).await;
+    h.close().await;
+
+    let windows = told_windows(&rig, 1);
+    let seen: Vec<_> = windows
+        .iter()
+        .map(|w| (observation(w).minutes, observation(w).busy_minutes))
+        .collect();
+    assert_eq!(seen, [(30, Some(6)), (30, Some(6))]);
+    // As the model reads it: no pattern, no iterations, no load.
+    let request = rig.model.requests().last().unwrap().messages[1]
+        .content
+        .clone();
+    assert!(
+        request.contains(r#""observation":"normal_use""#),
+        "{request}"
+    );
+    assert!(!request.contains(r#""load""#), "{request}");
+    assert!(!request.contains("iterations_per_s"), "{request}");
+}
+
+#[tokio::test]
+async fn the_busy_minutes_are_left_out_where_use_cannot_be_told() {
+    for source in [None, Some(Reading::Unreadable)] {
+        let asked = Asked::default();
+        let (rig, _hwd, mut parts) = rig_asking(&asked, ConsultPace::Gradual).await;
+        parts.cpu_use = source.map(|reading| {
+            let source: Arc<dyn CpuUsage> = FakeUse::new(&rig.clock, move |_| reading);
+            source
+        });
+        let h = rig.spawn(parts);
+        h.send(START).await;
+        run_to(&h, START_MS, 40).await;
+        h.close().await;
+
+        let windows = told_windows(&rig, 1);
+        assert_eq!(windows.len(), 1, "{source:?}");
+        assert_eq!(observation(&windows[0]).busy_minutes, None, "{source:?}");
+        let request = rig.model.requests().last().unwrap().messages[1]
+            .content
+            .clone();
+        assert!(!request.contains("busy_minutes"), "{source:?}: {request}");
+    }
+}
+
+#[tokio::test]
+async fn a_window_with_a_load_keeps_its_shape_in_what_the_model_is_told() {
+    let (rig, hwd) = Rig::new(consulting(vec![act(-5)])).await;
+    let mut parts = rig.parts(&hwd);
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let mut h = rig.spawn(parts);
+    h.send(Command::Start {
+        goal: Goal::CoolQuiet,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+    let windows = told_windows(&rig, 1);
+    assert_eq!(windows.len(), 1);
+    let WindowBrief::Load(window) = &windows[0] else {
+        panic!("an observation: {windows:?}");
+    };
+    assert!(window.load);
+    let request = rig.model.requests().iter().rev().nth(1).unwrap().messages[1]
+        .content
+        .clone();
+    assert!(request.contains(r#""iterations_per_s""#), "{request}");
+    assert!(!request.contains("busy_minutes"), "{request}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn old_stored_windows_are_told_in_the_new_form() {
+    let asked = Asked::default();
+    let (rig, hwd, parts) = rig_asking(&asked, ConsultPace::Gradual).await;
+    let seq = goal_set(&hwd).await;
+    let session = Session {
+        pending_reasons: vec![ConsultReason::PhaseStart],
+        ..planned(seq, &[C0])
+    };
+    rig.store().save_session(&session).unwrap();
+    // A row as every version before this one wrote it.
+    let old = r#"{"phase_id":"co","pattern":"idle","cpu":null,"minutes":25,"load":false,
+        "metrics":[],"iterations_per_s":0.0,"mismatches":0,"kernel_errors":[]}"#;
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute(
+            "INSERT INTO windows (at_ms, phase_id, json) VALUES (?1, 'co', ?2)",
+            rusqlite::params![i64::try_from(START_MS).unwrap(), old],
+        )
+        .unwrap();
+    let h = rig.spawn(parts);
+    run_to(&h, START_MS, 10).await;
+    h.close().await;
+
+    let windows = told_windows(&rig, 0);
+    assert_eq!(windows.len(), 1);
+    let seen = observation(&windows[0]);
+    assert_eq!((seen.minutes, seen.busy_minutes), (25, None));
+    let request = rig.model.requests().last().unwrap().messages[1]
+        .content
+        .clone();
+    assert!(
+        request.contains(r#""observation":"normal_use""#),
+        "{request}"
+    );
 }

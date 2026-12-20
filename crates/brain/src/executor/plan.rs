@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose,
+    AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose, WindowBrief,
     WindowSummary, ask, check_plan, parse_plan, plan_messages,
 };
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
@@ -213,7 +213,7 @@ impl Executor {
             cpu_cores: u32::try_from(self.cores.len()).unwrap_or(u32::MAX),
             has_gpu: knobs.iter().any(|k| k.spec.id.as_str().starts_with("gpu.")),
             knobs: knobs.clone(),
-            baseline,
+            baseline: baseline.iter().map(WindowBrief::from).collect(),
             baseline_at_factory,
             history,
             reasons: session.pending_reasons.clone(),

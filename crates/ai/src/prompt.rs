@@ -50,7 +50,10 @@ The user chose the goal and the test mode; you cannot change either.
 - `cool_performance`: performance must not fall below the baseline; lower temperature and power.
 - `push_limits`: performance first, with temperatures inside the safety limits.
 Test modes: `idle_only` (test only while the user is away) and `normal_use` (test while the user works).
-In `normal_use` mode the service runs no artificial load of its own: a window whose `load` field is off is normal there, and such windows of the real use of the computer are the evidence to decide on.
+In `normal_use` mode the service runs no artificial load of its own. The windows in the context are of two kinds.
+- A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.
+- A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used. These observations of real use are the evidence to decide on in `normal_use` mode.
+- An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.
 
 # Tuning plan, `schema` "{PLAN_SCHEMA}"
 - `schema`
@@ -385,10 +388,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_states_what_normal_use_runs() {
-        let prompt = system_prompt(Lang::En);
-        let sentence = "In `normal_use` mode the service runs no artificial load of its own: a window whose `load` field is off is normal there, and such windows of the real use of the computer are the evidence to decide on.";
-        assert!(prompt.contains(sentence), "{prompt}");
+    fn prompt_describes_both_kinds_of_window() {
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            for sentence in [
+                "In `normal_use` mode the service runs no artificial load of its own.",
+                "A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.",
+                "A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used.",
+                "An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.",
+            ] {
+                assert!(prompt.contains(sentence), "{lang:?}, missing: {sentence}");
+            }
+            // The sentence that called a window with the `load` field off
+            // the evidence is gone: an idle observation is not evidence.
+            assert!(
+                !prompt.contains("a window whose `load` field is off"),
+                "{lang:?}"
+            );
+        }
     }
 
     #[test]
@@ -686,18 +703,22 @@ mod tests {
         let mut plan_context = plan_context();
         plan_context.knobs = vec![state.clone()];
         // A window the context carries, so that its fields are known too.
-        plan_context.baseline = vec![crate::context::WindowSummary {
+        let window = |load| crate::context::WindowSummary {
             phase_id: "baseline".into(),
             pattern: aituner_schema::PatternKind::Idle,
             cpu: None,
             minutes: 1,
-            load: false,
-            busy_minutes: None,
+            load,
+            busy_minutes: Some(1),
             metrics: Vec::new(),
             iterations_per_s: 0.0,
             mismatches: 0,
             kernel_errors: Vec::new(),
-        }];
+        };
+        plan_context.baseline = [window(true), window(false)]
+            .iter()
+            .map(crate::context::WindowBrief::from)
+            .collect();
         let mut consult_context = consult_context();
         consult_context.knobs = vec![state];
 

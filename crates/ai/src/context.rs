@@ -50,6 +50,54 @@ pub struct WindowSummary {
     pub kernel_errors: Vec<KernelErrorBrief>,
 }
 
+/// What a window tells that is no run of a load: the computer watched as the
+/// user used it. It has no pattern, no iterations and no load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationBrief {
+    pub phase_id: String,
+    /// What was watched, which is always the computer in normal use.
+    pub observation: ObservationKind,
+    pub minutes: u32,
+    /// Minutes of it in which the computer was in use; absent where that
+    /// cannot be told, which is not the same as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_minutes: Option<u32>,
+    pub metrics: Vec<MetricSummary>,
+    pub kernel_errors: Vec<KernelErrorBrief>,
+}
+
+/// What an observation watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationKind {
+    NormalUse,
+}
+
+/// How a window is told to the model: as the run of a load, in the shape it
+/// is stored in, or as an observation of normal use. Only figures go out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WindowBrief {
+    Observation(ObservationBrief),
+    Load(WindowSummary),
+}
+
+impl From<&WindowSummary> for WindowBrief {
+    fn from(window: &WindowSummary) -> Self {
+        if window.load {
+            return WindowBrief::Load(window.clone());
+        }
+        WindowBrief::Observation(ObservationBrief {
+            phase_id: window.phase_id.clone(),
+            observation: ObservationKind::NormalUse,
+            minutes: window.minutes,
+            busy_minutes: window.busy_minutes,
+            metrics: window.metrics.clone(),
+            kernel_errors: window.kernel_errors.clone(),
+        })
+    }
+}
+
 /// How the test of one knob value ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -298,7 +346,7 @@ pub struct PlanContext {
     pub cpu_cores: u32,
     pub has_gpu: bool,
     pub knobs: Vec<KnobState>,
-    pub baseline: Vec<WindowSummary>,
+    pub baseline: Vec<WindowBrief>,
     pub baseline_at_factory: bool,
     pub history: Vec<TrialRecord>,
     pub reasons: Vec<ConsultReason>,
@@ -339,7 +387,7 @@ pub struct ConsultContext {
     pub allowed_knobs: Vec<KnobId>,
     /// Knobs already finished in the phase; empty while monitoring.
     pub done_knobs: Vec<KnobId>,
-    pub windows: Vec<WindowSummary>,
+    pub windows: Vec<WindowBrief>,
     pub events: Vec<EventBrief>,
     pub history: Vec<TrialRecord>,
     pub rejections: Vec<Rejected>,
@@ -543,5 +591,89 @@ mod tests {
             serde_json::from_value::<KernelErrorBrief>(value).unwrap(),
             brief
         );
+    }
+
+    /// A window as stored by every version so far: no `busy_minutes`.
+    fn stored(load: bool) -> WindowSummary {
+        serde_json::from_value(json!({
+            "phase_id": "co",
+            "pattern": if load { "cpu_single_core_light" } else { "idle" },
+            "cpu": if load { json!(2) } else { json!(null) },
+            "minutes": 12,
+            "load": load,
+            "metrics": [],
+            "iterations_per_s": if load { 3.5 } else { 0.0 },
+            "mismatches": 0,
+            "kernel_errors": [{"kind": "mce", "cpu": 4}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_window_without_load_is_told_as_an_observation_of_normal_use() {
+        let window = WindowSummary {
+            busy_minutes: Some(7),
+            ..stored(false)
+        };
+        assert_eq!(
+            serde_json::to_value(WindowBrief::from(&window)).unwrap(),
+            json!({
+                "phase_id": "co",
+                "observation": "normal_use",
+                "minutes": 12,
+                "busy_minutes": 7,
+                "metrics": [],
+                "kernel_errors": [{"kind": "mce", "cpu": 4}],
+            })
+        );
+        // Where use cannot be told the busy minutes are not there at all,
+        // which is not the same as none.
+        let unknown = serde_json::to_value(WindowBrief::from(&stored(false))).unwrap();
+        assert!(unknown.get("busy_minutes").is_none(), "{unknown}");
+        for name in ["pattern", "iterations_per_s", "load", "cpu", "mismatches"] {
+            assert!(unknown.get(name).is_none(), "{name}: {unknown}");
+        }
+    }
+
+    #[test]
+    fn a_window_with_load_keeps_its_shape() {
+        assert_eq!(
+            serde_json::to_value(WindowBrief::from(&stored(true))).unwrap(),
+            json!({
+                "phase_id": "co",
+                "pattern": "cpu_single_core_light",
+                "cpu": 2,
+                "minutes": 12,
+                "load": true,
+                "metrics": [],
+                "iterations_per_s": 3.5,
+                "mismatches": 0,
+                "kernel_errors": [{"kind": "mce", "cpu": 4}],
+            })
+        );
+    }
+
+    #[test]
+    fn both_shapes_are_read_back_as_what_they_are() {
+        for (window, observation) in [(stored(true), false), (stored(false), true)] {
+            let brief = WindowBrief::from(&window);
+            assert_eq!(matches!(brief, WindowBrief::Observation(_)), observation);
+            let again: WindowBrief =
+                serde_json::from_value(serde_json::to_value(&brief).unwrap()).unwrap();
+            assert_eq!(again, brief);
+        }
+    }
+
+    #[test]
+    fn windows_stored_before_the_busy_minutes_are_sent_in_the_new_form() {
+        // The text of an old row, as it is in the history.
+        let old = r#"{"phase_id":"co","pattern":"idle","cpu":null,"minutes":30,"load":false,
+            "metrics":[],"iterations_per_s":0.0,"mismatches":0,"kernel_errors":[]}"#;
+        let window: WindowSummary = serde_json::from_str(old).unwrap();
+        assert_eq!(window.busy_minutes, None);
+        let sent = serde_json::to_value(WindowBrief::from(&window)).unwrap();
+        assert_eq!(sent["observation"], "normal_use");
+        assert_eq!(sent["minutes"], 30);
+        assert!(sent.get("load").is_none() && sent.get("pattern").is_none());
     }
 }

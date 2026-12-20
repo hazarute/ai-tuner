@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
-    ask, check_decision, check_plan, consult_messages, parse_decision,
+    WindowBrief, ask, check_decision, check_plan, consult_messages, parse_decision,
 };
 use aituner_schema::{ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
 
@@ -117,10 +117,14 @@ impl Executor {
             knobs,
             allowed_knobs,
             done_knobs,
-            windows: windows.unwrap_or_else(|e| {
-                eprintln!("brain: {e}");
-                Vec::new()
-            }),
+            windows: windows
+                .unwrap_or_else(|e| {
+                    eprintln!("brain: {e}");
+                    Vec::new()
+                })
+                .iter()
+                .map(WindowBrief::from)
+                .collect(),
             events: session.pending_events.clone(),
             history: history.unwrap_or_else(|e| {
                 eprintln!("brain: {e}");

@@ -19,8 +19,8 @@ pub use check::{
     check_decision, check_plan, core_count, is_boost_knob,
 };
 pub use context::{
-    ConsultContext, ConsultReason, EventBrief, KernelErrorBrief, MetricSummary, PlanContext,
-    TrialOutcome, TrialRecord, WindowSummary,
+    ConsultContext, ConsultReason, EventBrief, KernelErrorBrief, MetricSummary, ObservationBrief,
+    ObservationKind, PlanContext, TrialOutcome, TrialRecord, WindowBrief, WindowSummary,
 };
 pub use extract::{MAX_ANSWER_BYTES, extract_json_object};
 pub use parse::{AnswerError, parse_decision, parse_plan};
