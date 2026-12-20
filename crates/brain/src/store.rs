@@ -205,8 +205,10 @@ pub struct Session {
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     /// Consultations in a row whose only reason was the time and that led to
-    /// nothing: no trial, no finished knob, no move to another phase, no
-    /// revision of the plan and no refusal. The wait for the next one grows
+    /// nothing: no trial, no knob finished for the first time, no move to
+    /// another phase and no change of the plan beyond its wording. A refusal
+    /// by the brain's own checks does not end it; the quick repeats after
+    /// one neither add to it nor end it. The wait for the next one grows
     /// with it, as the user's pace says.
     #[serde(default)]
     pub idle_consults: u32,
