@@ -7,7 +7,7 @@ use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
     ask, check_decision, check_plan, consult_messages, parse_decision,
 };
-use aituner_schema::{Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
+use aituner_schema::{ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
 
 use super::plan::HISTORY_LIMIT;
 use super::{Executor, add_reason};
@@ -18,6 +18,9 @@ const WINDOW_LIMIT: usize = 20;
 /// Most consultations in a row that may end in nothing but refusals before
 /// the next one waits for its time.
 const MAX_REJECTED_ONLY: u32 = 3;
+/// Most consultations in a row that may end in nothing but another phase,
+/// reached by a revision of the plan, before the next one waits for its time.
+const MAX_REVISION_ONLY: u32 = 3;
 
 impl Executor {
     pub(super) async fn consult(&mut self, provider: Arc<dyn Provider>) {
@@ -195,12 +198,12 @@ impl Executor {
                 .as_ref()
                 .is_some_and(|old| same_in_effect(old, new))
         });
+        let work_before = phase_work(session);
         session.pending_reasons.clear();
         session.pending_events.clear();
         session.last_consult_ms = now;
         session.next_consult_minutes = review.next_consult_minutes;
 
-        let phase_before = phase_id(session);
         if let Some(plan) = revision {
             session.phase_index = plan
                 .phases
@@ -246,16 +249,31 @@ impl Executor {
         }
 
         advance_phase(session);
-        // Also when a revision put another phase where the session stands.
-        let moved = phase_id(session) != phase_before;
-        if moved {
+        // Another phase is one whose work differs, also when a revision put
+        // it where the session stands. A phase that only has another name or
+        // other words is the same phase.
+        let moved = phase_work(session) != work_before;
+        // Nothing but another phase, reached by a revision: a model that does
+        // only that is not asked again at once for ever.
+        let only_revised = revised_the_plan && moved && session.trial.is_none() && !finished_a_knob;
+        session.revision_only_consults = if only_revised {
+            session.revision_only_consults.saturating_add(1)
+        } else {
+            0
+        };
+        // Once it happened too often in a row, the next consultation waits
+        // for its time, and the ones after it count as idle.
+        let waits = only_revised && session.revision_only_consults >= MAX_REVISION_ONLY;
+        if moved && !waits {
             add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
         }
         let refused = !rejected.is_empty();
         // A refusal alone does not make a consultation worth more: the model
         // that keeps proposing what is refused is asked less often too.
-        let nothing_came_of_it =
-            session.trial.is_none() && !finished_a_knob && !moved && !revised_the_plan;
+        let nothing_came_of_it = session.trial.is_none()
+            && !finished_a_knob
+            && (!moved || waits)
+            && (!revised_the_plan || waits);
         session.idle_consults = if only_scheduled && nothing_came_of_it {
             session.idle_consults.saturating_add(1)
         } else if only_repeating && nothing_came_of_it {
@@ -285,19 +303,39 @@ pub(super) fn count_rejected(session: &mut Session) {
     }
 }
 
-/// Whether two plans do the same: they differ at most in the free text that
-/// the model writes for the user.
+/// Whether two plans do the same: they differ at most in the names of the
+/// phases and in the free text that the model writes for the user.
 fn same_in_effect(a: &Plan, b: &Plan) -> bool {
     let unworded = |plan: &Plan| {
         let mut plan = plan.clone();
         plan.rationale.clear();
         for phase in &mut plan.phases {
-            phase.strategy.clear();
-            phase.success.clear();
+            *phase = work_of(phase);
         }
         plan
     };
     unworded(a) == unworded(b)
+}
+
+/// `phase` without what does not change the work: its name and the words
+/// the model writes for the user about it.
+fn work_of(phase: &Phase) -> Phase {
+    let mut work = phase.clone();
+    work.id.clear();
+    work.strategy.clear();
+    work.success.clear();
+    work
+}
+
+/// What the current phase does: the knobs it works on and how it tests
+/// them. Neither its name, nor its words, nor when the model wants to be
+/// asked again make it another phase. `None` while monitoring.
+fn phase_work(session: &Session) -> Option<Phase> {
+    let phase = session.plan.as_ref()?.phases.get(session.phase_index)?;
+    let mut work = work_of(phase);
+    work.consult = ConsultRule::default();
+    work.watch_logs.clear();
+    Some(work)
 }
 
 pub(super) fn finish(session: &mut Session, knob: KnobId) {
@@ -309,12 +347,6 @@ pub(super) fn finish(session: &mut Session, knob: KnobId) {
 
 fn is_finished(phase: &Phase, done: &[KnobId]) -> bool {
     phase.knobs.iter().all(|knob| done.contains(knob))
-}
-
-/// The id of the current phase; `None` while monitoring.
-fn phase_id(session: &Session) -> Option<String> {
-    let phase = session.plan.as_ref()?.phases.get(session.phase_index)?;
-    Some(phase.id.clone())
 }
 
 /// Moves past every phase whose knobs are all finished. Past the last one

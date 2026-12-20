@@ -217,8 +217,31 @@ fn renamed(id: &str) -> String {
     serde_json::to_string(&plan).unwrap()
 }
 
+/// [`renamed`], with a phase that tests for longer: another piece of work.
+fn reworked(id: &str) -> String {
+    let mut plan: aituner_schema::Plan = serde_json::from_str(&renamed(id)).unwrap();
+    plan.phases[0].test.patterns[0].minutes = 3;
+    serde_json::to_string(&plan).unwrap()
+}
+
 #[tokio::test]
 async fn a_revision_into_another_phase_announces_it() {
+    let revise = Ok(decision(
+        "[]",
+        &format!(r#","plan_revision":{}"#, reworked("other")),
+    ));
+    let (rig, hwd) = Rig::new(consulting(vec![revise])).await;
+    let mut h = rig.spawn(rig.parts(&hwd));
+    h.send(START).await;
+    until_planned(&mut h).await;
+
+    let next = &rig.consults()[1];
+    assert_eq!(next.reasons, [ConsultReason::PhaseStart]);
+    assert_eq!(next.phase.as_ref().unwrap().id, "other");
+}
+
+#[tokio::test]
+async fn a_revision_that_only_renames_the_phase_is_not_a_new_phase() {
     let revise = Ok(decision(
         "[]",
         &format!(r#","plan_revision":{}"#, renamed("other")),
@@ -228,8 +251,10 @@ async fn a_revision_into_another_phase_announces_it() {
     h.send(START).await;
     until_planned(&mut h).await;
 
+    // The new name is taken up, but the next consultation waits for its time.
     let next = &rig.consults()[1];
-    assert_eq!(next.reasons, [ConsultReason::PhaseStart]);
+    assert_eq!(next.reasons, [ConsultReason::Scheduled]);
+    assert!(next.minutes_since_last_consult >= 30);
     assert_eq!(next.phase.as_ref().unwrap().id, "other");
 }
 

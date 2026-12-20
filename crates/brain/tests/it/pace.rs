@@ -1223,3 +1223,70 @@ async fn a_blocked_brain_looks_at_least_every_monitoring_interval() {
         }
     }
 }
+
+/// A plan of one phase called `id` that tests an idle pattern for `minutes`.
+fn phase_named(id: &str, minutes: u32) -> String {
+    let mut plan = plan_over(&[C0]);
+    plan.phases[0].id = id.into();
+    plan.phases[0].test.patterns[0].minutes = minutes;
+    serde_json::to_string(&plan).unwrap()
+}
+
+/// Minutes after the first consultation of every consultation in 24 hours,
+/// of a model whose `n`th answer revises the plan into `plan(n)`.
+async fn offsets_of_a_model_that_revises(plan: fn(usize) -> String) -> Vec<u64> {
+    let recorder = Recorder::default();
+    let model = recorder.model(TestMode::NormalUse, move |n, _| {
+        Some(Ok(decision(
+            "[]",
+            &format!(r#","plan_revision":{},"next_consult_minutes":30"#, plan(n)),
+        )))
+    });
+    let (rig, _hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = day_of(&rig, parts, TestMode::NormalUse, 26 * 60).await;
+    h.close().await;
+    let times = recorder.times();
+    let mut offsets = offsets(&times);
+    offsets.retain(|offset| *offset < 24 * 60);
+    offsets
+}
+
+#[tokio::test]
+async fn a_model_that_renames_the_phase_every_time_is_asked_like_one_that_does_nothing() {
+    let offsets = offsets_of_a_model_that_revises(|n| phase_named(&format!("p{n}"), 1)).await;
+    eprintln!(
+        "renaming: {} consultations in 24 h, at {offsets:?}",
+        offsets.len()
+    );
+    // Nine, as for any model whose consultations lead to nothing, and none
+    // of them in the same minute as the one before.
+    assert_eq!(offsets.len(), 9, "{offsets:?}");
+    assert!(offsets.windows(2).all(|w| w[1] > w[0]), "{offsets:?}");
+}
+
+#[tokio::test]
+async fn a_model_that_changes_the_work_of_the_phase_every_time_is_asked_three_times_in_a_row() {
+    // Each answer is another piece of work, so each is a new phase; but a
+    // model that only ever does that gets three quick consultations, and
+    // then the next one waits for its time, and each after it counts as idle.
+    let offsets =
+        offsets_of_a_model_that_revises(|n| phase_named("work", 2 + u32::try_from(n % 2).unwrap()))
+            .await;
+    eprintln!(
+        "changing work: {} consultations in 24 h, at {offsets:?}",
+        offsets.len()
+    );
+    // Three at once, then the wait grows as it does for any idle model.
+    assert_eq!(
+        offsets,
+        [0, 0, 0, 30, 60, 120, 240, 480, 720, 960, 1200],
+        "{offsets:?}"
+    );
+}

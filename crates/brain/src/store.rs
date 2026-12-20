@@ -204,6 +204,11 @@ pub struct Session {
     pub co_recheck_kept: Vec<KnobChange>,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
+    /// Consultations in a row that led to nothing but another phase, reached
+    /// by a revision of the plan: no trial, no knob finished. After a few the
+    /// next consultation waits for its time.
+    #[serde(default)]
+    pub revision_only_consults: u32,
     /// Consultations in a row whose only reason was the time and that led to
     /// nothing: no trial, no knob finished for the first time, no move to
     /// another phase and no change of the plan beyond its wording. A refusal
@@ -257,6 +262,7 @@ impl Session {
             co_recheck_kept: Vec::new(),
             invalid_answers: 0,
             rejected_only_consults: 0,
+            revision_only_consults: 0,
             idle_consults: 0,
             last_look_ms: 0,
             factory_reset_seen: false,
@@ -995,6 +1001,7 @@ mod tests {
             }],
             invalid_answers: 2,
             rejected_only_consults: 1,
+            revision_only_consults: 2,
             idle_consults: 3,
             last_look_ms: DEC_8_NOON,
             factory_reset_seen: true,

@@ -53,6 +53,7 @@ impl Executor {
         session.user_stopped = false;
         session.invalid_answers = 0;
         session.rejected_only_consults = 0;
+        session.revision_only_consults = 0;
         session.idle_consults = 0;
         session.waiting = None;
         // A model that failed its exam gets one more, because the user asked.
