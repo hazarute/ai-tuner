@@ -17,7 +17,7 @@ use aituner_brain::{
     Observation, PaceSetting, PendingTrial, ProviderLookup, ProviderSource, Session,
     SocketHwdClient, TestBench,
 };
-use aituner_platform::{Activity, KernelError, PhysicalCore};
+use aituner_platform::{Activity, CpuUsage, KernelError, PhysicalCore};
 use aituner_schema::{
     BrainStatus, CoolingEmergency, Goal, KnobChange, KnobId, PatternKind, Plan, Rejection, Stage,
     TestMode, WaitReason,
@@ -163,6 +163,8 @@ pub(crate) struct Parts {
     pub(crate) gate: Option<IdleGate>,
     pub(crate) hwd: Arc<dyn HwdClient>,
     pub(crate) cores: Vec<PhysicalCore>,
+    /// `None`: it cannot be told how much the computer is used.
+    pub(crate) cpu_use: Option<Arc<dyn CpuUsage>>,
 }
 
 impl Rig {
@@ -228,6 +230,7 @@ impl Rig {
             gate: None,
             hwd: Arc::new(SocketHwdClient::new(&hwd.socket)),
             cores: cores(),
+            cpu_use: None,
         }
     }
 
@@ -279,6 +282,7 @@ impl Rig {
             status,
             cores: parts.cores,
             pace,
+            cpu_use: parts.cpu_use,
         })
     }
 

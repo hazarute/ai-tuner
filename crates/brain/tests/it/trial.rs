@@ -1787,7 +1787,7 @@ async fn a_failure_in_a_later_pattern_keeps_the_candidate_off() {
 }
 
 #[tokio::test]
-async fn observation_covers_every_pattern_of_the_phase() {
+async fn observation_is_one_run_for_the_whole_wait_whatever_the_patterns_of_the_phase() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
     let seq = goal_set(&hwd).await;
     let mut session = planned(seq, &[C0]);
@@ -1806,14 +1806,9 @@ async fn observation_covers_every_pattern_of_the_phase() {
         .iter()
         .map(|r| (r.kind, r.load, r.duration.as_secs()))
         .collect();
-    // The half hour until the consultation is shared between the patterns.
-    assert_eq!(
-        observed,
-        [
-            (PatternKind::Idle, false, 900),
-            (PatternKind::CpuAllCoreHeavy, false, 900),
-        ]
-    );
+    // The half hour until the consultation is one run, not one for each
+    // pattern of the phase: nothing is tested, so there is no pattern.
+    assert_eq!(observed, [(PatternKind::Idle, false, 1800)]);
     assert!(rig.clock.now_unix_ms() >= START_MS + 30 * 60_000);
 }
 

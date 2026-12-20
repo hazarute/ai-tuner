@@ -25,7 +25,7 @@ pub use hwd_client::{
     HelloInfo, HwdClient, HwdError, SOCKET_READ_TIMEOUT, SocketHwdClient, spawn_heartbeat,
 };
 pub use idle_gate::{ActivitySource, AwakeLock, IdleGate, IdleHold};
-pub use pace::{PACE_TABLE, PaceRow, PaceSetting, wait_minutes};
+pub use pace::{PACE_TABLE, PaceRow, PaceSetting, USE_TABLE, UseRow, wait_minutes};
 pub use platform_registry::{
     BrainPlatform, Connect, KEYRING_TIMEOUT, LazySecretStore, Prompts, TimedSecretStore,
     platform_for, secret_store_for,

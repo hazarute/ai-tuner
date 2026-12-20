@@ -47,6 +47,40 @@ pub const PACE_TABLE: [PaceRow; 3] = [
     },
 ];
 
+/// The numbers by which real use of the computer counts as evidence. They are
+/// estimates, not measurements: nobody has measured what amount of use is
+/// enough for a decision about a setting, and they are meant to be changed
+/// when experience says so.
+#[derive(Debug, Clone, Copy)]
+pub struct UseRow {
+    /// The longest stretch the computer is watched in one piece. Use is read
+    /// at the end of every such stretch (or of a shorter wait), and the
+    /// stretch counts as busy time or not as a whole.
+    pub sample_seconds: u64,
+    /// Longest time between two readings that still counts as one stretch.
+    /// A longer one means the computer was asleep or the brain was busy
+    /// elsewhere, and what was read is thrown away.
+    pub longest_gap_seconds: u64,
+    /// A stretch is busy when the processors together were used at least
+    /// this much, in percent...
+    pub whole_cpu_percent: u32,
+    /// ...or when one logical CPU on its own was used at least this much.
+    pub one_cpu_percent: u32,
+    /// Busy minutes that must have come together since the last consultation
+    /// before a consultation that only the time asks for is made, in normal
+    /// use.
+    pub busy_minutes_needed: u32,
+}
+
+/// What counts as use. Next to [`PACE_TABLE`], which says how long to wait.
+pub const USE_TABLE: UseRow = UseRow {
+    sample_seconds: 60,
+    longest_gap_seconds: 150,
+    whole_cpu_percent: 30,
+    one_cpu_percent: 80,
+    busy_minutes_needed: 10,
+};
+
 fn row_of(pace: ConsultPace) -> PaceRow {
     PACE_TABLE
         .iter()

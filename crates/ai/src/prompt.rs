@@ -692,6 +692,7 @@ mod tests {
             cpu: None,
             minutes: 1,
             load: false,
+            busy_minutes: None,
             metrics: Vec::new(),
             iterations_per_s: 0.0,
             mismatches: 0,

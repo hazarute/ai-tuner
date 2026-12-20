@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::goal::{Goal, TestMode};
 
 /// Version of the brain IPC protocol.
-pub const BRAIN_IPC_VERSION: u32 = 2;
+pub const BRAIN_IPC_VERSION: u32 = 3;
 
 /// One request line sent to the brain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +144,9 @@ pub enum WaitReason {
     ModelNotQualified,
     /// A test run could not be carried out or observed.
     BenchFailed,
+    /// The model is asked again only when the computer has been used, and it
+    /// has not been used enough since the last time.
+    NotEnoughUse,
 }
 
 #[cfg(test)]
@@ -202,33 +205,33 @@ mod tests {
             req: BrainRequest::GetStatus,
         };
         let j = serde_json::to_string(&req).unwrap();
-        assert_eq!(j, r#"{"v":2,"id":4,"req":{"type":"get_status"}}"#);
+        assert_eq!(j, r#"{"v":3,"id":4,"req":{"type":"get_status"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainRequestEnvelope>(&j).unwrap(),
             req
         );
 
         let ok = BrainResponseEnvelope {
-            v: 2,
+            v: 3,
             id: Some(1),
             result: BrainResponseBody::Ok(BrainResponse::Done),
         };
         let j = serde_json::to_string(&ok).unwrap();
-        assert_eq!(j, r#"{"v":2,"id":1,"ok":{"type":"done"}}"#);
+        assert_eq!(j, r#"{"v":3,"id":1,"ok":{"type":"done"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
             ok
         );
 
         let err = BrainResponseEnvelope {
-            v: 2,
+            v: 3,
             id: None,
-            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 2 }),
+            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 3 }),
         };
         let j = serde_json::to_string(&err).unwrap();
         assert_eq!(
             j,
-            r#"{"v":2,"id":null,"err":{"code":"version_mismatch","expected":2}}"#
+            r#"{"v":3,"id":null,"err":{"code":"version_mismatch","expected":3}}"#
         );
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
@@ -237,9 +240,18 @@ mod tests {
     }
 
     #[test]
+    fn the_protocol_version_went_up_with_the_new_wait_reason() {
+        assert_eq!(BRAIN_IPC_VERSION, 3);
+        assert_eq!(
+            serde_json::to_string(&WaitReason::NotEnoughUse).unwrap(),
+            r#""not_enough_use""#
+        );
+    }
+
+    #[test]
     fn status_and_enums_round_trip() {
         let env = BrainResponseEnvelope {
-            v: 2,
+            v: 3,
             id: Some(2),
             result: BrainResponseBody::Ok(BrainResponse::Status(status())),
         };
@@ -262,6 +274,7 @@ mod tests {
         }
         for w in [
             WaitReason::NoApiKey,
+            WaitReason::NotEnoughUse,
             WaitReason::NoModel,
             WaitReason::NoConnection,
             WaitReason::ProviderRefused,

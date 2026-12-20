@@ -43,6 +43,7 @@ impl Executor {
         self.provider = None;
         self.model_wait = None;
         self.broken_trials = 0;
+        self.use_meter.forget();
         let previous = self.session.take();
         // A first start changes nothing, there being nothing before it.
         let goal_changed = previous.as_ref().is_some_and(|s| s.goal != goal);

@@ -168,6 +168,7 @@ impl SimBench {
                 cpu: run.cpu,
                 minutes: u32::try_from(run.duration.as_secs() / 60).unwrap_or(u32::MAX),
                 load: run.load,
+                busy_minutes: None,
                 metrics: Vec::new(),
                 iterations_per_s: if run.load { 1.0 } else { 0.0 },
                 mismatches: 0,

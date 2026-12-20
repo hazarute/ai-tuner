@@ -1,0 +1,386 @@
+//! Telling how much the computer is used, and what that decides: in normal
+//! use the model is asked again, for no reason but the time, only when the
+//! computer has been used since the last time.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use aituner_platform::{CpuUsage, CpuUtilisation};
+use aituner_schema::TestMode;
+
+use super::Executor;
+use crate::clock::Clock;
+use crate::pace::USE_TABLE;
+
+/// Busy time adds up here while the brain waits, in stretches the table of
+/// use sets.
+pub(super) struct UseMeter {
+    /// `None` where it cannot be told how much the computer is used.
+    source: Option<Arc<dyn CpuUsage>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// When the source was last read, if what it says next covers the time
+    /// since then.
+    since_ms: Option<u64>,
+    /// The latest reading failed.
+    failing: bool,
+    /// Busy time since the last consultation.
+    busy_ms: u64,
+    /// Time since the last consultation that was read at all.
+    read_ms: u64,
+}
+
+/// What was added up, to say what part of it falls in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Counted {
+    busy_ms: u64,
+    read_ms: u64,
+}
+
+impl Counted {
+    /// Busy minutes since `earlier`, to the nearest minute; `None` when
+    /// nothing in between could be read.
+    pub(super) fn busy_minutes_since(self, earlier: Counted) -> Option<u32> {
+        let read = self.read_ms.saturating_sub(earlier.read_ms);
+        let busy = self.busy_ms.saturating_sub(earlier.busy_ms);
+        (read > 0).then(|| u32::try_from(busy.saturating_add(30_000) / 60_000).unwrap_or(u32::MAX))
+    }
+}
+
+/// Whether a stretch counts as use.
+fn is_busy(reading: CpuUtilisation) -> bool {
+    // A little over, so that exactly the percent asked for counts.
+    let percent = |share: f64| share * 100.0 + 1e-6;
+    percent(reading.whole) >= f64::from(USE_TABLE.whole_cpu_percent)
+        || percent(reading.busiest) >= f64::from(USE_TABLE.one_cpu_percent)
+}
+
+impl UseMeter {
+    pub(super) fn new(source: Option<Arc<dyn CpuUsage>>) -> Self {
+        Self {
+            source,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether use can be told now: there is a source and it can be read.
+    /// A computer whose use cannot be told is not an unused one.
+    pub(super) fn measurable(&self) -> bool {
+        self.source.is_some() && !self.state().failing
+    }
+
+    pub(super) fn busy_ms(&self) -> u64 {
+        self.state().busy_ms
+    }
+
+    pub(super) fn counted(&self) -> Counted {
+        let state = self.state();
+        Counted {
+            busy_ms: state.busy_ms,
+            read_ms: state.read_ms,
+        }
+    }
+
+    /// Starts counting anew: a consultation was made.
+    pub(super) fn forget(&self) {
+        let mut state = self.state();
+        state.busy_ms = 0;
+        state.read_ms = 0;
+    }
+
+    /// Reads the source at `now`, which is the end of a stretch that began
+    /// when the source was read before, or only marks where the next stretch
+    /// begins.
+    fn read(&self, now: u64, counts: bool) {
+        let Some(source) = &self.source else { return };
+        let reading = source.since_last_reading();
+        let mut state = self.state();
+        let began = state.since_ms.replace(now);
+        match reading {
+            Err(e) => {
+                if !state.failing {
+                    eprintln!("brain: cannot tell how much the computer is used: {e}");
+                }
+                state.failing = true;
+                state.since_ms = None;
+            }
+            Ok(None) => state.failing = false,
+            Ok(Some(reading)) => {
+                state.failing = false;
+                let Some(began) = began.filter(|_| counts) else {
+                    return;
+                };
+                let stretch = now.saturating_sub(began);
+                // A stretch much longer than was waited for: the computer
+                // was asleep, or the brain was elsewhere. What it shows is
+                // not the use of any stretch of known length.
+                if stretch > USE_TABLE.longest_gap_seconds * 1000 {
+                    return;
+                }
+                state.read_ms = state.read_ms.saturating_add(stretch);
+                if is_busy(reading) {
+                    state.busy_ms = state.busy_ms.saturating_add(stretch);
+                }
+            }
+        }
+    }
+
+    /// Waits for `delay`, in stretches, counting the use of each. Whatever
+    /// went before this is left out: only the time spent here is counted.
+    pub(super) async fn sleep(&self, clock: &dyn Clock, delay: Duration) {
+        let end = clock
+            .now_unix_ms()
+            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+        self.read(clock.now_unix_ms(), false);
+        let period = USE_TABLE.sample_seconds * 1000;
+        loop {
+            let now = clock.now_unix_ms();
+            let slice = end.saturating_sub(now).min(period);
+            clock.sleep(Duration::from_millis(slice)).await;
+            let now = clock.now_unix_ms();
+            self.read(now, true);
+            if now >= end {
+                return;
+            }
+        }
+    }
+}
+
+impl Executor {
+    /// Waits for `delay` or until a command comes, counting the use of the
+    /// computer meanwhile.
+    pub(super) async fn sleep(&mut self, delay: Duration) {
+        let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+        self.inbox
+            .unless_command(meter.sleep(clock.as_ref(), delay))
+            .await;
+    }
+
+    /// Whether the computer is used enough to ask the model about it again:
+    /// at all times but in normal use, where only a phase of the CPU and
+    /// where use can be told ask for it. Evidence of use is the use that has
+    /// come together since the last consultation.
+    fn use_allows_a_consultation(&self) -> bool {
+        let Some(session) = &self.session else {
+            return true;
+        };
+        if session.test_mode != TestMode::NormalUse
+            || !self.use_meter.measurable()
+            || self.only_gpu_knobs()
+        {
+            return true;
+        }
+        self.use_meter.busy_ms() >= u64::from(USE_TABLE.busy_minutes_needed) * 60_000
+    }
+
+    /// Whether the knobs the work is on are all of the GPU, which the use of
+    /// the CPU says nothing about: the current phase, or every phase of the
+    /// plan once all are done.
+    fn only_gpu_knobs(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Some(plan) = &session.plan else {
+            return false;
+        };
+        let knobs: Vec<_> = match plan.phases.get(session.phase_index) {
+            Some(phase) => phase.knobs.iter().collect(),
+            None => plan.phases.iter().flat_map(|p| &p.knobs).collect(),
+        };
+        !knobs.is_empty() && knobs.iter().all(|knob| knob.as_str().starts_with("gpu."))
+    }
+
+    /// Whether the consultation the time asks for is to be made now: it is
+    /// due, and there is use to tell it about.
+    pub(super) fn consult_wanted(&self) -> bool {
+        self.consult_due() && self.use_allows_a_consultation()
+    }
+
+    /// Whether the consultation the time asks for is due but waits for the
+    /// computer to be used.
+    pub(super) fn held_for_use(&self) -> bool {
+        self.consult_due() && !self.use_allows_a_consultation()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use aituner_platform::PlatformError;
+
+    use super::*;
+    use crate::clock::ManualClock;
+
+    /// A source that answers what it is told to, in order, and then that
+    /// nothing changed; `jump` moves the clock during a reading.
+    struct Scripted {
+        answers: Mutex<VecDeque<Result<Option<CpuUtilisation>, PlatformError>>>,
+        clock: ManualClock,
+        jump: Mutex<VecDeque<Duration>>,
+    }
+
+    impl Scripted {
+        fn new(
+            clock: &ManualClock,
+            answers: Vec<Result<Option<CpuUtilisation>, PlatformError>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                clock: clock.clone(),
+                jump: Mutex::new(VecDeque::new()),
+            })
+        }
+    }
+
+    impl CpuUsage for Scripted {
+        fn since_last_reading(&self) -> Result<Option<CpuUtilisation>, PlatformError> {
+            if let Some(jump) = self.jump.lock().unwrap().pop_front() {
+                self.clock.advance(jump);
+            }
+            self.answers.lock().unwrap().pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    fn reading(whole: f64, busiest: f64) -> Result<Option<CpuUtilisation>, PlatformError> {
+        Ok(Some(CpuUtilisation { whole, busiest }))
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// Waits one minute on a meter over `source`, after the first reading
+    /// that only marks where it begins.
+    async fn one_minute(answer: Result<Option<CpuUtilisation>, PlatformError>) -> UseMeter {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), answer]);
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, MINUTE).await;
+        meter
+    }
+
+    #[tokio::test]
+    async fn a_stretch_is_busy_at_thirty_percent_of_all_or_eighty_of_one_cpu() {
+        for (whole, busiest, busy) in [
+            (0.30, 0.1, true),
+            (0.29, 0.1, false),
+            (0.05, 0.80, true),
+            (0.05, 0.79, false),
+            (1.0, 1.0, true),
+            (0.0, 0.0, false),
+        ] {
+            let meter = one_minute(reading(whole, busiest)).await;
+            let expected = if busy { 60_000 } else { 0 };
+            assert_eq!(meter.busy_ms(), expected, "{whole} {busiest}");
+            assert!(meter.measurable());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_of_the_wait_is_what_is_counted() {
+        // Ten minutes of waiting in stretches: busy for every other one.
+        let clock = ManualClock::new(1_000_000);
+        let mut answers = vec![Ok(None)];
+        for n in 0..10 {
+            answers.push(if n % 2 == 0 {
+                reading(0.9, 0.9)
+            } else {
+                reading(0.0, 0.0)
+            });
+        }
+        let meter = UseMeter::new(Some(Scripted::new(&clock, answers)));
+        meter.sleep(&clock, 10 * MINUTE).await;
+        assert_eq!(meter.busy_ms(), 5 * 60_000);
+        assert_eq!(clock.now_unix_ms(), 1_000_000 + 10 * 60_000);
+        // A wait shorter than a stretch is one stretch.
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading(0.9, 0.9)]);
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, Duration::from_secs(20)).await;
+        assert_eq!(meter.busy_ms(), 20_000);
+    }
+
+    #[tokio::test]
+    async fn sleep_of_the_computer_is_not_counted() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading(0.9, 0.9), reading(0.9, 0.9)]);
+        // The computer slept for three hours during the second stretch.
+        source
+            .jump
+            .lock()
+            .unwrap()
+            .extend([Duration::ZERO, Duration::from_secs(3 * 3600)]);
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, 2 * MINUTE).await;
+        // The first stretch counts, the one that held the sleep does not.
+        assert_eq!(meter.busy_ms(), 60_000);
+    }
+
+    #[tokio::test]
+    async fn what_happened_before_the_wait_is_not_counted_in_it() {
+        // Two waits with a load of the brain's own in between, which the
+        // source sees as 100 percent: only the first reading of a wait is
+        // taken for where it begins, and says nothing about the time.
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading(0.0, 0.0),
+                // The first reading of the second wait covers the load.
+                reading(1.0, 1.0),
+                reading(0.0, 0.0),
+            ],
+        );
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, MINUTE).await;
+        clock.advance(10 * MINUTE);
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.busy_ms(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_cannot_be_read_is_not_an_unused_computer() {
+        let meter = one_minute(Err(PlatformError::Io("no".into()))).await;
+        assert!(!meter.measurable());
+        assert_eq!(meter.busy_ms(), 0);
+        // Without any source it cannot be told either.
+        let none = UseMeter::new(None);
+        assert!(!none.measurable());
+        // And it is read again later.
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Err(PlatformError::Io("no".into())), Ok(None)]);
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.measurable());
+    }
+
+    #[tokio::test]
+    async fn busy_minutes_of_a_stretch_say_nothing_when_none_of_it_was_read() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading(0.9, 0.9),
+                reading(0.9, 0.9),
+                reading(0.0, 0.0),
+            ],
+        );
+        let meter = UseMeter::new(Some(source));
+        let before = meter.counted();
+        meter.sleep(&clock, 3 * MINUTE).await;
+        assert_eq!(meter.counted().busy_minutes_since(before), Some(2));
+        let after = meter.counted();
+        // Nothing read since.
+        assert_eq!(meter.counted().busy_minutes_since(after), None);
+        meter.forget();
+        assert_eq!(meter.busy_ms(), 0);
+    }
+}

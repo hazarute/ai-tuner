@@ -40,6 +40,10 @@ pub struct WindowSummary {
     pub cpu: Option<u32>,
     pub minutes: u32,
     pub load: bool,
+    /// Minutes of the observation in which the computer was in use: `None`
+    /// for a window with a load, and where use cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_minutes: Option<u32>,
     pub metrics: Vec<MetricSummary>,
     pub iterations_per_s: f64,
     pub mismatches: u64,

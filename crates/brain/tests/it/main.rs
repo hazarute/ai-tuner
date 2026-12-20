@@ -16,3 +16,4 @@ mod scripted_bench;
 mod server;
 mod support;
 mod trial;
+mod usage;

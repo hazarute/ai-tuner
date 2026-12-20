@@ -13,7 +13,7 @@ use aituner_brain::{
 use aituner_platform::SecretStore;
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
-    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, TestMode,
+    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, TestMode, WaitReason,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -167,6 +167,11 @@ fn render_status(status: &BrainStatus) -> String {
     let mut lines = vec![format!("stage: {}", wire_name(&status.stage))];
     if let Some(why) = status.waiting {
         lines.push(format!("waiting for: {}", wire_name(&why)));
+        if why == WaitReason::NotEnoughUse {
+            lines.push(
+                "tuning needs the computer to be used; `idle-only` mode tests by itself".into(),
+            );
+        }
     }
     if let Some(goal) = status.goal {
         lines.push(format!("goal: {}", argument(wire_name(&goal))));
@@ -356,7 +361,7 @@ mod tests {
         serve,
     };
     use aituner_platform::MemorySecretStore;
-    use aituner_schema::{Stage, WaitReason};
+    use aituner_schema::Stage;
     use tokio::sync::{mpsc, watch};
 
     use super::*;
@@ -529,6 +534,31 @@ mod tests {
         ] {
             assert!(full.lines().any(|l| l == line), "{line}: {full}");
         }
+    }
+
+    #[test]
+    fn a_consultation_held_for_lack_of_use_says_what_is_needed() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            test_mode: Some(TestMode::NormalUse),
+            waiting: Some(WaitReason::NotEnoughUse),
+            ..status()
+        });
+        assert!(shown.lines().any(|l| l == "waiting for: not_enough_use"));
+        assert!(
+            shown
+                .lines()
+                .any(|l| l
+                    == "tuning needs the computer to be used; `idle-only` mode tests by itself"),
+            "{shown}"
+        );
+        // Only that reason says it.
+        let other = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            waiting: Some(WaitReason::NoApiKey),
+            ..status()
+        });
+        assert!(!other.contains("needs the computer"), "{other}");
     }
 
     #[test]

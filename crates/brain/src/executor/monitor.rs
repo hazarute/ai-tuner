@@ -26,7 +26,11 @@ impl Executor {
     /// One round of monitoring with nothing else to do: waits, looks and
     /// notes when the time the model asked for has come.
     pub(super) async fn monitor(&mut self) {
-        self.publish(Stage::Monitoring, None);
+        if self.held_for_use() {
+            self.publish(Stage::Waiting, Some(WaitReason::NotEnoughUse));
+        } else {
+            self.publish(Stage::Monitoring, None);
+        }
         let interval = self.cfg.monitor_interval;
         // Until the next look: the interval the model asked for, whatever
         // the pace makes of the wait for the consultation.
@@ -53,7 +57,7 @@ impl Executor {
     /// Gives the consultation the model asked for its reason once its time
     /// has come and nothing else is waiting to be told.
     pub(super) fn note_scheduled(&mut self) {
-        if self.consult_due()
+        if self.consult_wanted()
             && let Some(session) = &mut self.session
             && session.pending_reasons.is_empty()
         {

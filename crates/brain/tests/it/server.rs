@@ -146,7 +146,7 @@ async fn status_over_socket() {
     assert_eq!(now.goal, None);
 
     // One connection serves one request after another.
-    let line = br#"{"v":2,"id":1,"req":{"type":"get_status"}}"#;
+    let line = br#"{"v":3,"id":1,"req":{"type":"get_status"}}"#;
     let mut stream = BufReader::new(UnixStream::connect(&service.socket).await.unwrap());
     for _ in 0..2 {
         stream.write_all(line).await.unwrap();
@@ -242,7 +242,7 @@ async fn version_mismatch_rejected() {
     let service = start(&rig, rig.parts(&hwd), rig.providers());
 
     // Another version may carry requests this one does not know.
-    let line = br#"{"v":3,"id":9,"req":{"type":"from_the_future"}}"#;
+    let line = br#"{"v":4,"id":9,"req":{"type":"from_the_future"}}"#;
     let answer = send_line(&service.socket, line).await;
 
     assert_eq!(answer.id, Some(9));
@@ -262,7 +262,7 @@ async fn malformed_requests_are_answered_as_such() {
 
     for (line, id) in [
         (&b"not json"[..], None),
-        (br#"{"v":2,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
+        (br#"{"v":3,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
     ] {
         let answer = send_line(&service.socket, line).await;
         assert_eq!(answer.id, id);

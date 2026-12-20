@@ -67,7 +67,7 @@ impl Executor {
             return IdleWait::Nothing;
         };
         self.publish(Stage::Waiting, Some(WaitReason::NotIdle));
-        let clock = self.clock.clone();
+        let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
         let idle = async {
             let Some(limit) = limit else {
                 gate.wait_idle().await;
@@ -76,7 +76,8 @@ impl Executor {
             tokio::select! {
                 biased;
                 () = gate.wait_idle() => true,
-                () = clock.sleep(limit) => false,
+                // The user is there meanwhile: their use is counted.
+                () = meter.sleep(clock.as_ref(), limit) => false,
             }
         };
         match self.inbox.unless_command(idle).await {

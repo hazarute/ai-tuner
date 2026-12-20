@@ -14,6 +14,7 @@ mod recheck;
 mod reconcile;
 mod schedule;
 mod trial;
+mod usage;
 mod verdict;
 
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use std::time::Duration;
 use aituner_ai::{
     BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord, WindowSummary,
 };
-use aituner_platform::{KernelError, PhysicalCore};
+use aituner_platform::{CpuUsage, KernelError, PhysicalCore};
 use aituner_schema::{BrainStatus, Goal, KnobChange, KnobId, Stage, TestMode, WaitReason};
 use tokio::sync::{mpsc, watch};
 
@@ -38,6 +39,7 @@ use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
 pub use trial::{expand, watch_revert};
+use usage::UseMeter;
 
 /// The settings the executor works with.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +140,9 @@ pub struct ExecutorParts {
     /// How the wait for the next consultation grows while consulting leads
     /// to nothing: the user's setting, which may change while this runs.
     pub pace: Arc<PaceSetting>,
+    /// How much the computer is used. `None` where that cannot be told: use
+    /// is then not made a condition of anything.
+    pub cpu_use: Option<Arc<dyn CpuUsage>>,
 }
 
 /// A test took the computer down.
@@ -155,6 +160,7 @@ pub struct Executor {
     status: watch::Sender<BrainStatus>,
     cores: Vec<PhysicalCore>,
     pace: Arc<PaceSetting>,
+    use_meter: Arc<UseMeter>,
     /// Whether the daemon drives real hardware, as of the last look at it.
     /// Taken as real until it has said otherwise.
     real_hardware: bool,
@@ -195,6 +201,7 @@ impl Executor {
             status,
             cores,
             pace,
+            cpu_use,
         } = parts;
         // An unreadable session leaves tuning stopped until the next start.
         let mut session = store.load_session().unwrap_or_else(|e| {
@@ -226,6 +233,7 @@ impl Executor {
             status,
             cores,
             pace,
+            use_meter: Arc::new(UseMeter::new(cpu_use)),
             real_hardware: true,
             trial_records: Vec::new(),
             durable_candidate_id,
@@ -363,7 +371,7 @@ impl Executor {
         } else if monitoring {
             return self.recheck_or_monitor(candidate_active).await;
         } else if self.look_due() {
-            let due = self.consult_due();
+            let due = self.consult_wanted();
             self.check_for_errors(due).await;
         } else {
             return self.wait_until_consult().await;
@@ -377,12 +385,6 @@ impl Executor {
             Hold::For(delay) => self.sleep(delay).await,
             Hold::UntilCommand => self.inbox.wait().await,
         }
-    }
-
-    /// Waits for `delay` or until a command comes.
-    async fn sleep(&mut self, delay: Duration) {
-        let clock = self.clock.clone();
-        self.inbox.unless_command(clock.sleep(delay)).await;
     }
 
     fn save(&mut self) -> bool {

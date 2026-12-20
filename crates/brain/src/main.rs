@@ -150,6 +150,7 @@ async fn run(args: Args) -> Result<(), String> {
         status,
         cores: platform.cores,
         pace: Arc::new(PaceSetting::open(&cfg.data_dir)),
+        cpu_use: platform.cpu_use,
     });
     eprintln!("aituner-brain: listening on {}", cfg.socket.display());
 

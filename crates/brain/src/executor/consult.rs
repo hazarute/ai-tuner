@@ -203,6 +203,8 @@ impl Executor {
         session.pending_events.clear();
         session.last_consult_ms = now;
         session.next_consult_minutes = review.next_consult_minutes;
+        // The use that was told is spent: the next consultation needs its own.
+        self.use_meter.forget();
 
         if let Some(plan) = revision {
             session.phase_index = plan

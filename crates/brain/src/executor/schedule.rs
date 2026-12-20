@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use aituner_ai::{CONSULT_MINUTES, ConsultReason};
-use aituner_schema::{Stage, TestMode};
+use aituner_schema::{PatternKind, Stage, TestMode, WaitReason};
 
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{CancelToken, Interrupt};
@@ -49,7 +49,13 @@ impl Executor {
         let (min, max) = CONSULT_MINUTES;
         let asked = u64::from(self.asked_minutes()?.clamp(min, max)) * 60_000;
         let looked = session.last_consult_ms.max(session.last_look_ms);
-        Some(self.consult_at()?.min(looked.saturating_add(asked)))
+        let next_look = looked.saturating_add(asked);
+        // A consultation that is due but waits for the computer to be used
+        // is no reason to look at once; the looks stay on the asked interval.
+        if self.held_for_use() {
+            return Some(next_look);
+        }
+        Some(self.consult_at()?.min(next_look))
     }
 
     pub(super) fn consult_due(&self) -> bool {
@@ -156,51 +162,65 @@ impl Executor {
 
     /// Waits for the next look, or for the consultation if it is due before.
     /// In normal use the wait is an observation of the computer as it is,
-    /// in slices of the interval the model asked for.
+    /// one run for every slice of the interval the model asked for, and the
+    /// use of the computer is counted meanwhile. A consultation that waits
+    /// for the computer to be used says so.
     pub(super) async fn wait_until_consult(&mut self) -> Result<(), MachineCrashed> {
         let Some(left) = self.until_look() else {
             self.inbox.wait().await;
             return Ok(());
         };
-        self.publish(Stage::Testing, None);
+        if self.held_for_use() {
+            self.publish(Stage::Waiting, Some(WaitReason::NotEnoughUse));
+        } else {
+            self.publish(Stage::Testing, None);
+        }
         let observe = self
             .session
             .as_ref()
             .is_some_and(|s| s.test_mode == TestMode::NormalUse);
-        let runs = match observe {
+        let run = match observe {
             true => match self.hwd.knobs().await {
-                Ok(knobs) => self.phase_runs(&[], &knobs),
+                Ok(knobs) => self.phase_runs(&[], &knobs).into_iter().next(),
                 Err(e) => {
                     eprintln!("brain: cannot observe: {e}");
-                    Vec::new()
+                    None
                 }
             },
-            false => Vec::new(),
+            false => None,
         };
-        // The patterns share the time there is.
-        let share = u32::try_from(runs.len())
-            .ok()
-            .and_then(|count| left.checked_div(count));
-        for mut run in runs {
-            let Some(share) = share else { break };
-            run.duration = share;
+        if let Some(mut run) = run {
+            // Nothing is under test, so any command may cut it short. The
+            // slice is one run, whatever patterns the phase tests with.
+            run.kind = PatternKind::Idle;
+            run.cpu = None;
+            run.period_ms = None;
+            run.duration = left;
             run.load = false;
-            // Nothing is under test, so any command may cut it short.
+            let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+            let before = meter.counted();
+            // The use is counted for as long as the run takes.
             let seen = self
                 .inbox
-                .unless_command(self.bench.run(&run, CancelToken::new()))
+                .unless_command(async {
+                    let (seen, ()) = tokio::join!(
+                        self.bench.run(&run, CancelToken::new()),
+                        meter.sleep(clock.as_ref(), left)
+                    );
+                    seen
+                })
                 .await;
             match seen {
                 None => return Ok(()),
-                Some(Ok(seen)) => match seen.interrupted {
-                    None => self.record_window(&seen.window),
+                Some(Ok(mut seen)) => match seen.interrupted {
+                    None => {
+                        seen.window.busy_minutes = meter.counted().busy_minutes_since(before);
+                        self.record_window(&seen.window);
+                    }
                     Some(Interrupt::Crashed) => return Err(MachineCrashed),
-                    Some(_) => break,
+                    Some(_) => {}
                 },
-                Some(Err(e)) => {
-                    eprintln!("brain: observation failed: {e}");
-                    break;
-                }
+                Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
             }
         }
         // A bench that came back early leaves the rest to be waited out.
