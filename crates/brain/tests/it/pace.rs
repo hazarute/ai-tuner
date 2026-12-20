@@ -787,3 +787,65 @@ async fn what_the_daemon_logs_without_a_reason_of_its_own_is_told_at_the_asked_i
     let next = times.iter().find(|t| **t >= kept_at).unwrap();
     assert!(next - kept_at <= 30 * MINUTE, "{offs:?}");
 }
+
+/// How many times a model that always answers with `extra` (fields of a
+/// decision) is consulted in the 24 hours after its first consultation, with
+/// the plan in a phase or finished, 30 minutes asked and the gradual pace.
+async fn consultations_of(extra: String, monitoring: bool) -> usize {
+    let recorder = Recorder::default();
+    let model = recorder.model(TestMode::NormalUse, move |_, _| {
+        Some(Ok(decision(
+            "[]",
+            &format!(r#"{extra},"next_consult_minutes":30"#),
+        )))
+    });
+    let (rig, hwd, parts) = rig_with(
+        &recorder,
+        TestMode::NormalUse,
+        model,
+        ScriptedBench::new(Vec::new()),
+    )
+    .await;
+    if monitoring {
+        monitoring_since_now(&rig, &hwd, 30).await;
+    } else {
+        let seq = goal_set(&hwd).await;
+        let session = Session {
+            next_consult_minutes: Some(30),
+            ..planned(seq, &[C0])
+        };
+        rig.store().save_session(&session).unwrap();
+    }
+    rig.pace_in_advance(ConsultPace::Gradual);
+    let h = rig.spawn(parts);
+    run_to(&h, START_MS, 26 * 60).await;
+    h.close().await;
+    let times = recorder.times();
+    let within = times
+        .iter()
+        .filter(|t| **t < times[0] + 24 * 60 * MINUTE)
+        .count();
+    eprintln!("monitoring {monitoring}: {within} consultations in 24 h");
+    within
+}
+
+#[tokio::test]
+async fn finishing_a_knob_again_while_monitoring_is_still_an_idle_consultation() {
+    let again = format!(r#","mark_done":[{{"knob":"{C0}","final":0}}]"#);
+    assert_eq!(consultations_of(again, true).await, 9);
+}
+
+#[tokio::test]
+async fn a_revision_equal_to_the_plan_is_still_an_idle_consultation() {
+    let same = format!(
+        r#","plan_revision":{}"#,
+        serde_json::to_string(&plan_over(&[C0])).unwrap()
+    );
+    for monitoring in [true, false] {
+        assert_eq!(
+            consultations_of(same.clone(), monitoring).await,
+            9,
+            "monitoring {monitoring}"
+        );
+    }
+}

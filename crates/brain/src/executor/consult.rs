@@ -181,8 +181,13 @@ impl Executor {
         // A consultation for no other reason than the time that leads to
         // nothing is an idle one.
         let only_scheduled = session.pending_reasons == [ConsultReason::Scheduled];
-        let finished_a_knob = !review.done.is_empty();
-        let revised_the_plan = revision.is_some();
+        // A knob already finished, or a plan equal to the one in force,
+        // changes nothing.
+        let finished_a_knob = review
+            .done
+            .iter()
+            .any(|mark| !session.done_knobs.contains(&mark.knob));
+        let revised_the_plan = revision.is_some() && revision != session.plan;
         session.pending_reasons.clear();
         session.pending_events.clear();
         session.last_consult_ms = now;
