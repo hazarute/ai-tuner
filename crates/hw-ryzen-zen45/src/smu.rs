@@ -19,7 +19,8 @@ pub const MAX_RETRIES: usize = 3;
 pub const READY_WAIT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Number of bounded waits (after the first read) before a device that is
-/// still not ready is given up on for this read.
+/// still not ready is given up on; the construction of a module spends this
+/// once, not once per read.
 pub const READY_WAIT_ATTEMPTS: usize = 30;
 
 /// Status returned by the SMU mailbox.

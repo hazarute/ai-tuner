@@ -77,14 +77,20 @@ impl Hwd {
     ///
     /// Every read of a knob at start waits for a device that answers "not
     /// ready": it is asked again for a bounded time (`start_read_retries`,
-    /// `start_read_pause_ms`).
+    /// `start_read_pause_ms`). The wait is spent once per start: after one
+    /// knob used it all up, the others get a single try. A knob that still
+    /// answers "not ready" does not stop the start. It is not offered in
+    /// this run (a line goes to stderr), its value reaches neither
+    /// `factory.json` nor `boot.json` and an existing factory entry stays,
+    /// and its saved LKG value is kept aside like that of any knob not
+    /// offered (event `SavedValuesNotOffered`, named by a factory reset).
+    /// With no knob left, hwd runs monitor-only.
     ///
     /// Fails only if the state directory cannot be used, a knob is exposed
-    /// twice, a knob cannot be read at start (also on a later start, when
-    /// the values of this boot are read before the first write, and also
-    /// when the device is still not ready after the bounded wait), or it
-    /// cannot be told whether a candidate was on the hardware; nothing is
-    /// written to hardware in those cases.
+    /// twice, a knob cannot be read at start for another reason than "not
+    /// ready" (also on a later start, when the values of this boot are read
+    /// before the first write), or it cannot be told whether a candidate was
+    /// on the hardware; nothing is written to hardware in those cases.
     pub fn start(
         cfg: &HwdConfig,
         modules: Vec<Box<dyn HwModule>>,
@@ -430,8 +436,8 @@ impl Hwd {
             .map(|(id, _)| id.clone())
             .collect();
         for id in cooling {
-            if let Ok(values) = self.read_knobs(std::slice::from_ref(&id)) {
-                self.on_hardware.extend(values);
+            if let Some(value) = self.read_waiting_by_id(&id) {
+                self.on_hardware.insert(id, value);
             }
         }
     }
@@ -4202,7 +4208,11 @@ mod tests {
         }
 
         fn busy(knobs: Vec<(KnobSpec, i32)>) -> Rig {
-            let (hw, vals, writes) = FakeHw::new("real-ryzen", true, knobs);
+            busy_as("real-ryzen", knobs)
+        }
+
+        fn busy_as(name: &str, knobs: Vec<(KnobSpec, i32)>) -> Rig {
+            let (hw, vals, writes) = FakeHw::new(name, true, knobs);
             let left = Arc::new(AtomicU32::new(0));
             let reads = Arc::new(AtomicU32::new(0));
             let temp = Arc::new(Mutex::new(50.0));
@@ -4297,7 +4307,7 @@ mod tests {
         }
 
         #[test]
-        fn reads_that_stay_busy_give_up_after_the_bound() {
+        fn reads_that_stay_busy_hide_the_knobs_for_this_run() {
             let dir = tempfile::tempdir().unwrap();
             keep_co(&dir);
             let rig = busy(co_and_fan());
@@ -4306,13 +4316,175 @@ mod tests {
                 start_read_retries: 3,
                 ..fast_cfg(&dir)
             };
-            let error = Hwd::start(&cfg, vec![rig.module], &boot_id(2), Instant::now())
-                .err()
-                .expect("a device that never gets ready stops the start");
-            assert!(error.to_string().contains("not ready"), "{error}");
-            // The first read and its three retries, nothing more.
-            assert_eq!(rig.reads.load(Ordering::SeqCst), 4);
+            let h = Hwd::start(&cfg, vec![rig.module], &boot_id(2), Instant::now())
+                .expect("a device that never gets ready does not stop the start");
+            // The first knob used up the wait: its first read and three
+            // retries. The other knob gets a single try.
+            assert_eq!(rig.reads.load(Ordering::SeqCst), 4 + 1);
             assert!(rig.writes.lock().unwrap().is_empty());
+            assert!(h.knobs().is_empty());
+            assert!(h.status().monitor_only);
+            // The kept value is set aside and the factory entry stays.
+            assert!(kinds(&h).contains(&EventKind::SavedValuesNotOffered { knobs: vec![k(C3)] }));
+            assert_eq!(lkg_on_disk(&dir)[&k(C3)], -10);
+            let factory: FactoryFile = file(&dir, store::FACTORY);
+            assert_eq!(factory.values[&k(C3)], 0);
+        }
+
+        /// `knob` is in no boot file, and, with `factory`, in no factory file.
+        fn assert_files_never_name(dir: &TempDir, knob: &str, factory: bool) {
+            let mut paths = vec![
+                state(dir).path(store::BOOT),
+                dir.path().join("run").join(store::BOOT),
+            ];
+            if factory {
+                paths.push(state(dir).path(store::FACTORY));
+            }
+            for path in paths {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                assert!(!text.contains(knob), "{}: {text}", path.display());
+            }
+        }
+
+        #[test]
+        fn a_first_capture_that_stays_busy_leaves_the_knob_out_of_every_file() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            let co = busy_as("real-co", vec![(co_spec(C3), 0), (co_spec(C4), 0)]);
+            co.left.store(u32::MAX, Ordering::SeqCst);
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let cfg = HwdConfig {
+                start_read_retries: 3,
+                ..fast_cfg(&dir)
+            };
+            let h = Hwd::start(&cfg, vec![co.module, fan.module], &boot_id(1), t0)
+                .expect("a busy device does not stop the first start");
+            assert_eq!(co.reads.load(Ordering::SeqCst), 4 + 1);
+            assert_eq!(
+                h.knobs()
+                    .iter()
+                    .map(|s| s.spec.id.to_string())
+                    .collect::<Vec<_>>(),
+                [FAN]
+            );
+            assert!(!h.status().monitor_only);
+            let factory: FactoryFile = file(&dir, store::FACTORY);
+            assert_eq!(factory.values, BTreeMap::from([(k(FAN), 150)]));
+            assert_files_never_name(&dir, "co.core", true);
+        }
+
+        #[test]
+        fn a_knob_missing_from_the_factory_file_that_stays_busy_is_not_offered() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            // Boot 1: the CO module offers nothing yet.
+            let co = busy_as("real-co", Vec::new());
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let mut h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![co.module, fan.module],
+                &boot_id(1),
+                t0,
+            )
+            .unwrap();
+            h.shutdown();
+            drop(h);
+
+            let co = busy_as("real-co", vec![(co_spec(C3), 0)]);
+            co.left.store(u32::MAX, Ordering::SeqCst);
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![co.module, fan.module],
+                &boot_id(2),
+                t0,
+            )
+            .expect("a busy device does not stop the start");
+            assert_eq!(h.knobs().len(), 1);
+            assert!(!h.status().monitor_only);
+            assert_files_never_name(&dir, "co.core", true);
+        }
+
+        #[test]
+        fn a_busy_co_module_leaves_the_fans_offered_watched_and_the_tuned_value_safe() {
+            let dir = tempfile::tempdir().unwrap();
+            write_consent(&dir);
+            let t0 = Instant::now();
+            // Boot 1: core 3 kept at -10 (through -5), the fan at factory.
+            let co = busy_as("real-co", vec![(co_spec(C3), 0), (co_spec(C4), 0)]);
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let mut h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![co.module, fan.module],
+                &boot_id(1),
+                t0,
+            )
+            .unwrap();
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            for value in [-5, -10] {
+                h.apply_candidate(&[ch(C3, value)], t0).unwrap();
+                h.promote_candidate(t0).unwrap();
+            }
+            h.shutdown();
+            drop(h);
+
+            // Boot 2: the CO device never answers a read.
+            let co = busy_as("real-co", vec![(co_spec(C3), 0), (co_spec(C4), 0)]);
+            co.left.store(u32::MAX, Ordering::SeqCst);
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let cfg = HwdConfig {
+                start_read_retries: 3,
+                ..fast_cfg(&dir)
+            };
+            let mut h = Hwd::start(&cfg, vec![co.module, fan.module], &boot_id(2), t0)
+                .expect("a busy CO device does not stop the start");
+            // One full wait for the first CO knob, one try for the second.
+            assert_eq!(co.reads.load(Ordering::SeqCst), 4 + 1);
+            assert_eq!(
+                h.knobs()
+                    .iter()
+                    .map(|s| s.spec.id.to_string())
+                    .collect::<Vec<_>>(),
+                [FAN]
+            );
+            assert!(!h.status().monitor_only);
+            assert!(kinds(&h).contains(&EventKind::SavedValuesNotOffered { knobs: vec![k(C3)] }));
+            assert_files_never_name(&dir, "co.core4", false);
+
+            // The fan is offered, watched and restored on a measured overheat.
+            h.set_goal(Goal::CoolPerformance).unwrap();
+            h.apply_candidate(&[ch(FAN, 120)], t0).unwrap();
+            h.promote_candidate(t0).unwrap();
+            assert_eq!(fan.vals.lock().unwrap()[&k(FAN)], 120);
+            *fan.temp.lock().unwrap() = 98.0;
+            h.tick(t0 + Duration::from_secs(1));
+            assert_eq!(fan.vals.lock().unwrap()[&k(FAN)], 150);
+            assert!(
+                kinds(&h)
+                    .iter()
+                    .any(|e| matches!(e, EventKind::ThermalTrip { .. }))
+            );
+            *fan.temp.lock().unwrap() = 50.0;
+            // The tuned value was saved along with the fan's.
+            assert_eq!(lkg_on_disk(&dir)[&k(C3)], -10);
+            h.shutdown();
+            drop(h);
+
+            // Boot 3: the device answers again and the value is back.
+            let co = busy_as("real-co", vec![(co_spec(C3), 0), (co_spec(C4), 0)]);
+            co.vals.lock().unwrap().insert(k(C3), 0);
+            let fan = busy_as("real-fan", vec![(fan_spec(), 150)]);
+            let h = Hwd::start(
+                &fast_cfg(&dir),
+                vec![co.module, fan.module],
+                &boot_id(3),
+                t0,
+            )
+            .unwrap();
+            assert_eq!(knob(&h, C3).lkg, -10);
+            assert_eq!(co.vals.lock().unwrap()[&k(C3)], -10);
         }
 
         #[test]

@@ -68,7 +68,8 @@ pub struct HwdConfig {
     /// Delays in seconds between retries when hardware reports `NotReady` at boot or resume.
     pub resume_retry_delays_s: Vec<u64>,
     /// Times a read that answers "not ready" is repeated while hwd starts,
-    /// before it gives up and the start fails.
+    /// before it gives up: the knob is then not offered in this run. The
+    /// wait is spent once per start, not once per knob.
     pub start_read_retries: u32,
     /// Milliseconds between those repeated reads.
     pub start_read_pause_ms: u64,

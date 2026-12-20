@@ -214,17 +214,47 @@ fn read_co(backend: &mut dyn Backend, addr: CoreAddr) -> Result<i32, HwError> {
     Ok(val)
 }
 
-/// Repeats `read` while it answers [`HwError::NotReady`], for a bounded time.
+/// The bounded waits of one module construction share one budget: once a
+/// read has waited the whole time and the device still was not ready, every
+/// later read gets a single try. Otherwise a device that never answers would
+/// be waited for once per read.
+#[derive(Default)]
+struct ReadyBudget {
+    spent: bool,
+}
+
+impl ReadyBudget {
+    /// Pauses before the next ask while `last` says not ready, as long as the
+    /// budget holds; returns whether another ask is due.
+    fn wait_again<T>(
+        &mut self,
+        backend: &mut dyn Backend,
+        last: &Result<T, HwError>,
+        n: usize,
+    ) -> bool {
+        if !matches!(last, Err(HwError::NotReady(_))) {
+            return false;
+        }
+        if self.spent || n >= smu::READY_WAIT_ATTEMPTS {
+            self.spent = true;
+            return false;
+        }
+        backend.pause(smu::READY_WAIT_PAUSE);
+        true
+    }
+}
+
+/// Repeats `read` while it answers [`HwError::NotReady`], for a bounded time
+/// that `budget` shares with the other reads of the construction.
 fn wait_until_ready<T>(
     backend: &mut dyn Backend,
+    budget: &mut ReadyBudget,
     mut read: impl FnMut(&mut dyn Backend) -> Result<T, HwError>,
 ) -> Result<T, HwError> {
     let mut last = read(backend);
-    for _ in 0..smu::READY_WAIT_ATTEMPTS {
-        if !matches!(last, Err(HwError::NotReady(_))) {
-            break;
-        }
-        backend.pause(smu::READY_WAIT_PAUSE);
+    let mut n = 0;
+    while budget.wait_again(backend, &last, n) {
+        n += 1;
         last = read(backend);
     }
     last
@@ -332,6 +362,7 @@ pub fn writes_allowed(model_name: &str) -> bool {
 
 fn probe_co(
     backend: &mut dyn Backend,
+    budget: &mut ReadyBudget,
     family: Family,
     cores_res: &Result<Vec<CoreInfo>, String>,
     verified: Verified,
@@ -352,10 +383,13 @@ fn probe_co(
         && fuses.ccds.iter().any(|&(_, mask)| mask != 0)
     {
         let mut probe = cores::probe_slots(backend, fuses);
-        for _ in 0..smu::READY_WAIT_ATTEMPTS {
-            if !matches!(probe, Err(cores::SlotProbeError::NotReady(_))) {
+        let mut n = 0;
+        while matches!(probe, Err(cores::SlotProbeError::NotReady(_))) && !budget.spent {
+            if n >= smu::READY_WAIT_ATTEMPTS {
+                budget.spent = true;
                 break;
             }
+            n += 1;
             backend.pause(smu::READY_WAIT_PAUSE);
             probe = cores::probe_slots(backend, fuses);
         }
@@ -374,7 +408,7 @@ fn probe_co(
     for (index, addr) in indices.into_iter().zip(addrs) {
         // The mapping is known here: a device that stays not ready keeps its
         // knob, and the not-ready answer reaches the daemon's own retry.
-        match wait_until_ready(backend, |b| read_co(b, addr)) {
+        match wait_until_ready(backend, budget, |b| read_co(b, addr)) {
             Ok(_) | Err(HwError::NotReady(_)) => {}
             Err(_) => return Err("co (unreadable or out of range)"),
         }
@@ -489,7 +523,8 @@ impl RyzenModule {
         let mut pm_knobs = BTreeMap::new();
         let mut closed_families: Vec<&'static str> = Vec::new();
 
-        match probe_co(&mut *backend, family, &cores, verified) {
+        let mut budget = ReadyBudget::default();
+        match probe_co(&mut *backend, &mut budget, family, &cores, verified) {
             Ok(entries) => {
                 let mut labels = Vec::with_capacity(entries.len());
                 for (n, addr) in entries {
@@ -507,7 +542,7 @@ impl RyzenModule {
         if !verified.boost_down {
             closed_families.push("boost (unverified)");
         } else if matches!(
-            wait_until_ready(&mut *backend, read_boost),
+            wait_until_ready(&mut *backend, &mut budget, read_boost),
             Ok(_) | Err(HwError::NotReady(_))
         ) {
             knobs.push(boost_spec(!verified.boost_up));
@@ -1769,6 +1804,37 @@ mod tests {
             "{}",
             handle.log().len()
         );
+    }
+
+    /// How many of the bounded start waits the fake SMU saw.
+    fn ready_waits(handle: &crate::fake::FakeSmuHandle) -> usize {
+        handle
+            .pauses()
+            .iter()
+            .filter(|d| **d == smu::READY_WAIT_PAUSE)
+            .count()
+    }
+
+    #[test]
+    fn the_start_waits_are_bounded_once_for_the_whole_module() {
+        // An SMU that never processes a read: the slot probe uses up the
+        // budget, the boost read and the CO reads get a single try.
+        let (fake, handle) = FakeSmu::new();
+        handle.echo_reads(true);
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert!(ready_waits(&handle) <= smu::READY_WAIT_ATTEMPTS);
+        // Reads that never become ready still keep their knobs for the
+        // daemon's own retry.
+        assert!(knob_ids(&module).contains(&"cpu.boost_limit_mhz".to_owned()));
+    }
+
+    #[test]
+    fn busy_smu_start_waits_are_bounded_once_for_the_whole_module() {
+        let (fake, handle) = FakeSmu::new();
+        handle.driver_style(true);
+        handle.busy_for(1_000_000);
+        let _ = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert!(ready_waits(&handle) <= smu::READY_WAIT_ATTEMPTS);
     }
 
     #[test]

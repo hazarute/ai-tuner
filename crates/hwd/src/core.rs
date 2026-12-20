@@ -274,6 +274,10 @@ pub struct Hwd {
     pub(crate) boot_values: Values,
     /// Whether a valid `boot.json` for this boot has been persisted.
     pub(crate) boot_written_this_boot: bool,
+    /// Set when a read at start waited the whole bound and the device still
+    /// was not ready: the reads after it get a single try, so the wait is
+    /// bounded once per start and not once per knob.
+    start_wait_spent: bool,
 }
 
 impl Hwd {
@@ -364,6 +368,7 @@ impl Hwd {
             boot_id: None,
             boot_values: Values::new(),
             boot_written_this_boot: false,
+            start_wait_spent: false,
         };
         if hwd.has_writable_real_hardware() {
             hwd.consent_required = !matches!(
@@ -380,7 +385,11 @@ impl Hwd {
         self.read_knobs(&ids)
     }
 
-    /// Reads the current value of each knob in `ids` from the hardware.
+    /// Reads the current value of each knob in `ids` from the hardware. A
+    /// knob that still answers "not ready" after the bounded wait is not
+    /// offered in this run: it is taken out of `knobs` and left out of the
+    /// result, so its value reaches no file; its saved value is kept aside
+    /// by the caller's set-aside step. Any other read error is returned.
     pub(crate) fn read_knobs(&mut self, ids: &[KnobId]) -> Result<Values, SetupError> {
         let mut values = Values::new();
         for id in ids {
@@ -390,13 +399,27 @@ impl Hwd {
             };
             let (index, _) = self.knobs.get(id).ok_or_else(unknown)?;
             let index = *index;
-            let value = self
-                .read_waiting(index, id)
-                .map_err(|error| SetupError::ReadKnob {
-                    knob: id.clone(),
-                    error,
-                })?;
-            values.insert(id.clone(), value);
+            match self.read_waiting(index, id) {
+                Ok(value) => {
+                    values.insert(id.clone(), value);
+                }
+                Err(HwError::NotReady(why)) => {
+                    eprintln!(
+                        "hwd: {id} is still not ready at start ({why}); it is not offered in this run"
+                    );
+                    self.knobs.remove(id);
+                    // Factory values loaded for it earlier in the start go
+                    // too, so nothing is ever written to it in this run.
+                    self.factory.remove(id);
+                    self.on_hardware.remove(id);
+                }
+                Err(error) => {
+                    return Err(SetupError::ReadKnob {
+                        knob: id.clone(),
+                        error,
+                    });
+                }
+            }
         }
         Ok(values)
     }
@@ -404,11 +427,17 @@ impl Hwd {
     /// Reads one knob while hwd starts. A device that answers "not ready" is
     /// asked again, `start_read_retries` times at most, with
     /// `start_read_pause_ms` between the reads; any other answer ends it.
+    /// The wait is spent once per start: after one read used it all up, the
+    /// others get a single try.
     fn read_waiting(&mut self, index: usize, id: &KnobId) -> Result<i32, HwError> {
         let mut tries = 0;
         loop {
             match self.modules[index].read_knob(id) {
-                Err(HwError::NotReady(why)) if tries < self.cfg.start_read_retries => {
+                Err(HwError::NotReady(why)) => {
+                    if self.start_wait_spent || tries >= self.cfg.start_read_retries {
+                        self.start_wait_spent = true;
+                        return Err(HwError::NotReady(why));
+                    }
                     tries += 1;
                     eprintln!("hwd: device not ready reading {id} at start ({why}), asking again");
                     if self.cfg.start_read_pause_ms > 0 {
@@ -418,6 +447,14 @@ impl Hwd {
                 other => return other,
             }
         }
+    }
+
+    /// Reads the current value of a knob once more, after the start's own
+    /// reads, under the same shared wait. Used for what the cooling watch
+    /// learns: a knob that cannot be read stays offered.
+    pub(crate) fn read_waiting_by_id(&mut self, id: &KnobId) -> Option<i32> {
+        let index = self.knobs.get(id)?.0;
+        self.read_waiting(index, id).ok()
     }
 
     /// Saves `values` as `lkg.json`, with the values of the knobs this run

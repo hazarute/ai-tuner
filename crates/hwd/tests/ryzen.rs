@@ -896,3 +896,26 @@ fn ryzen_busy_while_building_keeps_the_co_values() {
     let h = plain_start(&plain_cfg(&dir, 3), FakeSmu::new().0);
     assert_eq!(lkg_of_core_zero(&h), -5);
 }
+
+/// An SMU that never processes a read command: the module is built, the
+/// daemon asks a bounded number of times and then runs without the knobs
+/// instead of failing to start.
+#[test]
+fn ryzen_never_processed_reads_leave_the_daemon_monitor_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = plain_cfg(&dir, 1);
+    plain_consent(&cfg);
+    let (fake, handle) = FakeSmu::new();
+    handle.echo_reads(true);
+    let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
+    let mut h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, Instant::now())
+        .expect("an SMU that never answers does not stop the start");
+    assert!(h.knobs().is_empty());
+    assert!(h.status().monitor_only);
+    assert!(
+        write_calls(&handle).is_empty(),
+        "{:?}",
+        write_calls(&handle)
+    );
+    assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
+}
