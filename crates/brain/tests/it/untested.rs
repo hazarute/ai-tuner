@@ -967,10 +967,11 @@ async fn one_failed_reading_at_the_end_of_a_round_does_not_pass_a_trial() {
 }
 
 #[tokio::test]
-async fn a_load_that_never_touched_the_tuned_core_leaves_the_trial_untested_in_idle_only_mode() {
+async fn a_load_that_never_touched_the_tuned_core_refuses_the_trial_in_idle_only_mode() {
     // The phase loads core 1 only; the trial tunes core 0. In idle-only mode
-    // that is a test of nothing: the value is not applied, and it is recorded
-    // as untested, not passed.
+    // that is a test of nothing: the value is not applied, it is not recorded
+    // as passed (or as untested: the cause is the plan), and the model is
+    // told the reason.
     let session = |seq: u64| {
         let mut session = with_trial(seq, &[(C0, -5)]);
         session.test_mode = TestMode::IdleOnly;
@@ -991,9 +992,87 @@ async fn a_load_that_never_touched_the_tuned_core_leaves_the_trial_untested_in_i
     let mut h = w.rig.spawn(parts);
     until(&mut h, |_| !w.rig.consults().is_empty()).await;
 
-    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert!(w.outcomes().is_empty(), "{:?}", w.outcomes());
     assert!(no_failure_points(&w.rig));
     assert_eq!(w.hardware(C0).await, (0, false));
     assert!(w.bench.runs(true).is_empty());
+    let told = &w.rig.consults()[0];
+    assert_eq!(told.reasons, [ConsultReason::Rejected]);
+    assert!(
+        matches!(
+            told.rejections[0],
+            aituner_ai::Rejected::Action {
+                reason: aituner_ai::RejectReason::NoLoadOnCore,
+                ..
+            }
+        ),
+        "{:?}",
+        told.rejections
+    );
     h.close().await;
+}
+
+/// An idle-only session over core 0 whose phase loads core 1 only.
+fn idle_only_loading_the_other_core(seq: u64) -> Session {
+    let mut session = planned(seq, &[C0]);
+    session.test_mode = TestMode::IdleOnly;
+    session.next_consult_minutes = Some(30);
+    let phase = &mut session.plan.as_mut().unwrap().phases[0];
+    phase.test.mode = TestMode::IdleOnly;
+    phase.test.patterns = vec![aituner_schema::PlannedPattern {
+        kind: aituner_schema::PatternKind::CpuSingleCoreLight,
+        core: aituner_schema::CoreSelector::One(1),
+        minutes: 1,
+        period_ms: None,
+    }];
+    session
+}
+
+#[tokio::test]
+async fn a_plan_that_never_loads_the_tuned_core_does_not_make_the_model_ask_for_ever() {
+    // P7: idle-only, the phase loads core 1, the model keeps proposing a value
+    // for core 0. Each answer is refused for its reason, and the wait between
+    // consultations backs off as the pace says.
+    let mut w = World::new(stepping_down(), idle_only_loading_the_other_core).await;
+    let mut parts = w.parts(Some(idle()));
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let h = w.rig.spawn(parts);
+    let end = START_MS + 24 * 60 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap();
+    h.close().await;
+
+    let consults = w.rig.consults();
+    eprintln!(
+        "idle_only, a phase that never loads the tuned core, 24 h: {} consultations, {} outcomes recorded",
+        consults.len(),
+        w.outcomes().len()
+    );
+    // At most as the pace allows: 3 quick repeats and then a growing wait.
+    assert!(consults.len() <= 14, "{}", consults.len());
+    // Nothing was tried, so nothing is recorded: not as untested either.
+    assert!(w.outcomes().is_empty(), "{:?}", w.outcomes());
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    // The model is told why, with the reason that says it.
+    let told = consults.iter().skip(1).any(|c| {
+        c.rejections.iter().any(|r| {
+            matches!(
+                r,
+                aituner_ai::Rejected::Action {
+                    reason: aituner_ai::RejectReason::NoLoadOnCore,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(told, "{:?}", consults.last().map(|c| &c.rejections));
 }

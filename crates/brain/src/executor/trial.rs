@@ -11,7 +11,7 @@ use aituner_platform::PhysicalCore;
 use aituner_schema::limits::{check_margin, moved_away};
 use aituner_schema::{
     ApiError, CoreSelector, Goal, KnobChange, KnobId, KnobState, MetricId, PatternKind, Phase,
-    PhaseTest, Rejection, Sampling, Stage, TestMode, WaitReason,
+    PhaseTest, Plan, Rejection, Sampling, Stage, TestMode, WaitReason,
 };
 use tokio::time::MissedTickBehavior;
 
@@ -149,6 +149,38 @@ fn loads_every_tuned_core(
         .iter()
         .filter_map(|change| co_core(&change.knob))
         .all(|n| runs.iter().any(|run| loads_core(run, n, cores)))
+}
+
+/// Whether `change` tunes the curve optimizer of a core that no load of the
+/// phase it belongs to puts a working load on. The phase is the current one,
+/// or while monitoring the last that has the knob.
+pub(super) fn core_without_load(
+    plan: &Plan,
+    phase_index: usize,
+    change: &KnobChange,
+    knobs: &[KnobState],
+    cores: &[PhysicalCore],
+) -> bool {
+    let Some(core) = co_core(&change.knob) else {
+        return false;
+    };
+    let in_phase = |p: &&Phase| p.knobs.contains(&change.knob);
+    let phase = plan
+        .phases
+        .get(phase_index)
+        .or_else(|| plan.phases.iter().rev().find(in_phase));
+    let Some(phase) = phase else {
+        return false;
+    };
+    let loads = expand(
+        &phase.test,
+        &phase.id,
+        &phase.sampling,
+        core_count(knobs),
+        cores,
+        true,
+    );
+    !loads.iter().any(|run| loads_core(run, core, cores))
 }
 
 /// The length of the light load that test now adds on a tuned core that the
@@ -379,8 +411,23 @@ impl Executor {
         {
             // Tried with the load on another core, a value was not tried.
             eprintln!("brain: no load of the plan is on a core these changes tune");
-            self.record_trials(&trial.changes, TrialOutcome::Untested);
-            self.break_trial(ConsultReason::Interrupted);
+            if self.test_now {
+                // The user asked: nothing was learnt, and nothing is refused.
+                self.record_trials(&trial.changes, TrialOutcome::Untested);
+                self.break_trial(ConsultReason::Interrupted);
+            } else {
+                // The model is told why, as for any value its plan cannot test.
+                let refused = trial
+                    .changes
+                    .iter()
+                    .filter(|c| {
+                        co_core(&c.knob)
+                            .is_some_and(|n| !runs.iter().any(|r| loads_core(r, n, &self.cores)))
+                    })
+                    .map(|c| refusal(c, RejectReason::NoLoadOnCore))
+                    .collect();
+                self.refuse_trial(refused);
+            }
             return Ok(());
         }
         // Held until the candidate is kept or taken back.
