@@ -176,17 +176,14 @@ impl Executor {
     /// where there is a way to. It does not wait for the user to be away.
     pub(super) async fn keep_awake_for_test(&mut self) -> Option<Box<dyn Send>> {
         let gate = self.gate.clone()?;
-        match self
-            .inbox
-            .unless_command(gate.keep_awake("testing a candidate now"))
-            .await
-        {
-            Some(Ok(awake)) => Some(awake),
-            Some(Err(e)) => {
+        // Not abandoned for a command: a lock that is given up for one leaves
+        // the loads to a computer that may go to sleep.
+        match gate.keep_awake("testing a candidate now").await {
+            Ok(awake) => Some(awake),
+            Err(e) => {
                 eprintln!("brain: cannot keep the computer awake: {e}");
                 None
             }
-            None => None,
         }
     }
 

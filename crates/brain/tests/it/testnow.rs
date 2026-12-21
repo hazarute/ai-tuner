@@ -342,3 +342,63 @@ async fn test_now_leaves_out_the_idle_patterns_of_a_phase_that_also_works() {
     assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
     h.close().await;
 }
+
+/// An awake lock that takes a while to be given, until the test lets it.
+#[derive(Default)]
+struct SlowAwake {
+    taken: std::sync::atomic::AtomicUsize,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+    given: std::sync::atomic::AtomicBool,
+}
+
+struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl aituner_brain::AwakeLock for SlowAwake {
+    fn acquire<'a>(
+        &'a self,
+        _why: &'a str,
+    ) -> aituner_ai::BoxFuture<'a, Result<Box<dyn Send>, aituner_platform::PlatformError>> {
+        Box::pin(async move {
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            while !self.given.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.held.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Guard(self.held.clone())) as Box<dyn Send>)
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_awake_lock_for_test_now_is_taken_even_if_another_request_comes_meanwhile() {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    // The loads are held, so that the lock can be looked at while they run.
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+
+    h.send(Command::TestNow).await;
+    wait_until("the lock is asked for", || {
+        awake.taken.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // Another request while the lock is being given.
+    h.send(Command::TestNow).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    awake.given.store(true, Ordering::SeqCst);
+    let bench = w.bench.clone();
+    wait_until("the load run", || bench.runs(true).len() == 1).await;
+
+    assert_eq!(awake.held.load(Ordering::SeqCst), 1);
+    h.close().await;
+}
