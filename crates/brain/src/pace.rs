@@ -66,6 +66,9 @@ pub struct UseRow {
     pub whole_cpu_percent: u32,
     /// ...or when one logical CPU on its own was used at least this much.
     pub one_cpu_percent: u32,
+    /// A stretch is busy for a physical core when any of its logical CPUs was
+    /// used at least this much, in percent.
+    pub core_busy_percent: u32,
     /// Busy minutes that must have come together since the last consultation
     /// before a consultation that only the time asks for is made, in normal
     /// use.
@@ -92,6 +95,7 @@ pub const USE_TABLE: UseRow = UseRow {
     longest_gap_seconds: 150,
     whole_cpu_percent: 30,
     one_cpu_percent: 80,
+    core_busy_percent: 50,
     busy_minutes_needed: 10,
     trial_min_busy_minutes: 5,
     trial_busy_share_percent: 50,

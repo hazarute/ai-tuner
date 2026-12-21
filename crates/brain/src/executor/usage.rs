@@ -2,11 +2,12 @@
 //! use the model is asked again, for no reason but the time, only when the
 //! computer has been used since the last time.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use aituner_platform::{CpuUsage, CpuUtilisation};
+use aituner_platform::{CpuUsage, CpuUtilisation, PhysicalCore};
 use aituner_schema::{TestMode, WaitReason};
 
 use super::Executor;
@@ -18,6 +19,8 @@ use crate::pace::USE_TABLE;
 pub(super) struct UseMeter {
     /// `None` where it cannot be told how much the computer is used.
     source: Option<Arc<dyn CpuUsage>>,
+    /// Logical CPU number to physical core index.
+    cpu_to_core: BTreeMap<u32, u32>,
     state: Mutex<State>,
 }
 
@@ -30,32 +33,64 @@ struct State {
     failing: bool,
     /// Busy time since the last consultation.
     busy_ms: u64,
+    /// Busy time per physical core since the last consultation.
+    core_busy_ms: BTreeMap<u32, u64>,
     /// Time since the last consultation that was read at all.
     read_ms: u64,
     /// Readings in a row that failed.
     failed_in_a_row: u32,
+    /// Whether the latest reading with figures carried per-CPU shares.
+    /// `None` until such a reading has been seen.
+    has_cpu_shares: Option<bool>,
 }
 
 /// What was added up, to say what part of it falls in between.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Counted {
     busy_ms: u64,
     read_ms: u64,
+    core_busy_ms: BTreeMap<u32, u64>,
 }
 
 impl Counted {
     /// Busy time since `earlier`, in milliseconds.
-    pub(super) fn busy_ms_since(self, earlier: Counted) -> u64 {
+    pub(super) fn busy_ms_since(&self, earlier: &Counted) -> u64 {
         self.busy_ms.saturating_sub(earlier.busy_ms)
     }
 
     /// Busy minutes since `earlier`, to the nearest minute; `None` when
     /// nothing in between could be read.
-    pub(super) fn busy_minutes_since(self, earlier: Counted) -> Option<u32> {
+    pub(super) fn busy_minutes_since(&self, earlier: &Counted) -> Option<u32> {
         let read = self.read_ms.saturating_sub(earlier.read_ms);
         let busy = self.busy_ms.saturating_sub(earlier.busy_ms);
         (read > 0).then(|| u32::try_from(busy.saturating_add(30_000) / 60_000).unwrap_or(u32::MAX))
     }
+
+    /// Busy time of physical `core` since `earlier`, in milliseconds.
+    pub(super) fn core_busy_ms_since(&self, earlier: &Counted, core: u32) -> u64 {
+        let now = self.core_busy_ms.get(&core).copied().unwrap_or(0);
+        let then = earlier.core_busy_ms.get(&core).copied().unwrap_or(0);
+        now.saturating_sub(then)
+    }
+
+    /// Busy minutes of physical `core` since `earlier`, to the nearest
+    /// minute; `None` when nothing in between could be read.
+    pub(super) fn core_busy_minutes_since(&self, earlier: &Counted, core: u32) -> Option<u32> {
+        let read = self.read_ms.saturating_sub(earlier.read_ms);
+        let busy = self.core_busy_ms_since(earlier, core);
+        (read > 0).then(|| u32::try_from(busy.saturating_add(30_000) / 60_000).unwrap_or(u32::MAX))
+    }
+}
+
+/// Condition that ends a wait for use early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Wake {
+    Whole(u64),
+    #[cfg(test)]
+    Cores {
+        cores: Vec<u32>,
+        ms: u64,
+    },
 }
 
 /// Whether a stretch counts as use.
@@ -66,12 +101,41 @@ fn is_busy(reading: &CpuUtilisation) -> bool {
         || percent(reading.busiest) >= f64::from(USE_TABLE.one_cpu_percent)
 }
 
+/// Use counted while a run lasted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Spent {
+    pub(super) busy_minutes: Option<u32>,
+    pub(super) core_minutes: Vec<(u32, u32)>,
+}
+
+impl Wake {
+    fn reached(&self, meter: &UseMeter) -> bool {
+        match self {
+            Wake::Whole(ms) => meter.busy_ms() >= *ms,
+            #[cfg(test)]
+            Wake::Cores { cores, ms } => {
+                !cores.is_empty() && cores.iter().all(|&core| meter.core_busy_ms(core) >= *ms)
+            }
+        }
+    }
+}
+
 impl UseMeter {
     pub(super) fn new(source: Option<Arc<dyn CpuUsage>>) -> Self {
         Self {
             source,
+            cpu_to_core: BTreeMap::new(),
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Associates logical CPUs with their physical core indices.
+    pub(super) fn with_cores(mut self, cores: &[PhysicalCore]) -> Self {
+        self.cpu_to_core = cores
+            .iter()
+            .flat_map(|core| core.logical_cpus.iter().map(move |&cpu| (cpu, core.index)))
+            .collect();
+        self
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -82,6 +146,19 @@ impl UseMeter {
     /// A computer whose use cannot be told is not an unused one.
     pub(super) fn measurable(&self) -> bool {
         self.source.is_some() && !self.state().failing
+    }
+
+    /// Whether per-physical-core use can be told right now.
+    pub(super) fn per_core_measurable(&self) -> bool {
+        self.measurable()
+            && !self.cpu_to_core.is_empty()
+            && self.state().has_cpu_shares == Some(true)
+    }
+
+    /// Whether it is already settled whether the source reports per-CPU shares.
+    #[cfg(test)]
+    pub(super) fn per_core_known(&self) -> bool {
+        !self.measurable() || self.cpu_to_core.is_empty() || self.state().has_cpu_shares.is_some()
     }
 
     /// Whether the source cannot be read for good: there is none, or its
@@ -96,11 +173,17 @@ impl UseMeter {
         self.state().busy_ms
     }
 
+    #[cfg(test)]
+    pub(super) fn core_busy_ms(&self, core: u32) -> u64 {
+        self.state().core_busy_ms.get(&core).copied().unwrap_or(0)
+    }
+
     pub(super) fn counted(&self) -> Counted {
         let state = self.state();
         Counted {
             busy_ms: state.busy_ms,
             read_ms: state.read_ms,
+            core_busy_ms: state.core_busy_ms.clone(),
         }
     }
 
@@ -108,6 +191,7 @@ impl UseMeter {
     pub(super) fn forget(&self) {
         let mut state = self.state();
         state.busy_ms = 0;
+        state.core_busy_ms.clear();
         state.read_ms = 0;
     }
 
@@ -135,6 +219,9 @@ impl UseMeter {
             Ok(Some(reading)) => {
                 state.failing = false;
                 state.failed_in_a_row = 0;
+                // Update even for the initial reading that only marks the
+                // start of a stretch; Ok(None) and errors leave it intact.
+                state.has_cpu_shares = Some(!reading.cpus.is_empty());
                 let Some(began) = began.filter(|_| counts) else {
                     return;
                 };
@@ -148,6 +235,17 @@ impl UseMeter {
                 state.read_ms = state.read_ms.saturating_add(stretch);
                 if is_busy(&reading) {
                     state.busy_ms = state.busy_ms.saturating_add(stretch);
+                }
+                let threshold = f64::from(USE_TABLE.core_busy_percent);
+                let busy_cores: BTreeSet<u32> = reading
+                    .cpus
+                    .iter()
+                    .filter(|(_, share)| *share * 100.0 + 1e-6 >= threshold)
+                    .filter_map(|(cpu, _)| self.cpu_to_core.get(cpu).copied())
+                    .collect();
+                for core in busy_cores {
+                    let entry = state.core_busy_ms.entry(core).or_insert(0);
+                    *entry = entry.saturating_add(stretch);
                 }
             }
         }
@@ -173,13 +271,12 @@ impl UseMeter {
     /// or forward meanwhile: it is the sum of the sleeps. The wall clock only
     /// measures the stretches, to leave out one that held a sleep of the
     /// computer.
-    /// With `wake_at_ms`, it ends as soon as that much busy time has come
-    /// together, and says so.
+    /// With `wake`, it ends as soon as that condition is met, and says so.
     async fn sleep_in_stretches(
         &self,
         clock: &dyn Clock,
         delay: Duration,
-        wake_at_ms: Option<u64>,
+        wake: Option<&Wake>,
     ) -> bool {
         let period = Duration::from_secs(USE_TABLE.sample_seconds);
         let mut left = delay;
@@ -188,7 +285,7 @@ impl UseMeter {
             clock.sleep(slice).await;
             left -= slice;
             self.end(clock);
-            if wake_at_ms.is_some_and(|need| self.busy_ms() >= need) {
+            if wake.is_some_and(|need| need.reached(self)) {
                 return true;
             }
             if left.is_zero() {
@@ -205,33 +302,33 @@ impl UseMeter {
         self.sleep_in_stretches(clock, delay, None).await;
     }
 
-    /// [`UseMeter::sleep`], which ends early, with `true`, as soon as
-    /// `wake_at_ms` of busy time have come together since the last
-    /// consultation.
+    /// [`UseMeter::sleep`], which ends early, with `true`, as soon as `wake`
+    /// is reached.
     pub(super) async fn sleep_until_used(
         &self,
         clock: &dyn Clock,
         delay: Duration,
-        wake_at_ms: u64,
+        wake: &Wake,
     ) -> bool {
         self.begin(clock);
-        self.sleep_in_stretches(clock, delay, Some(wake_at_ms))
-            .await
+        self.sleep_in_stretches(clock, delay, Some(wake)).await
     }
 
     /// Sees `run`, which watches the computer for `duration` without a load
     /// of ours, to its end, counting the use of the computer meanwhile. Gives
-    /// what it came to and the busy minutes of it, `None` where nothing could
+    /// what it came to and the busy minutes of it (and of each core in
+    /// `cores` when per-core use is measurable), `None` where nothing could
     /// be read. A run with a load, or without a source of use, is only run.
     pub(super) async fn during<T>(
         &self,
         clock: &dyn Clock,
         load: bool,
         duration: Duration,
+        cores: &[u32],
         run: impl Future<Output = T>,
-    ) -> (T, Option<u32>) {
+    ) -> (T, Spent) {
         if load || !self.has_source() {
-            return (run.await, None);
+            return (run.await, Spent::default());
         }
         let before = self.counted();
         self.begin(clock);
@@ -247,7 +344,23 @@ impl UseMeter {
         };
         // The stretch that was under way when the run ended.
         self.end(clock);
-        (out, self.counted().busy_minutes_since(before))
+        let counted = self.counted();
+        let busy_minutes = counted.busy_minutes_since(&before);
+        let core_minutes = if self.per_core_measurable() {
+            cores
+                .iter()
+                .filter_map(|&core| Some((core, counted.core_busy_minutes_since(&before, core)?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (
+            out,
+            Spent {
+                busy_minutes,
+                core_minutes,
+            },
+        )
     }
 }
 
@@ -270,16 +383,16 @@ impl Executor {
         };
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
         self.inbox
-            .unless_command(meter.sleep_until_used(clock.as_ref(), delay, need))
+            .unless_command(meter.sleep_until_used(clock.as_ref(), delay, &need))
             .await
             .unwrap_or(false)
     }
 
     /// The busy time that ends the wait of a consultation that is held for
     /// lack of use; `None` when none is.
-    pub(super) fn wake_for_use(&self) -> Option<u64> {
+    pub(super) fn wake_for_use(&self) -> Option<Wake> {
         (self.deferred_waits() || self.held_for_use())
-            .then(|| u64::from(USE_TABLE.busy_minutes_needed) * 60_000)
+            .then(|| Wake::Whole(u64::from(USE_TABLE.busy_minutes_needed) * 60_000))
     }
 
     /// Why the brain waits when it is for use: a trial that was put off waits
@@ -587,13 +700,13 @@ mod tests {
         let source = Scripted::new(&clock, vec![reading(1.0, 1.0), reading(0.0, 0.0)]);
         let meter = UseMeter::new(Some(source));
         let before = meter.counted();
-        let (seen, busy) = meter
-            .during(&clock, true, 5 * MINUTE, async {
+        let (seen, spent) = meter
+            .during(&clock, true, 5 * MINUTE, &[], async {
                 clock.advance(5 * MINUTE);
                 7
             })
             .await;
-        assert_eq!((seen, busy), (7, None));
+        assert_eq!((seen, spent.busy_minutes), (7, None));
         assert_eq!(meter.counted(), before);
         meter.sleep(&clock, MINUTE).await;
         assert_eq!(meter.busy_ms(), 0);
@@ -630,11 +743,227 @@ mod tests {
         let meter = UseMeter::new(Some(source));
         let before = meter.counted();
         meter.sleep(&clock, 3 * MINUTE).await;
-        assert_eq!(meter.counted().busy_minutes_since(before), Some(2));
+        assert_eq!(meter.counted().busy_minutes_since(&before), Some(2));
         let after = meter.counted();
         // Nothing read since.
-        assert_eq!(meter.counted().busy_minutes_since(after), None);
+        assert_eq!(meter.counted().busy_minutes_since(&after), None);
         meter.forget();
         assert_eq!(meter.busy_ms(), 0);
+    }
+
+    fn reading_cpus(
+        whole: f64,
+        busiest: f64,
+        cpus: &[(u32, f64)],
+    ) -> Result<Option<CpuUtilisation>, PlatformError> {
+        Ok(Some(CpuUtilisation {
+            whole,
+            busiest,
+            cpus: cpus.iter().copied().collect(),
+        }))
+    }
+
+    fn two_cores() -> Vec<aituner_platform::PhysicalCore> {
+        vec![
+            aituner_platform::PhysicalCore {
+                index: 0,
+                logical_cpus: vec![0, 2],
+                package: 0,
+                core_id: 0,
+                l3_id: None,
+            },
+            aituner_platform::PhysicalCore {
+                index: 1,
+                logical_cpus: vec![1, 3],
+                package: 0,
+                core_id: 1,
+                l3_id: None,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_core_is_busy_when_one_of_its_logical_cpus_reaches_fifty_percent() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading_cpus(0.25, 0.5, &[(0, 0.5), (1, 0.49), (2, 0.0), (3, 0.0)]),
+            ],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+        assert_eq!(meter.core_busy_ms(1), 0);
+    }
+
+    #[tokio::test]
+    async fn the_second_logical_cpu_of_a_core_counts_for_that_core() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading_cpus(0.25, 0.9, &[(2, 0.9)])]);
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+        assert_eq!(meter.core_busy_ms(1), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stretch_that_held_a_sleep_counts_for_no_core() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading_cpus(0.5, 0.9, &[(0, 0.9)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9)]),
+            ],
+        );
+        source
+            .jump
+            .lock()
+            .unwrap()
+            .extend([Duration::ZERO, Duration::from_secs(3 * 3600)]);
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, 2 * MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+    }
+
+    #[tokio::test]
+    async fn forgetting_clears_the_cores_too() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading_cpus(0.5, 0.9, &[(0, 0.9)])]);
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+        meter.forget();
+        assert_eq!(meter.core_busy_ms(0), 0);
+    }
+
+    #[tokio::test]
+    async fn per_core_use_between_two_counts_is_told_in_minutes() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)]),
+            ],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        let before = meter.counted();
+        meter.sleep(&clock, 2 * MINUTE).await;
+        let after = meter.counted();
+        assert_eq!(after.core_busy_minutes_since(&before, 0), Some(2));
+        assert_eq!(after.core_busy_minutes_since(&before, 1), Some(0));
+        assert_eq!(after.core_busy_ms_since(&before, 0), 120_000);
+        assert_eq!(after.core_busy_minutes_since(&after, 0), None);
+    }
+
+    #[tokio::test]
+    async fn per_core_use_cannot_be_told_from_readings_without_cpu_shares() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading(0.9, 0.9),
+                reading_cpus(0.9, 0.9, &[(0, 0.9)]),
+                Ok(None),
+            ],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        assert!(!meter.per_core_known());
+        assert!(!meter.per_core_measurable());
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.per_core_known());
+        assert!(!meter.per_core_measurable());
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.per_core_measurable());
+        // An Ok(None) reading (no tick passed) leaves the flag as it was.
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.per_core_measurable());
+        // No source at all.
+        assert!(
+            !UseMeter::new(None)
+                .with_cores(&two_cores())
+                .per_core_measurable()
+        );
+        // Empty layout even when readings carry CPU shares.
+        let clock2 = ManualClock::new(1_000_000);
+        let source2 = Scripted::new(&clock2, vec![Ok(None), reading_cpus(0.9, 0.9, &[(0, 0.9)])]);
+        let no_layout = UseMeter::new(Some(source2));
+        no_layout.sleep(&clock2, MINUTE).await;
+        assert!(!no_layout.per_core_measurable());
+        assert!(no_layout.per_core_known());
+    }
+
+    #[tokio::test]
+    async fn during_gives_the_minutes_of_the_listed_cores() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![Ok(None), reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)])],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        let (_, spent) = meter
+            .during(&clock, false, MINUTE, &[0, 1], async {
+                clock.advance(MINUTE);
+            })
+            .await;
+        assert_eq!(spent.busy_minutes, Some(1));
+        assert_eq!(spent.core_minutes, vec![(0, 1), (1, 0)]);
+
+        let (_, loaded) = meter
+            .during(&clock, true, MINUTE, &[0, 1], async {
+                clock.advance(MINUTE);
+            })
+            .await;
+        assert_eq!(loaded.busy_minutes, None);
+        assert!(loaded.core_minutes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wake_on_cores_ends_the_sleep_when_every_core_has_its_minutes() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.9)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.9)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)]),
+            ],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        let wake = Wake::Cores {
+            cores: vec![0, 1],
+            ms: 120_000,
+        };
+        assert!(meter.sleep_until_used(&clock, 3 * MINUTE, &wake).await);
+        assert_eq!(clock.now_unix_ms(), 1_000_000 + 2 * 60_000);
+
+        let clock2 = ManualClock::new(1_000_000);
+        let source2 = Scripted::new(
+            &clock2,
+            vec![
+                Ok(None),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.9)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)]),
+                reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)]),
+            ],
+        );
+        let meter2 = UseMeter::new(Some(source2)).with_cores(&two_cores());
+        let unreachable = Wake::Cores {
+            cores: vec![0, 1],
+            ms: 180_000,
+        };
+        assert!(
+            !meter2
+                .sleep_until_used(&clock2, 3 * MINUTE, &unreachable)
+                .await
+        );
+        assert_eq!(clock2.now_unix_ms(), 1_000_000 + 3 * 60_000);
     }
 }

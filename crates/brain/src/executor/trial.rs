@@ -693,10 +693,10 @@ impl Executor {
             return Ok(());
         }
         // In normal use a trial passes only with use to judge it by.
-        let waits = self.trial_needs_use(&runs) && !self.used_enough(&runs, used_before);
+        let waits = self.trial_needs_use(&runs) && !self.used_enough(&runs, &used_before);
         if waits
             && !self
-                .wait_for_use(on, &runs, used_before, &mut reached)
+                .wait_for_use(on, &runs, &used_before, &mut reached)
                 .await?
         {
             return Ok(());
@@ -770,15 +770,15 @@ impl Executor {
         // Without a load of ours the use of the computer is counted, and
         // goes with the window.
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
-        let timed = meter.during(clock.as_ref(), run.load, run.duration, watched);
+        let timed = meter.during(clock.as_ref(), run.load, run.duration, &[], watched);
         // A wait for use is cut short by the request to test now.
-        let (result, busy) = if waiting_for_use {
+        let (result, spent) = if waiting_for_use {
             self.inbox.during_wait(token, timed).await
         } else {
             self.inbox.during_run(token, timed).await
         };
         let result = result.map(|mut seen| {
-            seen.window.busy_minutes = busy;
+            seen.window.busy_minutes = spent.busy_minutes;
             seen
         });
 

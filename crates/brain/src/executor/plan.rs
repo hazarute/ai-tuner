@@ -154,11 +154,12 @@ impl Executor {
                 clock.as_ref(),
                 run.load,
                 run.duration,
+                &[],
                 self.bench.run(&run, token.clone()),
             );
-            let (result, busy) = self.inbox.during_run(&token, timed).await;
+            let (result, spent) = self.inbox.during_run(&token, timed).await;
             let result = result.map(|mut seen| {
-                seen.window.busy_minutes = busy;
+                seen.window.busy_minutes = spent.busy_minutes;
                 seen
             });
             let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);

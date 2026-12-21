@@ -162,7 +162,7 @@ impl Executor {
 
     /// Records the window of an observation with the use that was counted
     /// since `before`.
-    fn keep_observation(&self, seen: &mut crate::bench::Observation, before: Counted) {
+    fn keep_observation(&self, seen: &mut crate::bench::Observation, before: &Counted) {
         seen.window.busy_minutes = self.use_meter.counted().busy_minutes_since(before);
         self.record_window(&seen.window);
     }
@@ -213,7 +213,7 @@ impl Executor {
                 .inbox
                 .unless_command(async {
                     let sampling = async {
-                        let woke = match wake {
+                        let woke = match wake.as_ref() {
                             Some(need) => meter.sleep_until_used(clock.as_ref(), left, need).await,
                             None => {
                                 meter.sleep(clock.as_ref(), left).await;
@@ -235,8 +235,8 @@ impl Executor {
                 Some(Ok(mut seen)) => match seen.interrupted {
                     Some(Interrupt::Crashed) => return Err(MachineCrashed),
                     // Cut short by our own wake, what was seen is a window.
-                    Some(Interrupt::Stopped) if woke => self.keep_observation(&mut seen, before),
-                    None => self.keep_observation(&mut seen, before),
+                    Some(Interrupt::Stopped) if woke => self.keep_observation(&mut seen, &before),
+                    None => self.keep_observation(&mut seen, &before),
                     Some(_) => {}
                 },
                 Some(Err(e)) => eprintln!("brain: observation failed: {e}"),

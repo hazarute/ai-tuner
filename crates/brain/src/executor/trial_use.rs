@@ -51,7 +51,7 @@ impl Executor {
 
     /// Whether there was use enough since `before` for the trial of `runs`.
     /// A source that cannot be read any more cannot say there was none.
-    pub(super) fn used_enough(&self, runs: &[BenchRun], before: Counted) -> bool {
+    pub(super) fn used_enough(&self, runs: &[BenchRun], before: &Counted) -> bool {
         self.use_meter.unreadable()
             || self.use_meter.counted().busy_ms_since(before) >= needed_ms(runs)
     }
@@ -74,7 +74,7 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
-        before: Counted,
+        before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
         self.extending = true;
@@ -91,7 +91,7 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
-        before: Counted,
+        before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
         let Some(first) = runs.first() else {
