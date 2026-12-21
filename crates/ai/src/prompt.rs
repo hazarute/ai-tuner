@@ -54,6 +54,8 @@ In `normal_use` mode the service runs no artificial load of its own. The windows
 - A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.
 - A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used. These observations of real use are the evidence to decide on in `normal_use` mode.
 - An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.
+In `normal_use` mode a trial passes only when the computer was used enough while it ran. The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
+The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.
 
 # Tuning plan, `schema` "{PLAN_SCHEMA}"
 - `schema`
@@ -168,7 +170,7 @@ fn messages(
 mod tests {
     use super::*;
     use crate::check::{RejectReason, Rejected};
-    use crate::context::{ConsultReason, EventBrief, TrialOutcome};
+    use crate::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord};
     use crate::extract::extract_json_object;
     use crate::provider::Role;
     use aituner_schema::{
@@ -407,6 +409,47 @@ mod tests {
                 "{lang:?}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_says_what_a_trial_without_use_is() {
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            for sentence in [
+                "In `normal_use` mode a trial passes only when the computer was used enough while it ran.",
+                "the values get the history outcome `untested`: they were not tested for lack of use, which is no failure.",
+                "you may propose them again.",
+                "The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command.",
+                "`deferred_trial` lists its values.",
+                "A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.",
+            ] {
+                assert!(prompt.contains(sentence), "{lang:?}, missing: {sentence}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_trial_put_off_goes_out_in_the_context_and_the_history() {
+        let mut context = consult_context();
+        // Nothing put off: the field is not sent at all.
+        let text = serde_json::to_string(&context).unwrap();
+        assert!(!text.contains("deferred_trial"), "{text}");
+        context.deferred_trial = vec![KnobChange {
+            knob: knob(),
+            value: -5,
+        }];
+        context.history = vec![TrialRecord {
+            goal: Goal::CoolQuiet,
+            knob: knob(),
+            value: -5,
+            outcome: TrialOutcome::Untested,
+            at_unix_ms: 1,
+        }];
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(value["deferred_trial"][0]["value"], -5);
+        assert_eq!(value["history"][0]["outcome"], "untested");
+        let back: ConsultContext = serde_json::from_value(value).unwrap();
+        assert_eq!(back.deferred_trial, context.deferred_trial);
     }
 
     #[test]
@@ -723,6 +766,11 @@ mod tests {
             .collect();
         let mut consult_context = consult_context();
         consult_context.knobs = vec![state];
+        // A trial that was put off, so that its fields are known too.
+        consult_context.deferred_trial = vec![KnobChange {
+            knob: knob(),
+            value: -5,
+        }];
 
         let mut known = Vec::new();
         keys(&serde_json::to_value(&plan_context).unwrap(), &mut known);
