@@ -414,7 +414,7 @@ impl Executor {
             if self.test_now {
                 // The user asked: nothing was learnt, and nothing is refused.
                 self.record_trials(&trial.changes, TrialOutcome::Untested);
-                self.break_trial(ConsultReason::Interrupted);
+                self.leave_untried();
             } else {
                 // The model is told why, as for any value its plan cannot test.
                 let refused = trial
@@ -931,6 +931,17 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.take_trial();
             add_reason(&mut session.pending_reasons, reason);
+        }
+    }
+
+    /// Ends a trial from which nothing was learnt, and that nothing outside
+    /// cut short: no reason is given to ask the model at once. The model
+    /// reads what became of it in the history at its next consultation, which
+    /// waits as long as the pace says, the one that made the trial having led
+    /// to nothing.
+    pub(super) fn leave_untried(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.take_trial();
         }
     }
 

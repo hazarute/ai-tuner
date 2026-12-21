@@ -222,6 +222,7 @@ impl Executor {
         self.owe_named_cores(errors, knobs, &under_test);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
+        self.learnt_from_trial();
         self.checked_log(look_began_ms, errors);
         self.end_trial(ConsultReason::ErrorEvent);
         if let Some(cleanup) = self
@@ -265,6 +266,7 @@ impl Executor {
         self.record_trials(&trial.changes, TrialOutcome::Passed);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
+        self.learnt_from_trial();
         if let Some(session) = &mut self.session {
             // The daemon's report of this promote is not news to the verdict.
             session.judged_promotes.push(
@@ -295,6 +297,16 @@ impl Executor {
             }
             session.trial = None;
             add_reason(&mut session.pending_reasons, ConsultReason::TrialPassed);
+        }
+    }
+
+    /// A trial was judged, passed or failed: the consultation that made it
+    /// led to something, and the wait before the next one is the asked one
+    /// again. This is the only way a trial ends the count of consultations
+    /// that led to nothing; any other end of it leaves the count as it is.
+    fn learnt_from_trial(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.idle_consults = 0;
         }
     }
 }

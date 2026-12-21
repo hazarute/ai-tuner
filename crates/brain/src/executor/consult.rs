@@ -338,11 +338,13 @@ impl Executor {
         }
         let refused = !rejected.is_empty();
         // A refusal alone does not make a consultation worth more: the model
-        // that keeps proposing what is refused is asked less often too.
-        let nothing_came_of_it = session.trial.is_none()
-            && !finished_a_knob
-            && (!moved || waits)
-            && (!revised_the_plan || waits);
+        // that keeps proposing what is refused is asked less often too. Nor
+        // does a trial: until it is judged it has taught nothing, and only
+        // its verdict (passed or failed) ends the count. However it ends
+        // without being tried (refused before it is applied, put off, left
+        // untested), the consultation that made it has led to nothing.
+        let nothing_came_of_it =
+            !finished_a_knob && (!moved || waits) && (!revised_the_plan || waits);
         session.idle_consults = if only_scheduled && nothing_came_of_it {
             session.idle_consults.saturating_add(1)
         } else if only_repeating && nothing_came_of_it {

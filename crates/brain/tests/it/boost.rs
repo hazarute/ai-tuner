@@ -27,6 +27,7 @@ use crate::trial::{consulting, planned, set, with_trial};
 pub(crate) const SIM: &str = "cpu.boost_override_mhz";
 /// The boost knob of the real module.
 const REAL: &str = "cpu.boost_limit_mhz";
+pub(crate) const REAL_BOOST: &str = REAL;
 /// Longer than the daemon waits before it counts a kept value as stable.
 const PAST_THE_WINDOW: Duration = Duration::from_secs(3_600);
 

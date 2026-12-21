@@ -598,17 +598,20 @@ async fn test_now_on_a_waiting_trial_checks_that_its_core_got_a_load_too() {
     let mut parts = w.parts(Some(idle()));
     parts.cores = crate::executor::cores()[..3].to_vec();
     *w.bench.hold_watching_after.lock().unwrap() = Some(2);
-    let mut h = w.rig.spawn(parts);
+    let h = w.rig.spawn(parts);
     let bench = w.bench.clone();
     wait_until("the second round of the wait", || {
         bench.runs(false).len() >= 3
     })
     .await;
     h.send(Command::TestNow).await;
-    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+    // Nothing was tried: the candidate goes back, and nobody is asked at once
+    // for it (the model reads the record at its next consultation).
+    w.until_clean(&h).await;
 
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
     assert_eq!(w.hardware(C3).await, (0, false));
+    assert!(w.rig.consults().is_empty());
     h.close().await;
 }
 

@@ -166,7 +166,7 @@ impl Executor {
             // learnt about its value, and it is not kept.
             eprintln!("brain: no load of the test is on a core these changes tune");
             self.record_trials(&on.trial.changes, TrialOutcome::Untested);
-            self.break_trial(ConsultReason::Interrupted);
+            self.leave_untried();
             return Ok(false);
         }
         for run in &loads {

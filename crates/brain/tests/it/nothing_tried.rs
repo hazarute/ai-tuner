@@ -1,0 +1,250 @@
+//! A consultation whose only result is that nothing was tried leads to
+//! nothing, whatever kept it from being tried: the wait before the next one
+//! grows as the pace says, in every phase and while monitoring. The simulated
+//! clock runs a whole day.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aituner_ai::testing::FakeProvider;
+use aituner_ai::{ConsultContext, ConsultReason, RejectReason, Rejected};
+use aituner_brain::{Clock, IdleGate, Session, wait_minutes};
+use aituner_platform::Activity;
+use aituner_schema::{
+    ConsultPace, CoreSelector, Goal, PatternKind, Phase, PlannedPattern, TestMode,
+};
+
+use crate::boost::{REAL_BOOST, push_goal, settled};
+use crate::executor::{C0, Parts, Rig, START_MS, decision};
+use crate::support::{ExecHarness, FakeActivity, FakeAwake};
+use crate::trial::{act, consulting, planned};
+use crate::untested::{World, idle};
+use crate::usage::MINUTE;
+
+const C1: &str = "cpu.co.core1";
+/// What the model asks for every time.
+const ASKED: u32 = 30;
+const DAY_MINUTES: u64 = 24 * 60;
+
+/// The most consultations a day can hold when every one of them leads to
+/// nothing: the waits the default pace allows one after the other, and the
+/// quick repeats that a refusal may bring, three in a row at most.
+fn pace_allows(minutes: u64, asked: u32) -> usize {
+    let (mut at, mut idle, mut scheduled) = (0u64, 0u32, 0usize);
+    loop {
+        at += u64::from(wait_minutes(ConsultPace::default(), asked, idle));
+        if at > minutes {
+            break;
+        }
+        scheduled += 1;
+        idle += 1;
+    }
+    scheduled + 3
+}
+
+/// A model that proposes, every time it is asked, `step` from what is kept
+/// on each of `knobs`, and asks to be asked again in [`ASKED`] minutes.
+fn stepping_down_on(knobs: &'static [&'static str], step: i32) -> FakeProvider {
+    FakeProvider::responder(move |request| {
+        if request.purpose == aituner_ai::Purpose::Plan {
+            return crate::executor::good_model(request);
+        }
+        let context = crate::executor::consult_of(request);
+        let actions: Vec<String> = knobs
+            .iter()
+            .filter_map(|knob| {
+                let kept = context.knobs.iter().find(|k| k.spec.id.as_str() == *knob)?;
+                let next = kept.lkg + step;
+                (kept.effective_min..=kept.effective_max)
+                    .contains(&next)
+                    .then(|| crate::trial::set(knob, next))
+            })
+            .collect();
+        Ok(decision(
+            &format!("[{}]", actions.join(",")),
+            &format!(r#","next_consult_minutes":{ASKED}"#),
+        ))
+    })
+}
+
+/// A phase over `knob` in idle-only mode whose only load is a light one on
+/// core `core`.
+fn phase_loading(id: &str, knob: &str, core: u32) -> Phase {
+    let mut phase = planned(0, &[knob]).plan.unwrap().phases.remove(0);
+    phase.id = id.into();
+    phase.test.mode = TestMode::IdleOnly;
+    phase.test.patterns = vec![PlannedPattern {
+        kind: PatternKind::CpuSingleCoreLight,
+        core: CoreSelector::One(core),
+        minutes: 1,
+        period_ms: None,
+    }];
+    phase
+}
+
+/// An idle-only session past its last phase, which is monitored: phase `co`
+/// tunes and loads core 0, phase `co1` tunes and loads core 1.
+fn monitoring_two_phases(seq: u64) -> Session {
+    let mut session = planned(seq, &[C0, C1]);
+    session.test_mode = TestMode::IdleOnly;
+    session.next_consult_minutes = Some(ASKED);
+    let plan = session.plan.as_mut().unwrap();
+    plan.phases = vec![phase_loading("co", C0, 0), phase_loading("co1", C1, 1)];
+    session.phase_index = 2;
+    session.done_knobs = vec![C0.parse().unwrap(), C1.parse().unwrap()];
+    session
+}
+
+/// `parts` with a user who is away for good, as idle-only mode needs.
+fn away(mut parts: Parts) -> Parts {
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    parts.cfg.max_calls_per_day = u32::MAX;
+    parts
+}
+
+/// Runs an executor of `parts` over what `rig` saved for a simulated day,
+/// and gives back what the model was told.
+async fn a_day(rig: &Rig, parts: Parts) -> Vec<ConsultContext> {
+    let h: ExecHarness = rig.spawn(parts);
+    let end = START_MS + DAY_MINUTES * MINUTE;
+    let wait = async {
+        while rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap();
+    h.close().await;
+    rig.consults()
+}
+
+fn told(consults: &[ConsultContext], wanted: fn(&RejectReason) -> bool) -> bool {
+    consults.iter().any(|c| {
+        c.rejections
+            .iter()
+            .any(|r| matches!(r, Rejected::Action { reason, .. } if wanted(reason)))
+    })
+}
+
+#[tokio::test]
+async fn values_of_two_phases_proposed_while_monitoring_do_not_make_the_model_ask_for_ever() {
+    // Monitoring in idle-only mode. Each phase loads its own core; the model
+    // proposes a value for both cores together every time it is asked.
+    let mut w = World::new(stepping_down_on(&[C0, C1], -5), monitoring_two_phases).await;
+    let parts = away(w.parts(Some(idle())));
+    let consults = a_day(&w.rig, parts).await;
+    let allowed = pace_allows(DAY_MINUTES, ASKED);
+    eprintln!(
+        "idle_only, monitoring, values of two phases, 24 h: {} consultations \
+         (the pace allows {allowed}), {} outcomes recorded, {} loads run",
+        consults.len(),
+        w.outcomes().len(),
+        w.bench.runs(true).len()
+    );
+    assert!(consults.len() <= allowed, "{} > {allowed}", consults.len());
+}
+
+#[tokio::test]
+async fn a_value_refused_before_the_apply_does_not_make_the_model_ask_for_ever() {
+    // What looks like real hardware, under push_limits in idle-only mode. The
+    // phase was saved without a single-core light load: a boost raise passes
+    // the decision and is refused just before it would be applied.
+    let (rig, hwd) = Rig::new(stepping_down_on(&[REAL_BOOST], 25)).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = planned(seq, &[REAL_BOOST]);
+    session.goal = Goal::PushLimits;
+    session.test_mode = TestMode::IdleOnly;
+    session.next_consult_minutes = Some(ASKED);
+    let plan = session.plan.as_mut().unwrap();
+    plan.goal = Goal::PushLimits;
+    plan.phases[0].test.mode = TestMode::IdleOnly;
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    client.pretend_real_hardware();
+    client.pretend_ryzen_boost();
+    let mut parts = away(rig.parts(&hwd));
+    parts.hwd = client.clone();
+    let consults = a_day(&rig, parts).await;
+
+    let allowed = pace_allows(DAY_MINUTES, ASKED);
+    eprintln!(
+        "idle_only, a boost raise refused before the apply, 24 h: {} consultations \
+         (the pace allows {allowed}), {} applies",
+        consults.len(),
+        client.count("apply_candidate")
+    );
+    assert!(told(&consults, |r| *r == RejectReason::BoostNeedsTestLoad));
+    assert_eq!(client.count("apply_candidate"), 0);
+    assert!(consults.len() <= allowed, "{} > {allowed}", consults.len());
+}
+
+#[tokio::test]
+async fn a_trial_put_off_for_want_of_use_leaves_the_consultation_idle() {
+    // Normal use on a computer nobody uses. The scheduled consultation, the
+    // third in a row, makes a trial; the trial is put off untested. The
+    // consultation led to nothing: the next wait is longer still.
+    let mut w = World::new(consulting(vec![act(-5)]), |seq| Session {
+        pending_reasons: vec![ConsultReason::Scheduled],
+        idle_consults: 2,
+        ..planned(seq, &[C0])
+    })
+    .await;
+    let h = w.spawn(Some(idle()));
+    let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    h.close().await;
+    assert_eq!(w.rig.consults().len(), 1);
+    assert_eq!(session.idle_consults, 3);
+}
+
+#[tokio::test]
+async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle() {
+    // Normal use on a computer nobody uses. The scheduled consultation, the
+    // third in a row, makes a trial on core 3, which the brain's layout of
+    // the processor lacks. The user asks to test it now: no load can be put
+    // on that core, so the value is left untested. Nothing was tried, so the
+    // consultation led to nothing, and nobody is asked at once.
+    const C3: &str = "cpu.co.core3";
+    let model = consulting(vec![Ok(decision(
+        &format!("[{}]", crate::trial::set(C3, -5)),
+        "",
+    ))]);
+    let mut w = World::new(model, |seq| {
+        let mut session = Session {
+            pending_reasons: vec![ConsultReason::Scheduled],
+            idle_consults: 2,
+            ..planned(seq, &[C3])
+        };
+        session.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::One(0),
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    })
+    .await;
+    let mut parts = w.parts(Some(idle()));
+    parts.cores = crate::executor::cores()[..3].to_vec();
+    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
+    let h = w.rig.spawn(parts);
+    let wait = async {
+        while w.bench.runs(false).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the trial waits for use");
+    h.send(aituner_brain::Command::TestNow).await;
+    let session = w.until_saved(&h, |s| s.trial.is_none()).await;
+    tokio::time::sleep(crate::executor::SETTLE).await;
+    h.close().await;
+
+    assert_eq!(w.outcomes(), [(-5, aituner_ai::TrialOutcome::Untested)]);
+    assert_eq!(w.rig.consults().len(), 1);
+    assert_eq!(w.rig.session().idle_consults, 3);
+    assert_eq!(session.idle_consults, 3);
+}
