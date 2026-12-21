@@ -187,6 +187,12 @@ pub struct Executor {
     /// A trial's candidate is on the hardware waiting for the computer to be
     /// used.
     extending: bool,
+    /// An idle test ended without a verdict while the gate still said idle;
+    /// no new idle test starts until a step sees the gate not idle.
+    idle_rearm: bool,
+    /// Curve Optimizer cores whose idle-test loads all finished without error
+    /// in the current attempt.
+    idle_proven: Vec<u32>,
     /// The user asked to test the trial that waits for use now: its loads
     /// run, whatever the use of the computer. Held while that trial is not
     /// over.
@@ -259,6 +265,8 @@ impl Executor {
             model_wait: None,
             broken_trials: 0,
             extending: false,
+            idle_rearm: false,
+            idle_proven: Vec::new(),
             test_now: false,
             lock_given_up: false,
             cut_sweeps: 0,
@@ -346,6 +354,23 @@ impl Executor {
         if !trial && session.deferred_trial.is_none() {
             self.test_now = false;
             self.lock_given_up = false;
+        }
+        if !trial {
+            self.idle_proven.clear();
+        }
+        if self.idle_rearm && self.gate.as_ref().is_some_and(|g| !g.is_idle()) {
+            self.idle_rearm = false;
+        }
+        if self.is_idle_test()
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.trial.as_ref())
+                .is_some_and(|t| t.applied_ms.is_none() && t.candidate_id.is_none())
+            && !self.gate.as_ref().is_some_and(|g| g.is_idle())
+        {
+            self.back_to_deferred();
+            return Ok(());
         }
         if self.inbox.is_pending() {
             return Ok(());
@@ -477,6 +502,14 @@ impl Executor {
             *current = status;
             changed
         });
+    }
+
+    /// Whether the pending trial is an idle test.
+    pub(super) fn is_idle_test(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.trial.as_ref())
+            .is_some_and(|t| t.idle_test)
     }
 
     /// Notes how far the kernel log has been looked at: to when the look

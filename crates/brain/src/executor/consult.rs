@@ -320,6 +320,7 @@ impl Executor {
                 apply_unconfirmed: false,
                 lacking_cores: None,
                 lacking_whole: None,
+                idle_test: false,
             });
         }
 

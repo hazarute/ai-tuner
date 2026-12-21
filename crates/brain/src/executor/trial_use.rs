@@ -13,7 +13,9 @@ use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
 use crate::pace::USE_TABLE;
-use crate::store::{lacking_cores_of, lacking_of, lacking_whole_for, lacking_whole_of};
+use crate::store::{
+    PendingTrial, lacking_cores_of, lacking_of, lacking_whole_for, lacking_whole_of,
+};
 
 const MINUTE_MS: u64 = 60_000;
 
@@ -57,6 +59,18 @@ fn needed_ms(runs: &[BenchRun]) -> u64 {
         .fold(0, u64::saturating_add);
     let share = total.saturating_mul(u64::from(USE_TABLE.trial_busy_share_percent)) / 100;
     share.max(u64::from(USE_TABLE.trial_min_busy_minutes) * MINUTE_MS)
+}
+
+/// Whether an idle test may run for `trial` based on its remaining need.
+/// Only trials whose remaining need is Curve Optimizer cores qualify.
+fn idle_eligible_for(trial: &PendingTrial) -> bool {
+    !lacking_whole_of(trial) && !lacking_of(trial).is_empty()
+}
+
+/// Whether a deferred trial should restart as an idle test rather than by use
+/// or `test-now`. Use or `test-now` that is already ready wins.
+fn idle_test_wanted(idle_ready: bool, use_ready: bool, test_now: bool) -> bool {
+    idle_ready && !use_ready && !test_now
 }
 
 /// Whether a deferred trial's use requirement is satisfied.
@@ -377,11 +391,35 @@ impl Executor {
             )
     }
 
+    /// Whether a deferred trial qualifies for an idle test (ignoring whether
+    /// the user is away right now).
+    pub(super) fn deferred_idle_candidate(&self) -> bool {
+        self.deferred_waits()
+            && self.gate.is_some()
+            && !self.test_now
+            && !self.idle_rearm
+            && self.use_meter.per_core_measurable()
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.deferred_trial.as_ref())
+                .is_some_and(idle_eligible_for)
+    }
+
+    /// Whether a deferred trial may start an idle test right now.
+    pub(super) fn deferred_idle_ready(&self) -> bool {
+        self.deferred_idle_candidate() && self.gate.as_ref().is_some_and(|g| g.is_idle())
+    }
+
     /// Whether a trial that was put off is to be tried again: the computer has
-    /// been used since, or use cannot be told any more and nothing holds it.
+    /// been used since, or use cannot be told any more, or the computer is
+    /// idle and an idle test may run.
     pub(super) fn deferred_ready(&self) -> bool {
         self.deferred_waits()
-            && (self.test_now || self.use_meter.unreadable() || self.deferred_use_ready())
+            && (self.test_now
+                || self.use_meter.unreadable()
+                || self.deferred_use_ready()
+                || self.deferred_idle_ready())
     }
 
     /// Takes the trial that was put off up again, from the beginning: it
@@ -396,6 +434,12 @@ impl Executor {
                 return Ok(());
             }
         };
+        let idle_test = idle_test_wanted(
+            self.deferred_idle_ready(),
+            self.deferred_use_ready(),
+            self.test_now,
+        );
+        self.idle_proven.clear();
         let Some(session) = &mut self.session else {
             return Ok(());
         };
@@ -416,10 +460,71 @@ impl Executor {
             .iter()
             .filter_map(|c| Some((c.knob.clone(), kept(&c.knob)?)))
             .collect();
+        trial.idle_test = idle_test;
         session.trial = Some(trial);
         // It no longer waits as a deferred trial.
         self.publish(Stage::Testing, None);
         Ok(())
+    }
+
+    /// Returns an unapplied idle-test trial back to deferred without recording
+    /// any outcome.
+    pub(super) fn back_to_deferred(&mut self) {
+        if let Some(session) = &mut self.session
+            && let Some(mut trial) = session.trial.take()
+        {
+            trial.idle_test = false;
+            if session.deferred_trial.is_none() {
+                session.deferred_trial = Some(trial);
+            }
+        }
+        self.idle_proven.clear();
+        self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+        self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
+    }
+
+    /// Lacking cores of `trial` minus the cores already proven in this idle
+    /// test attempt.
+    pub(super) fn remaining_lacking(&self, trial: &PendingTrial) -> Vec<u32> {
+        lacking_of(trial)
+            .into_iter()
+            .filter(|c| !self.idle_proven.contains(c))
+            .collect()
+    }
+
+    /// Stops an idle test after the user returned (or graceful close) and puts
+    /// the trial back to deferred, keeping any cores whose loads finished.
+    pub(super) async fn defer_after_return(&mut self, on: Attempt<'_>) {
+        if self.clear_of_errors(on).await {
+            let remaining = self.remaining_lacking(on.trial);
+            let whole = on.trial.lacking_whole;
+            self.defer_trial(on, Some(remaining), whole);
+            self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+        }
+    }
+
+    /// Reconciles an idle test cut short by a brain restart or reboot: keeps
+    /// the trial deferred as `untested`, preserving its saved lacking cores.
+    pub(super) fn defer_unfinished_idle_trial(&mut self) {
+        let Some(mut trial) = self.session.as_mut().and_then(|s| s.take_trial()) else {
+            return;
+        };
+        self.record_trials(&trial.changes, TrialOutcome::Untested);
+        self.note_verdict(trial.candidate_id.as_deref());
+        self.broken_trials = 0;
+        self.use_meter.forget();
+        trial.candidate_id = None;
+        trial.applied_ms = None;
+        trial.applied_boot = None;
+        trial.apply_unconfirmed = false;
+        trial.interruptions = 0;
+        trial.idle_test = false;
+        if let Some(session) = &mut self.session
+            && session.deferred_trial.is_none()
+        {
+            session.deferred_trial = Some(trial);
+        }
+        self.idle_proven.clear();
     }
 
     /// Puts the trial off: the candidate is taken back, the values are
@@ -446,6 +551,7 @@ impl Executor {
             trial.interruptions = 0;
             trial.lacking_cores = lacking_cores;
             trial.lacking_whole = lacking_whole;
+            trial.idle_test = false;
             // Only a decision takes a trial that was put off out of the
             // session: an older one is never overwritten.
             if session.deferred_trial.is_none() {
@@ -545,5 +651,34 @@ mod tests {
         assert!(use_ready(&[0], false, false, 600_000, |_| 0));
         assert!(!use_ready(&[], true, true, 599_999, |_| 600_000));
         assert!(use_ready(&[], true, true, 600_000, |_| 600_000));
+    }
+
+    #[test]
+    fn use_that_comes_with_the_idle_computer_wins() {
+        assert!(idle_test_wanted(true, false, false));
+        assert!(!idle_test_wanted(true, true, false));
+        assert!(!idle_test_wanted(true, false, true));
+        assert!(!idle_test_wanted(false, false, false));
+    }
+
+    #[test]
+    fn mixed_trial_idle_candidate_obeys_remaining_need() {
+        let trial = |lacking_cores, lacking_whole| crate::store::PendingTrial {
+            changes: vec![change("cpu.co.core0", -5), change("cpu.package_w", 90)],
+            done_after: Vec::new(),
+            base: std::collections::BTreeMap::new(),
+            interruptions: 0,
+            applied_ms: None,
+            applied_boot: None,
+            candidate_id: None,
+            apply_unconfirmed: false,
+            lacking_cores,
+            lacking_whole,
+            idle_test: false,
+        };
+        assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
+        assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));
+        assert!(idle_eligible_for(&trial(Some(vec![0]), Some(false))));
+        assert!(!idle_eligible_for(&trial(Some(Vec::new()), Some(false))));
     }
 }

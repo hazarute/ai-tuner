@@ -5,7 +5,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, EventBrief};
 use aituner_schema::{PatternKind, RevertReason, Stage, TestMode};
 
-use super::usage::Counted;
+use super::usage::{Counted, idle_or_never};
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{CancelToken, Interrupt};
 use crate::pace::wait_minutes;
@@ -207,18 +207,31 @@ impl Executor {
             let before = meter.counted();
             let token = CancelToken::new();
             let wake = self.wake_for_use();
+            let idle_gate = self
+                .deferred_idle_candidate()
+                .then(|| self.gate.clone())
+                .flatten();
             // The use is counted for as long as the run takes; when the wait
-            // is for use and enough has come, the run ends there.
+            // is for use and enough has come, or the computer goes idle for an
+            // idle test, the run ends there.
             let seen = self
                 .inbox
                 .unless_command(async {
                     let sampling = async {
-                        let woke = match wake.as_ref() {
-                            Some(need) => meter.sleep_until_used(clock.as_ref(), left, need).await,
-                            None => {
-                                meter.sleep(clock.as_ref(), left).await;
-                                false
-                            }
+                        let woke = tokio::select! {
+                            biased;
+                            () = idle_or_never(idle_gate) => true,
+                            woke = async {
+                                match wake.as_ref() {
+                                    Some(need) => {
+                                        meter.sleep_until_used(clock.as_ref(), left, need).await
+                                    }
+                                    None => {
+                                        meter.sleep(clock.as_ref(), left).await;
+                                        false
+                                    }
+                                }
+                            } => woke,
                         };
                         if woke {
                             token.cancel(Interrupt::Stopped);

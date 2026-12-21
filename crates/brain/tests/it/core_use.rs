@@ -1,20 +1,69 @@
 //! Per-core evidence for Curve Optimizer trials in normal use.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, TrialOutcome};
-use aituner_brain::{Clock, Session};
+use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome};
+use aituner_brain::{ActivitySource, AwakeLock, Clock, Command, IdleGate, Session};
+use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
+use aituner_schema::{
+    ApiError, CoreSelector, PatternKind, PlannedPattern, RevertReason, Stage, WaitReason,
+};
 
-use crate::executor::{C0, START_MS, decision, until};
+use crate::executor::{C0, Parts, START_MS, decision, until};
+use crate::support::{CountingHwd, FakeActivity, FakeAwake};
 use crate::testnow::deferred_of_minus_five;
 use crate::trial::{consulting, with_trial};
-use crate::untested::{World, no_failure_points, trial_of_minus_five, trial_of_minutes};
+use crate::untested::{World, idle, no_failure_points, trial_of_minus_five, trial_of_minutes};
 use crate::usage::{MINUTE, Reading};
+
+const C1: &str = "cpu.co.core1";
+const IDLE: Activity = Activity::Idle { since_unix_ms: 1 };
+
+pub(crate) fn away_for_good(mut parts: Parts) -> (Parts, Arc<FakeActivity>, Arc<FakeAwake>) {
+    let user = Arc::new(FakeActivity::new(IDLE));
+    let awake = Arc::new(FakeAwake::default());
+    parts.gate = Some(IdleGate::new(user.clone(), awake.clone()));
+    (parts, user, awake)
+}
 
 pub(crate) fn deferred_lacking(seq: u64) -> Session {
     let mut session = deferred_of_minus_five(seq);
-    session.deferred_trial.as_mut().unwrap().lacking_cores = Some(vec![0]);
+    let deferred = session.deferred_trial.as_mut().unwrap();
+    deferred.lacking_cores = Some(vec![0]);
+    deferred.lacking_whole = Some(false);
     session
+}
+
+async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let wait = async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("not reached: {what}"));
+}
+
+struct FlakyAwake {
+    fail: AtomicBool,
+    attempts: AtomicUsize,
+    inner: FakeAwake,
+}
+
+impl AwakeLock for FlakyAwake {
+    fn acquire<'a>(
+        &'a self,
+        why: &'a str,
+    ) -> aituner_ai::BoxFuture<'a, Result<Box<dyn Send>, PlatformError>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(PlatformError::Io("refused".into())) });
+        }
+        self.inner.acquire(why)
+    }
 }
 
 #[tokio::test]
@@ -125,6 +174,574 @@ async fn a_source_that_gives_no_cpu_shares_judges_by_the_whole_computer_as_befor
     until(&mut h, |_| w.rig.consults().len() == 1).await;
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
     assert_eq!(w.hardware(C0).await, (-5, false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_idle_computer_gets_the_lacking_core_loaded_and_the_trial_passes() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (parts, _user, awake) = away_for_good(w.parts(Some(idle())));
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    let loads = w.bench.runs(true);
+    assert!(!loads.is_empty());
+    assert!(loads.iter().all(|r| r.cpu == Some(0)), "{loads:?}");
+    assert!(awake.taken() >= 1);
+    assert_eq!(awake.held(), 0);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_idle_test_loads_only_the_cores_that_lack_evidence() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        let mut deferred = s.trial.take().unwrap();
+        deferred.lacking_cores = Some(vec![1]);
+        deferred.lacking_whole = Some(false);
+        s.deferred_trial = Some(deferred);
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let loads = w.bench.runs(true);
+    assert!(!loads.is_empty());
+    assert!(loads.iter().all(|r| r.cpu == Some(1)), "{loads:?}");
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Passed), (-5, TrialOutcome::Passed)]
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_phase_without_a_single_core_pattern_gets_a_heavy_load_for_five_or_more_minutes() {
+    for (pattern_min, expected_min) in [(3u32, 5u64), (12u32, 12u64)] {
+        let session = move |seq| {
+            let mut s = deferred_lacking(seq);
+            s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+                kind: PatternKind::Idle,
+                core: CoreSelector::All,
+                minutes: pattern_min,
+                period_ms: None,
+            }];
+            s
+        };
+        let mut w = World::new(consulting(Vec::new()), session).await;
+        let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+        let mut h = w.rig.spawn(parts);
+        until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+        let loads = w.bench.runs(true);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].kind, PatternKind::CpuSingleCoreHeavy);
+        assert_eq!(loads[0].cpu, Some(0));
+        assert_eq!(loads[0].duration, Duration::from_secs(expected_min * 60));
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_phase_pattern_is_used_when_it_names_the_core() {
+    let session = |seq| {
+        let mut s = deferred_lacking(seq);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreHeavy,
+            core: CoreSelector::One(0),
+            minutes: 2,
+            period_ms: None,
+        }];
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let loads = w.bench.runs(true);
+    assert_eq!(loads.len(), 1, "{loads:?}");
+    assert_eq!(loads[0].kind, PatternKind::CpuSingleCoreHeavy);
+    assert_eq!(loads[0].cpu, Some(0));
+    assert_eq!(loads[0].duration, Duration::from_secs(120));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_user_who_comes_back_stops_the_idle_test_and_the_trial_stays_deferred() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (parts, user, awake) = away_for_good(w.parts(Some(idle())));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+
+    for round in 1..=5 {
+        let bench = w.bench.clone();
+        wait_until("load started", || bench.runs(true).len() >= round).await;
+        user.set(Activity::Active);
+        let session = w
+            .until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+            .await;
+        w.until_clean(&h).await;
+        assert_eq!(session.deferred_trial.unwrap().lacking_cores, Some(vec![0]));
+        assert_eq!(w.outcomes().len(), round);
+        assert!(
+            w.outcomes()
+                .iter()
+                .all(|(_, o)| *o == TrialOutcome::Untested),
+            "{:?}",
+            w.outcomes()
+        );
+        assert!(no_failure_points(&w.rig));
+        assert!(w.rig.consults().is_empty());
+        assert_eq!(awake.held(), 0);
+        if round < 5 {
+            user.set(IDLE);
+        }
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_core_whose_load_finished_before_the_user_came_back_stays_proven() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, user, _awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    user.set(Activity::Active);
+    let saved = w
+        .until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    w.until_clean(&h).await;
+
+    assert_eq!(saved.deferred_trial.unwrap().lacking_cores, Some(vec![1]));
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Untested)]
+    );
+    assert!(w.rig.consults().is_empty());
+
+    let before = w.bench.runs(true).len();
+    *w.bench.hold_loads_after.lock().unwrap() = None;
+    user.set(IDLE);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let after = &w.bench.runs(true)[before..];
+    assert!(!after.is_empty());
+    assert!(after.iter().all(|r| r.cpu == Some(1)), "{after:?}");
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_sleep_during_the_idle_test_defers_the_trial_and_asks_nobody() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    w.hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(RevertReason::Sleep)
+        .unwrap();
+    let saved = w
+        .until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    w.until_clean(&h).await;
+
+    assert_eq!(saved.deferred_trial.unwrap().lacking_cores, Some(vec![1]));
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Untested)]
+    );
+    assert!(no_failure_points(&w.rig));
+    let loads_at_sleep = w.bench.runs(true).len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(w.rig.consults().is_empty());
+    assert_eq!(w.bench.runs(true).len(), loads_at_sleep);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_restart_during_the_idle_test_keeps_the_trial_deferred_as_untested() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    w.until_saved(&h, |s| {
+        s.trial
+            .as_ref()
+            .is_some_and(|t| t.idle_test && t.lacking_cores == Some(vec![1]))
+    })
+    .await;
+    h.task.abort();
+    let _ = (&mut h.task).await;
+    assert!(w.hardware(C0).await.1);
+
+    let mut parts2 = w.parts(Some(idle()));
+    parts2.gate = Some(IdleGate::new(
+        Arc::new(FakeActivity::new(Activity::Active)),
+        Arc::new(FakeAwake::default()),
+    ));
+    let h2 = w.rig.spawn(parts2);
+    w.until_clean(&h2).await;
+
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Untested)]
+    );
+    let saved = w.rig.session();
+    assert_eq!(saved.deferred_trial.unwrap().lacking_cores, Some(vec![1]));
+    assert!(w.rig.consults().is_empty());
+    assert!(no_failure_points(&w.rig));
+    h2.close().await;
+}
+
+#[tokio::test]
+async fn a_source_without_per_cpu_figures_does_not_run_an_idle_test() {
+    let busy = Arc::new(AtomicBool::new(false));
+    let flag = busy.clone();
+    let model = consulting(
+        (0..50)
+            .map(|_| Ok(decision("[]", r#","next_consult_minutes":30"#)))
+            .collect(),
+    );
+    let mut w = World::new(model, deferred_lacking).await;
+    let how: crate::untested::Use = Box::new(move |_| {
+        if flag.load(Ordering::SeqCst) {
+            Reading::BusyWholeOnly
+        } else {
+            Reading::IdleWholeOnly
+        }
+    });
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(how)));
+    let mut h = w.rig.spawn(parts);
+
+    let end = START_MS + 180 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("180 minutes idle whole-only");
+    assert!(w.rig.session().deferred_trial.is_some());
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.rig.consults().is_empty());
+
+    busy.store(true, Ordering::SeqCst);
+    until(&mut h, |_| !w.outcomes().is_empty()).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert!(w.bench.runs(true).is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_awake_lock_refusal_puts_the_idle_test_back_until_the_user_is_seen() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let mut parts = w.parts(Some(idle()));
+    let user = Arc::new(FakeActivity::new(IDLE));
+    let awake = Arc::new(FlakyAwake {
+        fail: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+        inner: FakeAwake::default(),
+    });
+    parts.gate = Some(IdleGate::new(user.clone(), awake.clone()));
+    let mut h = w.rig.spawn(parts);
+
+    wait_until("trial returned to deferred after lock refusal", || {
+        let s = w.rig.session();
+        awake.attempts.load(Ordering::SeqCst) >= 1
+            && s.deferred_trial.is_some()
+            && s.trial.is_none()
+            && h.status.borrow().waiting == Some(WaitReason::TrialNeedsUse)
+    })
+    .await;
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.outcomes().is_empty());
+
+    // Lock recovers, but user has not been seen Active yet: still held.
+    awake.fail.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(awake.inner.taken(), 0);
+
+    // User becomes Active and a step runs to clear the re-arm before Idle again.
+    let obs_at_active = w.bench.runs(false).len();
+    user.set(Activity::Active);
+    let bench = w.bench.clone();
+    wait_until("step runs while user is active", || {
+        bench.runs(false).len() > obs_at_active
+    })
+    .await;
+    user.set(IDLE);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert!(!w.bench.runs(true).is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn use_that_comes_first_restarts_without_a_load() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let mut parts = w.parts(Some(Box::new(|m| {
+        if !(10..200).contains(&m) {
+            Reading::BusyOn(&[0])
+        } else {
+            Reading::Idle
+        }
+    })));
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user.clone(), Arc::new(FakeAwake::default())));
+    let mut h = w.rig.spawn(parts);
+
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    user.set(IDLE);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn no_idle_gate_leaves_use_and_test_now() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let mut h = w.spawn(Some(idle()));
+    let end = START_MS + 180 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("180 minutes without gate");
+    assert!(w.rig.session().deferred_trial.is_some());
+    assert!(w.bench.runs(true).is_empty());
+
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_stop_during_the_idle_test_takes_the_candidate_back() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (parts, _user, awake) = away_for_good(w.parts(Some(idle())));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("load started", || !bench.runs(true).is_empty()).await;
+    h.send(Command::Stop).await;
+    until(&mut h, |s| s.stage == Stage::Stopped).await;
+    w.until_clean(&h).await;
+
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert!(w.rig.consults().is_empty());
+    assert_eq!(awake.held(), 0);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_value_rules_of_normal_use_still_hold_during_the_idle_test() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (mut parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    counting.pretend_real_hardware();
+    parts.hwd = counting.clone();
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Rejected]);
+    assert!(
+        w.rig.consults()[0].rejections.iter().any(|r| matches!(
+            r,
+            Rejected::Action {
+                reason: RejectReason::CoNeedsTestLoad,
+                ..
+            }
+        )),
+        "{:?}",
+        w.rig.consults()[0].rejections
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_vanished_activity_source_does_not_make_the_idle_test_spin() {
+    struct VanishedIdle;
+    impl ActivitySource for VanishedIdle {
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<Activity> {
+            tokio::sync::watch::channel(IDLE).1
+        }
+    }
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let mut parts = w.parts(Some(idle()));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    parts.hwd = counting.clone();
+    let awake = Arc::new(FakeAwake::default());
+    parts.gate = Some(IdleGate::new(Arc::new(VanishedIdle), awake.clone()));
+    let h = w.rig.spawn(parts);
+
+    let end = START_MS + 360 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .expect("six simulated hours without spinning");
+
+    assert!(counting.count("apply_candidate") <= 1);
+    assert!(awake.taken() <= 2);
+    assert!(w.rig.consults().is_empty());
+    assert!(w.rig.session().deferred_trial.is_some());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_user_back_before_the_apply_puts_the_trial_back_and_the_rounds_go_on() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (mut parts, user, _awake) = away_for_good(w.parts(Some(idle())));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    counting.set_refusing("apply_candidate", ApiError::Sleeping);
+    parts.hwd = counting.clone();
+    let h = w.rig.spawn(parts);
+
+    wait_until("apply tried once", || {
+        counting.count("apply_candidate") >= 1
+    })
+    .await;
+    user.set(Activity::Active);
+    w.until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    let applies_after_return = counting.count("apply_candidate");
+    let obs_after_return = w.bench.runs(false).len();
+    assert!(w.outcomes().is_empty());
+    assert_eq!(h.status.borrow().stage, Stage::Waiting);
+    assert_eq!(h.status.borrow().waiting, Some(WaitReason::TrialNeedsUse));
+
+    let bench = w.bench.clone();
+    wait_until("observation rounds go on", || {
+        bench.runs(false).len() >= obs_after_return + 2
+    })
+    .await;
+    assert_eq!(counting.count("apply_candidate"), applies_after_return);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_new_trial_after_a_cut_idle_test_is_judged_by_use() {
+    let busy = Arc::new(AtomicBool::new(false));
+    let flag = busy.clone();
+    let model = consulting(vec![crate::trial::act(-3)]);
+    let mut w = World::new(model, deferred_lacking).await;
+    let how: crate::untested::Use = Box::new(move |_| {
+        if flag.load(Ordering::SeqCst) {
+            Reading::BusyOn(&[0])
+        } else {
+            Reading::Idle
+        }
+    });
+    let (parts, user, _awake) = away_for_good(w.parts(Some(how)));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("first load started", || !bench.runs(true).is_empty()).await;
+    user.set(Activity::Active);
+    w.until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    w.until_clean(&h).await;
+    let loads_at_cut = w.bench.runs(true).len();
+
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+    busy.store(true, Ordering::SeqCst);
+    w.bench.next_look.lock().unwrap().push(KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: w.rig.clock.now_unix_ms(),
+        line: "mce".into(),
+        cpu: None,
+    });
+    until(&mut h, |_| {
+        w.outcomes()
+            .iter()
+            .any(|(v, o)| *v == -3 && *o == TrialOutcome::Passed)
+    })
+    .await;
+    assert_eq!(w.bench.runs(true).len(), loads_at_cut);
     h.close().await;
 }
 

@@ -32,6 +32,8 @@ pub(crate) enum Reading {
     Busy,
     /// Used on the whole computer, without per-CPU shares.
     BusyWholeOnly,
+    /// Idle on the whole computer, without per-CPU shares.
+    IdleWholeOnly,
     /// Used on the whole computer, with only the listed logical CPUs busy.
     BusyOn(&'static [u32]),
     /// The counters cannot be read.
@@ -86,6 +88,11 @@ impl CpuUsage for FakeUse {
             Reading::BusyWholeOnly => Ok(Some(CpuUtilisation {
                 whole: 0.5,
                 busiest: 0.9,
+                cpus: std::collections::BTreeMap::new(),
+            })),
+            Reading::IdleWholeOnly => Ok(Some(CpuUtilisation {
+                whole: 0.02,
+                busiest: 0.1,
                 cpus: std::collections::BTreeMap::new(),
             })),
             Reading::BusyOn(list) => Ok(Some(CpuUtilisation {

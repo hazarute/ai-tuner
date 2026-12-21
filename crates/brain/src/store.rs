@@ -394,6 +394,10 @@ pub struct PendingTrial {
     /// whether the trial has non-CO knobs or no lacking CO cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lacking_whole: Option<bool>,
+    /// Whether this pending trial is an idle test running verified loads on
+    /// lacking cores while the user is away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_test: bool,
 }
 
 /// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
@@ -1057,6 +1061,7 @@ mod tests {
                 apply_unconfirmed: false,
                 lacking_cores: None,
                 lacking_whole: None,
+                idle_test: false,
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1072,6 +1077,7 @@ mod tests {
                 apply_unconfirmed: false,
                 lacking_cores: None,
                 lacking_whole: None,
+                idle_test: false,
             }),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),

@@ -107,9 +107,10 @@ impl Executor {
             }
             self.note_verdict(trial.candidate_id.as_deref());
             // The computer slept under a candidate that was only waiting for
-            // use: its own minutes were clean, nothing was learnt about the
-            // values, and nobody is asked. It is put off like any other.
-            let slept = self.extending
+            // use or running an idle test: nothing was learnt about the values,
+            // and nobody is asked. It is put off like any other.
+            let idle_test = self.is_idle_test();
+            let slept = (self.extending || idle_test)
                 && events.iter().any(|e| {
                     matches!(
                         e.kind,
@@ -119,7 +120,13 @@ impl Executor {
                     )
                 });
             if slept {
-                self.defer_trial(on, on.trial.lacking_cores.clone(), on.trial.lacking_whole);
+                if idle_test {
+                    let remaining = self.remaining_lacking(on.trial);
+                    self.defer_trial(on, Some(remaining), on.trial.lacking_whole);
+                    self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+                } else {
+                    self.defer_trial(on, on.trial.lacking_cores.clone(), on.trial.lacking_whole);
+                }
                 return false;
             }
             let thermal = events

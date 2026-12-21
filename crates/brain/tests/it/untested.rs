@@ -33,6 +33,9 @@ pub(crate) struct TimedBench {
     hold_watching_after: Arc<Mutex<Option<usize>>>,
     /// While set, a run with a load of ours lasts until it is cancelled.
     hold_loads: Arc<AtomicBool>,
+    /// From this many runs with a load of ours on, such a run lasts until it
+    /// is cancelled or this is cleared.
+    hold_loads_after: Arc<Mutex<Option<usize>>>,
 }
 
 /// What a test keeps of a [`TimedBench`] after handing it away.
@@ -43,6 +46,7 @@ pub(crate) struct BenchHandles {
     pub(crate) next_look: Arc<Mutex<Vec<KernelError>>>,
     pub(crate) hold_watching_after: Arc<Mutex<Option<usize>>>,
     pub(crate) hold_loads: Arc<AtomicBool>,
+    pub(crate) hold_loads_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl BenchHandles {
@@ -61,12 +65,14 @@ impl TimedBench {
         let next_look: Arc<Mutex<Vec<KernelError>>> = Arc::default();
         let hold_watching_after: Arc<Mutex<Option<usize>>> = Arc::default();
         let hold_loads = Arc::new(AtomicBool::new(false));
+        let hold_loads_after: Arc<Mutex<Option<usize>>> = Arc::default();
         let handles = BenchHandles {
             started: started.clone(),
             log: inner.log(),
             next_look: next_look.clone(),
             hold_watching_after: hold_watching_after.clone(),
             hold_loads: hold_loads.clone(),
+            hold_loads_after: hold_loads_after.clone(),
         };
         let bench = Self {
             inner,
@@ -75,6 +81,7 @@ impl TimedBench {
             next_look,
             hold_watching_after,
             hold_loads,
+            hold_loads_after,
         };
         (bench, handles)
     }
@@ -87,15 +94,22 @@ impl TestBench for TimedBench {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<Observation, BenchError>> {
         Box::pin(async move {
-            let number = {
+            let (number, load_number) = {
                 let mut started = self.started.lock().unwrap();
                 started.push(run.clone());
-                started.iter().filter(|r| !r.load).count()
+                let obs = started.iter().filter(|r| !r.load).count();
+                let loads = started.iter().filter(|r| r.load).count();
+                (obs, loads)
             };
             let end = self.clock.now_unix_ms() + u64::try_from(run.duration.as_millis()).unwrap();
             let held = || {
                 if run.load {
                     self.hold_loads.load(Ordering::SeqCst)
+                        || self
+                            .hold_loads_after
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|after| load_number > after)
                 } else {
                     self.hold_watching_after
                         .lock()

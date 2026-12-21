@@ -79,9 +79,13 @@ impl Executor {
             session.clear_recheck_mark();
         }
         if owned_trial {
-            // It might have been applied or promoted before the response was
-            // lost. Neither is a passing verdict for the unfinished trial.
-            self.drop_trial(TrialOutcome::Interrupted);
+            if self.is_idle_test() {
+                self.defer_unfinished_idle_trial();
+            } else {
+                // It might have been applied or promoted before the response was
+                // lost. Neither is a passing verdict for the unfinished trial.
+                self.drop_trial(TrialOutcome::Interrupted);
+            }
         }
         let cleanup = self
             .session
@@ -186,7 +190,11 @@ impl Executor {
         if let (Some(then), Some(now)) = (&trial.applied_boot, &boot)
             && then != now
         {
-            self.drop_trial(TrialOutcome::Interrupted);
+            if trial.idle_test {
+                self.defer_unfinished_idle_trial();
+            } else {
+                self.drop_trial(TrialOutcome::Interrupted);
+            }
             return Ok(());
         }
         let began = self.clock.now_unix_ms();

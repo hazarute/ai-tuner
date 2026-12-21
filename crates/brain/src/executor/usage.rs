@@ -12,7 +12,16 @@ use aituner_schema::{TestMode, WaitReason};
 
 use super::Executor;
 use crate::clock::Clock;
+use crate::idle_gate::IdleGate;
 use crate::pace::USE_TABLE;
+
+/// Waits until `gate` reports the user is away, or never if there is no gate.
+pub(super) async fn idle_or_never(gate: Option<Arc<IdleGate>>) {
+    match gate {
+        Some(gate) => gate.wait_idle().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Busy time adds up here while the brain waits, in stretches the table of
 /// use sets.
@@ -376,15 +385,40 @@ impl Executor {
     }
 
     /// Like [`Executor::sleep`], but while a consultation waits for use it
-    /// ends as soon as the use is there. `true` then.
+    /// ends as soon as the use is there (or the computer becomes idle for a
+    /// deferred idle test). `true` then.
     pub(super) async fn sleep_held(&mut self, delay: Duration) -> bool {
+        let idle_gate = self
+            .deferred_idle_candidate()
+            .then(|| self.gate.clone())
+            .flatten();
         let Some(need) = self.wake_for_use() else {
-            self.sleep(delay).await;
-            return false;
+            if idle_gate.is_none() {
+                self.sleep(delay).await;
+                return false;
+            }
+            let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+            return self
+                .inbox
+                .unless_command(async {
+                    tokio::select! {
+                        biased;
+                        () = idle_or_never(idle_gate) => true,
+                        () = meter.sleep(clock.as_ref(), delay) => false,
+                    }
+                })
+                .await
+                .unwrap_or(false);
         };
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
         self.inbox
-            .unless_command(meter.sleep_until_used(clock.as_ref(), delay, &need))
+            .unless_command(async {
+                tokio::select! {
+                    biased;
+                    () = idle_or_never(idle_gate) => true,
+                    woke = meter.sleep_until_used(clock.as_ref(), delay, &need) => woke,
+                }
+            })
             .await
             .unwrap_or(false)
     }

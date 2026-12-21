@@ -87,6 +87,9 @@ pub struct UseRow {
     /// A source of use counts as unreadable for a trial only after this many
     /// readings in a row failed: one failed reading proves nothing.
     pub unreadable_after_failed_reads: u32,
+    /// Fewest minutes an idle test loads a core when the phase has no
+    /// single-core pattern for it.
+    pub idle_test_min_minutes: u32,
 }
 
 /// What counts as use. Next to [`PACE_TABLE`], which says how long to wait.
@@ -101,6 +104,7 @@ pub const USE_TABLE: UseRow = UseRow {
     trial_busy_share_percent: 50,
     trial_use_wait_minutes: 240,
     unreadable_after_failed_reads: 3,
+    idle_test_min_minutes: 5,
 };
 
 fn row_of(pace: ConsultPace) -> PaceRow {

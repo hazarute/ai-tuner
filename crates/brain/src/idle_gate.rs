@@ -32,6 +32,11 @@ impl IdleGate {
         Self { activity, awake }
     }
 
+    /// Whether the user is known to be away right now.
+    pub fn is_idle(&self) -> bool {
+        is_away(&self.activity.subscribe().borrow())
+    }
+
     /// Returns once the user is away. An unknown activity does not count,
     /// and neither does a source that has gone away.
     pub async fn wait_idle(&self) {

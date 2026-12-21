@@ -119,3 +119,15 @@ async fn hold_while_activity_is_unknown_is_cancelled_at_once() {
 
     assert_eq!(hold.cancel_token().reason(), Some(Interrupt::UserReturned));
 }
+
+#[test]
+fn is_idle_follows_the_activity() {
+    let (user, _, gate) = gate(IDLE);
+    assert!(gate.is_idle());
+    user.set(Activity::Active);
+    assert!(!gate.is_idle());
+    user.set(Activity::Unknown);
+    assert!(!gate.is_idle());
+    user.set(IDLE);
+    assert!(gate.is_idle());
+}

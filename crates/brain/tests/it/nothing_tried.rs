@@ -4,6 +4,7 @@
 //! clock runs a whole day.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aituner_ai::testing::FakeProvider;
@@ -263,6 +264,72 @@ async fn a_value_refused_for_a_core_the_layout_lacks_leaves_the_consultation_idl
     assert_eq!(w.hardware(C3).await, (0, false));
     assert!(w.outcomes().is_empty());
     assert_eq!(w.rig.session().idle_consults, 3);
+}
+
+#[tokio::test]
+async fn an_idle_test_that_was_cut_short_leaves_the_consultation_idle() {
+    let mut answers = vec![act(-5)];
+    answers.extend((0..60).map(|_| {
+        Ok(decision(
+            "[]",
+            &format!(r#","next_consult_minutes":{ASKED}"#),
+        ))
+    }));
+    let mut w = World::new(consulting(answers), |seq| Session {
+        pending_reasons: vec![ConsultReason::Scheduled],
+        idle_consults: 2,
+        ..planned(seq, &[C0])
+    })
+    .await;
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    let mut parts = w.parts(Some(idle()));
+    parts.gate = Some(IdleGate::new(user.clone(), Arc::new(FakeAwake::default())));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    let clock = w.rig.clock.clone();
+    let helper = tokio::spawn(async move {
+        let mut seen = 0;
+        loop {
+            let now = bench.runs(true).len();
+            if now > seen {
+                seen = now;
+                user.set(Activity::Active);
+                let back = clock.now_unix_ms() + 60 * MINUTE;
+                while clock.now_unix_ms() < back {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                user.set(Activity::Idle { since_unix_ms: 1 });
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let end = START_MS + DAY_MINUTES * MINUTE;
+    let day = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), day)
+        .await
+        .expect("a simulated day");
+    helper.abort();
+
+    let consults = w.rig.consults();
+    let allowed = pace_allows(DAY_MINUTES, ASKED);
+    assert!(consults.len() <= allowed, "{} > {allowed}", consults.len());
+    let outcomes = outcomes_of(&w.rig);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| *o == aituner_ai::TrialOutcome::Untested),
+        "{outcomes:?}"
+    );
+    assert!(w.rig.session().idle_consults >= 3);
+    h.close().await;
 }
 
 #[tokio::test]

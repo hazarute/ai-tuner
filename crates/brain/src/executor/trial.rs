@@ -23,7 +23,8 @@ use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
-use crate::store::{PendingTrial, Session, co_cores_of};
+use crate::pace::USE_TABLE;
+use crate::store::{PendingTrial, Session, co_cores_of, lacking_of};
 
 /// How often a trial is begun again after the user came back.
 const MAX_INTERRUPTIONS: u32 = 3;
@@ -297,8 +298,84 @@ impl Executor {
         trial_phase(session.plan.as_ref()?, session.phase_index, changes)
     }
 
+    /// The changes that this attempt must put a test on: in an idle test,
+    /// already-proven Curve Optimizer cores are left out.
+    fn changes_to_test(&self, trial: &PendingTrial) -> Vec<KnobChange> {
+        if !trial.idle_test {
+            return trial.changes.clone();
+        }
+        let lacking = lacking_of(trial);
+        trial
+            .changes
+            .iter()
+            .filter(|c| co_core(&c.knob).is_none_or(|n| lacking.contains(&n)))
+            .cloned()
+            .collect()
+    }
+
+    /// Runs for an idle test: each Curve Optimizer core in `changes` gets the
+    /// phase's single-core patterns pinned to its first logical CPU, or a
+    /// `CpuSingleCoreHeavy` fallback for `max(idle_test_min_minutes, trial_minutes)`.
+    fn idle_test_runs(&self, changes: &[KnobChange], knobs: &[KnobState]) -> Vec<BenchRun> {
+        let Some(phase) = self.phase_for(changes) else {
+            return Vec::new();
+        };
+        let all_loads = expand(
+            &phase.test,
+            &phase.id,
+            &phase.sampling,
+            core_count(knobs),
+            &self.cores,
+            true,
+        );
+        let normal_total: Duration = expand(
+            &phase.test,
+            &phase.id,
+            &phase.sampling,
+            core_count(knobs),
+            &self.cores,
+            false,
+        )
+        .iter()
+        .map(|r| r.duration)
+        .sum();
+        let trial_minutes = normal_total.as_secs().div_ceil(60);
+        let fallback_minutes = trial_minutes.max(u64::from(USE_TABLE.idle_test_min_minutes));
+        let mut runs = Vec::new();
+        for core in co_cores_of(changes) {
+            let Some(cpu) = first_cpu(&self.cores, core) else {
+                continue;
+            };
+            let mut matched: Vec<BenchRun> = all_loads
+                .iter()
+                .filter(|r| {
+                    !matches!(r.kind, PatternKind::CpuAllCoreHeavy | PatternKind::Idle)
+                        && r.cpu == Some(cpu)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                matched.push(BenchRun {
+                    phase_id: phase.id.clone(),
+                    kind: PatternKind::CpuSingleCoreHeavy,
+                    cpu: Some(cpu),
+                    period_ms: None,
+                    duration: Duration::from_secs(fallback_minutes * 60),
+                    sampling: Duration::from_secs(phase.sampling.interval_s.max(1).into()),
+                    metrics: phase.sampling.metrics.clone(),
+                    load: true,
+                });
+            }
+            runs.extend(matched);
+        }
+        runs
+    }
+
     /// The runs of the phase that `changes` belong to.
     pub(super) fn phase_runs(&self, changes: &[KnobChange], knobs: &[KnobState]) -> Vec<BenchRun> {
+        if self.is_idle_test() {
+            return self.idle_test_runs(changes, knobs);
+        }
         let Some(session) = &self.session else {
             return Vec::new();
         };
@@ -385,6 +462,8 @@ impl Executor {
             return Ok(());
         };
         let idle_only = session.test_mode == TestMode::IdleOnly;
+        let idle_test = trial.idle_test;
+        let gated = idle_only || idle_test;
         let monitoring = self.is_monitoring();
         if idle_only && self.gate.is_none() {
             self.hold_back(Blocked::until_command(WaitReason::IdleUnsupported))
@@ -454,10 +533,11 @@ impl Executor {
             self.refuse_trial(refused);
             return Ok(());
         }
-        let runs = self.phase_runs(&trial.changes, &knobs);
+        let tested_changes = self.changes_to_test(&trial);
+        let runs = self.phase_runs(&tested_changes, &knobs);
         let untested = self
             .phase_for(&trial.changes)
-            .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &trial.changes));
+            .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &tested_changes));
         if runs.is_empty() || untested {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
@@ -465,7 +545,7 @@ impl Executor {
             return Ok(());
         }
         if runs.iter().any(|run| run.load)
-            && !loads_every_tuned_core(&trial.changes, &runs, &self.cores)
+            && !loads_every_tuned_core(&tested_changes, &runs, &self.cores)
         {
             // Tried with the load on another core, a value was not tried.
             eprintln!("brain: no load of the plan is on a core these changes tune");
@@ -475,8 +555,7 @@ impl Executor {
                 self.leave_untried();
             } else {
                 // The model is told why, as for any value its plan cannot test.
-                let refused = trial
-                    .changes
+                let refused = tested_changes
                     .iter()
                     .filter(|c| {
                         co_core(&c.knob)
@@ -489,12 +568,21 @@ impl Executor {
             return Ok(());
         }
         // Held until the candidate is kept or taken back.
-        let hold = if idle_only {
-            // While monitoring a long wait must not keep the checks off.
-            let limit = monitoring.then_some(self.cfg.monitor_interval);
+        let hold = if gated {
+            // In an idle test we never wait for the user to leave; while
+            // monitoring in idle-only mode a long wait must not block checks.
+            let limit = if idle_test {
+                Some(Duration::ZERO)
+            } else {
+                monitoring.then_some(self.cfg.monitor_interval)
+            };
             let hold = match self.wait_for_idle("testing a candidate", limit).await {
                 IdleWait::Held(hold) => hold,
                 IdleWait::Nothing => return Ok(()),
+                IdleWait::TooLong | IdleWait::Failed if idle_test => {
+                    self.back_to_deferred();
+                    return Ok(());
+                }
                 IdleWait::Failed if !monitoring => return Ok(()),
                 IdleWait::Failed | IdleWait::TooLong => {
                     self.monitor_check().await;
@@ -518,6 +606,9 @@ impl Executor {
             }
             if hold.cancel_token().reason().is_some() {
                 drop(hold);
+                if idle_test {
+                    self.back_to_deferred();
+                }
                 // Also keeps a broken activity source from spinning.
                 self.sleep(self.cfg.hwd_retry).await;
                 return Ok(());
@@ -624,6 +715,11 @@ impl Executor {
                 .as_ref()
                 .is_some_and(|hold| hold.cancel_token().reason().is_some())
         {
+            if idle_test && !self.inbox.is_pending() {
+                drop(hold);
+                self.back_to_deferred();
+                self.sleep(self.cfg.hwd_retry).await;
+            }
             return Ok(());
         }
         if candidate_active {
@@ -664,19 +760,23 @@ impl Executor {
             .as_ref()
             .map(IdleHold::cancel_token)
             .unwrap_or_default();
-        let on = Attempt {
-            trial: &trial,
-            knobs: &knobs,
-            applied_ms,
-        };
         // The highest clock a single core reached in these runs.
         let mut reached = None;
         // What use there was before these runs, to tell what use they had.
         let used_before = self.use_meter.counted();
-        for run in &runs {
+        for (idx, run) in runs.iter().enumerate() {
+            let on = Attempt {
+                trial: &trial,
+                knobs: &knobs,
+                applied_ms,
+            };
             // The user may have come back between two runs.
             if token.reason() == Some(Interrupt::UserReturned) {
-                self.interrupt_trial(on).await;
+                if idle_test {
+                    self.defer_after_return(on).await;
+                } else {
+                    self.interrupt_trial(on).await;
+                }
                 return Ok(());
             }
             if self.inbox.is_pending() {
@@ -689,7 +789,31 @@ impl Executor {
             {
                 return Ok(());
             }
+            if idle_test
+                && let Some(cpu) = run.cpu
+                && let Some(core) = self
+                    .cores
+                    .iter()
+                    .find(|c| c.logical_cpus.contains(&cpu))
+                    .map(|c| c.index)
+                && !runs[idx + 1..].iter().any(|r| r.cpu == Some(cpu))
+            {
+                if !self.idle_proven.contains(&core) {
+                    self.idle_proven.push(core);
+                }
+                let remaining = self.remaining_lacking(&trial);
+                trial.lacking_cores = Some(remaining.clone());
+                if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+                    pending.lacking_cores = Some(remaining);
+                }
+                self.save();
+            }
         }
+        let on = Attempt {
+            trial: &trial,
+            knobs: &knobs,
+            applied_ms,
+        };
         if !self.clear_of_errors(on).await {
             return Ok(());
         }
@@ -742,8 +866,13 @@ impl Executor {
     }
 
     /// A command comes first: the candidate goes and the trial is begun again
-    /// after it. A stop takes the candidate back itself.
+    /// after it. A stop takes the candidate back itself; a graceful close
+    /// during an idle test puts the trial back to deferred as untested.
     pub(super) async fn give_way(&mut self, on: Attempt<'_>) {
+        if self.is_idle_test() && self.inbox.is_closed() {
+            self.defer_after_return(on).await;
+            return;
+        }
         if self.clear_of_errors(on).await && !self.inbox.stop_queued() {
             self.retire_attempt();
             self.revert_trial_candidate().await;
@@ -804,7 +933,11 @@ impl Executor {
             return Ok(false);
         }
         if interrupted == Some(Interrupt::UserReturned) {
-            self.interrupt_trial(on).await;
+            if self.is_idle_test() {
+                self.defer_after_return(on).await;
+            } else {
+                self.interrupt_trial(on).await;
+            }
             return Ok(false);
         }
         // The command takes the candidate back.
