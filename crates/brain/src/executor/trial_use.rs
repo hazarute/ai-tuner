@@ -6,15 +6,43 @@
 use std::time::Duration;
 
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
-use aituner_schema::{KnobId, PatternKind, Stage, TestMode, WaitReason};
+use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
 
 use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
 use crate::pace::USE_TABLE;
+use crate::store::{lacking_cores_of, lacking_whole_for};
 
 const MINUTE_MS: u64 = 60_000;
+
+/// What use a trial needs before it may pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UseNeed {
+    pub(super) cores: Vec<u32>,
+    pub(super) whole: bool,
+    pub(super) ms: u64,
+}
+
+fn need_of(
+    changes: &[KnobChange],
+    lacking_cores: Option<&[u32]>,
+    lacking_whole: Option<bool>,
+    per_core: bool,
+    ms: u64,
+) -> UseNeed {
+    if !per_core {
+        return UseNeed {
+            cores: Vec::new(),
+            whole: true,
+            ms,
+        };
+    }
+    let cores = lacking_cores_of(changes, lacking_cores);
+    let whole = lacking_whole_for(changes, lacking_cores, lacking_whole);
+    UseNeed { cores, whole, ms }
+}
 
 /// How long the request to keep the computer awake for a test the user asked
 /// for may go unanswered before the test is run without the lock.
@@ -49,11 +77,60 @@ impl Executor {
             && !self.only_gpu_knobs()
     }
 
-    /// Whether there was use enough since `before` for the trial of `runs`.
+    /// The use that `trial` needs over `runs`.
+    pub(super) fn use_need(
+        &self,
+        trial: &crate::store::PendingTrial,
+        runs: &[BenchRun],
+    ) -> UseNeed {
+        need_of(
+            &trial.changes,
+            trial.lacking_cores.as_deref(),
+            trial.lacking_whole,
+            self.use_meter.per_core_measurable(),
+            needed_ms(runs),
+        )
+    }
+
+    /// Whether there was use enough since `before` for `need`.
     /// A source that cannot be read any more cannot say there was none.
-    pub(super) fn used_enough(&self, runs: &[BenchRun], before: &Counted) -> bool {
-        self.use_meter.unreadable()
-            || self.use_meter.counted().busy_ms_since(before) >= needed_ms(runs)
+    pub(super) fn used_enough(&self, need: &UseNeed, before: &Counted) -> bool {
+        if self.use_meter.unreadable() {
+            return true;
+        }
+        let counted = self.use_meter.counted();
+        let whole_ok = !need.whole || counted.busy_ms_since(before) >= need.ms;
+        let cores_ok = need
+            .cores
+            .iter()
+            .all(|&core| counted.core_busy_ms_since(before, core) >= need.ms);
+        whole_ok && cores_ok
+    }
+
+    /// The cores in `need` that still lack enough use since `before`; `None`
+    /// when per-core use cannot be told for this attempt.
+    pub(super) fn cores_lacking_use(&self, need: &UseNeed, before: &Counted) -> Option<Vec<u32>> {
+        if !self.use_meter.per_core_measurable() {
+            return None;
+        }
+        let counted = self.use_meter.counted();
+        Some(
+            need.cores
+                .iter()
+                .copied()
+                .filter(|&core| counted.core_busy_ms_since(before, core) < need.ms)
+                .collect(),
+        )
+    }
+
+    /// Whether whole-computer use is still owed for `need`; `None` when
+    /// per-core use cannot be told for this attempt.
+    pub(super) fn whole_lacking_use(&self, need: &UseNeed, before: &Counted) -> Option<bool> {
+        if !self.use_meter.per_core_measurable() {
+            return None;
+        }
+        let counted = self.use_meter.counted();
+        Some(need.whole && counted.busy_ms_since(before) < need.ms)
     }
 
     /// How long one round of the wait for use lasts.
@@ -74,12 +151,13 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
+        need: &UseNeed,
         before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
         self.extending = true;
         self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
-        let done = self.watch_for_use(on, runs, before, reached).await;
+        let done = self.watch_for_use(on, runs, need, before, reached).await;
         self.extending = false;
         if matches!(done, Ok(true)) {
             self.publish(Stage::Testing, None);
@@ -91,6 +169,7 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
+        need: &UseNeed,
         before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
@@ -111,14 +190,16 @@ impl Executor {
         };
         let mut waited = Duration::ZERO;
         loop {
-            if self.used_enough(runs, before) {
+            if self.used_enough(need, before) {
                 return Ok(true);
             }
             if self.inbox.take_test_now() {
                 return self.test_on_loads(on, reached).await;
             }
             if waited >= limit {
-                self.defer_trial(on);
+                let lacking_cores = self.cores_lacking_use(need, before);
+                let lacking_whole = self.whole_lacking_use(need, before);
+                self.defer_trial(on, lacking_cores, lacking_whole);
                 return Ok(false);
             }
             if self.inbox.is_pending() {
@@ -287,7 +368,12 @@ impl Executor {
     /// Puts the trial off: the candidate is taken back, the values are
     /// recorded as untested, which is no failure, and the trial is kept to be
     /// tried again from the beginning.
-    pub(super) fn defer_trial(&mut self, on: Attempt<'_>) {
+    pub(super) fn defer_trial(
+        &mut self,
+        on: Attempt<'_>,
+        lacking_cores: Option<Vec<u32>>,
+        lacking_whole: Option<bool>,
+    ) {
         self.record_trials(&on.trial.changes, TrialOutcome::Untested);
         self.note_verdict(on.trial.candidate_id.as_deref());
         self.broken_trials = 0;
@@ -301,6 +387,8 @@ impl Executor {
             trial.applied_boot = None;
             trial.apply_unconfirmed = false;
             trial.interruptions = 0;
+            trial.lacking_cores = lacking_cores;
+            trial.lacking_whole = lacking_whole;
             // Only a decision takes a trial that was put off out of the
             // session: an older one is never overwritten.
             if session.deferred_trial.is_none() {
@@ -309,5 +397,83 @@ impl Executor {
         }
         // Tell at once that it waits, so that a request to test it is taken.
         self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_schema::KnobChange;
+
+    use super::*;
+
+    fn change(knob: &str, value: i32) -> KnobChange {
+        KnobChange {
+            knob: knob.parse().unwrap(),
+            value,
+        }
+    }
+
+    #[test]
+    fn the_need_asks_for_the_tuned_cores_and_the_whole_computer_for_other_knobs() {
+        let mixed = [change("cpu.co.core2", -5), change("cpu.package_w", 90)];
+        let co_only = [change("cpu.co.core2", -5)];
+        let two_cores = [change("cpu.co.core2", -5), change("cpu.co.core5", -5)];
+
+        assert_eq!(
+            need_of(&mixed, None, None, true, 300_000),
+            UseNeed {
+                cores: vec![2],
+                whole: true,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&co_only, None, None, true, 300_000),
+            UseNeed {
+                cores: vec![2],
+                whole: false,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&two_cores, Some(&[5]), None, true, 300_000),
+            UseNeed {
+                cores: vec![5],
+                whole: false,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&mixed, Some(&[]), None, true, 300_000),
+            UseNeed {
+                cores: Vec::new(),
+                whole: true,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&mixed, Some(&[2]), Some(false), true, 300_000),
+            UseNeed {
+                cores: vec![2],
+                whole: false,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&mixed, Some(&[2]), Some(true), true, 300_000),
+            UseNeed {
+                cores: vec![2],
+                whole: true,
+                ms: 300_000,
+            }
+        );
+        assert_eq!(
+            need_of(&mixed, None, None, false, 300_000),
+            UseNeed {
+                cores: Vec::new(),
+                whole: true,
+                ms: 300_000,
+            }
+        );
     }
 }

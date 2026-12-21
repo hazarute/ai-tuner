@@ -26,10 +26,14 @@ const PACES: [ConsultPace; 3] = [
 /// What the computer is doing in a minute.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Reading {
-    /// Nothing but the system itself.
+    /// Nothing but the system itself, with per-CPU shares.
     Idle,
-    /// Used: 50 percent of all CPUs, one of them at 90.
+    /// Used: 50 percent of all CPUs, every logical CPU at 90.
     Busy,
+    /// Used on the whole computer, without per-CPU shares.
+    BusyWholeOnly,
+    /// Used on the whole computer, with only the listed logical CPUs busy.
+    BusyOn(&'static [u32]),
     /// The counters cannot be read.
     Unreadable,
 }
@@ -72,12 +76,24 @@ impl CpuUsage for FakeUse {
             Reading::Idle => Ok(Some(CpuUtilisation {
                 whole: 0.02,
                 busiest: 0.1,
-                cpus: std::collections::BTreeMap::new(),
+                cpus: (0..16).map(|cpu| (cpu, 0.02)).collect(),
             })),
             Reading::Busy => Ok(Some(CpuUtilisation {
                 whole: 0.5,
                 busiest: 0.9,
+                cpus: (0..16).map(|cpu| (cpu, 0.9)).collect(),
+            })),
+            Reading::BusyWholeOnly => Ok(Some(CpuUtilisation {
+                whole: 0.5,
+                busiest: 0.9,
                 cpus: std::collections::BTreeMap::new(),
+            })),
+            Reading::BusyOn(list) => Ok(Some(CpuUtilisation {
+                whole: 0.5,
+                busiest: 0.9,
+                cpus: (0..16)
+                    .map(|cpu| (cpu, if list.contains(&cpu) { 0.9 } else { 0.02 }))
+                    .collect(),
             })),
             Reading::Unreadable => Err(PlatformError::Io("cannot read the counters".into())),
         }

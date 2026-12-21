@@ -4,7 +4,6 @@
 //! clock runs a whole day.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aituner_ai::testing::FakeProvider;
@@ -20,7 +19,7 @@ use crate::executor::{C0, Parts, Rig, START_MS, decision};
 use crate::support::{ExecHarness, FakeActivity, FakeAwake};
 use crate::trial::{act, consulting, planned};
 use crate::untested::{World, idle};
-use crate::usage::{MINUTE, Reading};
+use crate::usage::MINUTE;
 
 const C1: &str = "cpu.co.core1";
 /// What the model asks for every time.
@@ -214,20 +213,22 @@ async fn a_trial_put_off_for_want_of_use_leaves_the_consultation_idle() {
 }
 
 #[tokio::test]
-async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle() {
-    // Normal use. The scheduled consultation, the third in a row, makes a
-    // trial on core 3, which the brain's layout of the processor lacks; the
-    // model asks to be asked again in half an hour. The user asks to test it
-    // now: no load can be put on that core, so the value is left untested.
-    // Nothing was tried, so the consultation led to nothing: nobody is asked
-    // at once, and once the computer is used the next consultation waits as
-    // the pace says after three such consultations, the apply and the taking
-    // back of the candidate the daemon logged notwithstanding.
+async fn a_value_refused_for_a_core_the_layout_lacks_leaves_the_consultation_idle() {
+    // Normal use with a use source. The scheduled consultation, the third in a
+    // row, proposes core 3, which the brain's layout of the processor lacks:
+    // it is refused at the decision with CannotLoadCore, no load runs, nothing
+    // is recorded, and the consultation stays idle.
     const C3: &str = "cpu.co.core3";
-    let model = consulting(vec![Ok(decision(
-        &format!("[{}]", crate::trial::set(C3, -5)),
-        &format!(r#","next_consult_minutes":{ASKED}"#),
-    ))]);
+    let model = consulting(vec![
+        Ok(decision(
+            &format!("[{}]", crate::trial::set(C3, -5)),
+            &format!(r#","next_consult_minutes":{ASKED}"#),
+        )),
+        Ok(decision(
+            "[]",
+            &format!(r#","next_consult_minutes":{ASKED}"#),
+        )),
+    ]);
     let mut w = World::new(model, |seq| {
         let mut session = Session {
             pending_reasons: vec![ConsultReason::Scheduled],
@@ -243,43 +244,82 @@ async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle()
         session
     })
     .await;
-    let busy = Arc::new(AtomicBool::new(false));
-    let used = busy.clone();
-    let how: crate::untested::Use = Box::new(move |_| {
-        if used.load(Ordering::SeqCst) {
-            Reading::Busy
-        } else {
-            Reading::Idle
-        }
-    });
-    let mut parts = w.parts(Some(how));
+    let mut parts = w.parts(Some(idle()));
     parts.cores = crate::executor::cores()[..3].to_vec();
-    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
     let h = w.rig.spawn(parts);
-    let wait = async {
-        while w.bench.runs(false).len() < 3 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), wait)
-        .await
-        .expect("the trial waits for use");
-    h.send(aituner_brain::Command::TestNow).await;
-    let session = w.until_saved(&h, |s| s.trial.is_none()).await;
-    tokio::time::sleep(crate::executor::SETTLE).await;
-
-    assert_eq!(w.outcomes(), [(-5, aituner_ai::TrialOutcome::Untested)]);
-    assert_eq!(w.rig.consults().len(), 1);
-    assert_eq!(w.rig.session().idle_consults, 3);
-    assert_eq!(session.idle_consults, 3);
-
-    *w.bench.hold_watching_after.lock().unwrap() = None;
-    busy.store(true, Ordering::SeqCst);
     until_asked(&w, &h, 2).await;
     h.close().await;
-    let waited = w.rig.consults()[1].minutes_since_last_consult;
-    let wanted = wait_minutes(ConsultPace::default(), ASKED, 3);
-    assert!(waited >= wanted, "{waited} < {wanted}");
+
+    assert_eq!(w.rig.consults()[1].reasons, [ConsultReason::Rejected]);
+    assert_eq!(
+        w.rig.consults()[1].rejections,
+        [Rejected::Action {
+            knob: C3.parse().unwrap(),
+            value: -5,
+            reason: RejectReason::CannotLoadCore,
+        }]
+    );
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(w.hardware(C3).await, (0, false));
+    assert!(w.outcomes().is_empty());
+    assert_eq!(w.rig.session().idle_consults, 3);
+}
+
+#[tokio::test]
+async fn a_value_for_a_core_the_layout_lacks_is_refused_in_normal_use_too() {
+    const C3: &str = "cpu.co.core3";
+    let model = || {
+        consulting(vec![Ok(decision(
+            &format!("[{}]", crate::trial::set(C3, -5)),
+            "",
+        ))])
+    };
+    let make_session = |seq| {
+        let mut session = Session {
+            pending_reasons: vec![ConsultReason::Scheduled],
+            ..planned(seq, &[C3])
+        };
+        session.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::One(0),
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    };
+
+    // With a use source in normal use: refused with CannotLoadCore.
+    let mut w = World::new(model(), make_session).await;
+    let mut parts = w.parts(Some(idle()));
+    parts.cores = crate::executor::cores()[..3].to_vec();
+    let h = w.rig.spawn(parts);
+    until_asked(&w, &h, 2).await;
+    h.close().await;
+
+    assert!(records(&w).is_empty(), "{:?}", records(&w));
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(
+        w.rig.consults()[1].rejections,
+        [Rejected::Action {
+            knob: C3.parse().unwrap(),
+            value: -5,
+            reason: RejectReason::CannotLoadCore,
+        }]
+    );
+
+    // Without a use source: tried as before, not refused.
+    let mut w = World::new(model(), make_session).await;
+    let mut parts = w.parts(None);
+    parts.cores = crate::executor::cores()[..3].to_vec();
+    let h = w.rig.spawn(parts);
+    until_asked(&w, &h, 2).await;
+    h.close().await;
+
+    assert_eq!(
+        records(&w),
+        [(C3.to_owned(), -5, aituner_ai::TrialOutcome::Passed)]
+    );
+    assert!(w.rig.consults()[1].rejections.is_empty());
 }
 
 /// Both cores five steps down, once; the plan is finished after that.

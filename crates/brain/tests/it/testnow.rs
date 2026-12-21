@@ -579,10 +579,10 @@ async fn a_deferred_trial_that_has_nothing_left_to_try_does_not_leave_a_stale_wa
 }
 
 #[tokio::test]
-async fn test_now_on_a_waiting_trial_checks_that_its_core_got_a_load_too() {
+async fn a_saved_normal_use_trial_on_a_core_the_layout_lacks_is_refused_before_the_apply() {
     // The daemon offers core 3's curve optimizer, but the brain's layout of
-    // the processor has no such core: no load can be put on it. The trial
-    // that waits for use must not be kept on loads that never touched it.
+    // the processor has no such core: in normal use with a use source the
+    // saved trial is refused before anything is applied.
     const C3: &str = "cpu.co.core3";
     let session = |seq| {
         let mut session = crate::trial::with_trial(seq, &[(C3, -5)]);
@@ -597,22 +597,24 @@ async fn test_now_on_a_waiting_trial_checks_that_its_core_got_a_load_too() {
     let mut w = World::new(consulting(Vec::new()), session).await;
     let mut parts = w.parts(Some(idle()));
     parts.cores = crate::executor::cores()[..3].to_vec();
-    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    parts.hwd = counting.clone();
     let h = w.rig.spawn(parts);
-    let bench = w.bench.clone();
-    wait_until("the second round of the wait", || {
-        bench.runs(false).len() >= 3
-    })
-    .await;
-    h.send(Command::TestNow).await;
-    // Nothing was tried: the candidate goes back, and nobody is asked at once
-    // for it (the model reads the record at its next consultation).
-    w.until_clean(&h).await;
-
-    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
-    assert_eq!(w.hardware(C3).await, (0, false));
-    assert!(w.rig.consults().is_empty());
+    wait_until("the refusal consultation", || !w.rig.consults().is_empty()).await;
     h.close().await;
+
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(w.outcomes().is_empty());
+    assert_eq!(w.rig.consults().len(), 1);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Rejected]);
+    assert_eq!(
+        w.rig.consults()[0].rejections,
+        [aituner_ai::Rejected::Action {
+            knob: C3.parse().unwrap(),
+            value: -5,
+            reason: aituner_ai::RejectReason::CannotLoadCore,
+        }]
+    );
 }
 
 #[tokio::test]

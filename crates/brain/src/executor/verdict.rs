@@ -119,7 +119,7 @@ impl Executor {
                     )
                 });
             if slept {
-                self.defer_trial(on);
+                self.defer_trial(on, on.trial.lacking_cores.clone(), on.trial.lacking_whole);
                 return false;
             }
             let thermal = events

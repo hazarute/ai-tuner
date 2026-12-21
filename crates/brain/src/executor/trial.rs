@@ -23,7 +23,7 @@ use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
-use crate::store::{PendingTrial, Session};
+use crate::store::{PendingTrial, Session, co_cores_of};
 
 /// How often a trial is begun again after the user came back.
 const MAX_INTERRUPTIONS: u32 = 3;
@@ -173,9 +173,10 @@ pub(super) fn trial_phase<'a>(
 /// reasons:
 /// - while monitoring, a trial runs the tests of one phase ([`trial_phase`]):
 ///   a value of a knob that phase does not have is refused;
-/// - in idle-only mode the tests are loads of ours: a curve-optimizer value
-///   for a core that the brain's layout of the processor lacks, or that none
-///   of that phase's loads puts work on, is refused.
+/// - in idle-only mode, or in normal use when a use source exists, a
+///   curve-optimizer value for a core that the brain's layout of the processor
+///   lacks is refused; in idle-only mode, one that none of that phase's loads
+///   puts work on is refused as well.
 pub(super) fn untestable(
     plan: &Plan,
     phase_index: usize,
@@ -183,6 +184,7 @@ pub(super) fn untestable(
     changes: &[KnobChange],
     knobs: &[KnobState],
     cores: &[PhysicalCore],
+    per_core_use: bool,
 ) -> Vec<(KnobChange, RejectReason)> {
     let Some(phase) = trial_phase(plan, phase_index, changes) else {
         return Vec::new();
@@ -199,13 +201,16 @@ pub(super) fn untestable(
     changes
         .iter()
         .filter_map(|change| {
-            let core = co_core(&change.knob).filter(|_| test_mode == TestMode::IdleOnly);
+            let core =
+                co_core(&change.knob).filter(|_| test_mode == TestMode::IdleOnly || per_core_use);
             let reason = if monitoring && !phase.knobs.contains(&change.knob) {
                 RejectReason::AnotherPhase
             } else if core.is_some_and(|n| first_cpu(cores, n).is_none()) {
                 // No plan can change that: the model is told to stop.
                 RejectReason::CannotLoadCore
-            } else if core.is_some_and(|n| !loads.iter().any(|run| loads_core(run, n, cores))) {
+            } else if test_mode == TestMode::IdleOnly
+                && core.is_some_and(|n| !loads.iter().any(|run| loads_core(run, n, cores)))
+            {
                 RejectReason::NoLoadOnCore
             } else {
                 return None;
@@ -437,6 +442,7 @@ impl Executor {
                     &trial.changes,
                     &knobs,
                     &self.cores,
+                    self.use_meter.has_source(),
                 ))
             })
             .unwrap_or_default();
@@ -693,10 +699,11 @@ impl Executor {
             return Ok(());
         }
         // In normal use a trial passes only with use to judge it by.
-        let waits = self.trial_needs_use(&runs) && !self.used_enough(&runs, &used_before);
+        let need = self.use_need(&trial, &runs);
+        let waits = self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
         if waits
             && !self
-                .wait_for_use(on, &runs, &used_before, &mut reached)
+                .wait_for_use(on, &runs, &need, &used_before, &mut reached)
                 .await?
         {
             return Ok(());
@@ -770,7 +777,8 @@ impl Executor {
         // Without a load of ours the use of the computer is counted, and
         // goes with the window.
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
-        let timed = meter.during(clock.as_ref(), run.load, run.duration, &[], watched);
+        let co_cores = co_cores_of(&on.trial.changes);
+        let timed = meter.during(clock.as_ref(), run.load, run.duration, &co_cores, watched);
         // A wait for use is cut short by the request to test now.
         let (result, spent) = if waiting_for_use {
             self.inbox.during_wait(token, timed).await

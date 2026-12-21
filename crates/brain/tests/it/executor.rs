@@ -387,6 +387,8 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             applied_boot: None,
             candidate_id: None,
             apply_unconfirmed: false,
+            lacking_cores: None,
+            lacking_whole: None,
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }

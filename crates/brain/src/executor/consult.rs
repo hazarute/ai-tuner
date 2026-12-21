@@ -260,6 +260,7 @@ impl Executor {
                     &all,
                     &context.knobs,
                     &self.cores,
+                    self.use_meter.has_source(),
                 )
             })
             .unwrap_or_default()
@@ -317,6 +318,8 @@ impl Executor {
                 applied_boot: None,
                 candidate_id: None,
                 apply_unconfirmed: false,
+                lacking_cores: None,
+                lacking_whole: None,
             });
         }
 

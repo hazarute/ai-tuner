@@ -384,6 +384,73 @@ pub struct PendingTrial {
     /// The daemon has yet to acknowledge the apply request.
     #[serde(default)]
     pub apply_unconfirmed: bool,
+    /// Curve Optimizer cores of a deferred trial that still lack evidence.
+    /// `None` means every tuned CO core (older stores, or where per-core use
+    /// could not be told); `Some(vec![])` means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacking_cores: Option<Vec<u32>>,
+    /// Whether a deferred trial still owes whole-computer use (for non-CO
+    /// knobs, or when per-core use could not be told). `None` derives it from
+    /// whether the trial has non-CO knobs or no lacking CO cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacking_whole: Option<bool>,
+}
+
+/// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
+pub(crate) fn co_core_of(knob: &KnobId) -> Option<u32> {
+    knob.as_str().strip_prefix("cpu.co.core")?.parse().ok()
+}
+
+/// Every tuned Curve Optimizer core of `changes`, in order, without duplicates.
+pub(crate) fn co_cores_of(changes: &[KnobChange]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for core in changes.iter().filter_map(|c| co_core_of(&c.knob)) {
+        if !out.contains(&core) {
+            out.push(core);
+        }
+    }
+    out
+}
+
+/// Whether `changes` touches any knob other than Curve Optimizer.
+pub(crate) fn has_non_co(changes: &[KnobChange]) -> bool {
+    changes.iter().any(|c| co_core_of(&c.knob).is_none())
+}
+
+/// Curve Optimizer cores of `changes` restricted to `lacking` when `Some`.
+pub(crate) fn lacking_cores_of(changes: &[KnobChange], lacking: Option<&[u32]>) -> Vec<u32> {
+    let all = co_cores_of(changes);
+    match lacking {
+        None => all,
+        Some(list) => all.into_iter().filter(|c| list.contains(c)).collect(),
+    }
+}
+
+/// Whether a trial with `changes` still owes whole-computer use.
+pub(crate) fn lacking_whole_for(
+    changes: &[KnobChange],
+    lacking_cores: Option<&[u32]>,
+    lacking_whole: Option<bool>,
+) -> bool {
+    lacking_whole.unwrap_or_else(|| {
+        has_non_co(changes) || lacking_cores_of(changes, lacking_cores).is_empty()
+    })
+}
+
+/// Curve Optimizer cores of `trial` that still lack evidence.
+#[cfg(test)]
+pub(crate) fn lacking_of(trial: &PendingTrial) -> Vec<u32> {
+    lacking_cores_of(&trial.changes, trial.lacking_cores.as_deref())
+}
+
+/// Whether `trial` still owes whole-computer use.
+#[cfg(test)]
+pub(crate) fn lacking_whole_of(trial: &PendingTrial) -> bool {
+    lacking_whole_for(
+        &trial.changes,
+        trial.lacking_cores.as_deref(),
+        trial.lacking_whole,
+    )
 }
 
 /// The history database.
@@ -990,6 +1057,8 @@ mod tests {
                 applied_boot: None,
                 candidate_id: None,
                 apply_unconfirmed: false,
+                lacking_cores: None,
+                lacking_whole: None,
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1003,6 +1072,8 @@ mod tests {
                 applied_boot: None,
                 candidate_id: None,
                 apply_unconfirmed: false,
+                lacking_cores: None,
+                lacking_whole: None,
             }),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),
@@ -1658,6 +1729,39 @@ mod tests {
         assert!(session.deferred_trial.is_some());
         session.drop_plan();
         assert!(session.deferred_trial.is_none());
+    }
+
+    #[test]
+    fn a_deferred_trial_saved_before_lacking_cores_existed_opens() {
+        let full = session();
+        let mut json = serde_json::to_value(&full).unwrap();
+        let deferred = json["deferred_trial"].as_object_mut().unwrap();
+        deferred.remove("lacking_cores");
+        deferred.remove("lacking_whole");
+        let old: Session = serde_json::from_value(json).unwrap();
+        let parsed = old.deferred_trial.unwrap();
+        assert_eq!(parsed.lacking_cores, None);
+        assert_eq!(parsed.lacking_whole, None);
+        assert_eq!(lacking_of(&parsed), vec![1]);
+        assert!(!lacking_whole_of(&parsed));
+
+        for (cores, whole) in [
+            (Some(vec![1]), Some(true)),
+            (Some(Vec::new()), Some(false)),
+            (None, None),
+        ] {
+            let mut s = session();
+            let t = s.deferred_trial.as_mut().unwrap();
+            t.lacking_cores = cores.clone();
+            t.lacking_whole = whole;
+            let raw = serde_json::to_string(&s).unwrap();
+            let back: Session = serde_json::from_str(&raw).unwrap();
+            let back_t = back.deferred_trial.unwrap();
+            assert_eq!(back_t.lacking_cores, cores);
+            assert_eq!(back_t.lacking_whole, whole);
+            assert_eq!(lacking_of(&back_t), cores.unwrap_or_else(|| vec![1]));
+            assert_eq!(lacking_whole_of(&back_t), whole.unwrap_or(false));
+        }
     }
 
     #[test]

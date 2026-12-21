@@ -4,6 +4,7 @@
 mod bench;
 mod boost;
 mod consult;
+mod core_use;
 mod e2e;
 mod executor;
 mod hwd_client;

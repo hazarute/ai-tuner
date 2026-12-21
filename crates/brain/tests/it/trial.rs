@@ -124,6 +124,8 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             applied_boot: None,
             candidate_id: None,
             apply_unconfirmed: false,
+            lacking_cores: None,
+            lacking_whole: None,
         }),
         ..planned(seq, &knobs)
     }
