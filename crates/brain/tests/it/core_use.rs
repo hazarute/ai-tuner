@@ -1,15 +1,20 @@
 //! Per-core evidence for Curve Optimizer trials in normal use.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome};
-use aituner_brain::{ActivitySource, AwakeLock, Clock, Command, IdleGate, Session};
+use aituner_ai::{BoxFuture, ConsultReason, RejectReason, Rejected, TrialOutcome};
+use aituner_brain::{
+    ActivitySource, AwakeLock, BenchError, BenchRun, CancelToken, Clock, Command, IdleGate,
+    Observation, Session, TestBench,
+};
 use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
 use aituner_schema::{
-    ApiError, CoreSelector, PatternKind, PlannedPattern, RevertReason, Stage, WaitReason,
+    ApiError, CoreSelector, Goal, PatternKind, PlannedPattern, RevertReason, Stage, TestMode,
+    WaitReason,
 };
+use tokio::sync::mpsc;
 
 use crate::executor::{C0, Parts, START_MS, decision, until};
 use crate::support::{CountingHwd, FakeActivity, FakeAwake};
@@ -192,6 +197,19 @@ async fn an_idle_computer_gets_the_lacking_core_loaded_and_the_trial_passes() {
     assert_eq!(awake.held(), 0);
     assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
     assert_eq!(w.hardware(C0).await, (-5, false));
+    let loaded: Vec<_> = w
+        .rig
+        .store()
+        .windows_since(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|win| win.load)
+        .collect();
+    assert!(!loaded.is_empty());
+    assert!(
+        loaded.iter().all(|win| win.core_busy_minutes.is_empty()),
+        "{loaded:?}"
+    );
     h.close().await;
 }
 
@@ -711,9 +729,9 @@ async fn a_deferred_trial_with_an_active_user_stays_waiting_for_use() {
 #[tokio::test]
 async fn a_start_during_the_idle_test_defers_it_without_an_error() {
     let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
-    let (parts, user, awake) = away_for_good(w.parts(Some(idle())));
+    let (parts, _user, awake) = away_for_good(w.parts(Some(idle())));
     w.bench.hold_loads.store(true, Ordering::SeqCst);
-    let h = w.rig.spawn(parts);
+    let mut h = w.rig.spawn(parts);
 
     let bench = w.bench.clone();
     wait_until("load started", || !bench.runs(true).is_empty()).await;
@@ -724,21 +742,20 @@ async fn a_start_during_the_idle_test_defers_it_without_an_error() {
     })
     .await;
 
-    // Make the user active before Start so the deferred trial does not
-    // immediately restart into another idle test.
-    user.set(Activity::Active);
     h.send(Command::Start {
-        goal: aituner_schema::Goal::CoolQuiet,
-        test_mode: aituner_schema::TestMode::NormalUse,
+        goal: Goal::CoolQuiet,
+        test_mode: TestMode::NormalUse,
     })
     .await;
-    w.until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
-        .await;
-    w.until_clean(&h).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
 
-    assert_eq!(w.hardware(C0).await, (0, false));
-    assert!(w.rig.consults().is_empty());
-    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Passed)]
+    );
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
     assert_eq!(awake.held(), 0);
     h.close().await;
 }
@@ -957,7 +974,8 @@ async fn the_status_says_whether_the_brain_can_test_while_you_are_away() {
     h.close().await;
 
     let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
-    let h = w.spawn(Some(idle()));
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
     assert!(!h.status.borrow().idle_test_possible);
     h.close().await;
 }
@@ -1012,5 +1030,245 @@ async fn ten_busy_minutes_on_its_core_restart_it_and_it_then_passes() {
     let elapsed = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
     assert!((30..=75).contains(&elapsed), "elapsed {elapsed} minutes");
     assert_eq!(w.hardware(C0).await, (-5, false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_user_returning_during_restart_deferred_knobs_does_not_apply_as_normal_trial() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (mut parts, user, _awake) = away_for_good(w.parts(Some(idle())));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    let knobs_calls = Arc::new(AtomicUsize::new(0));
+    let user_hook = user.clone();
+    let calls_hook = knobs_calls.clone();
+    // Call 1 is `wait_until_consult` at minute 0; call 2 is `restart_deferred`
+    // after `WholeOrPerCore` wakes at minute 1.
+    counting.on_call(
+        "knobs",
+        Box::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                user_hook.set(Activity::Active);
+            }
+        }),
+    );
+    parts.hwd = counting.clone();
+    let h = w.rig.spawn(parts);
+
+    wait_until("knobs called in restart_deferred", || {
+        counting.count("knobs") >= 2
+    })
+    .await;
+    let target = START_MS + 5 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < target {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("5 simulated minutes pass");
+
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(w.rig.session().deferred_trial.is_some());
+    assert!(w.rig.session().trial.is_none());
+    assert!(w.outcomes().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn giving_way_after_last_lacking_core_load_preserves_lacking_cores() {
+    struct StartDuringClear {
+        inner: Box<dyn TestBench>,
+        bench: crate::untested::BenchHandles,
+        tx: Arc<Mutex<Option<mpsc::WeakSender<Command>>>>,
+        sent: Arc<AtomicBool>,
+    }
+
+    impl TestBench for StartDuringClear {
+        fn run<'a>(
+            &'a mut self,
+            run: &'a BenchRun,
+            cancel: CancelToken,
+        ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+            self.inner.run(run, cancel)
+        }
+
+        fn errors_since<'a>(
+            &'a mut self,
+            since_unix_ms: u64,
+        ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+            if !self.sent.load(Ordering::SeqCst)
+                && !self.bench.runs(true).is_empty()
+                && !self.sent.swap(true, Ordering::SeqCst)
+                && let Some(weak) = self.tx.lock().unwrap().as_ref()
+                && let Some(tx) = weak.upgrade()
+            {
+                let _ = tx.try_send(Command::Start {
+                    goal: Goal::CoolQuiet,
+                    test_mode: TestMode::NormalUse,
+                });
+            }
+            self.inner.errors_since(since_unix_ms)
+        }
+
+        fn boot_id(&self) -> Option<String> {
+            self.inner.boot_id()
+        }
+    }
+
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (mut parts, user, _awake) = away_for_good(w.parts(Some(idle())));
+    let tx_slot: Arc<Mutex<Option<mpsc::WeakSender<Command>>>> = Arc::default();
+    let sent = Arc::new(AtomicBool::new(false));
+    parts.bench = Box::new(StartDuringClear {
+        inner: parts.bench,
+        bench: w.bench.clone(),
+        tx: tx_slot.clone(),
+        sent: sent.clone(),
+    });
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    let user_hook = user.clone();
+    counting.on_call(
+        "set_goal",
+        Box::new(move || {
+            user_hook.set(Activity::Active);
+        }),
+    );
+    parts.hwd = counting;
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+    *tx_slot.lock().unwrap() = Some(h.commands.downgrade());
+    wait_until("idle test load started", || !w.bench.runs(true).is_empty()).await;
+    w.until_saved(&h, |s| {
+        s.trial
+            .as_ref()
+            .is_some_and(|t| t.idle_test && t.candidate_id.is_some())
+    })
+    .await;
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+
+    wait_until("Start sent during clear_of_errors", || {
+        sent.load(Ordering::SeqCst)
+    })
+    .await;
+    let saved = w
+        .until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    w.until_clean(&h).await;
+
+    let deferred = saved.deferred_trial.unwrap();
+    assert_eq!(deferred.lacking_cores, Some(vec![0]));
+    assert_eq!(deferred.lacking_whole, Some(false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_consult_keeps_accumulated_core_busy_minutes_for_a_deferred_trial() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        let mut deferred = s.trial.take().unwrap();
+        deferred.lacking_cores = Some(vec![0, 1]);
+        deferred.lacking_whole = Some(false);
+        s.deferred_trial = Some(deferred);
+        s
+    };
+    let model = consulting(vec![Ok(decision("[]", r#","next_consult_minutes":30"#))]);
+    let mut w = World::new(model, session).await;
+    let mut h = w.spawn(Some(Box::new(|m| {
+        if m < 10 {
+            Reading::BusyOn(&[0])
+        } else if m < 19 {
+            Reading::BusyOn(&[1])
+        } else if m < 30 {
+            Reading::Idle
+        } else if m < 31 {
+            Reading::BusyOn(&[1])
+        } else if m < 60 {
+            Reading::BusyOn(&[0, 1])
+        } else {
+            Reading::Idle
+        }
+    })));
+    until(&mut h, |_| w.rig.consults().len() == 2).await;
+
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Scheduled]);
+    assert_eq!(w.rig.consults()[1].reasons, [ConsultReason::TrialPassed]);
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Passed), (-5, TrialOutcome::Passed)]
+    );
+    let elapsed = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!(elapsed < 65, "elapsed {elapsed} minutes");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_two_core_deferred_trial_restarts_only_when_both_lacking_cores_get_use() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        let mut deferred = s.trial.take().unwrap();
+        deferred.lacking_cores = Some(vec![0, 1]);
+        deferred.lacking_whole = Some(false);
+        s.deferred_trial = Some(deferred);
+        s
+    };
+    let model = consulting(vec![Ok(decision("[]", r#","next_consult_minutes":30"#))]);
+    let mut w = World::new(model, session).await;
+    let phase2 = Arc::new(AtomicBool::new(false));
+    let phase2_read = phase2.clone();
+    let start_p2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let start_p2_read = start_p2.clone();
+    let mut h = w.spawn(Some(Box::new(move |m| {
+        if !phase2_read.load(Ordering::SeqCst) {
+            if m < 20 {
+                Reading::BusyOn(&[0])
+            } else {
+                Reading::Idle
+            }
+        } else {
+            let s = start_p2_read.load(Ordering::SeqCst);
+            if m < s + 10 {
+                Reading::BusyOn(&[1])
+            } else {
+                Reading::BusyOn(&[0, 1])
+            }
+        }
+    })));
+
+    let target = START_MS + 25 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < target {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("25 simulated minutes pass");
+
+    assert!(w.rig.session().deferred_trial.is_some());
+    assert!(w.rig.session().trial.is_none());
+    assert!(w.outcomes().is_empty());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert_eq!(w.hardware(C1).await, (0, false));
+
+    let current_min = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    start_p2.store(current_min, Ordering::SeqCst);
+    phase2.store(true, Ordering::SeqCst);
+    until(&mut h, |_| {
+        w.rig
+            .consults()
+            .iter()
+            .any(|c| c.reasons == [ConsultReason::TrialPassed])
+    })
+    .await;
+
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Passed), (-5, TrialOutcome::Passed)]
+    );
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    assert_eq!(w.hardware(C1).await, (-5, false));
     h.close().await;
 }

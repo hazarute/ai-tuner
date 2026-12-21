@@ -8,6 +8,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
 
+use super::plan::IdleWait;
 use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
@@ -42,7 +43,7 @@ fn need_of(
         };
     }
     let cores = lacking_cores_of(changes, lacking_cores);
-    let whole = lacking_whole_for(changes, lacking_cores, lacking_whole);
+    let whole = lacking_whole_for(changes, lacking_cores, lacking_whole) || cores.is_empty();
     UseNeed { cores, whole, ms }
 }
 
@@ -421,6 +422,25 @@ impl Executor {
                 || self.deferred_idle_ready())
     }
 
+    /// Acquires an idle hold for an already-idle computer without waiting or
+    /// entering a `BenchFailed` sleep on lock refusal.
+    pub(super) async fn hold_for_idle_test(&mut self, why: &str) -> IdleWait {
+        let Some(gate) = self.gate.clone() else {
+            return IdleWait::Nothing;
+        };
+        if !gate.is_idle() {
+            return IdleWait::TooLong;
+        }
+        match self.inbox.unless_command(gate.hold(why)).await {
+            None => IdleWait::Nothing,
+            Some(Ok(hold)) => IdleWait::Held(hold),
+            Some(Err(e)) => {
+                eprintln!("brain: cannot keep the computer awake: {e}");
+                IdleWait::Failed
+            }
+        }
+    }
+
     /// Takes the trial that was put off up again, from the beginning: it
     /// becomes the pending trial, which the next step applies anew. What
     /// became of the kept values meanwhile decides what it starts from, and
@@ -433,6 +453,9 @@ impl Executor {
                 return Ok(());
             }
         };
+        if self.inbox.is_pending() || !self.deferred_ready() {
+            return Ok(());
+        }
         let idle_test = idle_test_wanted(
             self.deferred_idle_ready(),
             self.deferred_use_ready(),
@@ -497,7 +520,12 @@ impl Executor {
         if self.clear_of_errors(on).await {
             let remaining = self.remaining_lacking(on.trial);
             let whole = on.trial.lacking_whole;
-            self.defer_trial(on, Some(remaining), whole);
+            let lacking_cores = if remaining.is_empty() && whole != Some(true) {
+                on.trial.lacking_cores.clone()
+            } else {
+                Some(remaining)
+            };
+            self.defer_trial(on, lacking_cores, whole);
             self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
             self.revert_trial_candidate().await;
         }
@@ -680,5 +708,20 @@ mod tests {
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));
         assert!(idle_eligible_for(&trial(Some(vec![0]), Some(false))));
         assert!(!idle_eligible_for(&trial(Some(Vec::new()), Some(false))));
+    }
+
+    #[test]
+    fn empty_lacking_cores_still_asks_for_whole_computer_use() {
+        let co_only = [change("cpu.co.core2", -5)];
+        assert_eq!(
+            need_of(&co_only, Some(&[]), Some(false), true, 300_000),
+            UseNeed {
+                cores: Vec::new(),
+                whole: true,
+                ms: 300_000,
+            }
+        );
+        assert!(!use_ready(&[], false, true, 599_999, |_| 600_000));
+        assert!(use_ready(&[], false, true, 600_000, |_| 0));
     }
 }

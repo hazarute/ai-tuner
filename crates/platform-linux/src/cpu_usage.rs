@@ -240,10 +240,19 @@ mod tests {
         let seen = usage.since_last_reading().unwrap().unwrap();
         assert!(near(seen.whole, 0.8), "{seen:?}");
         assert!(near(seen.busiest, 0.8), "{seen:?}");
+        assert!(!seen.cpus.contains_key(&1), "{seen:?}");
+        assert!(near(seen.cpus[&0], 0.8), "{seen:?}");
         // It is back: it has nothing to compare with yet, the first has.
         write_stat(root.path(), (180, 120), &[(100, 100), (100, 100)]);
         let seen = usage.since_last_reading().unwrap().unwrap();
         assert!(near(seen.busiest, 0.2), "{seen:?}");
+        assert!(!seen.cpus.contains_key(&1), "{seen:?}");
+        assert!(near(seen.cpus[&0], 0.2), "{seen:?}");
+        // A CPU with zero delta has no share in `cpus`.
+        write_stat(root.path(), (230, 170), &[(100, 100), (150, 150)]);
+        let seen = usage.since_last_reading().unwrap().unwrap();
+        assert!(!seen.cpus.contains_key(&0), "{seen:?}");
+        assert!(near(seen.cpus[&1], 0.5), "{seen:?}");
     }
 
     #[test]

@@ -213,8 +213,6 @@ impl Executor {
         session.pending_events.clear();
         session.last_consult_ms = now;
         session.next_consult_minutes = review.next_consult_minutes;
-        // The use that was told is spent: the next consultation needs its own.
-        self.use_meter.forget();
 
         if let Some(plan) = revision {
             session.phase_index = plan
@@ -303,6 +301,13 @@ impl Executor {
             session.deferred_trial = None;
             // The test that was asked for was of that trial.
             self.test_now = false;
+        }
+        // The use that was told is spent: the next consultation needs its own.
+        // Keep per-core progress when a deferred trial stays in place.
+        if session.deferred_trial.is_some() {
+            self.use_meter.forget_whole();
+        } else {
+            self.use_meter.forget();
         }
         if !changes.is_empty() {
             let base = changes

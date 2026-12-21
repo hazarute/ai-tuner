@@ -24,7 +24,7 @@ use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
 use crate::pace::USE_TABLE;
-use crate::store::{PendingTrial, Session, co_cores_of, lacking_of};
+use crate::store::{PendingTrial, Session, co_core_of, co_cores_of, lacking_of};
 
 /// How often a trial is begun again after the user came back.
 const MAX_INTERRUPTIONS: u32 = 3;
@@ -110,20 +110,17 @@ fn misses_a_core(
     cores: &[PhysicalCore],
     changes: &[KnobChange],
 ) -> bool {
-    let knob_core = |c: &KnobChange| c.knob.as_str().strip_prefix("cpu.co.core")?.parse().ok();
-    changes.iter().filter_map(knob_core).any(|n: u32| {
-        let meant = test.patterns.iter().any(|p| {
-            let single = !matches!(p.kind, PatternKind::CpuAllCoreHeavy | PatternKind::Idle);
-            single && !matches!(p.core, CoreSelector::One(other) if other != n)
-        });
-        let cpu = first_cpu(cores, n);
-        meant && !runs.iter().any(|r| r.cpu.is_some() && r.cpu == cpu)
-    })
-}
-
-/// The core whose curve-optimizer value `knob` is.
-fn co_core(knob: &KnobId) -> Option<u32> {
-    knob.as_str().strip_prefix("cpu.co.core")?.parse().ok()
+    changes
+        .iter()
+        .filter_map(|c| co_core_of(&c.knob))
+        .any(|n: u32| {
+            let meant = test.patterns.iter().any(|p| {
+                let single = !matches!(p.kind, PatternKind::CpuAllCoreHeavy | PatternKind::Idle);
+                single && !matches!(p.core, CoreSelector::One(other) if other != n)
+            });
+            let cpu = first_cpu(cores, n);
+            meant && !runs.iter().any(|r| r.cpu.is_some() && r.cpu == cpu)
+        })
 }
 
 /// Whether `run` puts a working load on core `n`: a single-core load pinned
@@ -148,7 +145,7 @@ pub(super) fn loads_every_tuned_core(
 ) -> bool {
     changes
         .iter()
-        .filter_map(|change| co_core(&change.knob))
+        .filter_map(|change| co_core_of(&change.knob))
         .all(|n| runs.iter().any(|run| loads_core(run, n, cores)))
 }
 
@@ -202,8 +199,8 @@ pub(super) fn untestable(
     changes
         .iter()
         .filter_map(|change| {
-            let core =
-                co_core(&change.knob).filter(|_| test_mode == TestMode::IdleOnly || per_core_use);
+            let core = co_core_of(&change.knob)
+                .filter(|_| test_mode == TestMode::IdleOnly || per_core_use);
             let reason = if monitoring && !phase.knobs.contains(&change.knob) {
                 RejectReason::AnotherPhase
             } else if core.is_some_and(|n| first_cpu(cores, n).is_none()) {
@@ -308,7 +305,7 @@ impl Executor {
         trial
             .changes
             .iter()
-            .filter(|c| co_core(&c.knob).is_none_or(|n| lacking.contains(&n)))
+            .filter(|c| co_core_of(&c.knob).is_none_or(|n| lacking.contains(&n)))
             .cloned()
             .collect()
     }
@@ -414,7 +411,7 @@ impl Executor {
         if self.test_now && session.test_mode != TestMode::IdleOnly {
             // Every tuned core gets a working load: a light one on a core that
             // the phase leaves out.
-            for core in changes.iter().filter_map(|c| co_core(&c.knob)) {
+            for core in changes.iter().filter_map(|c| co_core_of(&c.knob)) {
                 if runs.iter().any(|run| loads_core(run, core, &self.cores)) {
                     continue;
                 }
@@ -558,7 +555,7 @@ impl Executor {
                 let refused = tested_changes
                     .iter()
                     .filter(|c| {
-                        co_core(&c.knob)
+                        co_core_of(&c.knob)
                             .is_some_and(|n| !runs.iter().any(|r| loads_core(r, n, &self.cores)))
                     })
                     .map(|c| refusal(c, RejectReason::NoLoadOnCore))
@@ -571,12 +568,13 @@ impl Executor {
         let hold = if gated {
             // In an idle test we never wait for the user to leave; while
             // monitoring in idle-only mode a long wait must not block checks.
-            let limit = if idle_test {
-                Some(Duration::ZERO)
+            let wait = if idle_test {
+                self.hold_for_idle_test("testing a candidate").await
             } else {
-                monitoring.then_some(self.cfg.monitor_interval)
+                let limit = monitoring.then_some(self.cfg.monitor_interval);
+                self.wait_for_idle("testing a candidate", limit).await
             };
-            let hold = match self.wait_for_idle("testing a candidate", limit).await {
+            let hold = match wait {
                 IdleWait::Held(hold) => hold,
                 IdleWait::Nothing => return Ok(()),
                 IdleWait::TooLong | IdleWait::Failed if idle_test => {

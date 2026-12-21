@@ -163,14 +163,18 @@ impl UseMeter {
     /// Whether per-physical-core use can be told right now.
     /// One failed reading does not drop it; only [`UseMeter::unreadable`] does.
     pub(super) fn per_core_measurable(&self) -> bool {
-        !self.unreadable()
-            && !self.cpu_to_core.is_empty()
-            && self.state().has_cpu_shares == Some(true)
+        let state = self.state();
+        let unreadable = self.source.is_none()
+            || state.failed_in_a_row >= USE_TABLE.unreadable_after_failed_reads;
+        !unreadable && !self.cpu_to_core.is_empty() && state.has_cpu_shares == Some(true)
     }
 
     /// Whether it is already settled whether the source reports per-CPU shares.
     pub(super) fn per_core_known(&self) -> bool {
-        self.unreadable() || self.cpu_to_core.is_empty() || self.state().has_cpu_shares.is_some()
+        let state = self.state();
+        let unreadable = self.source.is_none()
+            || state.failed_in_a_row >= USE_TABLE.unreadable_after_failed_reads;
+        unreadable || self.cpu_to_core.is_empty() || state.has_cpu_shares.is_some()
     }
 
     /// Whether the source cannot be read for good: there is none, or its
@@ -203,6 +207,14 @@ impl UseMeter {
         let mut state = self.state();
         state.busy_ms = 0;
         state.core_busy_ms.clear();
+        state.read_ms = 0;
+    }
+
+    /// Resets whole-computer busy time for the next consultation while keeping
+    /// per-core progress for a deferred trial that stays in place.
+    pub(super) fn forget_whole(&self) {
+        let mut state = self.state();
+        state.busy_ms = 0;
         state.read_ms = 0;
     }
 
@@ -1095,5 +1107,79 @@ mod tests {
         meter.end(&clock);
         assert!(meter.unreadable());
         assert!(!meter.per_core_measurable());
+    }
+
+    #[tokio::test]
+    async fn smt_siblings_on_same_core_count_once_per_stretch() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![Ok(None), reading_cpus(0.5, 0.9, &[(0, 0.9), (2, 0.9)])],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+        assert_eq!(meter.core_busy_ms(1), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_logical_cpu_is_ignored() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading_cpus(0.5, 0.9, &[(99, 0.9)])]);
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.core_busy_ms(0), 0);
+        assert_eq!(meter.core_busy_ms(1), 0);
+        assert_eq!(meter.core_busy_ms(99), 0);
+    }
+
+    #[test]
+    fn empty_wake_cores_never_reach() {
+        let meter = UseMeter::new(None);
+        assert!(
+            !Wake::Cores {
+                cores: Vec::new(),
+                ms: 0,
+            }
+            .reached(&meter)
+        );
+        assert!(
+            !Wake::CoresAndWhole {
+                cores: Vec::new(),
+                ms: 0,
+            }
+            .reached(&meter)
+        );
+    }
+
+    #[tokio::test]
+    async fn during_on_whole_only_source_leaves_core_minutes_empty() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(&clock, vec![Ok(None), reading(0.9, 0.9)]);
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        let (_, spent) = meter
+            .during(&clock, false, MINUTE, &[0, 1], async {
+                clock.advance(MINUTE);
+            })
+            .await;
+        assert_eq!(spent.busy_minutes, Some(1));
+        assert!(spent.core_minutes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forget_whole_resets_whole_busy_time_but_keeps_core_busy_time() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![Ok(None), reading_cpus(0.5, 0.9, &[(0, 0.9), (1, 0.0)])],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.busy_ms(), 60_000);
+        assert_eq!(meter.core_busy_ms(0), 60_000);
+
+        meter.forget_whole();
+        assert_eq!(meter.busy_ms(), 0);
+        assert_eq!(meter.core_busy_ms(0), 60_000);
     }
 }
