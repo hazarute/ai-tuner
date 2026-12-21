@@ -1020,6 +1020,8 @@ fn saved_values_a_module_cannot_judge_yet_are_retried() {
 
     assert_eq!(h.reapply(Instant::now(), false), ReapplyOutcome::RetryLater);
     assert_eq!(other.writes.load(Ordering::SeqCst), writes);
+    // The other hardware does not wait for it.
+    assert_eq!(cpu.value.load(Ordering::SeqCst), -5);
     assert_eq!((lkg(&h, CPU_KNOB), lkg(&h, OTHER_KNOB)), (-5, -3));
     assert_eq!(saved_lkg(&board), saved);
     let kinds = kinds(&h);
