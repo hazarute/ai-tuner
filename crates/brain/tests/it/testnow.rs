@@ -602,6 +602,7 @@ async fn a_saved_normal_use_trial_on_a_core_the_layout_lacks_is_refused_before_t
     let h = w.rig.spawn(parts);
     // The model ends the phase in its answer to the refusal and is asked again
     // about the next one: waiting for that call shows the refusal is told once.
+    // The wait relies on the fake model's default answer ending the phase.
     wait_until("the consultation after the refusal", || {
         w.rig.consults().len() >= 2
     })

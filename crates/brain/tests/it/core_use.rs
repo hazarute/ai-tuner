@@ -1720,6 +1720,41 @@ async fn after_a_cut_idle_test_the_status_says_it_is_tested_again_once_you_retur
 }
 
 #[tokio::test]
+async fn an_idle_test_cut_by_closing_is_not_promised_again_at_once() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+
+    // The user is still away when the brain is closed.
+    let status = h.status.clone();
+    h.close().await;
+
+    let last = status.borrow().clone();
+    assert_eq!(last.waiting, Some(WaitReason::TrialNeedsUse), "{last:?}");
+    assert!(!last.idle_test_for_trial, "status: {last:?}");
+    assert!(w.rig.session().deferred_trial.is_some());
+}
+
+#[tokio::test]
 async fn a_trial_owing_whole_computer_use_is_promised_no_idle_test() {
     // A deferred trial still owing whole-computer use gets no idle test, and
     // with no idle test cut short nothing is promised after a return either.
