@@ -834,7 +834,7 @@ mod tests {
         let (fake, handle) = FakeSmu::new();
         let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
         // As measured: the BIOS limit of 1000 is not a whole number either.
-        handle.set_pm_limit(layout.ppt_limit, 1000.000_06);
+        handle.set_pm_limit(layout.ppt_limit, 1_000.000_06);
         let mut module =
             RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).unwrap();
         let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
