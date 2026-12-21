@@ -46,9 +46,13 @@ impl Executor {
         {
             wait = wait.min(self.cfg.hwd_retry);
         }
-        self.sleep(wait).await;
+        let woke = self.sleep_held(wait).await;
         if self.inbox.is_pending() {
             return;
+        }
+        if woke {
+            // The use is there: the status stops saying it was missing.
+            self.publish(Stage::Monitoring, None);
         }
         self.monitor_check().await;
         self.note_scheduled();

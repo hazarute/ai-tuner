@@ -5,6 +5,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason};
 use aituner_schema::{PatternKind, Stage, TestMode, WaitReason};
 
+use super::usage::Counted;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{CancelToken, Interrupt};
 use crate::pace::wait_minutes;
@@ -160,6 +161,13 @@ impl Executor {
         self.save();
     }
 
+    /// Records the window of an observation with the use that was counted
+    /// since `before`.
+    fn keep_observation(&self, seen: &mut crate::bench::Observation, before: Counted) {
+        seen.window.busy_minutes = self.use_meter.counted().busy_minutes_since(before);
+        self.record_window(&seen.window);
+    }
+
     /// Waits for the next look, or for the consultation if it is due before.
     /// In normal use the wait is an observation of the computer as it is,
     /// one run for every slice of the interval the model asked for, and the
@@ -199,33 +207,49 @@ impl Executor {
             run.load = false;
             let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
             let before = meter.counted();
-            // The use is counted for as long as the run takes.
+            let token = CancelToken::new();
+            let wake = self.wake_for_use();
+            // The use is counted for as long as the run takes; when the wait
+            // is for use and enough has come, the run ends there.
             let seen = self
                 .inbox
                 .unless_command(async {
-                    let (seen, ()) = tokio::join!(
-                        self.bench.run(&run, CancelToken::new()),
-                        meter.sleep(clock.as_ref(), left)
-                    );
-                    seen
+                    let sampling = async {
+                        let woke = match wake {
+                            Some(need) => meter.sleep_until_used(clock.as_ref(), left, need).await,
+                            None => {
+                                meter.sleep(clock.as_ref(), left).await;
+                                false
+                            }
+                        };
+                        if woke {
+                            token.cancel(Interrupt::Stopped);
+                        }
+                        woke
+                    };
+                    let (seen, woke) = tokio::join!(self.bench.run(&run, token.clone()), sampling);
+                    (seen, woke)
                 })
                 .await;
-            match seen {
+            let woke = seen.as_ref().is_some_and(|(_, woke)| *woke);
+            match seen.map(|(seen, _)| seen) {
                 None => return Ok(()),
                 Some(Ok(mut seen)) => match seen.interrupted {
-                    None => {
-                        seen.window.busy_minutes = meter.counted().busy_minutes_since(before);
-                        self.record_window(&seen.window);
-                    }
                     Some(Interrupt::Crashed) => return Err(MachineCrashed),
+                    // Cut short by our own wake, what was seen is a window.
+                    Some(Interrupt::Stopped) if woke => self.keep_observation(&mut seen, before),
+                    None => self.keep_observation(&mut seen, before),
                     Some(_) => {}
                 },
                 Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
             }
+            if woke {
+                self.publish(Stage::Testing, None);
+            }
         }
         // A bench that came back early leaves the rest to be waited out.
         if let Some(left) = self.until_look() {
-            self.sleep(left).await;
+            self.sleep_held(left).await;
         }
         Ok(())
     }

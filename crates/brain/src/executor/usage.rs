@@ -153,7 +153,14 @@ impl UseMeter {
     /// or forward meanwhile: it is the sum of the sleeps. The wall clock only
     /// measures the stretches, to leave out one that held a sleep of the
     /// computer.
-    async fn sleep_in_stretches(&self, clock: &dyn Clock, delay: Duration) {
+    /// With `wake_at_ms`, it ends as soon as that much busy time has come
+    /// together, and says so.
+    async fn sleep_in_stretches(
+        &self,
+        clock: &dyn Clock,
+        delay: Duration,
+        wake_at_ms: Option<u64>,
+    ) -> bool {
         let period = Duration::from_secs(USE_TABLE.sample_seconds);
         let mut left = delay;
         loop {
@@ -161,8 +168,11 @@ impl UseMeter {
             clock.sleep(slice).await;
             left -= slice;
             self.end(clock);
+            if wake_at_ms.is_some_and(|need| self.busy_ms() >= need) {
+                return true;
+            }
             if left.is_zero() {
-                return;
+                return false;
             }
         }
     }
@@ -172,7 +182,21 @@ impl UseMeter {
     /// counted.
     pub(super) async fn sleep(&self, clock: &dyn Clock, delay: Duration) {
         self.begin(clock);
-        self.sleep_in_stretches(clock, delay).await;
+        self.sleep_in_stretches(clock, delay, None).await;
+    }
+
+    /// [`UseMeter::sleep`], which ends early, with `true`, as soon as
+    /// `wake_at_ms` of busy time have come together since the last
+    /// consultation.
+    pub(super) async fn sleep_until_used(
+        &self,
+        clock: &dyn Clock,
+        delay: Duration,
+        wake_at_ms: u64,
+    ) -> bool {
+        self.begin(clock);
+        self.sleep_in_stretches(clock, delay, Some(wake_at_ms))
+            .await
     }
 
     /// Sees `run`, which watches the computer for `duration` without a load
@@ -191,14 +215,14 @@ impl UseMeter {
         }
         let before = self.counted();
         self.begin(clock);
-        let sampling = self.sleep_in_stretches(clock, duration);
+        let sampling = self.sleep_in_stretches(clock, duration, None);
         tokio::pin!(run, sampling);
         let mut sampled = false;
         let out = loop {
             tokio::select! {
                 biased;
                 out = &mut run => break out,
-                () = &mut sampling, if !sampled => sampled = true,
+                _ = &mut sampling, if !sampled => sampled = true,
             }
         };
         // The stretch that was under way when the run ended.
@@ -215,6 +239,27 @@ impl Executor {
         self.inbox
             .unless_command(meter.sleep(clock.as_ref(), delay))
             .await;
+    }
+
+    /// Like [`Executor::sleep`], but while a consultation waits for use it
+    /// ends as soon as the use is there. `true` then.
+    pub(super) async fn sleep_held(&mut self, delay: Duration) -> bool {
+        let Some(need) = self.wake_for_use() else {
+            self.sleep(delay).await;
+            return false;
+        };
+        let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+        self.inbox
+            .unless_command(meter.sleep_until_used(clock.as_ref(), delay, need))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The busy time that ends the wait of a consultation that is held for
+    /// lack of use; `None` when none is.
+    pub(super) fn wake_for_use(&self) -> Option<u64> {
+        self.held_for_use()
+            .then(|| u64::from(USE_TABLE.busy_minutes_needed) * 60_000)
     }
 
     /// Whether the computer is used enough to ask the model about it again:

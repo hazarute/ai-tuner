@@ -207,7 +207,7 @@ async fn use_that_is_enough_is_asked_when_the_pace_allows() {
 #[tokio::test]
 async fn use_in_short_pieces_adds_up() {
     // Two busy minutes in every ten: six by the time the pace allows the
-    // next consultation, twelve by the look after it.
+    // next consultation, and the tenth comes a little before the look after.
     let pieces = |rig: &Rig| {
         FakeUse::new(&rig.clock, |minute| {
             if minute % 10 < 2 {
@@ -218,7 +218,9 @@ async fn use_in_short_pieces_adds_up() {
         })
     };
     let offsets = a_day(ConsultPace::Gradual, Some(&pieces)).await;
-    assert_eq!(offsets[..2], [0, 60], "{offsets:?}");
+    // The tenth busy minute comes before the look at minute 60, and the
+    // model is asked then.
+    assert!((40..60).contains(&offsets[1]), "{offsets:?}");
 }
 
 #[tokio::test]
@@ -585,7 +587,9 @@ async fn the_model_is_told_observations_of_normal_use_with_their_busy_minutes() 
         .iter()
         .map(|w| (observation(w).minutes, observation(w).busy_minutes))
         .collect();
-    assert_eq!(seen, [(30, Some(6)), (30, Some(6))]);
+    // The second half hour was cut short by the tenth busy minute, which
+    // is when the model is asked.
+    assert_eq!(seen, [(30, Some(6)), (30, Some(4))]);
     // As the model reads it: no pattern, no iterations, no load.
     let request = rig.model.requests().last().unwrap().messages[1]
         .content
@@ -731,5 +735,90 @@ async fn the_windows_of_a_trial_and_of_the_baseline_carry_the_busy_minutes() {
         if let (Some(Reading::Idle), Some(busy)) = (reading, busy) {
             assert_eq!(busy, 0, "{label}");
         }
+    }
+}
+
+#[tokio::test]
+async fn the_status_stops_saying_not_enough_use_as_soon_as_enough_use_has_come() {
+    // Idle for the first 100 minutes, used from then on: ten busy minutes
+    // are there at minute 110, which is between two looks.
+    for monitoring in [false, true] {
+        let asked = Asked::default();
+        let (rig, hwd, mut parts) = rig_asking(&asked, ConsultPace::Gradual).await;
+        if monitoring {
+            saved_over(&rig, &hwd, &[C0], true).await;
+        }
+        let watched: Arc<Mutex<Option<tokio::sync::watch::Receiver<aituner_schema::BrainStatus>>>> =
+            Arc::default();
+        // What the status said at every reading after enough use came.
+        let said: Arc<Mutex<Vec<Said>>> = Arc::default();
+        let (looking, noted) = (watched.clone(), said.clone());
+        let source = FakeUse::new(&rig.clock, |minute| {
+            if minute < 100 {
+                Reading::Idle
+            } else {
+                Reading::Busy
+            }
+        });
+        let clock = rig.clock.clone();
+        let hook: Arc<dyn CpuUsage> = Arc::new(Watching {
+            inner: source,
+            note: Box::new(move || {
+                let minute = (clock.now_unix_ms() - START_MS) / MINUTE;
+                if let Some(status) = &*looking.lock().unwrap() {
+                    noted
+                        .lock()
+                        .unwrap()
+                        .push((minute, status.borrow().waiting));
+                }
+            }),
+        });
+        parts.cpu_use = Some(hook);
+        let h = rig.spawn(parts);
+        *watched.lock().unwrap() = Some(h.status.clone());
+        if !monitoring {
+            h.send(START).await;
+        }
+        run_to(&h, START_MS, 150).await;
+        h.close().await;
+
+        let said = said.lock().unwrap().clone();
+        let late: Vec<_> = said
+            .iter()
+            .filter(|(minute, why)| *minute > 112 && *why == Some(WaitReason::NotEnoughUse))
+            .collect();
+        // Held before, and not after.
+        assert!(
+            said.iter()
+                .any(|(minute, why)| *minute < 100 && *why == Some(WaitReason::NotEnoughUse)),
+            "monitoring {monitoring}: {said:?}"
+        );
+        assert!(late.is_empty(), "monitoring {monitoring}: {late:?}");
+        // And the model was told as soon as the use was there.
+        let times = asked.times.lock().unwrap().clone();
+        let told = times
+            .iter()
+            .map(|t| (t - START_MS) / MINUTE)
+            .find(|minute| *minute >= 100);
+        assert!(
+            told.is_some_and(|minute| (110..=112).contains(&minute)),
+            "monitoring {monitoring}: {told:?}"
+        );
+    }
+}
+
+/// The minute of a reading, and what the status said then.
+type Said = (u64, Option<WaitReason>);
+
+/// A source of use that says what the status is whenever it is read.
+struct Watching {
+    inner: Arc<FakeUse>,
+    note: Box<dyn Fn() + Send + Sync>,
+}
+
+impl CpuUsage for Watching {
+    fn since_last_reading(&self) -> Result<Option<CpuUtilisation>, PlatformError> {
+        (self.note)();
+        self.inner.since_last_reading()
     }
 }
