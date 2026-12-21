@@ -533,6 +533,7 @@ async fn an_awake_lock_refusal_puts_the_idle_test_back_until_the_user_is_seen() 
             && s.deferred_trial.is_some()
             && s.trial.is_none()
             && h.status.borrow().waiting == Some(WaitReason::TrialNeedsUse)
+            && h.status.borrow().idle_test_after_return
     })
     .await;
     assert!(w.bench.runs(true).is_empty());
@@ -544,12 +545,11 @@ async fn an_awake_lock_refusal_puts_the_idle_test_back_until_the_user_is_seen() 
     assert!(w.bench.runs(true).is_empty());
     assert_eq!(awake.inner.taken(), 0);
 
-    // User becomes Active and a step runs to clear the re-arm before Idle again.
-    let obs_at_active = w.bench.runs(false).len();
+    // The user is there until the brain has seen them. A run that starts is no
+    // sign of that: the step it belongs to may have looked before they came.
     user.set(Activity::Active);
-    let bench = w.bench.clone();
-    wait_until("step runs while user is active", || {
-        bench.runs(false).len() > obs_at_active
+    until(&mut h, |s| {
+        !s.idle_test_after_return && s.idle_test_for_trial
     })
     .await;
     user.set(IDLE);

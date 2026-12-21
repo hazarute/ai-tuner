@@ -682,6 +682,12 @@ async fn the_recheck_goes_on_while_the_model_is_refused() {
     k.until_cleared(&mut h).await;
 
     assert_eq!(shape(&runs), [(LIGHT, Some(3)), (HEAVY, None)]);
+    // The save that clears the flag comes before the step that says why the
+    // model is not asked.
+    until(&mut h, |_| {
+        k.rig.session().waiting == Some(WaitReason::ProviderRefused)
+    })
+    .await;
     // The consultation it did not make is still to be made.
     assert!(
         k.rig
@@ -689,7 +695,6 @@ async fn the_recheck_goes_on_while_the_model_is_refused() {
             .pending_reasons
             .contains(&ConsultReason::TrialPassed)
     );
-    assert_eq!(k.rig.session().waiting, Some(WaitReason::ProviderRefused));
 }
 
 #[tokio::test]

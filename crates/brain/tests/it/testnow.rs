@@ -600,15 +600,25 @@ async fn a_saved_normal_use_trial_on_a_core_the_layout_lacks_is_refused_before_t
     let counting = Arc::new(CountingHwd::new(parts.hwd));
     parts.hwd = counting.clone();
     let h = w.rig.spawn(parts);
-    wait_until("the refusal consultation", || !w.rig.consults().is_empty()).await;
+    // The model ends the phase in its answer to the refusal and is asked again
+    // about the next one: waiting for that call shows the refusal is told once.
+    wait_until("the consultation after the refusal", || {
+        w.rig.consults().len() >= 2
+    })
+    .await;
     h.close().await;
 
     assert_eq!(counting.count("apply_candidate"), 0);
     assert!(w.outcomes().is_empty());
-    assert_eq!(w.rig.consults().len(), 1);
-    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Rejected]);
+    let consults = w.rig.consults();
+    let refusals = consults
+        .iter()
+        .filter(|c| c.reasons.contains(&ConsultReason::Rejected) || !c.rejections.is_empty())
+        .count();
+    assert_eq!(refusals, 1, "{consults:?}");
+    assert_eq!(consults[0].reasons, [ConsultReason::Rejected]);
     assert_eq!(
-        w.rig.consults()[0].rejections,
+        consults[0].rejections,
         [aituner_ai::Rejected::Action {
             knob: C3.parse().unwrap(),
             value: -5,
