@@ -19,8 +19,9 @@ const PM_POLL_PAUSE: Duration = Duration::from_millis(100);
 const PM_POLL_ATTEMPTS: usize = 10;
 /// How far a PM table limit may be off a whole number and still mean it. The
 /// SMU turns milliwatts and milliamperes into 32-bit floats, so a limit of
-/// 1000 reads as 1000.00006.
-const PM_ROUNDING: f64 = 0.001;
+/// 1000 reads as 1000.00006. Stays below 0.001, the smallest step a command
+/// can carry: a limit that much lower is another limit.
+const PM_ROUNDING: f64 = 0.0005;
 const THERMAL_LIMIT_C: f64 = 97.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,6 +851,7 @@ mod tests {
         for (raw, read) in [
             (119.999_99, 120),
             (120.000_01, 120),
+            (88.999, 88),
             (119.99, 119),
             (120.6, 120),
         ] {
@@ -859,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_limit_further_off_than_rounding_does_not_confirm_a_write() {
-        for raw in [119.99, 120.01] {
+        for raw in [119.99, 119.999, 120.001, 120.01] {
             let (fake, handle) = FakeSmu::new();
             let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
             handle.set_pm_limit(layout.ppt_limit, raw);
