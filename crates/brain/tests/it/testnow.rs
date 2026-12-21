@@ -529,3 +529,51 @@ async fn test_now_adds_a_light_load_on_every_tuned_core_the_phase_does_not_load(
     assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_deferred_trial_that_has_nothing_left_to_try_does_not_leave_a_stale_waiting_flag() {
+    // The value was kept by other means while the trial was put off, so
+    // test-now finds nothing to try. The status must say so at once: the
+    // next look at the daemon, which follows, already sees no trial waiting.
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    {
+        let mut core = w.hwd.hwd.lock().await;
+        let change = [aituner_schema::KnobChange {
+            knob: C0.parse().unwrap(),
+            value: -5,
+        }];
+        core.apply_candidate(&change, std::time::Instant::now())
+            .unwrap();
+        core.promote_candidate(std::time::Instant::now()).unwrap();
+    }
+    let mut parts = w.parts(Some(idle()));
+    let counting = Arc::new(CountingHwd::new(parts.hwd.clone()));
+    parts.hwd = counting.clone();
+    let h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    // What the status said at every look at the daemon after the request.
+    let seen: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (status, record, on) = (h.status.clone(), seen.clone(), armed.clone());
+    counting.on_call(
+        "status",
+        Box::new(move || {
+            if on.load(Ordering::SeqCst) {
+                record.lock().unwrap().push(status.borrow().trial_waits);
+            }
+        }),
+    );
+    armed.store(true, Ordering::SeqCst);
+    h.send(Command::TestNow).await;
+    let looks = seen.clone();
+    wait_until("the daemon was looked at twice", || {
+        looks.lock().unwrap().len() >= 2
+    })
+    .await;
+
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen[1], "{seen:?}");
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.rig.session().deferred_trial.is_none());
+    h.close().await;
+}

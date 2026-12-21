@@ -251,6 +251,8 @@ impl Executor {
             session.done_knobs.contains(&change.knob) || kept(&change.knob) == Some(change.value)
         });
         if nothing_to_try || trial.changes.iter().any(|c| kept(&c.knob).is_none()) {
+            // Gone: the status must not go on saying a trial waits.
+            self.publish(Stage::Testing, None);
             return Ok(());
         }
         trial.base = trial
