@@ -42,6 +42,7 @@ struct FakeState {
     pm_version: u32,
     pm_bytes: Vec<u8>,
     frozen_pm: Option<(usize, PmTable)>,
+    empty_pm_reads: usize,
     smn: BTreeMap<u32, u32>,
     smn_sequences: BTreeMap<u32, VecDeque<u32>>,
     tctl_c: f64,
@@ -131,6 +132,7 @@ impl FakeSmu {
             pm_version,
             pm_bytes,
             frozen_pm: None,
+            empty_pm_reads: 0,
             smn,
             smn_sequences: BTreeMap::new(),
             tctl_c: 45.0,
@@ -241,6 +243,17 @@ impl FakeSmuHandle {
         } else {
             st.forced_ok_slots.remove(&(ccd, slot));
         }
+    }
+
+    /// Makes the next `count` PM table reads come back empty, as the driver
+    /// does when its transfer command fails.
+    pub fn empty_pm_reads(&self, count: usize) {
+        lock(&self.state).empty_pm_reads = count;
+    }
+
+    /// Cuts or pads the PM table to `len` bytes.
+    pub fn set_pm_len(&self, len: usize) {
+        lock(&self.state).pm_bytes.resize(len, 0);
     }
 
     /// Snapshots the current PM table and returns that snapshot for the next `count` reads.
@@ -429,6 +442,23 @@ impl Backend for FakeSmu {
             return Err(AccessError::NotPresent("fake SMU not present".into()));
         }
         st.log.push(SmuCall::PmTable);
+        // Reading the table takes a transfer command through the mailbox: a
+        // busy or timed-out SMU leaves the driver with nothing to hand out.
+        let st = &mut *st;
+        if let Some(left) = [
+            &mut st.busy_remaining,
+            &mut st.timeout_remaining,
+            &mut st.empty_pm_reads,
+        ]
+        .into_iter()
+        .find(|left| **left > 0)
+        {
+            *left -= 1;
+            return Ok(PmTable {
+                version: st.pm_version,
+                bytes: Vec::new(),
+            });
+        }
         if let Some((remaining, snap)) = st.frozen_pm.take() {
             if remaining > 1 {
                 st.frozen_pm = Some((remaining - 1, snap.clone()));

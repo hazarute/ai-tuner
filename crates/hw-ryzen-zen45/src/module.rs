@@ -279,12 +279,22 @@ fn read_boost(backend: &mut dyn Backend) -> Result<i32, HwError> {
     Ok(val)
 }
 
+/// The driver hands out an empty table when its transfer command fails: that
+/// is an SMU not ready, while any other wrong length is an error.
+fn read_pm_table(backend: &mut dyn Backend) -> Result<PmTable, HwError> {
+    let pm = backend.pm_table().map_err(map_access_error)?;
+    if pm.bytes.is_empty() {
+        return Err(HwError::NotReady("PM table read as empty".into()));
+    }
+    Ok(pm)
+}
+
 fn read_raw_pm_for_kind(
     backend: &mut dyn Backend,
     family: Family,
     kind: PmKnobKind,
 ) -> Result<f32, HwError> {
-    let pm = backend.pm_table().map_err(map_access_error)?;
+    let pm = read_pm_table(backend)?;
     let layout = PmLayout::for_version(family, pm.version).ok_or_else(|| {
         HwError::Device(format!("unsupported PM table version {:#010x}", pm.version))
     })?;
@@ -424,17 +434,48 @@ fn probe_co(
     Ok(entries)
 }
 
+/// What the module start learns from the PM table.
+enum PmStart {
+    /// A table of a verified version.
+    Read(PmTable, PmLayout),
+    /// The version is verified, but the table stayed empty: the knobs are
+    /// offered and their reads answer not ready, for the daemon's own retry.
+    Unfilled,
+    /// No PM knob is offered.
+    Closed,
+}
+
 fn validated_pm_snapshot(
     backend: &mut dyn Backend,
+    budget: &mut ReadyBudget,
     family: Family,
     verified: Verified,
-) -> Option<(PmTable, PmLayout)> {
-    let pm = backend.pm_table().ok()?;
-    if !verified.pm_versions.contains(&pm.version) {
-        return None;
+) -> PmStart {
+    let layout_of = |version: u32| {
+        verified
+            .pm_versions
+            .contains(&version)
+            .then(|| PmLayout::for_version(family, version))
+            .flatten()
+    };
+    // Only a table of a verified version is worth waiting for.
+    let mut unfilled = false;
+    let read = wait_until_ready(backend, budget, |b| {
+        let pm = b.pm_table().map_err(map_access_error)?;
+        unfilled = pm.bytes.is_empty() && layout_of(pm.version).is_some();
+        if unfilled {
+            return Err(HwError::NotReady("PM table read as empty".into()));
+        }
+        Ok(pm)
+    });
+    match read {
+        Ok(pm) => match layout_of(pm.version) {
+            Some(layout) => PmStart::Read(pm, layout),
+            None => PmStart::Closed,
+        },
+        Err(HwError::NotReady(_)) if unfilled => PmStart::Unfilled,
+        Err(_) => PmStart::Closed,
     }
-    let layout = PmLayout::for_version(family, pm.version)?;
-    Some((pm, layout))
 }
 
 /// Hardware module driving an AMD Ryzen Zen 4 / Zen 5 CPU via a [`Backend`].
@@ -557,56 +598,61 @@ impl RyzenModule {
             closed_families.push("boost (unreadable or out of range)");
         }
 
-        let pm_snap = if verified.power_limits || verified.temp_limit {
-            validated_pm_snapshot(&mut *backend, family, verified)
+        let pm_start = if verified.power_limits || verified.temp_limit {
+            validated_pm_snapshot(&mut *backend, &mut budget, family, verified)
         } else {
-            None
+            PmStart::Closed
+        };
+
+        // What a start read says whether a knob can be offered; without a
+        // read the daemon's own reads decide.
+        let offered = |def: &PmKnobDef| match &pm_start {
+            PmStart::Read(pm, layout) => def
+                .kind
+                .read(layout, &pm.bytes)
+                .ok()
+                .and_then(|raw| floor_pm_limit(raw).ok())
+                .is_some_and(|val| (def.hw_min..=def.hw_max).contains(&val)),
+            PmStart::Unfilled => true,
+            PmStart::Closed => false,
         };
 
         if !verified.power_limits {
             closed_families.push("power_limits (unverified)");
-        } else if let Some((ref pm, ref layout)) = pm_snap {
+        } else if matches!(pm_start, PmStart::Closed) {
+            closed_families.push("power_limits (PM version unverified or unreadable)");
+        } else {
             let mut exposed_any = false;
             for def in PM_KNOB_DEFS
                 .iter()
                 .filter(|d| d.kind != PmKnobKind::TempLimit)
             {
-                if let Ok(raw) = def.kind.read(layout, &pm.bytes)
-                    && let Ok(val) = floor_pm_limit(raw)
-                    && (def.hw_min..=def.hw_max).contains(&val)
-                {
-                    let kid = parse_knob_id(def.id);
+                if offered(def) {
                     knobs.push(pm_spec(def));
-                    pm_knobs.insert(kid, def);
+                    pm_knobs.insert(parse_knob_id(def.id), def);
                     exposed_any = true;
                 }
             }
             if !exposed_any {
                 closed_families.push("power_limits (unreadable or out of range)");
             }
-        } else {
-            closed_families.push("power_limits (PM version unverified or unreadable)");
         }
 
         if !verified.temp_limit {
             closed_families.push("temp_limit (unverified)");
-        } else if let Some((ref pm, ref layout)) = pm_snap {
+        } else if matches!(pm_start, PmStart::Closed) {
+            closed_families.push("temp_limit (PM version unverified or unreadable)");
+        } else {
             let def = PM_KNOB_DEFS
                 .iter()
                 .find(|d| d.kind == PmKnobKind::TempLimit)
                 .expect("temp limit def");
-            if let Ok(raw) = def.kind.read(layout, &pm.bytes)
-                && let Ok(val) = floor_pm_limit(raw)
-                && (def.hw_min..=def.hw_max).contains(&val)
-            {
-                let kid = parse_knob_id(def.id);
+            if offered(def) {
                 knobs.push(pm_spec(def));
-                pm_knobs.insert(kid, def);
+                pm_knobs.insert(parse_knob_id(def.id), def);
             } else {
                 closed_families.push("temp_limit (unreadable or out of range)");
             }
-        } else {
-            closed_families.push("temp_limit (PM version unverified or unreadable)");
         }
 
         if !closed_families.is_empty() {
@@ -1163,6 +1209,57 @@ mod tests {
             expected.push("cpu.boost_limit_mhz".to_owned());
             assert_eq!(knob_ids(&module), expected, "{version:#010x}");
         }
+    }
+
+    #[test]
+    fn construction_waits_for_a_pm_table_that_comes_back_empty() {
+        let (fake, handle) = FakeSmu::new();
+        handle.empty_pm_reads(3);
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(ready_waits(&handle), 3);
+        assert_eq!(knob_ids(&module).len(), 13, "{:?}", knob_ids(&module));
+    }
+
+    #[test]
+    fn a_pm_table_that_stays_empty_is_waited_for_in_bounded_time_and_is_not_ready() {
+        let (fake, handle) = FakeSmu::new();
+        handle.empty_pm_reads(usize::MAX);
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(ready_waits(&handle), smu::READY_WAIT_ATTEMPTS);
+        assert_eq!(knob_ids(&module).len(), 13, "{:?}", knob_ids(&module));
+        for limit in ["cpu.ppt_w", "cpu.tdc_a", "cpu.edc_a", "cpu.temp_limit_c"] {
+            let id = KnobId::try_from(limit).unwrap();
+            let read = module.read_knob(&id);
+            assert!(matches!(read, Err(HwError::NotReady(_))), "{read:?}");
+            let write = module.write_knob(&id, 90);
+            assert!(matches!(write, Err(HwError::NotReady(_))), "{write:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_pm_table_of_an_unmeasured_version_is_not_waited_for() {
+        let (fake, handle) = FakeSmu::new();
+        handle.set_pm_version(0x00621101);
+        handle.empty_pm_reads(usize::MAX);
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(ready_waits(&handle), 0);
+        assert_eq!(knob_ids(&module).len(), 9);
+    }
+
+    #[test]
+    fn a_short_pm_table_is_an_error() {
+        let (fake, handle) = FakeSmu::new();
+        let mut module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        handle.set_pm_len(16);
+        let id = KnobId::try_from("cpu.temp_limit_c").unwrap();
+        let read = module.read_knob(&id);
+        assert!(matches!(read, Err(HwError::Device(_))), "{read:?}");
+
+        let (fake, handle) = FakeSmu::new();
+        handle.set_pm_len(16);
+        let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+        assert_eq!(ready_waits(&handle), 0);
+        assert_eq!(knob_ids(&module).len(), 9);
     }
 
     #[test]

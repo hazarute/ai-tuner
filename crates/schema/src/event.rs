@@ -123,8 +123,9 @@ pub enum EventKind {
     RestartNeeded {
         reason: String,
     },
-    /// BIOS lowered a `never_above_factory` knob below the stored factory
-    /// value; this run caps the knob at `now`.
+    /// BIOS lowered a limit (a knob that never exceeds factory, or only under
+    /// `push_limits`) below the stored factory value; this run takes `now` as
+    /// its factory value.
     BiosLimitLowered {
         knob: KnobId,
         factory: i32,

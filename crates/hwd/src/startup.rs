@@ -4,7 +4,7 @@
 //! A candidate is never applied at boot. hwd applies LKG, or factory values
 //! while the boot-loop guard is tripped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -102,9 +102,10 @@ impl Hwd {
         let mut h = Hwd::assemble(modules, store, cfg.clone(), now)?;
         h.boot_id = kernel_log.boot_id().filter(|id| !id.is_empty());
         let (first_start, saved_factory) = h.load_factory()?;
+        let mut bios_lowered = Vec::new();
         if !h.factory_unknown() && h.monitor.is_none() {
-            h.prepare_boot_values()?;
-            h.apply_bios_lowered_limits();
+            let read_now = h.prepare_boot_values()?;
+            bios_lowered = h.apply_bios_lowered_limits(&read_now);
         }
 
         let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
@@ -161,6 +162,7 @@ impl Hwd {
         h.store.remove(store::LKG_STABLE)?;
 
         if !h.factory_unknown() {
+            h.lower_lkg_over_bios_limit(&bios_lowered)?;
             if h.goal != Some(Goal::PushLimits) {
                 h.lower_raised_lkg_at_boot()
                     .map_err(|e| io::Error::other(e.to_string()))?;
@@ -378,11 +380,13 @@ impl Hwd {
     }
 
     /// Loads existing `boot.json` values for `real_hardware()` modules or
-    /// reads current values from hardware before any write.
-    fn prepare_boot_values(&mut self) -> Result<(), StartError> {
+    /// reads current values from hardware before any write. Returns the knobs
+    /// whose boot value this start takes itself, not from `boot.json`.
+    fn prepare_boot_values(&mut self) -> Result<BTreeSet<KnobId>, StartError> {
         let real_ids = self.real_knob_ids();
+        let mut read_now = BTreeSet::new();
         if real_ids.is_empty() {
-            return Ok(());
+            return Ok(read_now);
         }
         if let Some(loaded) = self.load_valid_boot_file() {
             self.boot_written_this_boot = true;
@@ -395,6 +399,7 @@ impl Hwd {
                 false
             } else {
                 let extra = self.read_knobs(&missing)?;
+                read_now.extend(extra.keys().cloned());
                 self.boot_values.extend(extra);
                 true
             };
@@ -421,9 +426,10 @@ impl Hwd {
             if !to_read.is_empty() {
                 values.extend(self.read_knobs(&to_read)?);
             }
+            read_now.extend(values.keys().cloned());
             self.boot_values = values;
         }
-        Ok(())
+        Ok(read_now)
     }
 
     /// Learns what the cooling knobs hold now. Without risk consent the boot
@@ -443,13 +449,20 @@ impl Hwd {
         }
     }
 
-    /// Caps `never_above_factory` knobs of `real_hardware()` modules to
-    /// `min(stored_factory, boot_value)` for this run without modifying
-    /// `factory.json`.
-    fn apply_bios_lowered_limits(&mut self) {
+    /// Caps the limits of `real_hardware()` modules, knobs that never exceed
+    /// factory or only under `push_limits`, to `min(stored_factory,
+    /// boot_value)` for this run without modifying `factory.json`.
+    ///
+    /// Returns the capped `push_limits` knobs whose boot value is in
+    /// `read_now`: their saved values were proven under the old limit. A later
+    /// start of the same boot takes the boot value from `boot.json`, so what
+    /// was proven under the new limit since then is kept.
+    fn apply_bios_lowered_limits(&mut self, read_now: &BTreeSet<KnobId>) -> Vec<KnobId> {
         let mut lowered = Vec::new();
+        let mut unproven = Vec::new();
         for (id, (index, spec)) in &self.knobs {
-            if !spec.never_above_factory || !self.modules[*index].real_hardware() {
+            let limit = spec.never_above_factory || spec.above_factory_requires_push_limits;
+            if !limit || !self.modules[*index].real_hardware() {
                 continue;
             }
             let Some(&stored_factory) = self.factory.get(id) else {
@@ -460,6 +473,11 @@ impl Hwd {
             };
             if boot_value < stored_factory {
                 lowered.push((id.clone(), stored_factory, boot_value));
+                // A knob that never exceeds factory is brought down by the
+                // range check of every start.
+                if !spec.never_above_factory && read_now.contains(id) {
+                    unproven.push(id.clone());
+                }
             }
         }
         for (id, stored_factory, boot_value) in lowered {
@@ -470,6 +488,32 @@ impl Hwd {
                 now: boot_value,
             });
         }
+        unproven
+    }
+
+    /// Brings the saved values of `knobs` that are above factory down to it,
+    /// in memory and in `lkg.json`, whatever the goal.
+    fn lower_lkg_over_bios_limit(&mut self, knobs: &[KnobId]) -> io::Result<()> {
+        let above: Vec<(KnobId, i32, i32)> = knobs
+            .iter()
+            .filter_map(|id| {
+                let (&factory, &lkg) = (self.factory.get(id)?, self.lkg.get(id)?);
+                (lkg > factory).then(|| (id.clone(), factory, lkg))
+            })
+            .collect();
+        if above.is_empty() {
+            return Ok(());
+        }
+        let mut next_lkg = self.lkg.clone();
+        for (id, factory, _) in &above {
+            next_lkg.insert(id.clone(), *factory);
+        }
+        self.save_lkg(&next_lkg)?;
+        self.lkg = next_lkg;
+        for (id, _, lkg) in above {
+            self.log(EventKind::LkgOutOfRange { knob: id, lkg });
+        }
+        Ok(())
     }
 
     /// Per-knob factory and LKG range checks at startup, before any hardware
@@ -3482,6 +3526,69 @@ mod tests {
         let run_boot: store::BootFile =
             serde_json::from_slice(&fs::read(cfg.runtime_dir.join(store::BOOT)).unwrap()).unwrap();
         assert_eq!(run_boot, expected);
+    }
+
+    /// A boost knob that the first start of a boot did not offer is read
+    /// fresh by a later start of that boot: a lowered BIOS limit is seen then.
+    #[test]
+    fn bios_lowered_boost_is_seen_when_the_knob_first_appears_later_in_the_boot() {
+        let boost = || KnobSpec {
+            id: k("cpu.boost_limit_mhz"),
+            unit: aituner_schema::Unit::Mhz,
+            step: 25,
+            hw_min: 2000,
+            hw_max: 6500,
+            safe_min: 3000,
+            safe_max: 6500,
+            max_delta_per_change: 25,
+            stable_direction: aituner_schema::Direction::Decrease,
+            min_margin_steps: 2,
+            above_factory_requires_push_limits: true,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = real_cfg(&dir);
+        write_consent(&dir);
+        let start =
+            |specs: Vec<KnobSpec>, values: &Arc<Mutex<BTreeMap<KnobId, i32>>>, boot: &str| {
+                let hw = FakeHw {
+                    id: "real-ryzen".into(),
+                    real: true,
+                    specs,
+                    values: values.clone(),
+                    writes: WriteLog::default(),
+                };
+                let log = BootIdLog(Some(boot.into()));
+                Hwd::start(&cfg, vec![Box::new(hw)], &log, Instant::now()).unwrap()
+            };
+
+        let (_, values, _) = FakeHw::new(
+            "real-ryzen",
+            true,
+            vec![(ppt_spec(), 1000), (boost(), 5750)],
+        );
+        let mut h = start(vec![ppt_spec(), boost()], &values, "boot-1");
+        h.set_goal(Goal::PushLimits).unwrap();
+        h.apply_candidate(&[ch("cpu.ppt_w", 970)], Instant::now())
+            .unwrap();
+        h.promote_candidate(Instant::now()).unwrap();
+        h.shutdown();
+        drop(h);
+
+        // Boot 2: the BIOS limit is lowered, and the knob is not offered.
+        values
+            .lock()
+            .unwrap()
+            .insert(k("cpu.boost_limit_mhz"), 5550);
+        values.lock().unwrap().insert(k("cpu.ppt_w"), 1000);
+        start(vec![ppt_spec()], &values, "boot-2").shutdown();
+
+        let h = start(vec![ppt_spec(), boost()], &values, "boot-2");
+        assert_eq!(values.lock().unwrap()[&k("cpu.boost_limit_mhz")], 5550);
+        assert_eq!(knob(&h, "cpu.boost_limit_mhz").lkg, 5550);
     }
 
     #[test]

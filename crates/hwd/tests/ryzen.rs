@@ -1005,8 +1005,10 @@ fn ryzen_never_processed_reads_leave_the_daemon_monitor_only() {
     assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
 }
 
-/// The PM table is read without a read command, so power and temperature stay
-/// offered where Curve Optimizer and boost never answer. Only the values read
+/// The fake hands out the PM table while it answers no read command, so power
+/// and temperature stay offered where Curve Optimizer and boost never do. The
+/// real driver sends a transfer command through the same mailbox to read the
+/// table; whether a real SMU can be in this state is not known. Only the values read
 /// are written back, and the kept Curve Optimizer value survives that run.
 #[test]
 fn ryzen_never_processed_reads_keep_the_pm_limits_and_the_kept_co_value() {
@@ -1037,4 +1039,270 @@ fn ryzen_never_processed_reads_keep_the_pm_limits_and_the_kept_co_value() {
     drop(h);
     let h = plain_start(&plain_cfg(&dir, 3), FakeSmu::new().0);
     assert_eq!(lkg_of_core_zero(&h), -5);
+}
+
+/// An SMU whose BIOS boost limit is `mhz`.
+fn bios_boost(mhz: u32) -> (FakeSmu, FakeSmuHandle) {
+    let (mut fake, handle) = FakeSmu::new();
+    fake.command(Mailbox::Rsmu, table::BOOST_WRITE, [mhz, 0, 0, 0, 0, 0])
+        .unwrap();
+    handle.clear_log();
+    (fake, handle)
+}
+
+fn boost_of(fake: &mut FakeSmu) -> u32 {
+    fake.command(Mailbox::Rsmu, table::BOOST_READ, [0; 6])
+        .unwrap()[0]
+}
+
+fn saved_lkg(cfg: &HwdConfig, name: &str) -> i32 {
+    let store = Store::open(&cfg.state_dir).unwrap();
+    let store::ReadOutcome::Ok(values) =
+        store.read_json::<std::collections::BTreeMap<KnobId, i32>>(store::LKG)
+    else {
+        panic!("no saved values");
+    };
+    values[&id(name)]
+}
+
+fn state_of(h: &Hwd, name: &str) -> aituner_schema::KnobState {
+    h.knobs()
+        .into_iter()
+        .find(|k| k.spec.id == id(name))
+        .unwrap_or_else(|| panic!("{name} is not offered"))
+}
+
+fn written_boost(handle: &FakeSmuHandle) -> Vec<u32> {
+    write_calls(handle)
+        .into_iter()
+        .filter_map(|call| match call {
+            SmuCall::Command {
+                cmd: table::BOOST_WRITE,
+                args,
+                ..
+            } => Some(args[0]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Boot 1 with a BIOS boost limit of 5750: a Curve Optimizer value is kept,
+/// and with it a boost value of 5750 plus `raise`.
+fn keep_under_5750(dir: &TempDir, goal: Goal, raise: i32) {
+    let cfg = plain_cfg(dir, 1);
+    plain_consent(&cfg);
+    let mut h = plain_start(&cfg, bios_boost(5750).0);
+    h.set_goal(goal).unwrap();
+    let mut changes = vec![ch(CO, -5)];
+    if raise != 0 {
+        changes.push(ch(BOOST, 5750 + raise));
+    }
+    h.apply_candidate(&changes, Instant::now()).unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    assert_eq!(saved_lkg(&cfg, BOOST), 5750 + raise);
+}
+
+/// Boot 2 finds the BIOS limit lowered to 5550: nothing brings the old value
+/// back in that boot.
+fn assert_lowered_bios_limit_holds(goal: Goal, raise: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    keep_under_5750(&dir, goal, raise);
+    let cfg = plain_cfg(&dir, 2);
+    let (fake, handle) = bios_boost(5550);
+    let mut chip = fake.clone();
+    let mut h = plain_start(&cfg, fake);
+    let written = written_boost(&handle);
+    assert!(
+        !written.is_empty() && written.iter().all(|&v| v == 5550),
+        "{written:?}"
+    );
+    assert_eq!(state_of(&h, BOOST).factory, 5550);
+    assert_eq!(state_of(&h, BOOST).lkg, 5550);
+    assert_eq!(saved_lkg(&cfg, BOOST), 5550);
+    assert_eq!(lkg_of_core_zero(&h), -5);
+    assert!(h.events_since(0).iter().any(|e| e.kind
+        == EventKind::BiosLimitLowered {
+            knob: id(BOOST),
+            factory: 5750,
+            now: 5550
+        }));
+
+    h.prepare_for_sleep();
+    assert_eq!(h.resume_after_sleep(Instant::now()), ReapplyOutcome::Done);
+    h.apply_candidate(&[ch(BOOST, 5500)], Instant::now())
+        .unwrap();
+    h.revert_to_lkg(RevertReason::Requested).unwrap();
+    assert_eq!(boost_of(&mut chip), 5550);
+    h.shutdown();
+    drop(h);
+    let mut h = plain_start(&cfg, chip.clone());
+    assert_eq!(state_of(&h, BOOST).lkg, 5550);
+    h.factory_reset().unwrap();
+    assert_eq!(boost_of(&mut chip), 5550);
+    assert!(written_boost(&handle).iter().all(|&v| v <= 5550));
+}
+
+#[test]
+fn ryzen_bios_lowered_boost_limit_holds_under_cool_quiet() {
+    assert_lowered_bios_limit_holds(Goal::CoolQuiet, 0);
+}
+
+#[test]
+fn ryzen_bios_lowered_boost_limit_replaces_the_kept_old_factory_under_push_limits() {
+    assert_lowered_bios_limit_holds(Goal::PushLimits, 0);
+}
+
+#[test]
+fn ryzen_bios_lowered_boost_limit_drops_a_raise_proven_over_the_old_one() {
+    assert_lowered_bios_limit_holds(Goal::PushLimits, 25);
+}
+
+#[test]
+fn ryzen_restart_in_the_same_boot_keeps_a_raise_proven_over_the_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_under_5750(&dir, Goal::PushLimits, 25);
+    let cfg = plain_cfg(&dir, 2);
+    let (fake, _) = bios_boost(5550);
+    let mut chip = fake.clone();
+    let mut h = plain_start(&cfg, fake);
+    Store::open(&cfg.state_dir)
+        .unwrap()
+        .touch(store::LKG_STABLE)
+        .unwrap();
+    h.apply_candidate(&[ch(BOOST, 5575)], Instant::now())
+        .unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    drop(h);
+    let h = plain_start(&cfg, chip.clone());
+    assert_eq!(state_of(&h, BOOST).factory, 5550);
+    assert_eq!(state_of(&h, BOOST).lkg, 5575);
+    assert_eq!(boost_of(&mut chip), 5575);
+}
+
+#[test]
+fn ryzen_restart_in_the_same_boot_keeps_a_proven_raise() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_under_5750(&dir, Goal::PushLimits, 25);
+    let (fake, _) = bios_boost(5775);
+    let mut chip = fake.clone();
+    // The same boot as the one that raised it: its runtime directory.
+    let h = plain_start(&plain_cfg(&dir, 1), fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5750);
+    assert_eq!(state_of(&h, BOOST).lkg, 5775);
+    assert_eq!(boost_of(&mut chip), 5775);
+}
+
+/// Boot 1: core 0 kept at -5 and PPT at 900.
+fn keep_core_zero_and_ppt(dir: &TempDir) {
+    let cfg = plain_cfg(dir, 1);
+    plain_consent(&cfg);
+    let mut h = plain_start(&cfg, FakeSmu::new().0);
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&[ch(CO, -5), ch(PPT, 900)], Instant::now())
+        .unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+}
+
+fn start_with(cfg: &HwdConfig, module: RyzenModule) -> Result<Hwd, String> {
+    Hwd::start(cfg, vec![Box::new(module)], &NoKernelLog, Instant::now()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn ryzen_empty_pm_table_at_the_first_factory_read_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = plain_cfg(&dir, 1);
+    plain_consent(&cfg);
+    let (fake, handle) = FakeSmu::new();
+    let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
+    handle.empty_pm_reads(3);
+    let h = start_with(&cfg, module).expect("an empty PM table does not stop the start");
+    assert_eq!(state_of(&h, PPT).factory, 1000);
+    assert_eq!(h.knobs().len(), 13);
+}
+
+#[test]
+fn ryzen_empty_pm_table_after_wake_keeps_the_kept_values() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero_and_ppt(&dir);
+    let cfg = plain_cfg(&dir, 2);
+    let (fake, handle) = FakeSmu::new();
+    let mut chip = fake.clone();
+    let mut h = plain_start(&cfg, fake);
+    h.prepare_for_sleep();
+    handle.empty_pm_reads(12);
+    let first = h.resume_after_sleep(Instant::now());
+    if first == ReapplyOutcome::RetryLater {
+        assert_eq!(h.reapply(Instant::now(), false), ReapplyOutcome::Done);
+    }
+    assert_eq!(state_of(&h, PPT).lkg, 900);
+    assert_eq!(lkg_of_core_zero(&h), -5);
+    assert_eq!(saved_lkg(&cfg, PPT), 900);
+    assert!(!h.status().monitor_only);
+    let pm = chip.pm_table().unwrap();
+    assert_eq!(
+        layout().ppt_limit(&pm.bytes).unwrap(),
+        as_the_smu_shows(900)
+    );
+}
+
+#[test]
+fn ryzen_pm_table_that_stays_empty_after_wake_ends_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero_and_ppt(&dir);
+    let cfg = plain_cfg(&dir, 2);
+    let (fake, handle) = FakeSmu::new();
+    let mut h = plain_start(&cfg, fake);
+    h.prepare_for_sleep();
+    handle.empty_pm_reads(usize::MAX);
+    handle.clear_log();
+    assert_eq!(
+        h.resume_after_sleep(Instant::now()),
+        ReapplyOutcome::RetryLater
+    );
+    assert_eq!(h.reapply(Instant::now(), true), ReapplyOutcome::Done);
+    assert!(h.status().monitor_only);
+    assert!(handle.log().len() < 2_000, "{}", handle.log().len());
+    assert_eq!(saved_lkg(&cfg, PPT), 900);
+    assert_eq!(saved_lkg(&cfg, CO), -5);
+}
+
+#[test]
+fn ryzen_pm_table_that_stays_empty_at_start_leaves_the_limits_out() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero_and_ppt(&dir);
+    let cfg = plain_cfg(&dir, 2);
+    let (fake, handle) = FakeSmu::new();
+    handle.empty_pm_reads(usize::MAX);
+    let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
+    let h = start_with(&cfg, module).expect("an empty PM table does not stop the start");
+    assert_eq!(h.knobs().len(), 9);
+    assert!(!h.knobs().iter().any(|k| k.spec.id == id(PPT)));
+    assert_eq!(lkg_of_core_zero(&h), -5);
+    assert_eq!(saved_lkg(&cfg, PPT), 900);
+    assert!(write_calls(&handle).iter().all(|call| matches!(
+        call,
+        SmuCall::Command {
+            cmd: table::CO_WRITE | table::BOOST_WRITE,
+            ..
+        }
+    )));
+}
+
+/// The boot value, not what the hardware holds, says what the BIOS set.
+#[test]
+fn ryzen_restart_in_the_same_boot_after_lowering_boost_is_no_bios_change() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_under_5750(&dir, Goal::PushLimits, -25);
+    let (fake, _) = bios_boost(5725);
+    let h = plain_start(&plain_cfg(&dir, 1), fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5750);
+    assert_eq!(state_of(&h, BOOST).lkg, 5725);
+    assert!(
+        !h.events_since(0)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::BiosLimitLowered { .. }))
+    );
 }

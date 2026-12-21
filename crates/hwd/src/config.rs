@@ -312,10 +312,10 @@ mod tests {
 
     #[test]
     fn start_read_wait_is_bounded() {
-        let c = HwdConfig::parse("start_read_retries = 0\nstart_read_pause_ms = 0").unwrap();
+        let c = parse_valid("start_read_retries = 0\nstart_read_pause_ms = 0").unwrap();
         assert_eq!((c.start_read_retries, c.start_read_pause_ms), (0, 0));
-        assert!(HwdConfig::parse("start_read_retries = 101").is_err());
-        assert!(HwdConfig::parse("start_read_pause_ms = 10001").is_err());
+        assert!(parse_valid("start_read_retries = 101").is_err());
+        assert!(parse_valid("start_read_pause_ms = 10001").is_err());
     }
 
     #[test]
