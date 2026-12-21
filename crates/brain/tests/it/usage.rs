@@ -755,6 +755,24 @@ async fn the_windows_of_a_trial_and_of_the_baseline_carry_the_busy_minutes() {
                 assert_eq!(busy, 0, "{label}");
             }
         }
+        // Where the trial passed the model was asked after it, and is told
+        // the windows of the trial as they are: with their busy minutes where
+        // use can be told, without where it cannot. On an unused computer the
+        // trial was put off and nobody was asked.
+        let asked_after = rig.consults().len() >= 2;
+        assert_eq!(
+            asked_after,
+            !matches!(reading, Some(Reading::Idle)),
+            "{label}"
+        );
+        if asked_after {
+            let told = told_windows(&rig, 1);
+            assert!(!told.is_empty(), "{label}");
+            for window in &told {
+                let busy = observation(window).busy_minutes;
+                assert_eq!(busy.is_some(), used, "told, {label}: {busy:?}");
+            }
+        }
     }
 }
 
