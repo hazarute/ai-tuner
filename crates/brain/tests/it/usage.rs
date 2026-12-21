@@ -425,7 +425,8 @@ async fn an_error_in_the_log_is_told_at_once_while_held() {
     let offsets = asked.offsets(400);
     assert_eq!(offsets.len(), 2, "{offsets:?}");
     // Found at the next look, which is within the asked interval.
-    let logged_at = (*when.lock().unwrap() - START_MS) / MINUTE;
+    let first = asked.times.lock().unwrap()[0];
+    let logged_at = (*when.lock().unwrap() - first) / MINUTE;
     assert!(
         (logged_at..=logged_at + u64::from(ASKED) + 1).contains(&offsets[1]),
         "logged at {logged_at}, asked at {offsets:?}"
@@ -469,7 +470,8 @@ async fn an_event_of_the_daemon_is_told_at_once_while_held() {
 
     let offsets = asked.offsets(400);
     assert_eq!(offsets.len(), 2, "{offsets:?}");
-    let injected_at = (*when.lock().unwrap() - START_MS) / MINUTE;
+    let first = asked.times.lock().unwrap()[0];
+    let injected_at = (*when.lock().unwrap() - first) / MINUTE;
     assert!(
         (injected_at..=injected_at + u64::from(ASKED) + 1).contains(&offsets[1]),
         "injected at {injected_at}, asked at {offsets:?}"
@@ -683,4 +685,51 @@ async fn old_stored_windows_are_told_in_the_new_form() {
         request.contains(r#""observation":"normal_use""#),
         "{request}"
     );
+}
+
+/// A rig whose model proposes `-5` once, with a source of use that reads
+/// `reading` all the time, run until the trial has been told to the model.
+async fn trial_with(reading: Option<Reading>) -> Rig {
+    let (rig, hwd) = Rig::new(consulting(vec![act(-5)])).await;
+    let mut parts = rig.parts(&hwd);
+    parts.cpu_use = reading.map(|reading| {
+        let source: Arc<dyn CpuUsage> = FakeUse::new(&rig.clock, move |_| reading);
+        source
+    });
+    let mut h = rig.spawn(parts);
+    h.send(START).await;
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+    rig
+}
+
+#[tokio::test]
+async fn the_windows_of_a_trial_and_of_the_baseline_carry_the_busy_minutes() {
+    for (reading, used) in [
+        (Some(Reading::Busy), true),
+        (Some(Reading::Idle), true),
+        (Some(Reading::Unreadable), false),
+        (None, false),
+    ] {
+        let rig = trial_with(reading).await;
+        let label = format!("{reading:?}");
+        // The baseline, as the plan was asked for.
+        let baseline = rig.context(0).baseline;
+        assert!(!baseline.is_empty(), "{label}");
+        for window in &baseline {
+            let busy = observation(window).busy_minutes;
+            assert_eq!(busy.is_some(), used, "baseline, {label}: {busy:?}");
+        }
+        // The trial, as the consultation after it was told.
+        let trial = told_windows(&rig, 1);
+        assert_eq!(trial.len(), 1, "{label}");
+        let busy = observation(&trial[0]).busy_minutes;
+        assert_eq!(busy.is_some(), used, "trial, {label}: {busy:?}");
+        if let (Some(Reading::Busy), Some(busy)) = (reading, busy) {
+            assert!(busy >= 1, "{label}: {busy}");
+        }
+        if let (Some(Reading::Idle), Some(busy)) = (reading, busy) {
+            assert_eq!(busy, 0, "{label}");
+        }
+    }
 }

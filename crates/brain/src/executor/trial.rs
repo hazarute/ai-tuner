@@ -560,7 +560,15 @@ impl Executor {
         };
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
-        let result = self.inbox.during_run(token, watched).await;
+        // Without a load of ours the use of the computer is counted, and
+        // goes with the window.
+        let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+        let timed = meter.during(clock.as_ref(), run.load, run.duration, watched);
+        let (result, busy) = self.inbox.during_run(token, timed).await;
+        let result = result.map(|mut seen| {
+            seen.window.busy_minutes = busy;
+            seen
+        });
 
         let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
         // Nothing is written: the daemon sees the crash at the next boot,

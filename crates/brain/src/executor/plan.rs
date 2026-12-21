@@ -149,10 +149,18 @@ impl Executor {
                 metrics: Vec::new(),
                 load,
             };
-            let result = self
-                .inbox
-                .during_run(&token, self.bench.run(&run, token.clone()))
-                .await;
+            let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
+            let timed = meter.during(
+                clock.as_ref(),
+                run.load,
+                run.duration,
+                self.bench.run(&run, token.clone()),
+            );
+            let (result, busy) = self.inbox.during_run(&token, timed).await;
+            let result = result.map(|mut seen| {
+                seen.window.busy_minutes = busy;
+                seen
+            });
             let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
             if interrupted == Some(Interrupt::Crashed) {
                 return Err(MachineCrashed);

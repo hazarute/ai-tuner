@@ -2,6 +2,7 @@
 //! use the model is asked again, for no reason but the time, only when the
 //! computer has been used since the last time.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -132,25 +133,77 @@ impl UseMeter {
         }
     }
 
-    /// Waits for `delay`, in stretches, counting the use of each. Whatever
-    /// went before this is left out: only the time spent here is counted.
-    /// How long the wait is does not depend on the wall clock, which may be
-    /// set back or forward meanwhile: it is the sum of the sleeps. The wall
-    /// clock only measures the stretches, to leave out one that held a
-    /// sleep of the computer.
-    pub(super) async fn sleep(&self, clock: &dyn Clock, delay: Duration) {
+    /// Whether there is a source of use at all.
+    pub(super) fn has_source(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Marks where the next stretch begins. What went before is left out.
+    fn begin(&self, clock: &dyn Clock) {
         self.read(clock.now_unix_ms(), false);
+    }
+
+    /// Reads the use of the stretch that ends now.
+    fn end(&self, clock: &dyn Clock) {
+        self.read(clock.now_unix_ms(), true);
+    }
+
+    /// Sleeps for `delay` in stretches, counting the use of each. How long
+    /// the wait is does not depend on the wall clock, which may be set back
+    /// or forward meanwhile: it is the sum of the sleeps. The wall clock only
+    /// measures the stretches, to leave out one that held a sleep of the
+    /// computer.
+    async fn sleep_in_stretches(&self, clock: &dyn Clock, delay: Duration) {
         let period = Duration::from_secs(USE_TABLE.sample_seconds);
         let mut left = delay;
         loop {
             let slice = left.min(period);
             clock.sleep(slice).await;
             left -= slice;
-            self.read(clock.now_unix_ms(), true);
+            self.end(clock);
             if left.is_zero() {
                 return;
             }
         }
+    }
+
+    /// Waits for `delay`, counting the use of the computer meanwhile.
+    /// Whatever went before this is left out: only the time spent here is
+    /// counted.
+    pub(super) async fn sleep(&self, clock: &dyn Clock, delay: Duration) {
+        self.begin(clock);
+        self.sleep_in_stretches(clock, delay).await;
+    }
+
+    /// Sees `run`, which watches the computer for `duration` without a load
+    /// of ours, to its end, counting the use of the computer meanwhile. Gives
+    /// what it came to and the busy minutes of it, `None` where nothing could
+    /// be read. A run with a load, or without a source of use, is only run.
+    pub(super) async fn during<T>(
+        &self,
+        clock: &dyn Clock,
+        load: bool,
+        duration: Duration,
+        run: impl Future<Output = T>,
+    ) -> (T, Option<u32>) {
+        if load || !self.has_source() {
+            return (run.await, None);
+        }
+        let before = self.counted();
+        self.begin(clock);
+        let sampling = self.sleep_in_stretches(clock, duration);
+        tokio::pin!(run, sampling);
+        let mut sampled = false;
+        let out = loop {
+            tokio::select! {
+                biased;
+                out = &mut run => break out,
+                () = &mut sampling, if !sampled => sampled = true,
+            }
+        };
+        // The stretch that was under way when the run ended.
+        self.end(clock);
+        (out, self.counted().busy_minutes_since(before))
     }
 }
 
