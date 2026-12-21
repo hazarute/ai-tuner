@@ -17,6 +17,10 @@ const BOOST_HW_MIN: i32 = 2000;
 const BOOST_HW_MAX: i32 = 6500;
 const PM_POLL_PAUSE: Duration = Duration::from_millis(100);
 const PM_POLL_ATTEMPTS: usize = 10;
+/// How far a PM table limit may be off a whole number and still mean it. The
+/// SMU turns milliwatts and milliamperes into 32-bit floats, so a limit of
+/// 1000 reads as 1000.00006.
+const PM_ROUNDING: f64 = 0.001;
 const THERMAL_LIMIT_C: f64 = 97.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,11 +149,13 @@ fn map_access_error(err: AccessError) -> HwError {
     }
 }
 
+/// The whole number a PM table limit stands for. A real fraction is cut off,
+/// so a limit written back is never above what was read.
 fn floor_pm_limit(val: f32) -> Result<i32, HwError> {
     if !val.is_finite() {
         return Err(HwError::Device(format!("non-finite PM value: {val}")));
     }
-    let floored = f64::from(val).floor();
+    let floored = (f64::from(val) + PM_ROUNDING).floor();
     if floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
         return Err(HwError::Device(format!(
             "PM value out of i32 range: {floored}"
@@ -720,7 +726,7 @@ impl HwModule for RyzenModule {
             for _ in 0..PM_POLL_ATTEMPTS {
                 self.backend.pause(PM_POLL_PAUSE);
                 last_error = match read_raw_pm_for_kind(&mut *self.backend, self.family, def.kind) {
-                    Ok(current) if f64::from(current) == f64::from(value) => {
+                    Ok(current) if (f64::from(current) - f64::from(value)).abs() <= PM_ROUNDING => {
                         return Ok(());
                     }
                     Ok(current) => match floor_pm_limit(current) {
@@ -821,6 +827,48 @@ mod tests {
                 l3_id: Some(0),
             })
             .collect()
+    }
+
+    #[test]
+    fn every_milli_limit_is_confirmed_despite_the_float_rounding_of_the_smu() {
+        let (fake, handle) = FakeSmu::new();
+        let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+        // As measured: the BIOS limit of 1000 is not a whole number either.
+        handle.set_pm_limit(layout.ppt_limit, 1000.000_06);
+        let mut module =
+            RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).unwrap();
+        let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+        assert_eq!(module.read_knob(&ppt), Ok(1000));
+        for watts in (10..=1000).rev() {
+            assert_eq!(module.write_knob(&ppt, watts), Ok(()), "{watts}");
+            assert_eq!(module.read_knob(&ppt), Ok(watts));
+        }
+    }
+
+    #[test]
+    fn a_limit_a_rounding_error_below_a_whole_number_reads_as_that_number() {
+        for (raw, read) in [
+            (119.999_99, 120),
+            (120.000_01, 120),
+            (119.99, 119),
+            (120.6, 120),
+        ] {
+            assert_eq!(floor_pm_limit(raw), Ok(read), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_limit_further_off_than_rounding_does_not_confirm_a_write() {
+        for raw in [119.99, 120.01] {
+            let (fake, handle) = FakeSmu::new();
+            let layout = PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap();
+            handle.set_pm_limit(layout.ppt_limit, raw);
+            let mut module =
+                RyzenModule::new(Box::new(fake), Ok(cores8()), Some(Verified::all())).unwrap();
+            handle.ignore_writes(true);
+            let ppt: KnobId = "cpu.ppt_w".parse().unwrap();
+            assert!(module.write_knob(&ppt, 120).is_err(), "{raw}");
+        }
     }
 
     #[test]

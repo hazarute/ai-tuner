@@ -39,6 +39,10 @@ fn ch(name: &str, value: i32) -> KnobChange {
 fn layout() -> PmLayout {
     PmLayout::for_version(Family::GraniteRidge, 0x00620105).unwrap()
 }
+/// What the PM table holds after a write of `whole` watts or amperes.
+fn as_the_smu_shows(whole: u32) -> f32 {
+    (whole * 1000) as f32 * 0.001
+}
 fn cores() -> Vec<CoreInfo> {
     (0..8)
         .map(|n| CoreInfo {
@@ -137,7 +141,12 @@ fn check_fractional_bios_limits() {
         h.factory_reset().unwrap();
         let pm = observer.pm_table().unwrap();
         for (_, offset, cmd, base, scaled) in inputs {
-            assert_eq!(layout().read_f32(&pm.bytes, offset).unwrap(), base as f32);
+            let written = if scaled {
+                as_the_smu_shows(base as u32)
+            } else {
+                base as f32
+            };
+            assert_eq!(layout().read_f32(&pm.bytes, offset).unwrap(), written);
             let ceiling = if scaled {
                 base as u32 * 1000
             } else {
@@ -375,9 +384,9 @@ fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
     for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
         r.goal(goal);
         r.apply(PPT, 90).unwrap();
-        assert_eq!(r.ppt(), 90.0);
+        assert_eq!(r.ppt(), as_the_smu_shows(90));
         r.h.revert_to_lkg(RevertReason::Requested).unwrap();
-        assert_eq!(r.ppt(), 1000.0);
+        assert_eq!(r.ppt(), as_the_smu_shows(1000));
     }
     assert!(matches!(
         r.apply(PPT, 1001),
@@ -387,7 +396,7 @@ fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
         })
     ));
     r.h.factory_reset().unwrap();
-    assert_eq!(r.ppt(), 1000.0);
+    assert_eq!(r.ppt(), as_the_smu_shows(1000));
     let mut r = Rig::new(120.0, 95.0, Some(Verified::all()), true, 0, false);
     r.goal(Goal::PushLimits);
     assert_eq!(
@@ -510,7 +519,7 @@ fn ryzen_stale_pm_table_reverts() {
         }));
     assert_eq!(r.state(PPT).lkg, 1000);
     r.handle.freeze_pm_reads(0);
-    assert_eq!(r.ppt(), 1000.0);
+    assert_eq!(r.ppt(), as_the_smu_shows(1000));
 }
 
 #[test]
@@ -531,7 +540,7 @@ fn ryzen_poll_timeout_with_distinct_value_reverts_even_if_later_read_matches() {
             reason: RevertReason::ReadbackMismatch
         }));
     assert!(!r.h.status().candidate_active);
-    assert_eq!(r.ppt(), 1000.0);
+    assert_eq!(r.ppt(), as_the_smu_shows(1000));
 }
 
 #[test]
@@ -585,8 +594,14 @@ fn ryzen_factory_reset_restores_every_knob() {
     changes.extend((0..8).map(|n| ch(&format!("cpu.co.core{n}"), -5)));
     r.h.apply_candidate(&changes, r.now).unwrap();
     let before = r.observer.pm_table().unwrap();
-    assert_eq!(layout().tdc_limit(&before.bytes).unwrap(), 450.0);
-    assert_eq!(layout().edc_limit(&before.bytes).unwrap(), 450.0);
+    assert_eq!(
+        layout().tdc_limit(&before.bytes).unwrap(),
+        as_the_smu_shows(450)
+    );
+    assert_eq!(
+        layout().edc_limit(&before.bytes).unwrap(),
+        as_the_smu_shows(450)
+    );
     for slot in 0..8 {
         let arg = smu::co_read_arg(CoreAddr { ccd: 0, slot });
         assert_eq!(
@@ -605,10 +620,16 @@ fn ryzen_factory_reset_restores_every_knob() {
     }
     assert_eq!(r.co(), 0);
     assert_eq!(r.boost(), 5400);
-    assert_eq!(r.ppt(), 1000.0);
+    assert_eq!(r.ppt(), as_the_smu_shows(1000));
     let after = r.observer.pm_table().unwrap();
-    assert_eq!(layout().tdc_limit(&after.bytes).unwrap(), 500.0);
-    assert_eq!(layout().edc_limit(&after.bytes).unwrap(), 500.0);
+    assert_eq!(
+        layout().tdc_limit(&after.bytes).unwrap(),
+        as_the_smu_shows(500)
+    );
+    assert_eq!(
+        layout().edc_limit(&after.bytes).unwrap(),
+        as_the_smu_shows(500)
+    );
     for slot in 0..8 {
         let arg = smu::co_read_arg(CoreAddr { ccd: 0, slot });
         assert_eq!(

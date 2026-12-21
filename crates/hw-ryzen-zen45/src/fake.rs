@@ -282,6 +282,12 @@ fn is_slot_disabled(st: &FakeState, ccd: u32, slot: u32) -> bool {
     slot < 8 && (mask & (1 << slot)) != 0
 }
 
+/// Milliwatts or milliamperes as the PM table shows them. The SMU of a 9700X
+/// reports a limit of 1000 as 1000.00006, which is what this rounding gives.
+fn milli_to_pm(milli: u32) -> f32 {
+    milli as f32 * 0.001
+}
+
 impl Backend for FakeSmu {
     fn identity(&self) -> Result<CpuIdentity, AccessError> {
         let st = lock(&self.state);
@@ -387,19 +393,19 @@ impl Backend for FakeSmu {
             }
             (Mailbox::Rsmu, PPT_WRITE) => {
                 if !st.ignore_writes {
-                    write_pm_f32(&mut st.pm_bytes, 0x008, (args[0] as f32) / 1000.0);
+                    write_pm_f32(&mut st.pm_bytes, 0x008, milli_to_pm(args[0]));
                 }
                 Ok(args)
             }
             (Mailbox::Rsmu, TDC_WRITE) => {
                 if !st.ignore_writes {
-                    write_pm_f32(&mut st.pm_bytes, 0x020, (args[0] as f32) / 1000.0);
+                    write_pm_f32(&mut st.pm_bytes, 0x020, milli_to_pm(args[0]));
                 }
                 Ok(args)
             }
             (Mailbox::Rsmu, EDC_WRITE) => {
                 if !st.ignore_writes {
-                    write_pm_f32(&mut st.pm_bytes, 0x0FC, (args[0] as f32) / 1000.0);
+                    write_pm_f32(&mut st.pm_bytes, 0x0FC, milli_to_pm(args[0]));
                 }
                 Ok(args)
             }
