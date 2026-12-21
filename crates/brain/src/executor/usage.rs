@@ -161,15 +161,16 @@ impl UseMeter {
     }
 
     /// Whether per-physical-core use can be told right now.
+    /// One failed reading does not drop it; only [`UseMeter::unreadable`] does.
     pub(super) fn per_core_measurable(&self) -> bool {
-        self.measurable()
+        !self.unreadable()
             && !self.cpu_to_core.is_empty()
             && self.state().has_cpu_shares == Some(true)
     }
 
     /// Whether it is already settled whether the source reports per-CPU shares.
     pub(super) fn per_core_known(&self) -> bool {
-        !self.measurable() || self.cpu_to_core.is_empty() || self.state().has_cpu_shares.is_some()
+        self.unreadable() || self.cpu_to_core.is_empty() || self.state().has_cpu_shares.is_some()
     }
 
     /// Whether the source cannot be read for good: there is none, or its
@@ -1062,5 +1063,37 @@ mod tests {
                 .await
         );
         assert_eq!(clock3.now_unix_ms(), 1_000_000 + 60_000);
+    }
+
+    #[tokio::test]
+    async fn a_single_failed_read_does_not_drop_per_core_measurability() {
+        let clock = ManualClock::new(1_000_000);
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                reading_cpus(0.5, 0.9, &[(0, 0.9)]),
+                Err(PlatformError::Io("transient".into())),
+                Err(PlatformError::Io("transient".into())),
+                Err(PlatformError::Io("gone".into())),
+            ],
+        );
+        let meter = UseMeter::new(Some(source)).with_cores(&two_cores());
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.per_core_measurable());
+        assert!(meter.per_core_known());
+
+        // One and two failed reads do not prove the source is gone.
+        meter.end(&clock);
+        assert!(meter.per_core_measurable());
+        assert!(!meter.unreadable());
+        meter.end(&clock);
+        assert!(meter.per_core_measurable());
+        assert!(!meter.unreadable());
+
+        // Three failed reads in a row make it unreadable.
+        meter.end(&clock);
+        assert!(meter.unreadable());
+        assert!(!meter.per_core_measurable());
     }
 }

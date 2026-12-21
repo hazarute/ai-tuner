@@ -802,11 +802,14 @@ impl Executor {
                     self.idle_proven.push(core);
                 }
                 let remaining = self.remaining_lacking(&trial);
-                trial.lacking_cores = Some(remaining.clone());
-                if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
-                    pending.lacking_cores = Some(remaining);
+                // Do not persist an empty list before `keep()` promotes the trial.
+                if !remaining.is_empty() {
+                    trial.lacking_cores = Some(remaining.clone());
+                    if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+                        pending.lacking_cores = Some(remaining);
+                    }
+                    self.save();
                 }
-                self.save();
             }
         }
         let on = Attempt {
@@ -827,7 +830,7 @@ impl Executor {
         let waits = self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
         if waits
             && !self
-                .wait_for_use(on, &runs, &need, &used_before, &mut reached)
+                .wait_for_use(on, &runs, &used_before, &mut reached)
                 .await?
         {
             return Ok(());
@@ -866,10 +869,10 @@ impl Executor {
     }
 
     /// A command comes first: the candidate goes and the trial is begun again
-    /// after it. A stop takes the candidate back itself; a graceful close
-    /// during an idle test puts the trial back to deferred as untested.
+    /// after it. A stop takes the candidate back itself; a graceful close or
+    /// start during an idle test puts the trial back to deferred as untested.
     pub(super) async fn give_way(&mut self, on: Attempt<'_>) {
-        if self.is_idle_test() && self.inbox.is_closed() {
+        if self.is_idle_test() && !self.inbox.stop_queued() {
             self.defer_after_return(on).await;
             return;
         }

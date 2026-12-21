@@ -183,13 +183,12 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
-        need: &UseNeed,
         before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
         self.extending = true;
         self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
-        let done = self.watch_for_use(on, runs, need, before, reached).await;
+        let done = self.watch_for_use(on, runs, before, reached).await;
         self.extending = false;
         if matches!(done, Ok(true)) {
             self.publish(Stage::Testing, None);
@@ -201,7 +200,6 @@ impl Executor {
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
-        need: &UseNeed,
         before: &Counted,
         reached: &mut Option<i32>,
     ) -> Result<bool, MachineCrashed> {
@@ -222,15 +220,16 @@ impl Executor {
         };
         let mut waited = Duration::ZERO;
         loop {
-            if self.used_enough(need, before) {
+            let need = self.use_need(on.trial, runs);
+            if self.used_enough(&need, before) {
                 return Ok(true);
             }
             if self.inbox.take_test_now() {
                 return self.test_on_loads(on, reached).await;
             }
             if waited >= limit {
-                let lacking_cores = self.cores_lacking_use(need, before);
-                let lacking_whole = self.whole_lacking_use(need, before);
+                let lacking_cores = self.cores_lacking_use(&need, before);
+                let lacking_whole = self.whole_lacking_use(&need, before);
                 self.defer_trial(on, lacking_cores, lacking_whole);
                 return Ok(false);
             }
@@ -500,6 +499,7 @@ impl Executor {
             let whole = on.trial.lacking_whole;
             self.defer_trial(on, Some(remaining), whole);
             self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+            self.revert_trial_candidate().await;
         }
     }
 

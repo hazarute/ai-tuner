@@ -255,7 +255,10 @@ impl Executor {
                 Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
             }
             if woke {
-                self.publish(Stage::Testing, None);
+                if self.deferred_ready() || self.consult_wanted() {
+                    self.publish(Stage::Testing, None);
+                }
+                return Ok(());
             }
         }
         // A bench that came back early leaves the rest to be waited out.

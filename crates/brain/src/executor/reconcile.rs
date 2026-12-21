@@ -78,7 +78,14 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.clear_recheck_mark();
         }
-        if owned_trial {
+        if owned_trial
+            || (self.is_idle_test()
+                && self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.trial.as_ref())
+                    .is_some_and(|t| t.applied_ms.is_some()))
+        {
             if self.is_idle_test() {
                 self.defer_unfinished_idle_trial();
             } else {
@@ -190,9 +197,7 @@ impl Executor {
         if let (Some(then), Some(now)) = (&trial.applied_boot, &boot)
             && then != now
         {
-            if trial.idle_test {
-                self.defer_unfinished_idle_trial();
-            } else {
+            if !trial.idle_test {
                 self.drop_trial(TrialOutcome::Interrupted);
             }
             return Ok(());

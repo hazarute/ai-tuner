@@ -25,7 +25,19 @@ impl Executor {
         session.user_stopped = true;
         session.goal_pending = false;
         session.goal_pending_reset = None;
-        session.take_trial();
+        if let Some(mut trial) = session.take_trial()
+            && trial.idle_test
+        {
+            trial.candidate_id = None;
+            trial.applied_ms = None;
+            trial.applied_boot = None;
+            trial.apply_unconfirmed = false;
+            trial.interruptions = 0;
+            trial.idle_test = false;
+            if session.deferred_trial.is_none() {
+                session.deferred_trial = Some(trial);
+            }
+        }
         self.test_now = false;
         self.idle_rearm = false;
         self.idle_proven.clear();

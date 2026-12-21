@@ -607,7 +607,172 @@ async fn a_stop_during_the_idle_test_takes_the_candidate_back() {
 
     assert_eq!(w.hardware(C0).await, (0, false));
     assert!(w.rig.consults().is_empty());
+    assert!(w.outcomes().is_empty());
+    assert!(w.rig.session().deferred_trial.is_some());
     assert_eq!(awake.held(), 0);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_stop_during_the_idle_test_keeps_finished_cores_proven() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, _user, awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    w.until_saved(&h, |s| {
+        s.trial
+            .as_ref()
+            .is_some_and(|t| t.idle_test && t.lacking_cores == Some(vec![1]))
+    })
+    .await;
+    h.send(Command::Stop).await;
+    until(&mut h, |s| s.stage == Stage::Stopped).await;
+    w.until_clean(&h).await;
+
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert!(w.rig.consults().is_empty());
+    assert!(w.outcomes().is_empty());
+    assert_eq!(awake.held(), 0);
+    assert_eq!(
+        w.rig.session().deferred_trial.unwrap().lacking_cores,
+        Some(vec![1])
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_single_failed_read_after_a_trial_does_not_pass_it_on_other_cores() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minutes(10)).await;
+    let h = w.spawn(Some(Box::new(|m| {
+        if m == 9 || m == 10 {
+            Reading::Unreadable
+        } else if m < 250 {
+            Reading::BusyOn(&[3, 11])
+        } else {
+            Reading::Idle
+        }
+    })));
+    let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    w.until_clean(&h).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert_eq!(session.deferred_trial.unwrap().lacking_cores, Some(vec![0]));
+    assert!(w.rig.consults().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_deferred_trial_with_an_active_user_stays_waiting_for_use() {
+    let model = consulting(
+        (0..50)
+            .map(|_| Ok(decision("[]", r#","next_consult_minutes":30"#)))
+            .collect(),
+    );
+    let mut w = World::new(model, deferred_lacking).await;
+    let mut parts = w.parts(Some(Box::new(|_| Reading::BusyOn(&[3, 11]))));
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let h = w.rig.spawn(parts);
+
+    // Let several simulated minutes pass past the minute-1 WholeOrPerCore wake.
+    let target = START_MS + 5 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < target {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("5 simulated minutes pass");
+
+    let status = h.status.borrow().clone();
+    assert_eq!(status.stage, Stage::Waiting);
+    assert_eq!(status.waiting, Some(WaitReason::TrialNeedsUse));
+    assert!(w.bench.runs(false).len() >= 2, "{:?}", w.bench.runs(false));
+    assert!(w.rig.consults().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_start_during_the_idle_test_defers_it_without_an_error() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (parts, user, awake) = away_for_good(w.parts(Some(idle())));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("load started", || !bench.runs(true).is_empty()).await;
+    w.until_saved(&h, |s| {
+        s.trial
+            .as_ref()
+            .is_some_and(|t| t.idle_test && t.candidate_id.is_some())
+    })
+    .await;
+
+    // Make the user active before Start so the deferred trial does not
+    // immediately restart into another idle test.
+    user.set(Activity::Active);
+    h.send(Command::Start {
+        goal: aituner_schema::Goal::CoolQuiet,
+        test_mode: aituner_schema::TestMode::NormalUse,
+    })
+    .await;
+    w.until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+    w.until_clean(&h).await;
+
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert!(w.rig.consults().is_empty());
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert_eq!(awake.held(), 0);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_clean_reboot_with_a_thermal_trip_during_an_idle_test_fails_it_not_defers_it() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5)]);
+        let trial = s.trial.as_mut().unwrap();
+        trial.idle_test = true;
+        trial.applied_ms = Some(START_MS);
+        trial.applied_boot = Some("boot-1".into());
+        trial.candidate_id = Some("cand-1".into());
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let mut parts = w.parts(Some(idle()));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    counting.inject_event(aituner_schema::EventKind::ThermalTrip {
+        metric: "cpu.tdie_c".parse().unwrap(),
+        value_c: 98.0,
+        limit_c: 95.0,
+        cooling: Default::default(),
+    });
+    parts.hwd = counting;
+    let mut bench = crate::support::ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    parts.bench = Box::new(bench);
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Thermal)]);
+    assert!(w.rig.session().deferred_trial.is_none());
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Thermal]);
     h.close().await;
 }
 
