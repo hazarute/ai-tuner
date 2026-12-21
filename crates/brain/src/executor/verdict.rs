@@ -3,7 +3,7 @@
 use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection};
+use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
 
 use super::consult::finish;
 use super::trial::Attempt;
@@ -106,6 +106,22 @@ impl Executor {
                 return false;
             }
             self.note_verdict(trial.candidate_id.as_deref());
+            // The computer slept under a candidate that was only waiting for
+            // use: its own minutes were clean, nothing was learnt about the
+            // values, and nobody is asked. It is put off like any other.
+            let slept = self.extending
+                && events.iter().any(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::CandidateReverted {
+                            reason: RevertReason::Sleep
+                        }
+                    )
+                });
+            if slept {
+                self.defer_trial(on);
+                return false;
+            }
             let thermal = events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));

@@ -779,10 +779,41 @@ async fn an_idle_computer_no_longer_makes_the_model_propose_again_and_again() {
 }
 
 #[tokio::test]
-async fn the_daemon_taking_the_candidate_back_during_the_extension_is_recorded() {
-    // As when the computer goes to sleep under a candidate: the daemon puts
-    // the kept values back. The trial is neither passed nor put off; it is
-    // recorded as interrupted, and the model is told.
+async fn a_sleep_during_the_wait_puts_the_trial_off_without_asking_anyone() {
+    // The computer sleeps under the candidate and the daemon takes it back.
+    // Its own minutes were clean: nothing was learnt about the values, so the
+    // trial is put off as untested, and no paid question follows.
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    w.hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(aituner_schema::RevertReason::Sleep)
+        .unwrap();
+    let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+
+    assert_eq!(session.deferred_trial.unwrap().changes[0].value, -5);
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert!(no_failure_points(&w.rig));
+    w.until_clean(&h).await;
+    assert_eq!(w.hardware(C0).await, (0, false));
+    // Nobody is asked, now or later: the wait is for use.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(w.rig.consults().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_daemon_taking_the_candidate_back_for_another_reason_is_recorded_as_interrupted() {
+    // The heartbeat is lost: the daemon puts the kept values back. The trial
+    // is neither passed nor put off; it is recorded as interrupted, and the
+    // model is told.
     let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
     let mut h = w.spawn(Some(idle()));
     until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;

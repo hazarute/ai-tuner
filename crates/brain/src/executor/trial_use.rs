@@ -252,7 +252,7 @@ impl Executor {
     /// Puts the trial off: the candidate is taken back, the values are
     /// recorded as untested, which is no failure, and the trial is kept to be
     /// tried again from the beginning.
-    fn defer_trial(&mut self, on: Attempt<'_>) {
+    pub(super) fn defer_trial(&mut self, on: Attempt<'_>) {
         self.record_trials(&on.trial.changes, TrialOutcome::Untested);
         self.note_verdict(on.trial.candidate_id.as_deref());
         self.broken_trials = 0;
