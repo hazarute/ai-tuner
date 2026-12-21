@@ -216,6 +216,25 @@ impl Executor {
             // asks for the test.
             session.test_mode == TestMode::IdleOnly || self.test_now,
         );
+        if self.test_now && session.test_mode != TestMode::IdleOnly {
+            // A load that does no work shows nothing: only the patterns that
+            // work are run, and a phase that has none is tested with the
+            // heaviest load for the minutes it asks for.
+            let asked: Duration = runs.iter().map(|run| run.duration).sum();
+            runs.retain(|run| run.kind != PatternKind::Idle);
+            if runs.is_empty() && !asked.is_zero() {
+                runs.push(BenchRun {
+                    phase_id: phase.id.clone(),
+                    kind: PatternKind::CpuAllCoreHeavy,
+                    cpu: None,
+                    period_ms: None,
+                    duration: asked,
+                    sampling: Duration::from_secs(phase.sampling.interval_s.max(1).into()),
+                    metrics: phase.sampling.metrics.clone(),
+                    load: true,
+                });
+            }
+        }
         if changes.iter().any(|c| is_boost_knob(&c.knob)) {
             // A boost step is judged by the clock of the tested core, whatever
             // metrics the plan names. An empty list samples all of them.
@@ -510,7 +529,7 @@ impl Executor {
             return Ok(());
         }
         // In normal use a trial passes only with use to judge it by.
-        let waits = self.trial_needs_use() && !self.used_enough(&runs, used_before);
+        let waits = self.trial_needs_use(&runs) && !self.used_enough(&runs, used_before);
         if waits
             && !self
                 .wait_for_use(on, &runs, used_before, &mut reached)

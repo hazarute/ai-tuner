@@ -8,7 +8,7 @@ use std::time::Duration;
 use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome};
 use aituner_brain::{Clock, Command, IdleGate, Session};
 use aituner_platform::Activity;
-use aituner_schema::{Stage, WaitReason};
+use aituner_schema::{CoreSelector, PatternKind, PlannedPattern, Stage, WaitReason};
 
 use crate::executor::{C0, Key, START_MS, decision, until};
 use crate::support::{CountingHwd, FakeActivity, FakeAwake};
@@ -289,5 +289,56 @@ async fn test_now_waits_out_the_sleep_of_the_computer_and_then_runs_the_loads() 
     until(&mut h, |_| w.rig.consults().len() == 1).await;
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
     assert_eq!(w.bench.runs(true).len(), 1);
+    h.close().await;
+}
+
+/// Every load the bench ran, as `(kind, cpu, seconds)`.
+fn loads_of(w: &World) -> Vec<(PatternKind, Option<u32>, u64)> {
+    w.bench
+        .runs(true)
+        .iter()
+        .map(|run| (run.kind, run.cpu, run.duration.as_secs()))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_now_runs_real_work_even_where_the_phase_only_idles() {
+    // The pattern of the phase does no work. A load that does none shows
+    // nothing, so the trial is tested with the heaviest one for its minutes.
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(loads_of(&w), [(PatternKind::CpuAllCoreHeavy, None, 60)]);
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_leaves_out_the_idle_patterns_of_a_phase_that_also_works() {
+    let session = |seq| {
+        let mut session = deferred_of_minus_five(seq);
+        let test = &mut session.plan.as_mut().unwrap().phases[0].test;
+        test.patterns.push(PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::One(0),
+            minutes: 2,
+            period_ms: None,
+        });
+        session
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let mut h = w.spawn(Some(idle()));
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(
+        loads_of(&w),
+        [(PatternKind::CpuSingleCoreLight, Some(0), 120)]
+    );
+    assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
     h.close().await;
 }

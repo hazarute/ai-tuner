@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use aituner_ai::TrialOutcome;
+use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_schema::{KnobId, PatternKind, Stage, TestMode, WaitReason};
 
 use super::trial::Attempt;
@@ -28,14 +28,19 @@ fn needed_ms(runs: &[BenchRun]) -> u64 {
 }
 
 impl Executor {
-    /// Whether the trial that was run is to be judged by the use there was:
-    /// in normal use, where use can be told, and unless the work is on the
-    /// GPU, which the use of the CPU says nothing about.
-    pub(super) fn trial_needs_use(&self) -> bool {
+    /// Whether the trial whose `runs` were made is to be judged by the use
+    /// there was: in normal use, where use can be told, and unless the work
+    /// is on the GPU, which the use of the CPU says nothing about. Runs that
+    /// put a working load on the computer are evidence of their own: runs
+    /// that did none, as the watching of an unused computer, are not.
+    pub(super) fn trial_needs_use(&self, runs: &[BenchRun]) -> bool {
+        let worked = runs
+            .iter()
+            .any(|run| run.load && run.kind != PatternKind::Idle);
         self.session
             .as_ref()
             .is_some_and(|s| s.test_mode == TestMode::NormalUse)
-            && !self.test_now
+            && !worked
             && self.use_meter.measurable()
             && !self.only_gpu_knobs()
     }
@@ -136,6 +141,12 @@ impl Executor {
         self.publish(Stage::Testing, None);
         let _awake = self.keep_awake_for_test().await;
         let loads = self.phase_runs(&on.trial.changes, on.knobs);
+        if loads.is_empty() {
+            // What would not be tested may not pass.
+            eprintln!("brain: the plan has no test for these changes");
+            self.break_trial(ConsultReason::ErrorEvent);
+            return Ok(false);
+        }
         for run in &loads {
             if self.inbox.is_pending() {
                 self.give_way(on).await;
