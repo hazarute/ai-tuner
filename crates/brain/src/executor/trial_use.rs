@@ -439,6 +439,13 @@ impl Executor {
                 .is_some_and(|t| self.idle_test_eligible(t))
     }
 
+    /// Whether the waiting trial is held back from an idle test only until
+    /// the user has been seen again (an earlier idle test of it ended without
+    /// a verdict): otherwise it would be tested by itself while idle now.
+    pub(super) fn status_idle_test_after_return(&self) -> bool {
+        self.idle_rearm && self.deferred_restart_allowed() && self.deferred_idle_eligible()
+    }
+
     /// Which of the three idle-test states applies to `deferred_trial` in the
     /// consultation prompt (ignoring the pending reasons that this very
     /// consultation is answering).
@@ -461,9 +468,14 @@ impl Executor {
     /// Whether a deferred trial qualifies for an idle test (ignoring whether
     /// the user is away right now).
     pub(super) fn deferred_idle_candidate(&self) -> bool {
+        self.deferred_idle_eligible() && !self.idle_rearm
+    }
+
+    /// Whether a deferred trial qualifies for an idle test, leaving aside the
+    /// hold after an idle test that ended without a verdict.
+    fn deferred_idle_eligible(&self) -> bool {
         self.deferred_waits()
             && !self.test_now
-            && !self.idle_rearm
             && self
                 .session
                 .as_ref()

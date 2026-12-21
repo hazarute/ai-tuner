@@ -271,6 +271,7 @@ impl Rig {
             awake_lock_missing: false,
             idle_test_possible: false,
             idle_test_for_trial: false,
+            idle_test_after_return: false,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));

@@ -130,6 +130,12 @@ pub struct BrainStatus {
     /// consultation nor a model block holds the trial back).
     #[serde(default)]
     pub idle_test_for_trial: bool,
+    /// The waiting trial is not tested while idle right now only because an
+    /// idle test of it ended without a verdict (a sleep, a cut run) since the
+    /// user was last seen: it is tested by itself again once the user has
+    /// been back at the computer and leaves it.
+    #[serde(default)]
+    pub idle_test_after_return: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +207,7 @@ mod tests {
             awake_lock_missing: false,
             idle_test_possible: false,
             idle_test_for_trial: false,
+            idle_test_after_return: false,
         }
     }
 
@@ -353,6 +360,19 @@ mod tests {
         let gate_only: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(gate_only.idle_test_possible);
         assert!(!gate_only.idle_test_for_trial);
+    }
+
+    #[test]
+    fn old_status_without_idle_test_after_return_reads_false() {
+        let mut value = serde_json::to_value(BrainStatus {
+            idle_test_after_return: true,
+            ..status()
+        })
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert!(obj.remove("idle_test_after_return").is_some());
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!older.idle_test_after_return);
     }
 
     #[test]

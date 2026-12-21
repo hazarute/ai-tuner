@@ -498,6 +498,7 @@ impl Executor {
             awake_lock_missing: self.lock_given_up,
             idle_test_possible: self.gate.is_some(),
             idle_test_for_trial: self.status_idle_test_for_trial(),
+            idle_test_after_return: self.status_idle_test_after_return(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

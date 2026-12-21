@@ -1668,3 +1668,100 @@ async fn a_cut_after_the_last_lacking_core_reloads_it_on_the_next_idle_test() {
     assert!(session.trial.is_none());
     h.close().await;
 }
+
+#[tokio::test]
+async fn after_a_cut_idle_test_the_status_says_it_is_tested_again_once_you_return() {
+    let session = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), (C1, -5)]);
+        s.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        s.deferred_trial = s.trial.take();
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let (parts, user, _awake) = away_for_good(w.parts(Some(idle())));
+    *w.bench.hold_loads_after.lock().unwrap() = Some(1);
+    let mut h = w.rig.spawn(parts);
+
+    let bench = w.bench.clone();
+    wait_until("second load started", || bench.runs(true).len() >= 2).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    w.hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(RevertReason::Sleep)
+        .unwrap();
+    w.until_saved(&h, |s| s.deferred_trial.is_some() && s.trial.is_none())
+        .await;
+
+    // The sleep holds new idle tests back until the user has been seen: the
+    // status says so instead of saying the trial is never tested by itself.
+    let held = until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    assert!(held.idle_test_possible, "status: {held:?}");
+    assert!(!held.idle_test_for_trial, "status: {held:?}");
+    assert!(held.idle_test_after_return, "status: {held:?}");
+
+    // Once the user is back, the trial is tested by itself again while away.
+    user.set(Activity::Active);
+    let back = until(&mut h, |s| {
+        s.waiting == Some(WaitReason::TrialNeedsUse) && s.idle_test_for_trial
+    })
+    .await;
+    assert!(!back.idle_test_after_return, "status: {back:?}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_trial_that_never_gets_an_idle_test_is_not_promised_one_after_return() {
+    // A deferred trial still owing whole-computer use never gets an idle
+    // test, whatever the user does.
+    let session = |seq| {
+        let mut s = deferred_lacking(seq);
+        let deferred = s.deferred_trial.as_mut().unwrap();
+        deferred.lacking_cores = Some(Vec::new());
+        deferred.lacking_whole = Some(true);
+        s
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let mut parts = w.parts(Some(idle()));
+    parts.gate = Some(IdleGate::new(
+        Arc::new(FakeActivity::new(Activity::Active)),
+        Arc::new(FakeAwake::default()),
+    ));
+    let mut h = w.rig.spawn(parts);
+    let shown = until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    assert!(!shown.idle_test_for_trial, "status: {shown:?}");
+    assert!(!shown.idle_test_after_return, "status: {shown:?}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_trial_extended_on_the_hardware_is_promised_an_idle_test() {
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    parts.gate = Some(IdleGate::new(user.clone(), Arc::new(FakeAwake::default())));
+    let mut h = w.rig.spawn(parts);
+
+    let shown = until(&mut h, |s| {
+        s.waiting == Some(WaitReason::TrialNeedsUse) && s.idle_test_for_trial
+    })
+    .await;
+    let session = w.rig.session();
+    assert!(
+        session.trial.is_some(),
+        "the trial is still on the hardware"
+    );
+    assert!(session.deferred_trial.is_none());
+    assert!(shown.trial_waits, "status: {shown:?}");
+    assert!(!shown.idle_test_after_return, "status: {shown:?}");
+    h.close().await;
+}

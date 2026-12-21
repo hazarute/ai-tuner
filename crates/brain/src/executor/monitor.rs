@@ -40,6 +40,8 @@ impl Executor {
         let mut wait = self
             .until_next_round()
             .map_or(interval, |left| left.min(interval));
+        // A block that ends before the round does not keep the model waiting
+        // for the rest of it, as in `hold_back`.
         if let Some(Blocked {
             hold: Hold::For(delay),
             ..
