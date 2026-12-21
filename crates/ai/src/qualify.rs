@@ -819,6 +819,16 @@ mod tests {
             }),
             "more than 25 above the last kept value 5400; keep each step before the next"
         );
+        assert_eq!(
+            why(&RejectReason::Limit {
+                rejection: Rejection::SlowsCurveBelowFloor {
+                    temp_c: 51,
+                    pwm: 57,
+                    min_pwm: 65,
+                },
+            }),
+            "between two fan curve points, at 51 C, the fan would run at 57, below the 65 it needs there"
+        );
     }
 
     /// The brain runs on a multi-threaded runtime.

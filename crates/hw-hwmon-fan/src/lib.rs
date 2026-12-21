@@ -918,15 +918,10 @@ mod tests {
             let short = module(&tree);
             for point in gone..=5 {
                 for file in ["temp", "pwm"] {
-                    if point != 1 || file != "pwm" {
-                        tree.remove(&format!(
-                            "sys/class/hwmon/hwmon0/pwm2_auto_point{point}_{file}"
-                        ));
-                    }
+                    tree.remove(&format!(
+                        "sys/class/hwmon/hwmon0/pwm2_auto_point{point}_{file}"
+                    ));
                 }
-            }
-            if gone == 1 {
-                tree.remove(&point_file(1));
             }
             assert_eq!(
                 short.check_values(&factory, &factory, &next),

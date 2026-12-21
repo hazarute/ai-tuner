@@ -36,8 +36,9 @@ pub(crate) fn worst_shortfall(
     let mut most = 0.0;
     for (segment, ends) in temps_c.windows(2).enumerate() {
         let (low, high) = (ends[0], ends[1]);
-        // Two points at one temperature leave nothing between them, and each
-        // is also the end of a neighbouring segment.
+        // Two points at one temperature leave nothing between them. Such a
+        // point may be in no checked segment; it is held by its own floor in
+        // `write_knob`.
         if low >= high {
             continue;
         }
