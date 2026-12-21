@@ -56,6 +56,8 @@ In `normal_use` mode the service runs no artificial load of its own. The windows
 - An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.
 In `normal_use` mode a trial passes only when the computer was used enough while it ran. The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
 The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.
+In `normal_use` mode a trial that changes `cpu.co.coreN` passes only when each such core was used enough on its own: an observation lists `core_busy_minutes`, the minutes in which each tuned core was busy, where that can be told, and use of the other cores is no evidence for it.
+A trial that lacks that evidence for some cores is put off, not failed: where the program can tell that the user is away, it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you; the history outcome `untested` is still no failure.
 In `idle_only` mode the tests are loads of ours: a phase that tunes a `cpu.co.coreN` knob must put a working load on that core, with `cpu_single_core_light`, `cpu_single_core_heavy` or `cpu_transitions` with `core` `all`, `each` or that core's number, or with `cpu_all_core_heavy`; an `idle` pattern does no work. A plan that does not is refused, and a value for a core that its phase does not load is rejected with the reason `no_load_on_core`.
 While monitoring, one trial runs the tests of one phase: the last phase of the plan that has one of the knobs you change. Propose the values of one phase at a time: a value whose knob that phase does not have is rejected with the reason `another_phase`, and you may propose it again in a later answer.
 A value for a core that the program cannot place a load on, because its layout of the processor has no such core, is rejected with the reason `cannot_load_core`: no plan changes that, so stop proposing values for that core.
@@ -793,6 +795,10 @@ mod tests {
             minutes: 1,
             load,
             busy_minutes: Some(1),
+            core_busy_minutes: vec![crate::context::CoreBusy {
+                core: 0,
+                minutes: 1,
+            }],
             metrics: Vec::new(),
             iterations_per_s: 0.0,
             mismatches: 0,
@@ -866,6 +872,25 @@ mod tests {
         let prompt = system_prompt(Lang::En);
         for name in names {
             assert!(prompt.contains(&format!("`{name}`")), "`{name}`");
+        }
+    }
+
+    #[test]
+    fn prompt_tells_the_per_core_evidence_and_the_idle_test() {
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            assert!(
+                prompt.contains(
+                    "In `normal_use` mode a trial that changes `cpu.co.coreN` passes only when each such core was used enough on its own: an observation lists `core_busy_minutes`, the minutes in which each tuned core was busy, where that can be told, and use of the other cores is no evidence for it."
+                ),
+                "{lang:?}: {prompt}"
+            );
+            assert!(
+                prompt.contains(
+                    "A trial that lacks that evidence for some cores is put off, not failed: where the program can tell that the user is away, it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you; the history outcome `untested` is still no failure."
+                ),
+                "{lang:?}: {prompt}"
+            );
         }
     }
 }

@@ -496,6 +496,7 @@ impl Executor {
             consult_pace: self.pace.current(),
             trial_waits: self.extending || self.deferred_waits(),
             awake_lock_missing: self.lock_given_up,
+            idle_test_possible: self.gate.is_some(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

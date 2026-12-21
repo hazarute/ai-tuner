@@ -916,6 +916,11 @@ impl Executor {
         };
         let result = result.map(|mut seen| {
             seen.window.busy_minutes = spent.busy_minutes;
+            seen.window.core_busy_minutes = spent
+                .core_minutes
+                .into_iter()
+                .map(|(core, minutes)| aituner_ai::CoreBusy { core, minutes })
+                .collect();
             seen
         });
 

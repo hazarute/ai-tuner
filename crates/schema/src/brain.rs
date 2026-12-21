@@ -119,6 +119,10 @@ pub struct BrainStatus {
     /// during the loads.
     #[serde(default)]
     pub awake_lock_missing: bool,
+    /// The brain can tell when the user is away, so a trial put off for want
+    /// of use is also tested by itself while the computer is idle.
+    #[serde(default)]
+    pub idle_test_possible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +192,7 @@ mod tests {
             consult_pace: ConsultPace::Rare,
             trial_waits: false,
             awake_lock_missing: false,
+            idle_test_possible: false,
         }
     }
 
@@ -307,6 +312,20 @@ mod tests {
         );
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.awake_lock_missing);
+    }
+
+    #[test]
+    fn a_status_from_before_the_idle_test_says_none_is_possible() {
+        let mut value = serde_json::to_value(status()).unwrap();
+        assert!(
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("idle_test_possible")
+                .is_some()
+        );
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!older.idle_test_possible);
     }
 
     #[test]

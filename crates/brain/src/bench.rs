@@ -308,6 +308,7 @@ impl LocalBench {
             minutes: u32::try_from(ran_ms.saturating_add(30_000) / 60_000).unwrap_or(u32::MAX),
             load: run.load,
             busy_minutes: None,
+            core_busy_minutes: Vec::new(),
             metrics: summarize(&telemetry.samples),
             iterations_per_s,
             mismatches,

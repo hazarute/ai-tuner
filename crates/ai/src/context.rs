@@ -32,6 +32,13 @@ pub struct KernelErrorBrief {
     pub cpu: Option<u32>,
 }
 
+/// Busy minutes measured on one physical core during an observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreBusy {
+    pub core: u32,
+    pub minutes: u32,
+}
+
 /// What one run of a load pattern showed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowSummary {
@@ -44,6 +51,10 @@ pub struct WindowSummary {
     /// for a window with a load, and where use cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_minutes: Option<u32>,
+    /// Busy minutes per tuned physical core during an observation; empty for
+    /// a window with a load or where per-core use cannot be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_busy_minutes: Vec<CoreBusy>,
     pub metrics: Vec<MetricSummary>,
     pub iterations_per_s: f64,
     pub mismatches: u64,
@@ -62,6 +73,9 @@ pub struct ObservationBrief {
     /// cannot be told, which is not the same as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_minutes: Option<u32>,
+    /// Busy minutes per tuned physical core; absent where that cannot be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_busy_minutes: Vec<CoreBusy>,
     pub metrics: Vec<MetricSummary>,
     pub kernel_errors: Vec<KernelErrorBrief>,
 }
@@ -92,6 +106,7 @@ impl From<&WindowSummary> for WindowBrief {
             observation: ObservationKind::NormalUse,
             minutes: window.minutes,
             busy_minutes: window.busy_minutes,
+            core_busy_minutes: window.core_busy_minutes.clone(),
             metrics: window.metrics.clone(),
             kernel_errors: window.kernel_errors.clone(),
         })
@@ -683,5 +698,32 @@ mod tests {
         assert_eq!(sent["observation"], "normal_use");
         assert_eq!(sent["minutes"], 30);
         assert!(sent.get("load").is_none() && sent.get("pattern").is_none());
+    }
+
+    #[test]
+    fn core_busy_minutes_are_sent_as_figures_only() {
+        let window = WindowSummary {
+            core_busy_minutes: vec![CoreBusy {
+                core: 2,
+                minutes: 7,
+            }],
+            ..stored(false)
+        };
+        let sent = serde_json::to_value(WindowBrief::from(&window)).unwrap();
+        assert_eq!(
+            sent["core_busy_minutes"],
+            json!([{"core": 2, "minutes": 7}])
+        );
+        assert!(sent.get("load").is_none() && sent.get("pattern").is_none());
+        let empty = serde_json::to_value(WindowBrief::from(&stored(false))).unwrap();
+        assert!(empty.get("core_busy_minutes").is_none(), "{empty}");
+    }
+
+    #[test]
+    fn windows_stored_before_core_busy_minutes_open() {
+        let old = r#"{"phase_id":"co","pattern":"idle","cpu":null,"minutes":30,"load":false,
+            "metrics":[],"iterations_per_s":0.0,"mismatches":0,"kernel_errors":[]}"#;
+        let window: WindowSummary = serde_json::from_str(old).unwrap();
+        assert!(window.core_busy_minutes.is_empty());
     }
 }

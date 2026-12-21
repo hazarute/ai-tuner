@@ -588,6 +588,7 @@ async fn no_idle_gate_leaves_use_and_test_now() {
     h.send(Command::TestNow).await;
     until(&mut h, |_| w.rig.consults().len() == 1).await;
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert!(!h.status.borrow().idle_test_possible);
     h.close().await;
 }
 
@@ -742,6 +743,57 @@ async fn a_new_trial_after_a_cut_idle_test_is_judged_by_use() {
     })
     .await;
     assert_eq!(w.bench.runs(true).len(), loads_at_cut);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_windows_of_a_trial_carry_the_busy_minutes_of_the_tuned_cores() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(Box::new(|_| Reading::BusyOn(&[0]))));
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let windows = w.rig.store().windows_since(0, 100).unwrap();
+    let obs: Vec<_> = windows.iter().filter(|win| !win.load).collect();
+    assert!(
+        obs.iter().any(|win| win
+            .core_busy_minutes
+            .iter()
+            .any(|cb| cb.core == 0 && cb.minutes > 0)),
+        "{obs:?}"
+    );
+    let sent = &w.rig.consults()[0].windows;
+    assert!(
+        sent.iter().any(|win| matches!(
+            win,
+            aituner_ai::WindowBrief::Observation(o)
+                if o.core_busy_minutes.iter().any(|cb| cb.core == 0 && cb.minutes > 0)
+        )),
+        "{sent:?}"
+    );
+    assert!(
+        windows
+            .iter()
+            .filter(|win| win.load)
+            .all(|win| win.core_busy_minutes.is_empty())
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_status_says_whether_the_brain_can_test_while_you_are_away() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let h = w.rig.spawn(parts);
+    wait_until("idle_test_possible true", || {
+        h.status.borrow().idle_test_possible
+    })
+    .await;
+    assert!(h.status.borrow().idle_test_possible);
+    h.close().await;
+
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let h = w.spawn(Some(idle()));
+    assert!(!h.status.borrow().idle_test_possible);
     h.close().await;
 }
 
