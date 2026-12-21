@@ -134,8 +134,9 @@ impl Inbox {
         self.during(cancel, false, run).await
     }
 
-    /// [`Inbox::during_run`] for a run that only waits for use: a request to
-    /// test now cuts it short too, and stays to be taken up.
+    /// [`Inbox::during_run`] for a run that only waits for use: nothing is
+    /// being tested, so any command cuts it short, and so does a request to
+    /// test now. They stay to be taken up.
     pub(super) async fn during_wait<T>(
         &mut self,
         cancel: &CancelToken,
@@ -152,7 +153,9 @@ impl Inbox {
     ) -> T {
         tokio::pin!(run);
         loop {
-            if self.stop_requested() || (cut_for_test_now && self.test_now_asked()) {
+            if self.stop_requested()
+                || (cut_for_test_now && (self.is_pending() || self.test_now_asked()))
+            {
                 cancel.cancel(Interrupt::Stopped);
             }
             let open = self.channel.is_some();

@@ -304,7 +304,8 @@ async fn an_unused_computer_extends_a_trial_and_then_defers_it_as_untested() {
     // Nobody was asked, and no load of ours was run: it was watched as it was.
     assert!(w.rig.consults().is_empty());
     assert!(w.bench.runs(true).is_empty());
-    assert!(w.bench.runs(false).len() > 10);
+    // The trial's own run, then the wait in rounds of the asked 30 minutes.
+    assert!(w.bench.runs(false).len() >= 9);
     h.close().await;
 }
 
@@ -319,7 +320,9 @@ async fn use_during_the_extension_lets_the_trial_pass() {
     assert_eq!(w.hardware(C0).await, (-5, false));
     assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
     let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
-    assert!((45..=60).contains(&waited), "{waited} minutes");
+    // Use began at minute 40; the wait is cut into rounds of the 30 minutes
+    // the model asked for, and the use is taken up at the end of the round.
+    assert!((45..=65).contains(&waited), "{waited} minutes");
     assert!(w.rig.session().deferred_trial.is_none());
     h.close().await;
 }
@@ -550,8 +553,9 @@ async fn a_deferred_trial_is_tried_again_by_itself_when_the_computer_is_used() {
         .map(|t| (t.at_unix_ms - START_MS) / MINUTE)
         .collect();
     assert!(times[0] >= 240, "{times:?}");
-    // Ten busy minutes after minute 300, then the trial's own use.
-    assert!((310..=330).contains(&times[1]), "{times:?}");
+    // Ten busy minutes after minute 300, then the trial's own use, taken up
+    // at the end of a round of the wait (30 minutes).
+    assert!((310..=345).contains(&times[1]), "{times:?}");
     assert!(w.rig.session().deferred_trial.is_none());
     assert_eq!(w.hardware(C0).await, (-5, false));
     h.close().await;
@@ -839,5 +843,75 @@ async fn a_trial_made_by_finishing_another_knob_replaces_the_deferred_one() {
     let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
     assert_eq!(session.deferred_trial.unwrap().changes[0].knob.as_str(), C1);
     assert_eq!(w.outcomes(), [(-3, TrialOutcome::Untested)]);
+    h.close().await;
+}
+
+/// A trial of 120 minutes on an idle computer, held in the first slice of its
+/// wait for use (its own runs are over). Waits until the slice has begun.
+async fn held_in_the_wait() -> (World, ExecHarness) {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minutes(120)).await;
+    let parts = w.parts(Some(idle()));
+    *w.bench.hold_watching_after.lock().unwrap() = Some(1);
+    let h = w.rig.spawn(parts);
+    let bench = w.bench.clone();
+    let wait = async {
+        while bench.runs(false).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the wait for use begins");
+    (w, h)
+}
+
+#[tokio::test]
+async fn a_start_during_the_wait_for_use_is_taken_up_at_once() {
+    // A new goal while a long trial waits for use: nothing is being tested,
+    // so the candidate does not stay on until the end of a slice.
+    let (w, h) = held_in_the_wait().await;
+    assert!(w.hardware(C0).await.1);
+    h.send(aituner_brain::Command::Start {
+        goal: aituner_schema::Goal::CoolPerformance,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    let wait = async {
+        while w.hardware(C0).await.1
+            || w.rig.session().goal != aituner_schema::Goal::CoolPerformance
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("the candidate is taken back and the goal taken up");
+    assert!(w.rig.session().trial.is_none());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_error_logged_during_the_wait_is_taken_up_within_the_asked_interval() {
+    let (w, h) = held_in_the_wait().await;
+    // Logged as the wait begins: after the trial's own 120 minutes and the
+    // minute that follows. (The clock itself has run on meanwhile.)
+    let applied = w.rig.session().trial.unwrap().applied_ms.unwrap();
+    let logged = applied + 121 * MINUTE;
+    w.bench.log.lock().unwrap().push(KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: logged,
+        line: "mce".into(),
+        cpu: None,
+    });
+    *w.bench.hold_watching_after.lock().unwrap() = None;
+    let mut h = h;
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Mce)]);
+    let at = w.rig.store().trials().unwrap()[0].at_unix_ms;
+    let late = (at - logged) / MINUTE;
+    // The model asked to be consulted every 30 minutes.
+    assert!(late <= 31, "{late} minutes");
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
     h.close().await;
 }

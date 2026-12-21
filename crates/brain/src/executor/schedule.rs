@@ -14,7 +14,7 @@ impl Executor {
     /// The wait the model asked for, in minutes: what it said at its last
     /// consultation, or else what the phase says. `None` while monitoring
     /// with no time asked for.
-    fn asked_minutes(&self) -> Option<u32> {
+    pub(super) fn asked_minutes(&self) -> Option<u32> {
         let session = self.session.as_ref()?;
         let phase = session.plan.as_ref()?.phases.get(session.phase_index);
         session

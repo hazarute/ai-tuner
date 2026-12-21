@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobId, PatternKind, Stage, TestMode, WaitReason};
 
 use super::trial::Attempt;
@@ -52,6 +52,15 @@ impl Executor {
             || self.use_meter.counted().busy_ms_since(before) >= needed_ms(runs)
     }
 
+    /// How long one round of the wait for use lasts.
+    fn look_slice(&self) -> Duration {
+        let (min, max) = CONSULT_MINUTES;
+        let asked = self.asked_minutes().unwrap_or(min).clamp(min, max);
+        Duration::from_secs(u64::from(asked) * 60)
+            .min(self.cfg.monitor_interval)
+            .max(Duration::from_secs(60))
+    }
+
     /// Goes on watching the computer on the candidate until the use is there
     /// or the time that is set has gone by, or the user asks to test now.
     /// `true`: the candidate was judged well, by use or by the loads, and
@@ -84,9 +93,10 @@ impl Executor {
         let Some(first) = runs.first() else {
             return Ok(true);
         };
-        let planned: Duration = runs.iter().map(|run| run.duration).sum();
-        let least = Duration::from_secs(u64::from(USE_TABLE.trial_min_busy_minutes) * 60);
-        let slice = planned.max(least);
+        // The wait is cut into the rounds of looking: at the end of each the
+        // kernel log, the daemon's events and the use are taken up, within the
+        // time the model asked for and never later than a monitoring interval.
+        let slice = self.look_slice();
         let limit = Duration::from_secs(u64::from(USE_TABLE.trial_use_wait_minutes) * 60);
         let watch = BenchRun {
             kind: PatternKind::Idle,
