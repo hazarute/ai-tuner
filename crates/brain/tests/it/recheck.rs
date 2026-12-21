@@ -1798,3 +1798,38 @@ async fn a_finished_sweep_forgets_the_values_under_test() {
     assert_eq!(*stored.lock().unwrap(), [Some(1), Some(1)]);
     assert!(k.rig.session().co_recheck_kept.is_empty());
 }
+
+/// With a ceiling to re-test but no tuned core, a step while the model is
+/// blocked goes through a round of monitoring: its wait ends with the block,
+/// so the model is asked again at the retry time, not a monitoring round later.
+#[tokio::test]
+async fn a_round_of_monitoring_ends_when_a_short_model_block_does() {
+    let clock: Arc<Mutex<Option<Arc<ManualClock>>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (c2, a2) = (clock.clone(), asked.clone());
+    let model = aituner_ai::testing::FakeProvider::responder(
+        move |request: &aituner_ai::CompletionRequest| {
+            if request.purpose == aituner_ai::Purpose::Decision {
+                if let Some(clock) = &*c2.lock().unwrap() {
+                    a2.lock().unwrap().push(clock.now_unix_ms());
+                }
+                return Err(aituner_ai::AiError::Unreachable("down".into()));
+            }
+            crate::executor::good_model(request)
+        },
+    );
+    let mut k = Kept::with_model(model, SimHwdOptions::default(), &[]).await;
+    k.session.pending_reasons = vec![ConsultReason::Scheduled];
+    k.session.next_consult_minutes = Some(5);
+    *clock.lock().unwrap() = Some(k.rig.clock.clone());
+    let mut parts = k.parts(ScriptedBench::new(Vec::new()));
+    parts.cfg.no_connection_retry = Duration::from_secs(7 * 60);
+    let mut h = k.spawn_with(parts);
+    until(&mut h, |_| asked.lock().unwrap().len() >= 6).await;
+    h.close().await;
+    let asked = asked.lock().unwrap().clone();
+    assert!(k.rig.session().co_recheck);
+    for pair in asked.windows(2) {
+        assert_eq!(pair[1] - pair[0], 7 * 60_000, "{asked:?}");
+    }
+}

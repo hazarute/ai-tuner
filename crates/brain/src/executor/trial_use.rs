@@ -605,8 +605,9 @@ impl Executor {
             } else {
                 Some(remaining)
             };
-            self.defer_trial(on, lacking_cores, whole);
+            // Set before the deferral publishes the status, which reads it.
             self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+            self.defer_trial(on, lacking_cores, whole);
             self.revert_trial_candidate().await;
         }
     }

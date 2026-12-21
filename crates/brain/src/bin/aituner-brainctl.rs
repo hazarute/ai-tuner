@@ -205,7 +205,7 @@ fn render_status(status: &BrainStatus) -> String {
                 }
                 (true, false, true) => {
                     "the trial needs the cores it tunes to be used; the brain tests them by \
-                     itself once you have been back at the computer and leave it again; run \
+                     itself once it has seen you back at the computer and you leave it again; run \
                      `aituner-brainctl test-now` to test it at once, or choose `idle-only` mode"
                 }
                 (true, false, false) => {
@@ -736,7 +736,7 @@ mod tests {
         assert!(
             shown.lines().any(|l| l
                 == "the trial needs the cores it tunes to be used; the brain tests them by \
-                    itself once you have been back at the computer and leave it again; run \
+                    itself once it has seen you back at the computer and you leave it again; run \
                     `aituner-brainctl test-now` to test it at once, or choose `idle-only` mode"),
             "{shown}"
         );

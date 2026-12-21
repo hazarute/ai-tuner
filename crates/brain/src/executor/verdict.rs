@@ -122,8 +122,9 @@ impl Executor {
             if slept {
                 if idle_test {
                     let remaining = self.remaining_lacking(on.trial);
-                    self.defer_trial(on, Some(remaining), on.trial.lacking_whole);
+                    // Set before the deferral publishes the status, which reads it.
                     self.idle_rearm = self.gate.as_ref().is_some_and(|g| g.is_idle());
+                    self.defer_trial(on, Some(remaining), on.trial.lacking_whole);
                 } else {
                     self.defer_trial(on, on.trial.lacking_cores.clone(), on.trial.lacking_whole);
                 }

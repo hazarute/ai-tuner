@@ -1720,9 +1720,9 @@ async fn after_a_cut_idle_test_the_status_says_it_is_tested_again_once_you_retur
 }
 
 #[tokio::test]
-async fn a_trial_that_never_gets_an_idle_test_is_not_promised_one_after_return() {
-    // A deferred trial still owing whole-computer use never gets an idle
-    // test, whatever the user does.
+async fn a_trial_owing_whole_computer_use_is_promised_no_idle_test() {
+    // A deferred trial still owing whole-computer use gets no idle test, and
+    // with no idle test cut short nothing is promised after a return either.
     let session = |seq| {
         let mut s = deferred_lacking(seq);
         let deferred = s.deferred_trial.as_mut().unwrap();
