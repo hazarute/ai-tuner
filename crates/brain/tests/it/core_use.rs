@@ -1313,14 +1313,152 @@ async fn monitoring_with_blocked_model_and_idle_deferred_trial_does_not_spin() {
     );
     assert_eq!(counting.count("apply_candidate"), 0);
     assert_eq!(status.stage, Stage::Waiting, "status: {status:?}");
-    assert!(
-        matches!(
-            status.waiting,
-            Some(WaitReason::TrialNeedsUse | WaitReason::ProviderRefused)
-        ),
-        "unexpected wait reason: {:?}",
-        status.waiting
+    assert_eq!(
+        status.waiting,
+        Some(WaitReason::ProviderRefused),
+        "status: {status:?}"
     );
+    assert!(status.trial_waits, "status: {status:?}");
+    assert!(!status.idle_test_for_trial, "status: {status:?}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn blocked_model_recovery_returns_to_idle_test_eligible_and_runs_idle_test() {
+    let refuse = Arc::new(AtomicBool::new(true));
+    let refuse_read = refuse.clone();
+    let model = aituner_ai::testing::FakeProvider::responder(move |_| {
+        if refuse_read.load(Ordering::SeqCst) {
+            Err(aituner_ai::AiError::Auth)
+        } else {
+            Ok(decision("[]", r#","next_consult_minutes":60"#))
+        }
+    });
+    let session = |seq| {
+        let mut s = deferred_lacking(seq);
+        s.phase_index = s.plan.as_ref().unwrap().phases.len();
+        s.co_recheck = true;
+        s.pending_reasons = vec![ConsultReason::ErrorEvent];
+        s.next_consult_minutes = Some(60);
+        s
+    };
+    let mut w = World::new(model, session).await;
+    let mut parts = w.parts(Some(idle()));
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    let awake = Arc::new(FakeAwake::default());
+    parts.gate = Some(IdleGate::new(user.clone(), awake));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    parts.hwd = counting.clone();
+    let mut h = w.rig.spawn(parts);
+
+    let end = START_MS + 2 * 60 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .expect("2 simulated hours pass while model is blocked");
+
+    let status = h.status.borrow().clone();
+    assert_eq!(status.stage, Stage::Waiting, "status: {status:?}");
+    assert_eq!(
+        status.waiting,
+        Some(WaitReason::ProviderRefused),
+        "status: {status:?}"
+    );
+    assert!(status.trial_waits, "status: {status:?}");
+    assert!(!status.idle_test_for_trial, "status: {status:?}");
+    assert_eq!(counting.count("apply_candidate"), 0);
+
+    refuse.store(false, Ordering::SeqCst);
+    h.commands
+        .send(Command::Start {
+            goal: Goal::CoolQuiet,
+            test_mode: TestMode::NormalUse,
+        })
+        .await
+        .unwrap();
+
+    let recovered = until(&mut h, |s| {
+        s.waiting == Some(WaitReason::TrialNeedsUse) && s.idle_test_for_trial
+    })
+    .await;
+    assert!(recovered.idle_test_possible, "status: {recovered:?}");
+    assert!(recovered.idle_test_for_trial, "status: {recovered:?}");
+
+    user.set(IDLE);
+    until(&mut h, |_| {
+        w.rig
+            .consults()
+            .iter()
+            .any(|c| c.reasons == [ConsultReason::TrialPassed])
+    })
+    .await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(
+        w.rig.consults().last().unwrap().reasons,
+        [ConsultReason::TrialPassed]
+    );
+    assert!(!w.bench.runs(true).is_empty());
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn monitoring_with_blocked_model_and_busy_core_does_not_wake_every_minute() {
+    let model = aituner_ai::testing::FakeProvider::responder(|_| Err(aituner_ai::AiError::Auth));
+    let session = |seq| {
+        let mut s = deferred_lacking(seq);
+        s.phase_index = s.plan.as_ref().unwrap().phases.len();
+        s.co_recheck = true;
+        s.pending_reasons = vec![ConsultReason::ErrorEvent];
+        s.next_consult_minutes = Some(60);
+        s
+    };
+    let mut w = World::new(model, session).await;
+    let mut parts = w.parts(Some(Box::new(|_| Reading::BusyOn(&[0]))));
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    let awake = Arc::new(FakeAwake::default());
+    parts.gate = Some(IdleGate::new(user, awake));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    parts.hwd = counting.clone();
+    let h = w.rig.spawn(parts);
+
+    let end = START_MS + 6 * 60 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .expect("6 simulated hours pass without waking every minute");
+
+    let status = h.status.borrow().clone();
+    // With the wake_for_use guard, 1 monitoring round per 60 minutes over 6
+    // hours gives ~6 status calls; without it, wake_for_use wakes every 60
+    // seconds after core 0 accumulates 10 busy minutes (~301 status calls).
+    assert!(
+        counting.count("status") <= 24,
+        "status called {} times, waiting={:?}, stage={:?}",
+        counting.count("status"),
+        status.waiting,
+        status.stage
+    );
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert_eq!(status.stage, Stage::Waiting, "status: {status:?}");
+    assert_eq!(
+        status.waiting,
+        Some(WaitReason::ProviderRefused),
+        "status: {status:?}"
+    );
+    assert!(status.trial_waits, "status: {status:?}");
+    assert!(!status.idle_test_for_trial, "status: {status:?}");
     h.close().await;
 }
 
@@ -1354,10 +1492,11 @@ async fn status_and_prompt_distinguish_all_three_idle_test_states() {
         };
         let mut h = w.rig.spawn(parts);
 
-        // Let at least one observation settle whether per-CPU shares exist.
+        // Wait until the second observation starts so the first has finished
+        // settling whether per-CPU shares exist and the status was republished.
         let bench = w.bench.clone();
         wait_until(&format!("{label}: observation ran"), || {
-            !bench.runs(false).is_empty()
+            bench.runs(false).len() >= 2
         })
         .await;
         until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;

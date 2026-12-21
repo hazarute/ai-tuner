@@ -421,18 +421,37 @@ impl Executor {
         self.gate.is_some() && self.use_meter.per_core_measurable() && idle_eligible_for(trial)
     }
 
-    /// Which of the three idle-test states holds for the currently waiting
-    /// trial (deferred, or extended in normal use).
-    pub(super) fn waiting_trial_idle_state(&self) -> aituner_ai::DeferredIdleTest {
+    /// Whether the currently waiting trial will actually be tested
+    /// automatically while idle right now: derived directly from
+    /// [`Executor::idle_wake_gate`] for a deferred trial, or from
+    /// `deferred_restart_allowed() && idle_test_eligible` while a trial is
+    /// still extended on the hardware.
+    pub(super) fn status_idle_test_for_trial(&self) -> bool {
+        if self.idle_wake_gate().is_some() {
+            return true;
+        }
+        self.extending
+            && self.deferred_restart_allowed()
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.trial.as_ref())
+                .is_some_and(|t| self.idle_test_eligible(t))
+    }
+
+    /// Which of the three idle-test states applies to `deferred_trial` in the
+    /// consultation prompt (ignoring the pending reasons that this very
+    /// consultation is answering).
+    pub(super) fn deferred_prompt_idle_state(&self) -> aituner_ai::DeferredIdleTest {
         if self.gate.is_none() {
             return aituner_ai::DeferredIdleTest::NoIdleGate;
         }
-        let trial = self.session.as_ref().and_then(|s| {
-            s.deferred_trial
-                .as_ref()
-                .or_else(|| self.extending.then_some(s.trial.as_ref()).flatten())
-        });
-        if trial.is_some_and(|t| self.idle_test_eligible(t)) {
+        if self
+            .session
+            .as_ref()
+            .and_then(|s| s.deferred_trial.as_ref())
+            .is_some_and(|t| self.idle_test_eligible(t))
+        {
             aituner_ai::DeferredIdleTest::WillTestWhileIdle
         } else {
             aituner_ai::DeferredIdleTest::NotEligible

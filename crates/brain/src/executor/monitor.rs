@@ -26,7 +26,11 @@ impl Executor {
     /// One round of monitoring with nothing else to do: waits, looks and
     /// notes when the time the model asked for has come.
     pub(super) async fn monitor(&mut self) {
-        match self.use_wait_reason() {
+        let model_blocked = self.model_still_blocked();
+        let reason = model_blocked
+            .map(|blocked| blocked.reason)
+            .or_else(|| self.use_wait_reason());
+        match reason {
             Some(reason) => self.publish(Stage::Waiting, Some(reason)),
             None => self.publish(Stage::Monitoring, None),
         }
@@ -36,6 +40,13 @@ impl Executor {
         let mut wait = self
             .until_next_round()
             .map_or(interval, |left| left.min(interval));
+        if let Some(Blocked {
+            hold: Hold::For(delay),
+            ..
+        }) = model_blocked
+        {
+            wait = wait.min(delay);
+        }
         // A value still to be stepped back is not left on the hardware until
         // the next look.
         if self

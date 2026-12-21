@@ -124,9 +124,10 @@ pub struct BrainStatus {
     /// by `idle_test_for_trial`.
     #[serde(default)]
     pub idle_test_possible: bool,
-    /// The waiting trial will be tested automatically while the computer is
-    /// idle (an idle gate is present, per-core use is measurable, and the
-    /// remaining need is only Curve Optimizer cores).
+    /// The brain can actually start an automatic idle test for the waiting
+    /// trial right now (an idle gate is present, per-core use is measurable,
+    /// the remaining need is only Curve Optimizer cores, and neither a pending
+    /// consultation nor a model block holds the trial back).
     #[serde(default)]
     pub idle_test_for_trial: bool,
 }

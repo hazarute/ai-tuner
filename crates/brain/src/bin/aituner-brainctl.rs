@@ -712,6 +712,27 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_model_with_a_waiting_trial_does_not_promise_an_idle_test() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            waiting: Some(WaitReason::ProviderRefused),
+            trial_waits: true,
+            idle_test_possible: true,
+            idle_test_for_trial: false,
+            ..status()
+        });
+        assert!(
+            shown.lines().any(|l| l == "waiting for: provider_refused"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("the brain also tests them by itself while you are away"),
+            "{shown}"
+        );
+        assert!(!shown.contains("waiting for: trial_needs_use"), "{shown}");
+    }
+
+    #[test]
     fn test_now_says_the_computer_will_be_slow_before_it_returns() {
         let shown = after_test_now("done\n");
         let lines: Vec<_> = shown.lines().collect();
