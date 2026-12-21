@@ -134,19 +134,20 @@ impl UseMeter {
 
     /// Waits for `delay`, in stretches, counting the use of each. Whatever
     /// went before this is left out: only the time spent here is counted.
+    /// How long the wait is does not depend on the wall clock, which may be
+    /// set back or forward meanwhile: it is the sum of the sleeps. The wall
+    /// clock only measures the stretches, to leave out one that held a
+    /// sleep of the computer.
     pub(super) async fn sleep(&self, clock: &dyn Clock, delay: Duration) {
-        let end = clock
-            .now_unix_ms()
-            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
         self.read(clock.now_unix_ms(), false);
-        let period = USE_TABLE.sample_seconds * 1000;
+        let period = Duration::from_secs(USE_TABLE.sample_seconds);
+        let mut left = delay;
         loop {
-            let now = clock.now_unix_ms();
-            let slice = end.saturating_sub(now).min(period);
-            clock.sleep(Duration::from_millis(slice)).await;
-            let now = clock.now_unix_ms();
-            self.read(now, true);
-            if now >= end {
+            let slice = left.min(period);
+            clock.sleep(slice).await;
+            left -= slice;
+            self.read(clock.now_unix_ms(), true);
+            if left.is_zero() {
                 return;
             }
         }
@@ -251,6 +252,67 @@ mod tests {
 
     fn reading(whole: f64, busiest: f64) -> Result<Option<CpuUtilisation>, PlatformError> {
         Ok(Some(CpuUtilisation { whole, busiest }))
+    }
+
+    /// A clock whose wall time is moved by hand while it sleeps, and that
+    /// counts how long it was asked to sleep: the monotonic time of a wait.
+    struct Wall {
+        now: std::sync::atomic::AtomicI64,
+        slept: Mutex<Duration>,
+        /// Moves the wall time by this much after the first slice.
+        jump_after_first: Mutex<Option<i64>>,
+    }
+
+    impl Wall {
+        fn new(jump_ms: i64) -> Self {
+            Self {
+                now: std::sync::atomic::AtomicI64::new(1_000_000_000),
+                slept: Mutex::new(Duration::ZERO),
+                jump_after_first: Mutex::new(Some(jump_ms)),
+            }
+        }
+    }
+
+    impl Clock for Wall {
+        fn now_unix_ms(&self) -> u64 {
+            u64::try_from(self.now.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        }
+
+        fn sleep(&self, d: Duration) -> aituner_ai::BoxFuture<'_, ()> {
+            Box::pin(async move {
+                *self.slept.lock().unwrap() += d;
+                let moved = i64::try_from(d.as_millis()).unwrap();
+                self.now
+                    .fetch_add(moved, std::sync::atomic::Ordering::SeqCst);
+                if let Some(jump) = self.jump_after_first.lock().unwrap().take() {
+                    self.now
+                        .fetch_add(jump, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::task::yield_now().await;
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_does_not_depend_on_the_wall_clock() {
+        // The wall clock is set back three hours, and forward three hours,
+        // during an hour of waiting: the wait is still an hour of sleeping.
+        for jump in [-3 * 3_600_000, 3 * 3_600_000] {
+            for with_source in [false, true] {
+                let clock = Wall::new(jump);
+                let source: Option<Arc<dyn CpuUsage>> = with_source.then(|| {
+                    let manual = ManualClock::new(0);
+                    Scripted::new(&manual, vec![Ok(None); 70]) as Arc<dyn CpuUsage>
+                });
+                let meter = UseMeter::new(source);
+                meter.sleep(&clock, 60 * MINUTE).await;
+                assert_eq!(
+                    *clock.slept.lock().unwrap(),
+                    60 * MINUTE,
+                    "jump {jump} ms, source {with_source}"
+                );
+            }
+        }
     }
 
     const MINUTE: Duration = Duration::from_secs(60);
