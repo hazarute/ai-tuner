@@ -49,6 +49,11 @@ enum Cmd {
     },
     /// Stop tuning.
     Stop,
+    /// Test now the trial that waits for the computer to be used: the
+    /// verified loads run at once, with you at the computer, and make it slow
+    /// for the minutes of the trial. Answers with an error when nothing waits
+    /// to be tested.
+    TestNow,
     /// Set how often the model is asked again while asking leads to nothing:
     /// `frequent` (as often as it wanted; while asking leads to nothing, not
     /// more often than every 15 minutes),
@@ -106,6 +111,7 @@ fn request_for(cmd: &Cmd) -> Option<BrainRequest> {
             },
         },
         Cmd::Stop => BrainRequest::Stop,
+        Cmd::TestNow => BrainRequest::TestNow,
         Cmd::Pace { pace } => BrainRequest::SetConsultPace {
             pace: match pace {
                 PaceArg::Frequent => ConsultPace::Frequent,
@@ -144,6 +150,15 @@ async fn talk(socket: &Path, req: BrainRequest) -> Result<String, String> {
         BrainResponseBody::Ok(BrainResponse::Done) => Ok("done\n".into()),
         BrainResponseBody::Err(e) => Err(e.to_string()),
     }
+}
+
+/// What `test-now` prints: the loads make the computer slow, which is said
+/// first, then what the brain answered.
+fn after_test_now(answer: &str) -> String {
+    format!(
+        "the test loads make the computer slow for the minutes of the trial; \
+         it stops by itself, or with `aituner-brainctl stop`\n{answer}"
+    )
 }
 
 /// `text` from elsewhere, made unable to steer the terminal.
@@ -316,7 +331,12 @@ async fn run(args: Args) -> Result<String, String> {
             Some(socket) => socket.clone(),
             None => config()?.socket,
         };
-        return talk(&socket, req).await;
+        let answer = talk(&socket, req).await?;
+        return Ok(if args.command == Cmd::TestNow {
+            after_test_now(&answer)
+        } else {
+            answer
+        });
     }
     let cfg = config()?;
     // The user is at the terminal and can answer a prompt.
@@ -383,6 +403,7 @@ mod tests {
         let command = |args: &[&str]| parse(args).unwrap().command;
         assert_eq!(command(&["status"]), Cmd::Status);
         assert_eq!(command(&["stop"]), Cmd::Stop);
+        assert_eq!(command(&["test-now"]), Cmd::TestNow);
         assert_eq!(command(&["check-model"]), Cmd::CheckModel);
         for (name, provider) in [
             ("openrouter", ProviderArg::Openrouter),
@@ -419,6 +440,7 @@ mod tests {
         }
         assert_eq!(request_for(&Cmd::Status), Some(BrainRequest::GetStatus));
         assert_eq!(request_for(&Cmd::Stop), Some(BrainRequest::Stop));
+        assert_eq!(request_for(&Cmd::TestNow), Some(BrainRequest::TestNow));
         assert_eq!(request_for(&Cmd::CheckModel), None);
     }
 
@@ -504,6 +526,7 @@ mod tests {
             calls_today: 0,
             waiting: None,
             consult_pace: ConsultPace::Gradual,
+            trial_waits: false,
         }
     }
 
@@ -527,6 +550,7 @@ mod tests {
             calls_today: 3,
             waiting: Some(WaitReason::NoApiKey),
             consult_pace: ConsultPace::Rare,
+            trial_waits: false,
         });
         for line in [
             "stage: waiting",
@@ -583,6 +607,16 @@ mod tests {
                     to test it at once, or choose `idle-only` mode"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn test_now_says_the_computer_will_be_slow_before_it_returns() {
+        let shown = after_test_now("done\n");
+        let lines: Vec<_> = shown.lines().collect();
+        assert!(lines[0].contains("slow"), "{shown}");
+        assert!(lines[0].contains("minutes"), "{shown}");
+        // What the brain said is still there, after it.
+        assert_eq!(lines.last(), Some(&"done"), "{shown}");
     }
 
     #[test]

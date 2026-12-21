@@ -530,6 +530,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_with_a_load_of_ours_is_no_use_and_the_next_wait_does_not_see_it() {
+        // The source sees the load as a computer in full use, for as long as
+        // the run takes. None of it is counted, and the first reading of the
+        // wait that follows, which covers the load, only marks its start.
+        let clock = ManualClock::new(1_000_000);
+        // The first reading of the wait is the one that covers the load.
+        let source = Scripted::new(&clock, vec![reading(1.0, 1.0), reading(0.0, 0.0)]);
+        let meter = UseMeter::new(Some(source));
+        let before = meter.counted();
+        let (seen, busy) = meter
+            .during(&clock, true, 5 * MINUTE, async {
+                clock.advance(5 * MINUTE);
+                7
+            })
+            .await;
+        assert_eq!((seen, busy), (7, None));
+        assert_eq!(meter.counted(), before);
+        meter.sleep(&clock, MINUTE).await;
+        assert_eq!(meter.busy_ms(), 0);
+    }
+
+    #[tokio::test]
     async fn a_source_that_cannot_be_read_is_not_an_unused_computer() {
         let meter = one_minute(Err(PlatformError::Io("no".into()))).await;
         assert!(!meter.measurable());

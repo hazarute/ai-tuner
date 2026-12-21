@@ -137,6 +137,7 @@ async fn run(args: Args) -> Result<(), String> {
         calls_today: 0,
         waiting: None,
         consult_pace: Default::default(),
+        trial_waits: false,
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {

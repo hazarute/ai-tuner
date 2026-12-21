@@ -35,6 +35,7 @@ impl Executor {
         self.session
             .as_ref()
             .is_some_and(|s| s.test_mode == TestMode::NormalUse)
+            && !self.test_now
             && self.use_meter.measurable()
             && !self.only_gpu_knobs()
     }
@@ -47,10 +48,28 @@ impl Executor {
     }
 
     /// Goes on watching the computer on the candidate until the use is there
-    /// or the time that is set has gone by. `true`: there was use enough, and
-    /// nothing else speaks against the candidate. `false`: the trial is over
-    /// (failed, put off, given way to a command) and dealt with.
+    /// or the time that is set has gone by, or the user asks to test now.
+    /// `true`: the candidate was judged well, by use or by the loads, and
+    /// nothing else speaks against it. `false`: the trial is over (failed,
+    /// put off, given way to a command) and dealt with.
     pub(super) async fn wait_for_use(
+        &mut self,
+        on: Attempt<'_>,
+        runs: &[BenchRun],
+        before: Counted,
+        reached: &mut Option<i32>,
+    ) -> Result<bool, MachineCrashed> {
+        self.extending = true;
+        self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
+        let done = self.watch_for_use(on, runs, before, reached).await;
+        self.extending = false;
+        if matches!(done, Ok(true)) {
+            self.publish(Stage::Testing, None);
+        }
+        done
+    }
+
+    async fn watch_for_use(
         &mut self,
         on: Attempt<'_>,
         runs: &[BenchRun],
@@ -71,12 +90,13 @@ impl Executor {
             load: false,
             ..first.clone()
         };
-        self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
         let mut waited = Duration::ZERO;
         loop {
             if self.used_enough(runs, before) {
-                self.publish(Stage::Testing, None);
                 return Ok(true);
+            }
+            if self.inbox.take_test_now() {
+                return self.test_on_loads(on, reached).await;
             }
             if waited >= limit {
                 self.defer_trial(on);
@@ -92,7 +112,7 @@ impl Executor {
             };
             waited += run.duration;
             if !self
-                .run_pattern(on, &run, &CancelToken::new(), reached)
+                .run_pattern(on, &run, &CancelToken::new(), reached, true)
                 .await?
             {
                 return Ok(false);
@@ -103,11 +123,72 @@ impl Executor {
         }
     }
 
+    /// Runs the verified loads of the phase on the candidate that is on the
+    /// hardware, now: the user asked, and is at the computer. What the loads
+    /// show is what the candidate is judged by, not the use there was.
+    async fn test_on_loads(
+        &mut self,
+        on: Attempt<'_>,
+        reached: &mut Option<i32>,
+    ) -> Result<bool, MachineCrashed> {
+        self.test_now = true;
+        self.extending = false;
+        self.publish(Stage::Testing, None);
+        let _awake = self.keep_awake_for_test().await;
+        let loads = self.phase_runs(&on.trial.changes, on.knobs);
+        for run in &loads {
+            if self.inbox.is_pending() {
+                self.give_way(on).await;
+                return Ok(false);
+            }
+            if !self
+                .run_pattern(on, run, &CancelToken::new(), reached, false)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(self.clear_of_errors(on).await)
+    }
+
+    /// Keeps the computer awake for the loads of a test the user asked for,
+    /// where there is a way to. It does not wait for the user to be away.
+    pub(super) async fn keep_awake_for_test(&mut self) -> Option<Box<dyn Send>> {
+        let gate = self.gate.clone()?;
+        match self
+            .inbox
+            .unless_command(gate.keep_awake("testing a candidate now"))
+            .await
+        {
+            Some(Ok(awake)) => Some(awake),
+            Some(Err(e)) => {
+                eprintln!("brain: cannot keep the computer awake: {e}");
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Notes that the user asked to test now, if a trial waits to be tested.
+    pub(super) fn note_test_now(&mut self) {
+        let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
+        if !stopped && self.deferred_waits() {
+            self.test_now = true;
+        }
+    }
+
+    /// Whether the trial that was put off is to be tested now whether or not
+    /// the model can be asked.
+    pub(super) fn test_now_goes_on(&self) -> bool {
+        self.test_now && self.deferred_waits()
+    }
+
     /// Whether a trial that was put off is to be tried again: the computer has
     /// been used since, or use cannot be told any more and nothing holds it.
     pub(super) fn deferred_ready(&self) -> bool {
         self.deferred_waits()
-            && (!self.use_meter.measurable()
+            && (self.test_now
+                || !self.use_meter.measurable()
                 || self.use_meter.busy_ms() >= u64::from(USE_TABLE.busy_minutes_needed) * MINUTE_MS)
     }
 

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::goal::{Goal, TestMode};
 
 /// Version of the brain IPC protocol.
-pub const BRAIN_IPC_VERSION: u32 = 3;
+pub const BRAIN_IPC_VERSION: u32 = 4;
 
 /// One request line sent to the brain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,10 @@ pub enum BrainRequest {
     SetConsultPace {
         pace: ConsultPace,
     },
+    /// Tests a trial that waits for the computer to be used at once, with
+    /// the verified loads, instead of waiting for use. Answered with
+    /// [`BrainError::NothingToTest`] when no trial waits.
+    TestNow,
 }
 
 /// How the wait for the next consultation grows while consultations lead to
@@ -84,6 +88,9 @@ pub enum BrainError {
     VersionMismatch { expected: u32 },
     #[error("internal error: {message}")]
     Internal { message: String },
+    /// `test_now` was asked while no trial waits for use.
+    #[error("nothing waits to be tested")]
+    NothingToTest,
 }
 
 /// Snapshot of what the brain is doing.
@@ -102,6 +109,11 @@ pub struct BrainStatus {
     /// to nothing.
     #[serde(default)]
     pub consult_pace: ConsultPace,
+    /// A trial waits for the computer to be used: its candidate is on the
+    /// hardware, or it was put off and is to be tried again. Whatever the
+    /// reason shown in `waiting`; `test_now` is answered by this.
+    #[serde(default)]
+    pub trial_waits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +181,7 @@ mod tests {
             calls_today: 3,
             waiting: Some(WaitReason::CallLimit),
             consult_pace: ConsultPace::Rare,
+            trial_waits: false,
         }
     }
 
@@ -209,33 +222,33 @@ mod tests {
             req: BrainRequest::GetStatus,
         };
         let j = serde_json::to_string(&req).unwrap();
-        assert_eq!(j, r#"{"v":3,"id":4,"req":{"type":"get_status"}}"#);
+        assert_eq!(j, r#"{"v":4,"id":4,"req":{"type":"get_status"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainRequestEnvelope>(&j).unwrap(),
             req
         );
 
         let ok = BrainResponseEnvelope {
-            v: 3,
+            v: 4,
             id: Some(1),
             result: BrainResponseBody::Ok(BrainResponse::Done),
         };
         let j = serde_json::to_string(&ok).unwrap();
-        assert_eq!(j, r#"{"v":3,"id":1,"ok":{"type":"done"}}"#);
+        assert_eq!(j, r#"{"v":4,"id":1,"ok":{"type":"done"}}"#);
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
             ok
         );
 
         let err = BrainResponseEnvelope {
-            v: 3,
+            v: 4,
             id: None,
-            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 3 }),
+            result: BrainResponseBody::Err(BrainError::VersionMismatch { expected: 4 }),
         };
         let j = serde_json::to_string(&err).unwrap();
         assert_eq!(
             j,
-            r#"{"v":3,"id":null,"err":{"code":"version_mismatch","expected":3}}"#
+            r#"{"v":4,"id":null,"err":{"code":"version_mismatch","expected":4}}"#
         );
         assert_eq!(
             serde_json::from_str::<BrainResponseEnvelope>(&j).unwrap(),
@@ -244,12 +257,40 @@ mod tests {
     }
 
     #[test]
-    fn the_protocol_version_went_up_with_the_new_wait_reason() {
-        assert_eq!(BRAIN_IPC_VERSION, 3);
+    fn the_protocol_version_went_up_with_the_test_now_request() {
+        assert_eq!(BRAIN_IPC_VERSION, 4);
+        assert_eq!(
+            serde_json::to_string(&BrainRequest::TestNow).unwrap(),
+            r#"{"type":"test_now"}"#
+        );
         assert_eq!(
             serde_json::to_string(&WaitReason::NotEnoughUse).unwrap(),
             r#""not_enough_use""#
         );
+    }
+
+    #[test]
+    fn asking_to_test_with_nothing_waiting_has_its_own_error() {
+        let error = BrainError::NothingToTest;
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"code":"nothing_to_test"}"#
+        );
+        assert_eq!(error.to_string(), "nothing waits to be tested");
+    }
+
+    #[test]
+    fn a_status_from_before_trials_waited_says_none_does() {
+        let mut value = serde_json::to_value(status()).unwrap();
+        assert!(
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("trial_waits")
+                .is_some()
+        );
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!older.trial_waits);
     }
 
     #[test]
@@ -263,7 +304,7 @@ mod tests {
     #[test]
     fn status_and_enums_round_trip() {
         let env = BrainResponseEnvelope {
-            v: 3,
+            v: 4,
             id: Some(2),
             result: BrainResponseBody::Ok(BrainResponse::Status(status())),
         };
@@ -309,6 +350,7 @@ mod tests {
         for r in [
             BrainRequest::Stop,
             BrainRequest::GetStatus,
+            BrainRequest::TestNow,
             BrainRequest::SetConsultPace {
                 pace: ConsultPace::Frequent,
             },

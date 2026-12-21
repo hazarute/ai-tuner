@@ -1,6 +1,7 @@
 //! A trial in normal use passes only with enough use: what is judged by an
 //! idle computer is not evidence. The simulated clock runs all of it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +28,11 @@ pub(crate) struct TimedBench {
     started: Arc<Mutex<Vec<BenchRun>>>,
     /// Errors that the next look at the log finds, whenever they happened.
     next_look: Arc<Mutex<Vec<KernelError>>>,
+    /// From this many runs without a load of ours on, such a run lasts until
+    /// it is cancelled or this is cleared.
+    hold_watching_after: Arc<Mutex<Option<usize>>>,
+    /// While set, a run with a load of ours lasts until it is cancelled.
+    hold_loads: Arc<AtomicBool>,
 }
 
 /// What a test keeps of a [`TimedBench`] after handing it away.
@@ -35,6 +41,8 @@ pub(crate) struct BenchHandles {
     pub(crate) started: Arc<Mutex<Vec<BenchRun>>>,
     pub(crate) log: Arc<Mutex<Vec<KernelError>>>,
     pub(crate) next_look: Arc<Mutex<Vec<KernelError>>>,
+    pub(crate) hold_watching_after: Arc<Mutex<Option<usize>>>,
+    pub(crate) hold_loads: Arc<AtomicBool>,
 }
 
 impl BenchHandles {
@@ -51,16 +59,22 @@ impl TimedBench {
         let inner = ScriptedBench::new(Vec::new());
         let started: Arc<Mutex<Vec<BenchRun>>> = Arc::default();
         let next_look: Arc<Mutex<Vec<KernelError>>> = Arc::default();
+        let hold_watching_after: Arc<Mutex<Option<usize>>> = Arc::default();
+        let hold_loads = Arc::new(AtomicBool::new(false));
         let handles = BenchHandles {
             started: started.clone(),
             log: inner.log(),
             next_look: next_look.clone(),
+            hold_watching_after: hold_watching_after.clone(),
+            hold_loads: hold_loads.clone(),
         };
         let bench = Self {
             inner,
             clock: clock.clone(),
             started,
             next_look,
+            hold_watching_after,
+            hold_loads,
         };
         (bench, handles)
     }
@@ -73,10 +87,24 @@ impl TestBench for TimedBench {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<Observation, BenchError>> {
         Box::pin(async move {
-            self.started.lock().unwrap().push(run.clone());
+            let number = {
+                let mut started = self.started.lock().unwrap();
+                started.push(run.clone());
+                started.iter().filter(|r| !r.load).count()
+            };
             let end = self.clock.now_unix_ms() + u64::try_from(run.duration.as_millis()).unwrap();
-            while self.clock.now_unix_ms() < end && cancel.reason().is_none() {
+            let held = || {
                 if run.load {
+                    self.hold_loads.load(Ordering::SeqCst)
+                } else {
+                    self.hold_watching_after
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|after| number > after)
+                }
+            };
+            while (held() || self.clock.now_unix_ms() < end) && cancel.reason().is_none() {
+                if run.load && !held() {
                     self.clock.advance(Duration::from_secs(60));
                 }
                 tokio::task::yield_now().await;

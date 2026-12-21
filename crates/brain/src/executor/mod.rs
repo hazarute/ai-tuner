@@ -99,8 +99,13 @@ impl From<&BrainConfig> for ExecConfig {
 /// What the user asks of the executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Start { goal: Goal, test_mode: TestMode },
+    Start {
+        goal: Goal,
+        test_mode: TestMode,
+    },
     Stop,
+    /// Test the trial that waits for use at once, with loads.
+    TestNow,
 }
 
 /// Why [`Executor::run`] returned.
@@ -182,6 +187,10 @@ pub struct Executor {
     /// A trial's candidate is on the hardware waiting for the computer to be
     /// used.
     extending: bool,
+    /// The user asked to test the trial that waits for use now: its loads
+    /// run, whatever the use of the computer. Held while that trial is not
+    /// over.
+    test_now: bool,
     /// Sweeps in a row of the test of the kept curve-optimizer values that
     /// were cut by a failure of the bench or the daemon.
     cut_sweeps: u32,
@@ -247,6 +256,7 @@ impl Executor {
             model_wait: None,
             broken_trials: 0,
             extending: false,
+            test_now: false,
             cut_sweeps: 0,
             last_explain: None,
             unsaved_pass: None,
@@ -278,6 +288,9 @@ impl Executor {
         loop {
             while let Some(command) = self.inbox.next() {
                 self.handle(command).await;
+            }
+            if self.inbox.take_test_now() {
+                self.note_test_now();
             }
             if self.inbox.is_closed() {
                 self.revert_trial_candidate().await;
@@ -325,6 +338,10 @@ impl Executor {
         let trial = session.trial.is_some();
         let reasons = !session.pending_reasons.is_empty();
         let monitoring = session.is_monitoring();
+        // A request to test now is spent with the trial it was for.
+        if !trial && session.deferred_trial.is_none() {
+            self.test_now = false;
+        }
         if self.inbox.is_pending() {
             return Ok(());
         }
@@ -363,6 +380,10 @@ impl Executor {
                 if monitoring && self.recheck_wanted(candidate_active, true) {
                     return self.recheck_or_monitor(candidate_active).await;
                 }
+                // Nor does a test the user asked for.
+                if self.test_now_goes_on() {
+                    return self.restart_deferred().await;
+                }
                 self.hold_for_model(blocked).await;
                 return Ok(());
             }
@@ -370,6 +391,9 @@ impl Executor {
                 Ok(Some(provider)) => provider,
                 Ok(None) => return Ok(()),
                 Err(blocked) => {
+                    if self.test_now_goes_on() {
+                        return self.restart_deferred().await;
+                    }
                     self.hold_for_model(blocked).await;
                     return Ok(());
                 }
@@ -440,6 +464,7 @@ impl Executor {
             calls_today: self.store.calls_on_day(now).unwrap_or(0),
             waiting,
             consult_pace: self.pace.current(),
+            trial_waits: self.extending || self.deferred_waits(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

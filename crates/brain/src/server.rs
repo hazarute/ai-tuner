@@ -380,6 +380,14 @@ async fn handle(control: &BrainControl, req: BrainRequest) -> Result<BrainRespon
         }
         BrainRequest::Start { goal, test_mode } => Command::Start { goal, test_mode },
         BrainRequest::Stop => Command::Stop,
+        // Only a trial that waits for use is tested now; the status says
+        // whether one does, whatever else the brain is waiting for.
+        BrainRequest::TestNow => {
+            if !control.status.borrow().trial_waits {
+                return Err(BrainError::NothingToTest);
+            }
+            Command::TestNow
+        }
     };
     match control.commands.send(command).await {
         Ok(()) => Ok(BrainResponse::Done),

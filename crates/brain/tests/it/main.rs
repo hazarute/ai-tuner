@@ -15,6 +15,7 @@ mod recheck;
 mod scripted_bench;
 mod server;
 mod support;
+mod testnow;
 mod trial;
 mod untested;
 mod usage;

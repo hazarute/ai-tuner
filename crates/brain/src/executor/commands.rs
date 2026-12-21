@@ -13,6 +13,8 @@ impl Executor {
         match command {
             Command::Start { goal, test_mode } => self.start(goal, test_mode).await,
             Command::Stop => self.stop().await,
+            // Kept apart from the commands that queue: see the inbox.
+            Command::TestNow => self.inbox.ask_test_now(),
         }
     }
 
@@ -24,6 +26,7 @@ impl Executor {
         session.goal_pending = false;
         session.goal_pending_reset = None;
         session.take_trial();
+        self.test_now = false;
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
         self.revert_trial_candidate().await;
@@ -43,6 +46,7 @@ impl Executor {
         self.provider = None;
         self.model_wait = None;
         self.broken_trials = 0;
+        self.test_now = false;
         self.use_meter.forget();
         let previous = self.session.take();
         // A first start changes nothing, there being nothing before it.

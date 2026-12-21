@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::BoxFuture;
 use aituner_ai::testing::FakeProvider;
+use aituner_ai::{BoxFuture, TrialOutcome};
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Env, HwdClient, Interrupt, MAX_LINE_BYTES,
     Observation, PaceSetting, ProviderSource, SHUTDOWN_DEADLINE, Service, SocketHwdClient,
@@ -25,7 +25,9 @@ use tokio::task::JoinHandle;
 
 use crate::executor::{C0, EndlessBench, Parts, Rig, good_model};
 use crate::support::{CountingHwd, SimHwd, SimHwdOptions, clean_observation, start_sim_hwd};
-use crate::trial::{goal_set, with_trial};
+use crate::testnow::deferred_of_minus_five;
+use crate::trial::{consulting, goal_set, with_trial};
+use crate::untested::{World, idle};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const HEARTBEAT: Duration = Duration::from_millis(10);
@@ -146,7 +148,7 @@ async fn status_over_socket() {
     assert_eq!(now.goal, None);
 
     // One connection serves one request after another.
-    let line = br#"{"v":3,"id":1,"req":{"type":"get_status"}}"#;
+    let line = br#"{"v":4,"id":1,"req":{"type":"get_status"}}"#;
     let mut stream = BufReader::new(UnixStream::connect(&service.socket).await.unwrap());
     for _ in 0..2 {
         stream.write_all(line).await.unwrap();
@@ -237,12 +239,46 @@ async fn a_pace_that_cannot_be_kept_is_an_error_and_the_old_pace_stays() {
 }
 
 #[tokio::test]
+async fn test_now_is_refused_when_nothing_waits_and_taken_up_when_a_trial_waits() {
+    // Nothing waits to be tested: a clear error, and nothing is done.
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let service = start(&rig, rig.parts(&hwd), rig.providers());
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Err(BrainError::NothingToTest));
+    assert!(!status(&service.socket).await.trial_waits);
+    service.end().await.unwrap();
+
+    // A trial that was put off waits for use, whatever else the status says.
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let parts = w.parts(Some(idle()));
+    let service = start(&w.rig, parts, w.rig.providers());
+    let waiting = status_until(&service.socket, |s| s.trial_waits && s.waiting.is_some()).await;
+    assert_eq!(waiting.waiting, Some(WaitReason::TrialNeedsUse));
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Ok(BrainResponse::Done));
+    let wait = async {
+        while !w.outcomes().iter().any(|(_, o)| *o == TrialOutcome::Passed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, wait)
+        .await
+        .expect("the trial passed");
+    assert_eq!(w.bench.runs(true).len(), 1);
+    // It no longer waits, and a second request is refused.
+    status_until(&service.socket, |s| !s.trial_waits).await;
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Err(BrainError::NothingToTest));
+    service.end().await.unwrap();
+}
+
+#[tokio::test]
 async fn version_mismatch_rejected() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let service = start(&rig, rig.parts(&hwd), rig.providers());
 
     // Another version may carry requests this one does not know.
-    let line = br#"{"v":4,"id":9,"req":{"type":"from_the_future"}}"#;
+    let line = br#"{"v":5,"id":9,"req":{"type":"from_the_future"}}"#;
     let answer = send_line(&service.socket, line).await;
 
     assert_eq!(answer.id, Some(9));
@@ -262,7 +298,7 @@ async fn malformed_requests_are_answered_as_such() {
 
     for (line, id) in [
         (&b"not json"[..], None),
-        (br#"{"v":3,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
+        (br#"{"v":4,"id":3,"req":{"type":"nonsense"}}"#, Some(3)),
     ] {
         let answer = send_line(&service.socket, line).await;
         assert_eq!(answer.id, id);

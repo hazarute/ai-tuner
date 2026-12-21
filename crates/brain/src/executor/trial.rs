@@ -212,8 +212,9 @@ impl Executor {
             &phase.sampling,
             core_count(knobs),
             &self.cores,
-            // A synthetic load only while the user is away.
-            session.test_mode == TestMode::IdleOnly,
+            // A synthetic load only while the user is away, or when the user
+            // asks for the test.
+            session.test_mode == TestMode::IdleOnly || self.test_now,
         );
         if changes.iter().any(|c| is_boost_knob(&c.knob)) {
             // A boost step is judged by the clock of the tested core, whatever
@@ -443,6 +444,13 @@ impl Executor {
             return Ok(());
         }
         self.publish(Stage::Testing, None);
+        // A test the user asked for keeps the computer awake like one in
+        // idle-only mode, without waiting for the user to be away.
+        let _awake = if self.test_now {
+            self.keep_awake_for_test().await
+        } else {
+            None
+        };
         // Taken before the look at the log, so that no time falls between.
         let applied_ms = self.clock.now_unix_ms();
         if !self.clear_to_apply().await {
@@ -486,7 +494,10 @@ impl Executor {
                 self.give_way(on).await;
                 return Ok(());
             }
-            if !self.run_pattern(on, run, &token, &mut reached).await? {
+            if !self
+                .run_pattern(on, run, &token, &mut reached, false)
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -499,15 +510,13 @@ impl Executor {
             return Ok(());
         }
         // In normal use a trial passes only with use to judge it by.
-        if self.trial_needs_use() && !self.used_enough(&runs, used_before) {
-            self.extending = true;
-            let waited = self
+        let waits = self.trial_needs_use() && !self.used_enough(&runs, used_before);
+        if waits
+            && !self
                 .wait_for_use(on, &runs, used_before, &mut reached)
-                .await;
-            self.extending = false;
-            if !waited? {
-                return Ok(());
-            }
+                .await?
+        {
+            return Ok(());
         }
         self.keep(trial, reached).await;
         Ok(())
@@ -559,6 +568,7 @@ impl Executor {
         run: &BenchRun,
         token: &CancelToken,
         reached: &mut Option<i32>,
+        waiting_for_use: bool,
     ) -> Result<bool, MachineCrashed> {
         let watched = {
             let watcher = watch_revert(self.hwd.clone(), run.sampling, token.clone());
@@ -578,7 +588,12 @@ impl Executor {
         // goes with the window.
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
         let timed = meter.during(clock.as_ref(), run.load, run.duration, watched);
-        let (result, busy) = self.inbox.during_run(token, timed).await;
+        // A wait for use is cut short by the request to test now.
+        let (result, busy) = if waiting_for_use {
+            self.inbox.during_wait(token, timed).await
+        } else {
+            self.inbox.during_run(token, timed).await
+        };
         let result = result.map(|mut seen| {
             seen.window.busy_minutes = busy;
             seen

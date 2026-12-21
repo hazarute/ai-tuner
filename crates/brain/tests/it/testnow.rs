@@ -1,0 +1,263 @@
+//! "Test now": a trial that waits for use is tested at once with the verified
+//! loads, on the user's say, with the simulated clock.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome};
+use aituner_brain::{Clock, Command, IdleGate, Session};
+use aituner_platform::Activity;
+use aituner_schema::{Stage, WaitReason};
+
+use crate::executor::{C0, Key, START_MS, decision, until};
+use crate::support::{CountingHwd, FakeActivity, FakeAwake};
+use crate::trial::{consulting, planned};
+use crate::untested::{World, idle, trial_of_minus_five};
+use crate::usage::MINUTE;
+
+/// Waits (in real time) until `condition` holds.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let wait = async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("not reached: {what}"));
+}
+
+fn minutes_now(w: &World) -> u64 {
+    (w.rig.clock.now_unix_ms() - START_MS) / MINUTE
+}
+
+/// The session of a trial of `-5` that was put off.
+pub(crate) fn deferred_of_minus_five(seq: u64) -> Session {
+    let mut session = trial_of_minus_five(seq);
+    session.deferred_trial = session.trial.take();
+    session
+}
+
+#[tokio::test]
+async fn test_now_cuts_the_wait_of_an_extended_trial_short_and_judges_it_on_the_loads() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let parts = w.parts(Some(idle()));
+    // The trial's minutes and one slice of the wait go by; the next slice lasts
+    // until something cuts it.
+    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
+    let mut h = w.rig.spawn(parts);
+    let bench = w.bench.clone();
+    wait_until("the second slice of the wait", || {
+        bench.runs(false).len() >= 3
+    })
+    .await;
+    assert!(h.status.borrow().trial_waits);
+    assert!(bench.runs(true).is_empty());
+    let sent = minutes_now(&w);
+
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    // The trial was kept on what the loads showed, at once.
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    let loads = bench.runs(true);
+    assert_eq!(loads.len(), 1, "{loads:?}");
+    assert_eq!(loads[0].duration, Duration::from_secs(60));
+    let taken = minutes_now(&w) - sent;
+    assert!(taken <= 3, "{taken} minutes");
+    // The window of the load is the window of a load: no busy time is told.
+    let windows = w.rig.store().windows_since(0, 1000).unwrap();
+    let loaded: Vec<_> = windows.iter().filter(|window| window.load).collect();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].busy_minutes, None);
+    assert!(!h.status.borrow().trial_waits);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_applies_a_deferred_trial_first_and_judges_it_on_the_loads() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    w.until_clean(&h).await;
+    assert!(w.bench.runs(true).is_empty());
+    // Whatever the model could be asked, the flag says a trial waits.
+    wait_until("the status of a deferred trial", || {
+        h.status.borrow().trial_waits
+    })
+    .await;
+
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Passed)]
+    );
+    // Nobody was asked about it before the trial's end.
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    assert_eq!(w.bench.runs(true).len(), 1);
+    assert!(w.rig.session().deferred_trial.is_none());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_with_nothing_waiting_does_nothing() {
+    let mut w = World::new(consulting(Vec::new()), |seq| planned(seq, &[C0])).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::NotEnoughUse)).await;
+    assert!(!h.status.borrow().trial_waits);
+
+    h.send(Command::TestNow).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.outcomes().is_empty());
+    assert!(w.rig.consults().is_empty());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    // And it goes on as it did.
+    assert!(!h.status.borrow().trial_waits);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_cannot_apply_a_value_that_normal_use_forbids_on_real_hardware() {
+    // A trial of `-5` is a step away from stability. On real hardware that
+    // needs loads that only `idle_only` mode runs, so test now, which only
+    // brings the loads, may not try it either.
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let counting = Arc::new(CountingHwd::new(parts.hwd.clone()));
+    counting.pretend_real_hardware();
+    parts.hwd = counting.clone();
+    let mut h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(counting.count("reserve_candidate"), 0);
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    let told = &w.rig.consults()[0];
+    assert_eq!(told.reasons, [ConsultReason::Rejected]);
+    assert!(
+        told.rejections.iter().any(|r| matches!(
+            r,
+            Rejected::Action {
+                reason: RejectReason::CoNeedsTestLoad,
+                ..
+            }
+        )),
+        "{:?}",
+        told.rejections
+    );
+    assert!(w.outcomes().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_stop_during_a_test_now_run_ends_it_and_takes_the_candidate_back() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    w.until_clean(&h).await;
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+
+    h.send(Command::TestNow).await;
+    let bench = w.bench.clone();
+    wait_until("the load run", || bench.runs(true).len() == 1).await;
+    // The candidate is on the hardware for it.
+    assert!(w.hardware(C0).await.1);
+    let before = minutes_now(&w);
+    h.send(Command::Stop).await;
+    until(&mut h, |s| s.stage == Stage::Stopped).await;
+    w.until_clean(&h).await;
+
+    assert_eq!(w.hardware(C0).await, (0, false));
+    let session = w.rig.session();
+    assert!(session.user_stopped);
+    assert!(session.trial.is_none() && session.deferred_trial.is_none());
+    // The run was cut, not waited out.
+    assert!(minutes_now(&w) - before <= 1);
+    // Nothing was decided about the values by it.
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_runs_with_the_user_at_the_computer_and_keeps_it_awake() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    // The user is there all the time, which idle-only mode would wait for.
+    let awake = Arc::new(FakeAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    let mut h = w.rig.spawn(parts);
+    w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    w.until_clean(&h).await;
+    assert_eq!(awake.taken(), 0);
+
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.bench.runs(true).len(), 1);
+    assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
+    // Kept awake for the loads, and let go of after them.
+    assert!(awake.taken() >= 1);
+    assert_eq!(awake.held(), 0);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn what_the_model_is_to_be_told_comes_before_the_test() {
+    // An error is waiting to be told, and the user asks to test at once: the
+    // model is asked first, and the trial that was put off is still there.
+    let model = consulting(vec![Ok(decision("[]", ""))]);
+    let mut w = World::new(model, |seq| Session {
+        pending_reasons: vec![ConsultReason::ErrorEvent],
+        ..deferred_of_minus_five(seq)
+    })
+    .await;
+    let mut h = w.spawn(Some(idle()));
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 2).await;
+
+    let consults = w.rig.consults();
+    assert_eq!(consults[0].reasons, [ConsultReason::ErrorEvent]);
+    assert_eq!(consults[0].deferred_trial.len(), 1);
+    assert_eq!(consults[1].reasons, [ConsultReason::TrialPassed]);
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.bench.runs(true).len(), 1);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn test_now_does_not_wait_for_a_model_that_cannot_be_asked() {
+    let mut w = World::new(consulting(Vec::new()), |seq| Session {
+        pending_reasons: vec![ConsultReason::ErrorEvent],
+        ..deferred_of_minus_five(seq)
+    })
+    .await;
+    w.rig.set_key(Key::Missing);
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::NoApiKey)).await;
+    assert!(h.status.borrow().trial_waits);
+
+    h.send(Command::TestNow).await;
+    wait_until("the trial passed", || {
+        w.outcomes()
+            .iter()
+            .any(|(_, outcome)| *outcome == TrialOutcome::Passed)
+    })
+    .await;
+
+    assert_eq!(w.bench.runs(true).len(), 1);
+    assert!(w.rig.consults().is_empty());
+    h.close().await;
+}

@@ -14,6 +14,10 @@ use crate::bench::{CancelToken, Interrupt};
 pub(super) struct Inbox {
     channel: Option<mpsc::Receiver<Command>>,
     queued: VecDeque<Command>,
+    /// A request to test the trial that waits for use at once. It is no
+    /// command that gives way to the work under way: only whoever waits for
+    /// use takes it up.
+    test_now: bool,
 }
 
 impl Inbox {
@@ -21,14 +25,41 @@ impl Inbox {
         Self {
             channel: Some(channel),
             queued: VecDeque::new(),
+            test_now: false,
         }
+    }
+
+    /// Takes in a command that has arrived: a request to test now is noted,
+    /// the others wait their turn.
+    fn take_in(&mut self, command: Command) {
+        match command {
+            Command::TestNow => self.test_now = true,
+            other => self.queued.push_back(other),
+        }
+    }
+
+    /// Notes a request to test now.
+    pub(super) fn ask_test_now(&mut self) {
+        self.test_now = true;
+    }
+
+    /// Whether a request to test now is waiting, which stays.
+    fn test_now_asked(&mut self) -> bool {
+        self.drain();
+        self.test_now
+    }
+
+    /// Whether a request to test now is waiting, and forgets it.
+    pub(super) fn take_test_now(&mut self) -> bool {
+        self.drain();
+        std::mem::take(&mut self.test_now)
     }
 
     /// Takes in every command that has already arrived.
     fn drain(&mut self) {
         while let Some(channel) = &mut self.channel {
             match channel.try_recv() {
-                Ok(command) => self.queued.push_back(command),
+                Ok(command) => self.take_in(command),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => self.channel = None,
             }
@@ -68,7 +99,7 @@ impl Inbox {
             return;
         };
         match channel.recv().await {
-            Some(command) => self.queued.push_back(command),
+            Some(command) => self.take_in(command),
             None => self.channel = None,
         }
     }
@@ -100,9 +131,28 @@ impl Inbox {
         cancel: &CancelToken,
         run: impl Future<Output = T>,
     ) -> T {
+        self.during(cancel, false, run).await
+    }
+
+    /// [`Inbox::during_run`] for a run that only waits for use: a request to
+    /// test now cuts it short too, and stays to be taken up.
+    pub(super) async fn during_wait<T>(
+        &mut self,
+        cancel: &CancelToken,
+        run: impl Future<Output = T>,
+    ) -> T {
+        self.during(cancel, true, run).await
+    }
+
+    async fn during<T>(
+        &mut self,
+        cancel: &CancelToken,
+        cut_for_test_now: bool,
+        run: impl Future<Output = T>,
+    ) -> T {
         tokio::pin!(run);
         loop {
-            if self.stop_requested() {
+            if self.stop_requested() || (cut_for_test_now && self.test_now_asked()) {
                 cancel.cancel(Interrupt::Stopped);
             }
             let open = self.channel.is_some();

@@ -45,6 +45,13 @@ impl IdleGate {
         }
     }
 
+    /// Keeps the computer awake without waiting for the user to be away or
+    /// watching for the user: for a test the user asked for with the computer
+    /// in use.
+    pub async fn keep_awake(&self, why: &str) -> Result<Box<dyn Send>, PlatformError> {
+        self.awake.acquire(why).await
+    }
+
     /// Keeps the computer awake and watches for the user coming back.
     pub async fn hold(&self, why: &str) -> Result<IdleHold, PlatformError> {
         let awake = self.awake.acquire(why).await?;

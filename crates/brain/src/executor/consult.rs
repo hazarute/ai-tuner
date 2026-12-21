@@ -240,6 +240,8 @@ impl Executor {
         });
         if deferred_decided {
             session.deferred_trial = None;
+            // The test that was asked for was of that trial.
+            self.test_now = false;
         }
         for mark in review.done {
             let change = KnobChange {
