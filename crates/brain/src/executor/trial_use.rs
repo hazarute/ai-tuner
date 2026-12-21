@@ -41,14 +41,14 @@ impl Executor {
             .as_ref()
             .is_some_and(|s| s.test_mode == TestMode::NormalUse)
             && !worked
-            && self.use_meter.measurable()
+            && !self.use_meter.unreadable()
             && !self.only_gpu_knobs()
     }
 
     /// Whether there was use enough since `before` for the trial of `runs`.
     /// A source that cannot be read any more cannot say there was none.
     pub(super) fn used_enough(&self, runs: &[BenchRun], before: Counted) -> bool {
-        !self.use_meter.measurable()
+        self.use_meter.unreadable()
             || self.use_meter.counted().busy_ms_since(before) >= needed_ms(runs)
     }
 
@@ -209,7 +209,7 @@ impl Executor {
     pub(super) fn deferred_ready(&self) -> bool {
         self.deferred_waits()
             && (self.test_now
-                || !self.use_meter.measurable()
+                || self.use_meter.unreadable()
                 || self.use_meter.busy_ms() >= u64::from(USE_TABLE.busy_minutes_needed) * MINUTE_MS)
     }
 

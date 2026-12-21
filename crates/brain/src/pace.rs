@@ -81,6 +81,9 @@ pub struct UseRow {
     /// hardware, for this many minutes after its planned minutes before it is
     /// deferred.
     pub trial_use_wait_minutes: u32,
+    /// A source of use counts as unreadable for a trial only after this many
+    /// readings in a row failed: one failed reading proves nothing.
+    pub unreadable_after_failed_reads: u32,
 }
 
 /// What counts as use. Next to [`PACE_TABLE`], which says how long to wait.
@@ -93,6 +96,7 @@ pub const USE_TABLE: UseRow = UseRow {
     trial_min_busy_minutes: 5,
     trial_busy_share_percent: 50,
     trial_use_wait_minutes: 240,
+    unreadable_after_failed_reads: 3,
 };
 
 fn row_of(pace: ConsultPace) -> PaceRow {

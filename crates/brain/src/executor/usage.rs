@@ -32,6 +32,8 @@ struct State {
     busy_ms: u64,
     /// Time since the last consultation that was read at all.
     read_ms: u64,
+    /// Readings in a row that failed.
+    failed_in_a_row: u32,
 }
 
 /// What was added up, to say what part of it falls in between.
@@ -82,6 +84,14 @@ impl UseMeter {
         self.source.is_some() && !self.state().failing
     }
 
+    /// Whether the source cannot be read for good: there is none, or its
+    /// latest readings failed several times in a row. One failed reading is
+    /// no proof.
+    pub(super) fn unreadable(&self) -> bool {
+        self.source.is_none()
+            || self.state().failed_in_a_row >= USE_TABLE.unreadable_after_failed_reads
+    }
+
     pub(super) fn busy_ms(&self) -> u64 {
         self.state().busy_ms
     }
@@ -115,11 +125,16 @@ impl UseMeter {
                     eprintln!("brain: cannot tell how much the computer is used: {e}");
                 }
                 state.failing = true;
+                state.failed_in_a_row = state.failed_in_a_row.saturating_add(1);
                 state.since_ms = None;
             }
-            Ok(None) => state.failing = false,
+            Ok(None) => {
+                state.failing = false;
+                state.failed_in_a_row = 0;
+            }
             Ok(Some(reading)) => {
                 state.failing = false;
+                state.failed_in_a_row = 0;
                 let Some(began) = began.filter(|_| counts) else {
                     return;
                 };
@@ -527,6 +542,35 @@ mod tests {
         clock.advance(10 * MINUTE);
         meter.sleep(&clock, MINUTE).await;
         assert_eq!(meter.busy_ms(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_failed_reading_is_no_proof_that_a_source_cannot_be_read() {
+        let clock = ManualClock::new(1_000_000);
+        let failed = || Err(PlatformError::Io("no".into()));
+        let source = Scripted::new(
+            &clock,
+            vec![
+                Ok(None),
+                failed(),
+                // One in a row, then a good reading: not unreadable.
+                reading(0.0, 0.0),
+                failed(),
+                failed(),
+                failed(),
+            ],
+        );
+        let meter = UseMeter::new(Some(source));
+        meter.sleep(&clock, MINUTE).await;
+        assert!(!meter.measurable());
+        assert!(!meter.unreadable());
+        meter.sleep(&clock, MINUTE).await;
+        assert!(!meter.unreadable());
+        // Three in a row are.
+        meter.sleep(&clock, MINUTE).await;
+        assert!(meter.unreadable());
+        // And no source at all cannot be read either.
+        assert!(UseMeter::new(None).unreadable());
     }
 
     #[tokio::test]

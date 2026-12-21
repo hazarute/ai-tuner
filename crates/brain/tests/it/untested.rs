@@ -946,3 +946,22 @@ async fn an_error_logged_during_the_wait_is_taken_up_within_the_asked_interval()
     assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
     h.close().await;
 }
+
+#[tokio::test]
+async fn one_failed_reading_at_the_end_of_a_round_does_not_pass_a_trial() {
+    // The use cannot be read at the very moment a round of the wait ends, and
+    // at no other. A reading that failed once says nothing about the use: the
+    // wait goes on, and the trial is put off at its end.
+    let once: Use = Box::new(|m| {
+        if m == 31 {
+            Reading::Unreadable
+        } else {
+            Reading::Idle
+        }
+    });
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let h = w.spawn(Some(once));
+    w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    h.close().await;
+}
