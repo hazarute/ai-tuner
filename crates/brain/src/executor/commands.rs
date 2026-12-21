@@ -27,6 +27,8 @@ impl Executor {
         session.goal_pending_reset = None;
         session.take_trial();
         self.test_now = false;
+        // No test of ours runs any more, with or without the lock.
+        self.lock_given_up = false;
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
         self.revert_trial_candidate().await;
@@ -47,6 +49,7 @@ impl Executor {
         self.model_wait = None;
         self.broken_trials = 0;
         self.test_now = false;
+        self.lock_given_up = false;
         self.use_meter.forget();
         let previous = self.session.take();
         // A first start changes nothing, there being nothing before it.

@@ -643,3 +643,49 @@ async fn the_status_says_the_computer_may_sleep_when_the_awake_lock_was_given_up
     .await;
     h.close().await;
 }
+
+/// A test the user asked for runs its held loads without the awake lock,
+/// which never answered; the status says so.
+async fn running_without_the_lock() -> (World, crate::support::ExecHarness) {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    let bench = w.bench.clone();
+    wait_until("the load run", || bench.runs(true).len() == 1).await;
+    assert!(h.status.borrow().awake_lock_missing);
+    (w, h)
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_word_that_the_awake_lock_was_given_up() {
+    let (_w, h) = running_without_the_lock().await;
+    h.send(Command::Stop).await;
+    wait_until("stopped", || h.status.borrow().stage == Stage::Stopped).await;
+    assert!(!h.status.borrow().awake_lock_missing);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_start_ends_the_word_that_the_awake_lock_was_given_up() {
+    // The start waits for the load that runs, and the trial it cut short is
+    // tried again in normal use, with no test of ours: the status must not
+    // go on saying the computer may sleep during the loads.
+    let (w, h) = running_without_the_lock().await;
+    h.send(Command::Start {
+        goal: aituner_schema::Goal::CoolQuiet,
+        test_mode: aituner_schema::TestMode::NormalUse,
+    })
+    .await;
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+    wait_until("the status forgets it", || {
+        !h.status.borrow().awake_lock_missing
+    })
+    .await;
+    h.close().await;
+}
