@@ -469,10 +469,7 @@ async fn an_apply_the_daemon_never_answers_waits_and_asks_nobody() {
 
     client.set_failing("apply_candidate", false);
     let wait = async {
-        while !outcomes_of(&rig)
-            .iter()
-            .any(|o| *o == aituner_ai::TrialOutcome::Passed)
-        {
+        while !outcomes_of(&rig).contains(&aituner_ai::TrialOutcome::Passed) {
             assert!(!h.task.is_finished(), "the executor ended");
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
