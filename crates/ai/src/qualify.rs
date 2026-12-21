@@ -398,6 +398,7 @@ fn consult_context(
         events: Vec::new(),
         history: vec![tried],
         rejections: Vec::new(),
+        deferred_trial: Vec::new(),
         minutes_since_last_consult: 30,
         real_hardware: false,
     }

@@ -26,10 +26,9 @@ impl Executor {
     /// One round of monitoring with nothing else to do: waits, looks and
     /// notes when the time the model asked for has come.
     pub(super) async fn monitor(&mut self) {
-        if self.held_for_use() {
-            self.publish(Stage::Waiting, Some(WaitReason::NotEnoughUse));
-        } else {
-            self.publish(Stage::Monitoring, None);
+        match self.use_wait_reason() {
+            Some(reason) => self.publish(Stage::Waiting, Some(reason)),
+            None => self.publish(Stage::Monitoring, None),
         }
         let interval = self.cfg.monitor_interval;
         // Until the next look: the interval the model asked for, whatever

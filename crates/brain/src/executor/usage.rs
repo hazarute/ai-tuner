@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aituner_platform::{CpuUsage, CpuUtilisation};
-use aituner_schema::TestMode;
+use aituner_schema::{TestMode, WaitReason};
 
 use super::Executor;
 use crate::clock::Clock;
@@ -263,8 +263,27 @@ impl Executor {
     /// The busy time that ends the wait of a consultation that is held for
     /// lack of use; `None` when none is.
     pub(super) fn wake_for_use(&self) -> Option<u64> {
-        self.held_for_use()
+        (self.deferred_waits() || self.held_for_use())
             .then(|| u64::from(USE_TABLE.busy_minutes_needed) * 60_000)
+    }
+
+    /// Why the brain waits when it is for use: a trial that was put off waits
+    /// to be tried again, which says more than a consultation that waits.
+    pub(super) fn use_wait_reason(&self) -> Option<WaitReason> {
+        if self.deferred_waits() {
+            Some(WaitReason::TrialNeedsUse)
+        } else if self.held_for_use() {
+            Some(WaitReason::NotEnoughUse)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a trial that was put off waits for the computer to be used.
+    pub(super) fn deferred_waits(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.test_mode == TestMode::NormalUse && s.deferred_trial.is_some())
     }
 
     /// Whether the computer is used enough to ask the model about it again:

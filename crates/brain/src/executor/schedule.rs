@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use aituner_ai::{CONSULT_MINUTES, ConsultReason};
-use aituner_schema::{PatternKind, Stage, TestMode, WaitReason};
+use aituner_schema::{PatternKind, Stage, TestMode};
 
 use super::usage::Counted;
 use super::{Executor, MachineCrashed, add_reason};
@@ -178,10 +178,9 @@ impl Executor {
             self.inbox.wait().await;
             return Ok(());
         };
-        if self.held_for_use() {
-            self.publish(Stage::Waiting, Some(WaitReason::NotEnoughUse));
-        } else {
-            self.publish(Stage::Testing, None);
+        match self.use_wait_reason() {
+            Some(reason) => self.publish(Stage::Waiting, Some(reason)),
+            None => self.publish(Stage::Testing, None),
         }
         let observe = self
             .session

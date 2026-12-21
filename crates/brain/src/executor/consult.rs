@@ -131,6 +131,11 @@ impl Executor {
                 Vec::new()
             }),
             rejections: session.pending_rejections.clone(),
+            deferred_trial: session
+                .deferred_trial
+                .as_ref()
+                .map(|trial| trial.changes.clone())
+                .unwrap_or_default(),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
         })
@@ -225,6 +230,17 @@ impl Executor {
         };
         let mut changes = review.accepted;
         let mut done_after = Vec::new();
+        // A trial that was put off stays until the model decides otherwise:
+        // by proposing another one, finishing its knob or revising the plan.
+        let deferred_decided = session.deferred_trial.as_ref().is_some_and(|deferred| {
+            let named = |knob: &KnobId| deferred.changes.iter().any(|c| &c.knob == knob);
+            !changes.is_empty()
+                || review.done.iter().any(|mark| named(&mark.knob))
+                || revised_the_plan
+        });
+        if deferred_decided {
+            session.deferred_trial = None;
+        }
         for mark in review.done {
             let change = KnobChange {
                 knob: mark.knob,

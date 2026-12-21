@@ -6,14 +6,13 @@
 use std::time::Duration;
 
 use aituner_ai::TrialOutcome;
-use aituner_schema::{Stage, TestMode, WaitReason};
+use aituner_schema::{KnobId, PatternKind, Stage, TestMode, WaitReason};
 
 use super::trial::Attempt;
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
 use crate::pace::USE_TABLE;
-use aituner_schema::PatternKind;
 
 const MINUTE_MS: u64 = 60_000;
 
@@ -102,6 +101,48 @@ impl Executor {
                 return Ok(false);
             }
         }
+    }
+
+    /// Whether a trial that was put off is to be tried again: the computer has
+    /// been used since, or use cannot be told any more and nothing holds it.
+    pub(super) fn deferred_ready(&self) -> bool {
+        self.deferred_waits()
+            && (!self.use_meter.measurable()
+                || self.use_meter.busy_ms() >= u64::from(USE_TABLE.busy_minutes_needed) * MINUTE_MS)
+    }
+
+    /// Takes the trial that was put off up again, from the beginning: it
+    /// becomes the pending trial, which the next step applies anew. What
+    /// became of the kept values meanwhile decides what it starts from, and
+    /// a knob that is finished or already at the value has nothing to try.
+    pub(super) async fn restart_deferred(&mut self) -> Result<(), MachineCrashed> {
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            Err(e) => {
+                self.wait(self.hwd_blocked(&e)).await;
+                return Ok(());
+            }
+        };
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        let Some(mut trial) = session.deferred_trial.take() else {
+            return Ok(());
+        };
+        let kept = |knob: &KnobId| knobs.iter().find(|k| &k.spec.id == knob).map(|k| k.lkg);
+        let nothing_to_try = trial.changes.iter().any(|change| {
+            session.done_knobs.contains(&change.knob) || kept(&change.knob) == Some(change.value)
+        });
+        if nothing_to_try || trial.changes.iter().any(|c| kept(&c.knob).is_none()) {
+            return Ok(());
+        }
+        trial.base = trial
+            .changes
+            .iter()
+            .filter_map(|c| Some((c.knob.clone(), kept(&c.knob)?)))
+            .collect();
+        session.trial = Some(trial);
+        Ok(())
     }
 
     /// Puts the trial off: the candidate is taken back, the values are

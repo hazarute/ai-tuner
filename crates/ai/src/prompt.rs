@@ -248,6 +248,7 @@ mod tests {
                     rejection: Rejection::OutOfSafeRange { min: -40, max: 10 },
                 },
             }],
+            deferred_trial: Vec::new(),
             minutes_since_last_consult: 30,
             real_hardware: false,
         }

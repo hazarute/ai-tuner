@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use aituner_schema::{
-    ApiError, CoolingEmergency, EventKind, Goal, KernelErrorKind, KnobId, KnobState, MetricId,
-    PatternKind, Phase, RevertReason, TestMode,
+    ApiError, CoolingEmergency, EventKind, Goal, KernelErrorKind, KnobChange, KnobId, KnobState,
+    MetricId, PatternKind, Phase, RevertReason, TestMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -395,6 +395,10 @@ pub struct ConsultContext {
     pub events: Vec<EventBrief>,
     pub history: Vec<TrialRecord>,
     pub rejections: Vec<Rejected>,
+    /// The values of a trial that was put off for lack of use and has not
+    /// been tried again yet. Empty (and not sent) when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_trial: Vec<KnobChange>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]

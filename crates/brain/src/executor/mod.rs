@@ -352,6 +352,11 @@ impl Executor {
             }
             return self.run_trial(candidate_active).await;
         }
+        // A trial that was put off is tried again, with nobody asked, once the
+        // computer has been used; anything the model is to be told comes first.
+        if !planless && !reasons && self.deferred_ready() {
+            return self.restart_deferred().await;
+        }
         if planless || reasons {
             if !planless && let Some(blocked) = self.model_still_blocked() {
                 // The test of the kept values needs no model.
