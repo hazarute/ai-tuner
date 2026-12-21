@@ -15,7 +15,7 @@ use crate::executor::{C0, Parts, Rig, START_MS, decision, plan_json, until};
 use crate::support::{CountingHwd, ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
 use crate::trial::{act, consulting, goal_set, planned};
 
-const MINUTE: u64 = 60_000;
+pub(crate) const MINUTE: u64 = 60_000;
 const ASKED: u32 = 30;
 const PACES: [ConsultPace; 3] = [
     ConsultPace::Frequent,
@@ -25,7 +25,7 @@ const PACES: [ConsultPace; 3] = [
 
 /// What the computer is doing in a minute.
 #[derive(Debug, Clone, Copy)]
-enum Reading {
+pub(crate) enum Reading {
     /// Nothing but the system itself.
     Idle,
     /// Used: 50 percent of all CPUs, one of them at 90.
@@ -37,7 +37,7 @@ enum Reading {
 /// A source of use that follows the simulated clock: the reading for a
 /// stretch is the one for the minute in the middle of it, counted from the
 /// start of the test.
-struct FakeUse {
+pub(crate) struct FakeUse {
     clock: Arc<ManualClock>,
     pattern: Box<dyn Fn(u64) -> Reading + Send + Sync>,
     last: Mutex<Option<u64>>,
@@ -45,7 +45,7 @@ struct FakeUse {
 }
 
 impl FakeUse {
-    fn new(
+    pub(crate) fn new(
         clock: &Arc<ManualClock>,
         pattern: impl Fn(u64) -> Reading + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -692,7 +692,8 @@ async fn old_stored_windows_are_told_in_the_new_form() {
 }
 
 /// A rig whose model proposes `-5` once, with a source of use that reads
-/// `reading` all the time, run until the trial has been told to the model.
+/// `reading` all the time, run until the trial is over: either it passed and
+/// the model was told, or, on a computer nobody used, it was put off.
 async fn trial_with(reading: Option<Reading>) -> Rig {
     let (rig, hwd) = Rig::new(consulting(vec![act(-5)])).await;
     let mut parts = rig.parts(&hwd);
@@ -700,9 +701,23 @@ async fn trial_with(reading: Option<Reading>) -> Rig {
         let source: Arc<dyn CpuUsage> = FakeUse::new(&rig.clock, move |_| reading);
         source
     });
-    let mut h = rig.spawn(parts);
+    let h = rig.spawn(parts);
     h.send(START).await;
-    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    let over = async {
+        loop {
+            let session = rig.store().load_session().unwrap();
+            let over = session
+                .as_ref()
+                .is_some_and(|s| s.stage == Stage::Monitoring || s.deferred_trial.is_some());
+            if over {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), over)
+        .await
+        .expect("the trial is over");
     h.close().await;
     rig
 }
@@ -724,16 +739,21 @@ async fn the_windows_of_a_trial_and_of_the_baseline_carry_the_busy_minutes() {
             let busy = observation(window).busy_minutes;
             assert_eq!(busy.is_some(), used, "baseline, {label}: {busy:?}");
         }
-        // The trial, as the consultation after it was told.
-        let trial = told_windows(&rig, 1);
-        assert_eq!(trial.len(), 1, "{label}");
-        let busy = observation(&trial[0]).busy_minutes;
-        assert_eq!(busy.is_some(), used, "trial, {label}: {busy:?}");
-        if let (Some(Reading::Busy), Some(busy)) = (reading, busy) {
-            assert!(busy >= 1, "{label}: {busy}");
-        }
-        if let (Some(Reading::Idle), Some(busy)) = (reading, busy) {
-            assert_eq!(busy, 0, "{label}");
+        // Everything the trial watched, as it would be told to the model: on
+        // a computer that is used the trial passed after its minutes and the
+        // use that was needed, on an unused one it went on and was put off.
+        let windows = rig.store().windows_since(0, 1000).unwrap();
+        let trial: Vec<_> = windows.iter().map(WindowBrief::from).collect();
+        assert!(!trial.is_empty(), "{label}");
+        for window in &trial {
+            let busy = observation(window).busy_minutes;
+            assert_eq!(busy.is_some(), used, "trial, {label}: {busy:?}");
+            if let (Some(Reading::Busy), Some(busy)) = (reading, busy) {
+                assert!(busy >= 1, "{label}: {busy}");
+            }
+            if let (Some(Reading::Idle), Some(busy)) = (reading, busy) {
+                assert_eq!(busy, 0, "{label}");
+            }
         }
     }
 }

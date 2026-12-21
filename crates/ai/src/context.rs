@@ -113,6 +113,10 @@ pub enum TrialOutcome {
     SteppedBack,
     /// A cooling value that was in effect when a temperature limit tripped.
     Overheated,
+    /// Not tested for lack of use: in normal use the computer was not used
+    /// enough while the value was on, so there is no evidence for or against
+    /// it. It is no failure; the value may be proposed again.
+    Untested,
 }
 
 /// One tried knob value and its result.

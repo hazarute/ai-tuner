@@ -70,6 +70,17 @@ pub struct UseRow {
     /// before a consultation that only the time asks for is made, in normal
     /// use.
     pub busy_minutes_needed: u32,
+    /// A trial in normal use passes only with at least this many busy
+    /// minutes of use while its runs lasted, or its share of the trial's
+    /// minutes (see below) if that is more.
+    pub trial_min_busy_minutes: u32,
+    /// The share of the trial's own minutes, in percent, that must have been
+    /// busy minutes.
+    pub trial_busy_share_percent: u32,
+    /// A trial that did not get enough use goes on, with its candidate on the
+    /// hardware, for this many minutes after its planned minutes before it is
+    /// deferred.
+    pub trial_use_wait_minutes: u32,
 }
 
 /// What counts as use. Next to [`PACE_TABLE`], which says how long to wait.
@@ -79,6 +90,9 @@ pub const USE_TABLE: UseRow = UseRow {
     whole_cpu_percent: 30,
     one_cpu_percent: 80,
     busy_minutes_needed: 10,
+    trial_min_busy_minutes: 5,
+    trial_busy_share_percent: 50,
+    trial_use_wait_minutes: 240,
 };
 
 fn row_of(pace: ConsultPace) -> PaceRow {

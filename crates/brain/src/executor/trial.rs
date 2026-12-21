@@ -474,6 +474,8 @@ impl Executor {
         };
         // The highest clock a single core reached in these runs.
         let mut reached = None;
+        // What use there was before these runs, to tell what use they had.
+        let used_before = self.use_meter.counted();
         for run in &runs {
             // The user may have come back between two runs.
             if token.reason() == Some(Interrupt::UserReturned) {
@@ -488,14 +490,26 @@ impl Executor {
                 return Ok(());
             }
         }
-        if self.clear_of_errors(on).await {
-            // A command may have come while the log was read.
-            if self.inbox.is_pending() {
-                self.give_way(on).await;
-            } else {
-                self.keep(trial, reached).await;
+        if !self.clear_of_errors(on).await {
+            return Ok(());
+        }
+        // A command may have come while the log was read.
+        if self.inbox.is_pending() {
+            self.give_way(on).await;
+            return Ok(());
+        }
+        // In normal use a trial passes only with use to judge it by.
+        if self.trial_needs_use() && !self.used_enough(&runs, used_before) {
+            self.extending = true;
+            let waited = self
+                .wait_for_use(on, &runs, used_before, &mut reached)
+                .await;
+            self.extending = false;
+            if !waited? {
+                return Ok(());
             }
         }
+        self.keep(trial, reached).await;
         Ok(())
     }
 
@@ -539,7 +553,7 @@ impl Executor {
 
     /// One run on the candidate. `false` means the trial does not go on, and
     /// what the run showed has been dealt with.
-    async fn run_pattern(
+    pub(super) async fn run_pattern(
         &mut self,
         on: Attempt<'_>,
         run: &BenchRun,

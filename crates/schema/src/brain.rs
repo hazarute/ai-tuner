@@ -147,6 +147,10 @@ pub enum WaitReason {
     /// The model is asked again only when the computer has been used, and it
     /// has not been used enough since the last time.
     NotEnoughUse,
+    /// A candidate waits on the hardware, or a deferred one waits to be
+    /// tried again, for the computer to be used: a trial in normal use
+    /// passes only with enough use.
+    TrialNeedsUse,
 }
 
 #[cfg(test)]
@@ -249,6 +253,14 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_for_a_trial_that_needs_use_has_its_own_name() {
+        assert_eq!(
+            serde_json::to_string(&WaitReason::TrialNeedsUse).unwrap(),
+            r#""trial_needs_use""#
+        );
+    }
+
+    #[test]
     fn status_and_enums_round_trip() {
         let env = BrainResponseEnvelope {
             v: 3,
@@ -275,6 +287,7 @@ mod tests {
         for w in [
             WaitReason::NoApiKey,
             WaitReason::NotEnoughUse,
+            WaitReason::TrialNeedsUse,
             WaitReason::NoModel,
             WaitReason::NoConnection,
             WaitReason::ProviderRefused,

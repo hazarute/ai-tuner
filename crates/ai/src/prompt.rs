@@ -668,7 +668,8 @@ mod tests {
             TrialOutcome::Rejected => Some(Interrupted),
             Interrupted => Some(SteppedBack),
             SteppedBack => Some(Overheated),
-            Overheated => None,
+            Overheated => Some(Untested),
+            Untested => None,
         })
     }
 

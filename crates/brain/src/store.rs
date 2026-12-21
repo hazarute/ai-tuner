@@ -162,6 +162,11 @@ pub struct Session {
     pub pending_events: Vec<EventBrief>,
     pub pending_rejections: Vec<Rejected>,
     pub trial: Option<PendingTrial>,
+    /// A trial that got no use to be judged by, so it was taken back and
+    /// recorded as untested. It is tried again, from the beginning, when the
+    /// computer has been used enough, unless the model decides otherwise.
+    #[serde(default)]
+    pub deferred_trial: Option<PendingTrial>,
     /// Kept values that failed (a machine check, a wrong computation or a
     /// crash of the computer) and are still to be stepped back, oldest first.
     #[serde(default)]
@@ -250,6 +255,7 @@ impl Session {
             pending_events: Vec::new(),
             pending_rejections: Vec::new(),
             trial: None,
+            deferred_trial: None,
             owed_step_backs: Vec::new(),
             candidate_cleanup: None,
             last_judged_candidate_id: None,
@@ -294,6 +300,8 @@ impl Session {
         self.phase_index = 0;
         self.done_knobs.clear();
         self.take_trial();
+        // It was a trial of the plan that is gone.
+        self.deferred_trial = None;
         self.next_consult_minutes = None;
         self.idle_consults = 0;
         self.factory_reset_seen = false;
@@ -983,6 +991,19 @@ mod tests {
                 candidate_id: None,
                 apply_unconfirmed: false,
             }),
+            deferred_trial: Some(PendingTrial {
+                changes: vec![KnobChange {
+                    knob: knob(1),
+                    value: -7,
+                }],
+                done_after: Vec::new(),
+                base: BTreeMap::from([(knob(1), 0)]),
+                interruptions: 0,
+                applied_ms: None,
+                applied_boot: None,
+                candidate_id: None,
+                apply_unconfirmed: false,
+            }),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),
                 kept: -10,
@@ -1608,6 +1629,35 @@ mod tests {
         assert_eq!(session.idle_consults, 3);
         session.drop_plan();
         assert_eq!(session.idle_consults, 0);
+    }
+
+    #[test]
+    fn a_session_saved_before_trials_were_deferred_is_read_with_none() {
+        let full = session();
+        assert!(full.deferred_trial.is_some());
+        let mut json = serde_json::to_value(&full).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("deferred_trial")
+                .is_some()
+        );
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            old,
+            Session {
+                deferred_trial: None,
+                ..full
+            }
+        );
+    }
+
+    #[test]
+    fn dropping_the_plan_drops_a_deferred_trial_too() {
+        let mut session = session();
+        assert!(session.deferred_trial.is_some());
+        session.drop_plan();
+        assert!(session.deferred_trial.is_none());
     }
 
     #[test]

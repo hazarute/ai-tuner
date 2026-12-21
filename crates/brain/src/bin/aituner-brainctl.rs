@@ -172,6 +172,13 @@ fn render_status(status: &BrainStatus) -> String {
                 "tuning needs the computer to be used; `idle-only` mode tests by itself".into(),
             );
         }
+        if why == WaitReason::TrialNeedsUse {
+            lines.push(
+                "the trial needs the computer to be used; run `aituner-brainctl test-now` \
+                 to test it at once, or choose `idle-only` mode"
+                    .into(),
+            );
+        }
     }
     if let Some(goal) = status.goal {
         lines.push(format!("goal: {}", argument(wire_name(&goal))));
@@ -559,6 +566,23 @@ mod tests {
             ..status()
         });
         assert!(!other.contains("needs the computer"), "{other}");
+    }
+
+    #[test]
+    fn a_trial_that_waits_for_use_says_what_can_be_done() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            test_mode: Some(TestMode::NormalUse),
+            waiting: Some(WaitReason::TrialNeedsUse),
+            ..status()
+        });
+        assert!(shown.lines().any(|l| l == "waiting for: trial_needs_use"));
+        assert!(
+            shown.lines().any(|l| l
+                == "the trial needs the computer to be used; run `aituner-brainctl test-now` \
+                    to test it at once, or choose `idle-only` mode"),
+            "{shown}"
+        );
     }
 
     #[test]

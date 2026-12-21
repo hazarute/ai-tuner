@@ -1,0 +1,464 @@
+//! A trial in normal use passes only with enough use: what is judged by an
+//! idle computer is not evidence. The simulated clock runs all of it.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aituner_ai::testing::FakeProvider;
+use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
+use aituner_brain::{
+    BenchError, BenchRun, CancelToken, Clock, IdleGate, ManualClock, Observation, Session,
+    TestBench,
+};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{Stage, TestMode, WaitReason};
+
+use crate::executor::{C0, Rig, START_MS, until};
+use crate::support::{ExecHarness, FakeActivity, FakeAwake, ScriptedBench, SimHwd};
+use crate::trial::{consulting, goal_set, planned, with_trial};
+use crate::usage::{FakeUse, MINUTE, Reading};
+
+/// A bench whose runs take the time they are meant to on the simulated clock:
+/// a run with a load of ours moves the clock itself, one without waits for
+/// whoever watches the computer meanwhile to move it.
+pub(crate) struct TimedBench {
+    inner: ScriptedBench,
+    clock: Arc<ManualClock>,
+    started: Arc<Mutex<Vec<BenchRun>>>,
+}
+
+/// What a test keeps of a [`TimedBench`] after handing it away.
+#[derive(Clone)]
+pub(crate) struct BenchHandles {
+    pub(crate) started: Arc<Mutex<Vec<BenchRun>>>,
+    pub(crate) log: Arc<Mutex<Vec<KernelError>>>,
+}
+
+impl BenchHandles {
+    /// The runs begun so far with (`true`) or without a load of ours.
+    pub(crate) fn runs(&self, load: bool) -> Vec<BenchRun> {
+        let mut runs = self.started.lock().unwrap().clone();
+        runs.retain(|run| run.load == load);
+        runs
+    }
+}
+
+impl TimedBench {
+    pub(crate) fn new(clock: &Arc<ManualClock>) -> (Self, BenchHandles) {
+        let inner = ScriptedBench::new(Vec::new());
+        let started: Arc<Mutex<Vec<BenchRun>>> = Arc::default();
+        let handles = BenchHandles {
+            started: started.clone(),
+            log: inner.log(),
+        };
+        let bench = Self {
+            inner,
+            clock: clock.clone(),
+            started,
+        };
+        (bench, handles)
+    }
+}
+
+impl TestBench for TimedBench {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        Box::pin(async move {
+            self.started.lock().unwrap().push(run.clone());
+            let end = self.clock.now_unix_ms() + u64::try_from(run.duration.as_millis()).unwrap();
+            while self.clock.now_unix_ms() < end && cancel.reason().is_none() {
+                if run.load {
+                    self.clock.advance(Duration::from_secs(60));
+                }
+                tokio::task::yield_now().await;
+            }
+            self.inner.run(run, cancel).await
+        })
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        self.inner.errors_since(since_unix_ms)
+    }
+}
+
+/// What the computer does in minute `n` after the start of the test.
+pub(crate) type Use = Box<dyn Fn(u64) -> Reading + Send + Sync>;
+
+/// A computer that is not used at all.
+pub(crate) fn idle() -> Use {
+    Box::new(|_| Reading::Idle)
+}
+
+/// A computer that is idle until `minute` and used from then on.
+pub(crate) fn used_from(minute: u64) -> Use {
+    Box::new(move |m| {
+        if m < minute {
+            Reading::Idle
+        } else {
+            Reading::Busy
+        }
+    })
+}
+
+/// A rig on simulated hardware with a saved session, a source of use that
+/// reads `how`, and a bench of the kind above.
+pub(crate) struct World {
+    pub(crate) rig: Rig,
+    pub(crate) hwd: SimHwd,
+    pub(crate) bench: BenchHandles,
+}
+
+impl World {
+    pub(crate) async fn new(model: FakeProvider, session: impl FnOnce(u64) -> Session) -> Self {
+        let (rig, hwd) = Rig::new(model).await;
+        let seq = goal_set(&hwd).await;
+        rig.store().save_session(&session(seq)).unwrap();
+        let (_, bench) = TimedBench::new(&rig.clock);
+        World { rig, hwd, bench }
+    }
+
+    /// Starts an executor over what is saved, with `how` for the use of the
+    /// computer. `None`: it cannot be told.
+    pub(crate) fn spawn(&mut self, how: Option<Use>) -> ExecHarness {
+        let mut parts = self.rig.parts(&self.hwd);
+        let (bench, handles) = TimedBench::new(&self.rig.clock);
+        self.bench = handles;
+        parts.bench = Box::new(bench);
+        parts.cfg.max_calls_per_day = u32::MAX;
+        parts.cpu_use = how.map(|how| {
+            let source: Arc<dyn aituner_platform::CpuUsage> = FakeUse::new(&self.rig.clock, how);
+            source
+        });
+        self.rig.spawn(parts)
+    }
+
+    /// What the daemon keeps, and whether a candidate is on.
+    pub(crate) async fn hardware(&self, knob: &str) -> (i32, bool) {
+        let core = self.hwd.hwd.lock().await;
+        let kept = core
+            .knobs()
+            .iter()
+            .find(|k| k.spec.id.as_str() == knob)
+            .map(|k| k.lkg)
+            .unwrap();
+        (kept, core.status().candidate_active)
+    }
+
+    pub(crate) fn outcomes(&self) -> Vec<(i32, TrialOutcome)> {
+        crate::executor::outcomes(&self.rig)
+    }
+
+    /// Waits until the saved session satisfies `pred`.
+    pub(crate) async fn until_saved(
+        &self,
+        h: &ExecHarness,
+        pred: impl Fn(&Session) -> bool,
+    ) -> Session {
+        let wait = async {
+            loop {
+                if let Ok(Some(session)) = self.rig.store().load_session()
+                    && pred(&session)
+                {
+                    return session;
+                }
+                assert!(!h.task.is_finished(), "the executor ended");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the session reaches the state")
+    }
+
+    /// Waits until the daemon holds no candidate and the session needs none
+    /// taken back.
+    pub(crate) async fn until_clean(&self, h: &ExecHarness) {
+        let wait = async {
+            loop {
+                let (_, on) = self.hardware(C0).await;
+                let saved = self.rig.session();
+                if !on && saved.candidate_cleanup.is_none() && saved.trial.is_none() {
+                    return;
+                }
+                assert!(!h.task.is_finished(), "the executor ended");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the candidate is taken back");
+    }
+}
+
+/// A trial of `-5` on core 0 waiting in the session, which is in normal use.
+pub(crate) fn trial_of_minus_five(seq: u64) -> Session {
+    with_trial(seq, &[(C0, -5)])
+}
+
+/// The same with `minutes` minutes of test.
+pub(crate) fn trial_of_minutes(minutes: u32) -> impl FnOnce(u64) -> Session {
+    move |seq| {
+        let mut session = trial_of_minus_five(seq);
+        session.plan.as_mut().unwrap().phases[0].test.patterns[0].minutes = minutes;
+        session
+    }
+}
+
+pub(crate) fn no_failure_points(rig: &Rig) -> bool {
+    rig.store().failure_points().unwrap().is_empty()
+}
+
+#[tokio::test]
+async fn an_unused_computer_extends_a_trial_and_then_defers_it_as_untested() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| {
+        s.stage == Stage::Waiting && s.waiting == Some(WaitReason::TrialNeedsUse)
+    })
+    .await;
+    let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+
+    // Its minutes were over long before: it went on for the wait that is set,
+    // with the candidate on the hardware, and was then taken back.
+    let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!(waited >= 240, "{waited} minutes");
+    assert!(session.trial.is_none());
+    assert_eq!(
+        session.deferred_trial.unwrap().changes[0].value,
+        -5,
+        "the deferred trial is the one that was tried"
+    );
+    // Not tested, and no failure: no failure point, the model may propose it
+    // again.
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert!(no_failure_points(&w.rig));
+    w.until_clean(&h).await;
+    assert_eq!(w.hardware(C0).await, (0, false));
+    // Nobody was asked, and no load of ours was run: it was watched as it was.
+    assert!(w.rig.consults().is_empty());
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.bench.runs(false).len() > 10);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn use_during_the_extension_lets_the_trial_pass() {
+    // Idle for the first 40 minutes, used from then on.
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(used_from(40)));
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!((45..=60).contains(&waited), "{waited} minutes");
+    assert!(w.rig.session().deferred_trial.is_none());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn enough_use_during_the_runs_passes_a_trial_without_waiting() {
+    // Ten minutes of test on a busy computer: half of them are needed, and
+    // five is the least.
+    let mut w = World::new(consulting(Vec::new()), trial_of_minutes(10)).await;
+    let mut h = w.spawn(Some(used_from(0)));
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!(waited <= 11, "{waited} minutes");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_long_trial_needs_half_of_its_minutes_in_use() {
+    // Forty minutes of test: twenty busy minutes are needed, not five. The
+    // computer is used for the first eight of them only.
+    let used_at_first: Use = Box::new(|m| if m < 8 { Reading::Busy } else { Reading::Idle });
+    let mut w = World::new(consulting(Vec::new()), trial_of_minutes(40)).await;
+    let h = w.spawn(Some(used_at_first));
+    w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+
+    // And with twenty of the forty it passes at the end of its minutes.
+    h.close().await;
+    let mut w = World::new(consulting(Vec::new()), trial_of_minutes(40)).await;
+    let half: Use = Box::new(|m| if m < 20 { Reading::Busy } else { Reading::Idle });
+    let mut h = w.spawn(Some(half));
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!(waited <= 41, "{waited} minutes");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_error_during_the_extension_fails_the_trial_as_always() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    // An hour into the extension the kernel logs a machine check.
+    let clock = w.rig.clock.clone();
+    let log = w.bench.log.clone();
+    let wait = async {
+        while clock.now_unix_ms() < START_MS + 60 * MINUTE {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap();
+    log.lock().unwrap().push(KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: clock.now_unix_ms(),
+        line: "mce".into(),
+        cpu: None,
+    });
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Mce)]);
+    assert!(!no_failure_points(&w.rig));
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
+    assert!(w.rig.session().deferred_trial.is_none());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_trial_is_judged_as_before_where_use_cannot_be_told_or_does_not_matter() {
+    // No source of use; one that cannot be read; a phase with only GPU knobs;
+    // and idle-only mode: each passes after its minutes on an unused computer.
+    for case in ["none", "unreadable", "gpu", "idle_only"] {
+        let knob = if case == "gpu" {
+            "gpu.power_limit_w"
+        } else {
+            C0
+        };
+        let value = if case == "gpu" { 270 } else { -5 };
+        let session = move |seq: u64| {
+            let mut session = with_trial(seq, &[(knob, value)]);
+            if case == "idle_only" {
+                session.test_mode = TestMode::IdleOnly;
+                session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::IdleOnly;
+            }
+            session
+        };
+        let mut w = World::new(consulting(Vec::new()), session).await;
+        let how: Option<Use> = match case {
+            "none" => None,
+            "unreadable" => Some(Box::new(|_| Reading::Unreadable)),
+            _ => Some(idle()),
+        };
+        let mut parts = w.rig.parts(&w.hwd);
+        let (bench, handles) = TimedBench::new(&w.rig.clock);
+        w.bench = handles;
+        // Without a source nothing moves the clock for a run without a load.
+        let scripted = how.is_none();
+        parts.bench = if scripted {
+            Box::new(ScriptedBench::new(Vec::new()))
+        } else {
+            Box::new(bench)
+        };
+        parts.cpu_use = how.map(|how| {
+            let source: Arc<dyn aituner_platform::CpuUsage> = FakeUse::new(&w.rig.clock, how);
+            source
+        });
+        if case == "idle_only" {
+            let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+            parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+        }
+        let mut h = w.rig.spawn(parts);
+        until(&mut h, |_| w.rig.consults().len() == 1).await;
+        assert_eq!(w.outcomes().len(), 1, "{case}");
+        assert_eq!(w.outcomes()[0].1, TrialOutcome::Passed, "{case}");
+        assert!(w.rig.session().deferred_trial.is_none(), "{case}");
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_fan_trial_on_an_unused_computer_is_gated_like_a_cpu_one() {
+    use crate::support::{Cooling, FAN, SimHwdOptions};
+    let options = SimHwdOptions {
+        cooling: Some(Cooling::default()),
+        ..SimHwdOptions::default()
+    };
+    let (rig, hwd) = Rig::with_hardware(consulting(Vec::new()), options).await;
+    let seq = goal_set(&hwd).await;
+    let mut session = planned(seq, &[FAN]);
+    session.trial = with_trial(seq, &[(FAN, 120)]).trial;
+    rig.store().save_session(&session).unwrap();
+    let (_, bench) = TimedBench::new(&rig.clock);
+    let mut world = World { rig, hwd, bench };
+    let h = world.spawn(Some(idle()));
+    world.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    let seen = crate::executor::outcomes(&world.rig);
+    assert_eq!(seen, [(120, TrialOutcome::Untested)]);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_status_says_a_trial_waits_for_use_while_it_is_extended() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| {
+        s.stage == Stage::Waiting && s.waiting == Some(WaitReason::TrialNeedsUse)
+    })
+    .await;
+    // The candidate is on the hardware while it waits.
+    let session = w
+        .until_saved(&h, |s| {
+            s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+        })
+        .await;
+    assert!(session.deferred_trial.is_none());
+    assert!(w.hardware(C0).await.1);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_stop_during_the_extension_takes_the_candidate_back_at_once() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    h.send(aituner_brain::Command::Stop).await;
+    until(&mut h, |s| s.stage == Stage::Stopped).await;
+    w.until_clean(&h).await;
+
+    let session = w.rig.session();
+    assert!(session.user_stopped);
+    assert!(session.deferred_trial.is_none());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    // The trial did not end by itself: nothing is recorded about it.
+    assert!(w.outcomes().is_empty());
+    let waited = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!(waited < 240, "{waited} minutes");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_restart_during_the_extension_records_the_trial_as_interrupted() {
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    // The brain goes down without a word, the candidate stays on.
+    h.task.abort();
+    let _ = (&mut h.task).await;
+    assert!(w.hardware(C0).await.1);
+
+    let second = w.spawn(Some(idle()));
+    w.until_clean(&second).await;
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Interrupted)]);
+    assert!(no_failure_points(&w.rig));
+    second.close().await;
+}

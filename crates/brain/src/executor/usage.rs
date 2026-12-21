@@ -42,6 +42,11 @@ pub(super) struct Counted {
 }
 
 impl Counted {
+    /// Busy time since `earlier`, in milliseconds.
+    pub(super) fn busy_ms_since(self, earlier: Counted) -> u64 {
+        self.busy_ms.saturating_sub(earlier.busy_ms)
+    }
+
     /// Busy minutes since `earlier`, to the nearest minute; `None` when
     /// nothing in between could be read.
     pub(super) fn busy_minutes_since(self, earlier: Counted) -> Option<u32> {
@@ -282,7 +287,7 @@ impl Executor {
     /// Whether the knobs the work is on are all of the GPU, which the use of
     /// the CPU says nothing about: the current phase, or every phase of the
     /// plan once all are done.
-    fn only_gpu_knobs(&self) -> bool {
+    pub(super) fn only_gpu_knobs(&self) -> bool {
         let Some(session) = &self.session else {
             return false;
         };
