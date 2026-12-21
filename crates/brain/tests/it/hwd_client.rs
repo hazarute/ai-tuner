@@ -245,7 +245,7 @@ async fn hello_answered_with(reply: &'static str) -> HwdError {
 
 #[tokio::test]
 async fn incomplete_answer_is_unavailable() {
-    for reply in ["", r#"{"v":2,"id":1,"ok":{"type":"done"}}"#] {
+    for reply in ["", r#"{"v":3,"id":1,"ok":{"type":"done"}}"#] {
         let error = hello_answered_with(reply).await;
         assert!(matches!(error, HwdError::Unavailable(_)), "{error:?}");
     }
@@ -256,9 +256,9 @@ async fn unacceptable_answer_is_protocol_error() {
     for reply in [
         "not json\n",
         "{\"v\":1,\"id\":1,\"ok\":{\"type\":\"hello\",\"version\":1,\"daemon_version\":\"x\"}}\n",
-        "{\"v\":2,\"id\":9,\"ok\":{\"type\":\"hello\",\"version\":2,\"daemon_version\":\"x\"}}\n",
-        "{\"v\":2,\"id\":null,\"ok\":{\"type\":\"hello\",\"version\":2,\"daemon_version\":\"x\"}}\n",
-        "{\"v\":2,\"id\":1,\"ok\":{\"type\":\"done\"}}\n",
+        "{\"v\":3,\"id\":9,\"ok\":{\"type\":\"hello\",\"version\":3,\"daemon_version\":\"x\"}}\n",
+        "{\"v\":3,\"id\":null,\"ok\":{\"type\":\"hello\",\"version\":3,\"daemon_version\":\"x\"}}\n",
+        "{\"v\":3,\"id\":1,\"ok\":{\"type\":\"done\"}}\n",
     ] {
         let error = hello_answered_with(reply).await;
         assert!(matches!(error, HwdError::Protocol(_)), "{reply}: {error:?}");
@@ -271,16 +271,16 @@ async fn unacceptable_answer_is_protocol_error() {
 async fn answer_of_another_version_gives_the_version_error() {
     for (reply, shown) in [
         (
-            "{\"v\":3,\"id\":1,\"ok\":{\"type\":\"events\",\"events\":[{\"seq\":1,\"at_unix_ms\":0,\"type\":\"from_the_future\"}]}}\n",
-            "protocol version 3, expected 2",
+            "{\"v\":4,\"id\":1,\"ok\":{\"type\":\"events\",\"events\":[{\"seq\":1,\"at_unix_ms\":0,\"type\":\"from_the_future\"}]}}\n",
+            "protocol version 4, expected 3",
         ),
         (
             "{\"v\":1,\"id\":1,\"err\":{\"code\":\"version_mismatch\",\"expected\":1}}\n",
-            "protocol version 1, expected 2",
+            "protocol version 1, expected 3",
         ),
         (
-            "{\"v\":3,\"id\":1,\"ok\":{\"type\":\"a_response_from_the_future\"}}\n",
-            "protocol version 3, expected 2",
+            "{\"v\":4,\"id\":1,\"ok\":{\"type\":\"a_response_from_the_future\"}}\n",
+            "protocol version 4, expected 3",
         ),
     ] {
         let error = hello_answered_with(reply).await;
@@ -295,7 +295,7 @@ async fn answer_of_another_version_gives_the_version_error() {
 #[tokio::test]
 async fn error_without_id_is_api_error() {
     let error = hello_answered_with(
-        "{\"v\":2,\"id\":null,\"err\":{\"code\":\"line_too_long\",\"max_bytes\":8}}\n",
+        "{\"v\":3,\"id\":null,\"err\":{\"code\":\"line_too_long\",\"max_bytes\":8}}\n",
     )
     .await;
     assert!(

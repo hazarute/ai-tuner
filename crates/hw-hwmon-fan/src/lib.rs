@@ -1,5 +1,6 @@
 //! Motherboard fan curve module on top of the Linux `hwmon` interface.
 
+mod curve_check;
 pub mod floor;
 pub mod report;
 mod sysfs;
@@ -9,9 +10,12 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use aituner_hw_api::{HwError, HwModule};
-use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
+use aituner_hw_api::{CheckError, HwError, HwModule};
+use aituner_schema::{
+    Direction, KnobId, KnobSpec, MetricId, Rejection, Sample, ThermalLimit, Unit,
+};
 
+use crate::curve_check::worst_shortfall;
 use crate::floor::{PWM_FULL, floor_pwm};
 use crate::sysfs::{Chip, SysfsError};
 
@@ -116,14 +120,99 @@ impl FanModule {
             .get(id)
             .ok_or_else(|| HwError::UnknownKnob(id.clone()))?;
         let chip = &self.chips[point.chip];
-        if !chip.is_present() {
-            return Err(HwError::Device(format!(
-                "{} no longer holds the chip {}",
-                chip.hwmon, chip.name
-            )));
-        }
+        ensure_present(chip)?;
         Ok((point, chip))
     }
+
+    /// Judges the curve of one channel for [`HwModule::check_values`]. A
+    /// channel none of whose points is slowed is not read.
+    fn check_channel(
+        &self,
+        chip: &Chip,
+        channel: u32,
+        factory: &BTreeMap<KnobId, i32>,
+        base: &BTreeMap<KnobId, i32>,
+        next: &BTreeMap<KnobId, i32>,
+    ) -> Result<(), CheckError> {
+        let prefix = format!("fan.{}.pwm{channel}_point", chip.id);
+        // A point only one of the sets names may have been slowed.
+        let slowed: Vec<(&KnobId, usize)> = next
+            .keys()
+            .chain(base.keys())
+            .filter(|id| !matches!((base.get(id), next.get(id)), (Some(b), Some(n)) if n >= b))
+            .filter_map(|id| Some((id, id.to_string().strip_prefix(&prefix)?.parse().ok()?)))
+            .collect();
+        let Some(&(first, _)) = slowed.first() else {
+            return Ok(());
+        };
+        // The curve must still hold every slowed point, and the next one
+        // where the point is offered.
+        let reaches = slowed
+            .iter()
+            .map(|&(id, point)| point + usize::from(self.points.contains_key(id)))
+            .max()
+            .unwrap_or(0);
+        ensure_present(chip)?;
+        let curve = live_curve(chip, channel, first, reaches)?;
+        let filled = |set: &BTreeMap<KnobId, i32>| -> Vec<i32> {
+            curve
+                .iter()
+                .enumerate()
+                .map(|(i, point)| {
+                    let id = knob_id(&format!("{prefix}{}", i + 1));
+                    set.get(&id).copied().unwrap_or(point.pwm)
+                })
+                .collect()
+        };
+        let temps: Vec<f64> = curve.iter().map(|point| point.temp_c).collect();
+        let (base, next) = (filled(base), filled(next));
+        let Some(worst) = worst_shortfall(&temps, &filled(factory), &base, &next) else {
+            return Ok(());
+        };
+        // One end was slowed, or there would be no shortfall.
+        let upper = worst.segment + 1;
+        let blamed = if next[upper] < base[upper] {
+            upper
+        } else {
+            worst.segment
+        };
+        Err(CheckError::Refused {
+            knob: knob_id(&format!("{prefix}{}", blamed + 1)),
+            rejection: Rejection::SlowsCurveBelowFloor {
+                temp_c: worst.temp_c.floor() as i32,
+                pwm: worst.speed.floor() as i32,
+                min_pwm: worst.needed.ceil() as i32,
+            },
+        })
+    }
+}
+
+/// Fails when the directory of `chip` now holds something else.
+fn ensure_present(chip: &Chip) -> Result<(), HwError> {
+    if chip.is_present() {
+        return Ok(());
+    }
+    Err(HwError::Device(format!(
+        "{} no longer holds the chip {}",
+        chip.hwmon, chip.name
+    )))
+}
+
+/// The curve of `channel` as it is now. It must still have at least `reaches`
+/// points and no falling temperature; `knob` is named when it does not.
+fn live_curve(
+    chip: &Chip,
+    channel: u32,
+    knob: &KnobId,
+    reaches: usize,
+) -> Result<Vec<sysfs::Point>, HwError> {
+    let curve = sysfs::curve(&chip.dir, channel).map_err(io_error)?;
+    if curve.len() < reaches || !sysfs::temps_rise(&curve) {
+        return Err(HwError::Device(format!(
+            "the curve of {knob} has changed shape"
+        )));
+    }
+    Ok(curve)
 }
 
 /// `board:<vendor>:<name>` from DMI, or `board:unknown`.
@@ -206,11 +295,9 @@ impl HwModule for FanModule {
         let (point, chip) = self.point(id)?;
         // The point temperatures may have changed since the module was set
         // up: the floor in force now counts as well as the offered one.
-        let curve = sysfs::curve(&chip.dir, point.channel).map_err(io_error)?;
-        let next = curve
-            .get(point.point)
-            .filter(|_| sysfs::temps_rise(&curve))
-            .ok_or_else(|| HwError::Device(format!("the curve of {id} has changed shape")))?;
+        let curve = live_curve(chip, point.channel, id, point.point + 1)?;
+        // Counted from 0, this is the point after the one written.
+        let next = &curve[point.point];
         let offered = self.knobs.iter().find(|k| &k.id == id);
         let floor = floor_pwm(next.temp_c, point.factory_stops)
             .max(offered.map_or(PWM_FULL, |k| k.safe_min));
@@ -235,6 +322,18 @@ impl HwModule for FanModule {
             .open(&path)
             .and_then(|mut file| file.write_all(format!("{value}\n").as_bytes()))
             .map_err(|e| HwError::Io(format!("{}: {e}", path.display())))
+    }
+
+    fn check_values(
+        &self,
+        factory: &BTreeMap<KnobId, i32>,
+        base: &BTreeMap<KnobId, i32>,
+        next: &BTreeMap<KnobId, i32>,
+    ) -> Result<(), CheckError> {
+        for &(chip, channel) in &self.channels {
+            self.check_channel(&self.chips[chip], channel, factory, base, next)?;
+        }
+        Ok(())
     }
 
     fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
@@ -691,6 +790,173 @@ mod tests {
             Err(HwError::UnknownKnob(_))
         ));
         assert_eq!(tree.snapshot(), before);
+    }
+
+    /// Point 2 is so slow that its neighbours cannot be slowed much.
+    const DIPPING: [(i32, i32); 5] = [(30, 255), (50, 40), (60, 255), (70, 255), (75, 255)];
+
+    fn point_id(point: usize) -> KnobId {
+        id(&format!("fan.nct6799.pwm2_point{point}"))
+    }
+
+    /// A value for every point of `curve`, as it was when written.
+    fn values(curve: &[(i32, i32)]) -> BTreeMap<KnobId, i32> {
+        curve
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, pwm))| (point_id(i + 1), pwm))
+            .collect()
+    }
+
+    fn with(set: &BTreeMap<KnobId, i32>, point: usize, value: i32) -> BTreeMap<KnobId, i32> {
+        let mut set = set.clone();
+        set.insert(point_id(point), value);
+        set
+    }
+
+    fn refused(point: usize, temp_c: i32, pwm: i32, min_pwm: i32) -> Result<(), CheckError> {
+        Err(CheckError::Refused {
+            knob: point_id(point),
+            rejection: Rejection::SlowsCurveBelowFloor {
+                temp_c,
+                pwm,
+                min_pwm,
+            },
+        })
+    }
+
+    #[test]
+    fn a_change_that_dips_between_two_points_is_refused_by_name() {
+        let tree = nct(&DIPPING);
+        let module = module(&tree);
+        let factory = values(&DIPPING);
+        let before = tree.snapshot();
+        assert_eq!(
+            module.check_values(&factory, &factory, &with(&factory, 3, 191)),
+            refused(3, 51, 56, 65)
+        );
+        assert_eq!(tree.snapshot(), before);
+    }
+
+    #[test]
+    fn a_point_that_is_not_in_the_sets_counts_with_its_live_value() {
+        let tree = nct(&DIPPING);
+        let module = module(&tree);
+        let mut factory = values(&DIPPING);
+        factory.remove(&point_id(2));
+        assert_eq!(
+            module.check_values(&factory, &factory, &with(&factory, 3, 191)),
+            refused(3, 51, 56, 65)
+        );
+    }
+
+    #[test]
+    fn the_point_named_is_one_that_was_slowed_and_of_two_the_upper_one() {
+        let curve = [(30, 255), (50, 255), (60, 40), (70, 255), (75, 255)];
+        let tree = nct(&curve);
+        let module = module(&tree);
+        let factory = values(&curve);
+        let lower = with(&factory, 2, 191);
+        assert!(matches!(
+            module.check_values(&factory, &factory, &lower),
+            Err(CheckError::Refused { knob, .. }) if knob == point_id(2)
+        ));
+        let both = with(&lower, 3, 30);
+        assert!(matches!(
+            module.check_values(&factory, &factory, &both),
+            Err(CheckError::Refused { knob, .. }) if knob == point_id(3)
+        ));
+    }
+
+    #[test]
+    fn a_curve_that_is_not_slowed_is_not_even_read() {
+        let tree = nct(&DIPPING);
+        let module = module(&tree);
+        let factory = values(&DIPPING);
+        let base = with(&factory, 3, 250);
+        tree.remove("sys/class/hwmon/hwmon0/pwm2_auto_point1_temp");
+        assert_eq!(module.check_values(&factory, &base, &base), Ok(()));
+        assert_eq!(
+            module.check_values(&factory, &base, &with(&base, 3, 255)),
+            Ok(())
+        );
+        assert!(matches!(
+            module.check_values(&factory, &base, &with(&base, 3, 249)),
+            Err(CheckError::Hardware(_))
+        ));
+        // A point only one of the sets names may have been slowed.
+        let mut silent = base.clone();
+        silent.remove(&point_id(3));
+        for (from, to) in [(&base, &silent), (&silent, &base)] {
+            assert!(matches!(
+                module.check_values(&factory, from, to),
+                Err(CheckError::Hardware(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_slowed_curve_that_cannot_be_judged_is_a_hardware_error() {
+        let error = |message: &str| Err(CheckError::Hardware(HwError::Device(message.into())));
+        let changed = "the curve of fan.nct6799.pwm2_point3 has changed shape";
+        let factory = values(&CURVE);
+        let next = with(&factory, 3, 140);
+        let check = |tree: &Tree, module: &FanModule| {
+            let result = module.check_values(&factory, &factory, &next);
+            assert_eq!(tree.read(&point_file(1)).trim(), "90");
+            result
+        };
+
+        let tree = nct(&CURVE);
+        let falling = module(&tree);
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point3_temp", "45000\n");
+        assert_eq!(check(&tree, &falling), error(changed));
+
+        // The curve now ends at the slowed point, or before it.
+        for gone in [4, 1] {
+            let tree = nct(&CURVE);
+            let short = module(&tree);
+            for point in gone..=5 {
+                for file in ["temp", "pwm"] {
+                    if point != 1 || file != "pwm" {
+                        tree.remove(&format!(
+                            "sys/class/hwmon/hwmon0/pwm2_auto_point{point}_{file}"
+                        ));
+                    }
+                }
+            }
+            if gone == 1 {
+                tree.remove(&point_file(1));
+            }
+            assert_eq!(
+                short.check_values(&factory, &factory, &next),
+                error(changed),
+                "{gone}"
+            );
+        }
+
+        let tree = nct(&CURVE);
+        let replaced = module(&tree);
+        tree.write("sys/class/hwmon/hwmon0/name", "nct6798\n");
+        assert!(matches!(
+            check(&tree, &replaced),
+            Err(CheckError::Hardware(HwError::Device(message))) if message.contains("no longer holds")
+        ));
+    }
+
+    #[test]
+    fn hotter_point_temperatures_count_as_they_are_now() {
+        let tree = nct(&CURVE);
+        let module = module(&tree);
+        let factory = values(&CURVE);
+        let next = with(&factory, 2, 77);
+        assert_eq!(module.check_values(&factory, &factory, &next), Ok(()));
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point2_temp", "65000\n");
+        tree.write("sys/class/hwmon/hwmon0/pwm2_auto_point3_temp", "70000\n");
+        assert_eq!(
+            module.check_values(&factory, &factory, &next),
+            refused(2, 65, 77, 102)
+        );
     }
 
     #[test]

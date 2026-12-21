@@ -117,7 +117,7 @@ A plan with a value outside these is refused as a whole.
 - Test time of one phase: at most {MAX_TRIAL_MINUTES} minutes. It is the sum of the pattern minutes, where `cpu_single_core_light`, `cpu_single_core_heavy` and `cpu_transitions` with `core` `all` or `each` count their minutes once per `cpu.co.coreN` knob. A single core number, `cpu_all_core_heavy` and `idle` count once.
 
 # Decision rules
-A value that breaks a rule is rejected, never clamped. The reason comes back to you in `rejections` at the next consultation.
+A value that breaks a rule is rejected, never clamped. The reason comes back to you in `rejections` at the next consultation. The reason `slows_curve_below_floor` means that between two points of a fan curve, at `temp_c`, the fan would run at `pwm` although it needs `min_pwm` there: a slow point next to the one you changed pulls the speed down between them. Propose a higher value for that point; `min_pwm` is the speed needed at `temp_c`, not a value for the point. If a value close to the current one is refused too, finish the knob with `mark_done`.
 - Values are integers.
 - Name only knobs listed in `allowed_knobs`: the knobs of the current phase, or all knobs of the plan while `monitoring`.
 - A knob listed in `done_knobs` is finished: name it neither in `actions` nor in `mark_done`.
@@ -412,6 +412,13 @@ mod tests {
         ] {
             assert!(prompt.contains(sentence), "missing: {sentence}");
         }
+    }
+
+    #[test]
+    fn prompt_explains_a_dip_between_two_fan_curve_points() {
+        let prompt = system_prompt(Lang::En);
+        let sentence = "The reason `slows_curve_below_floor` means that between two points of a fan curve, at `temp_c`, the fan would run at `pwm` although it needs `min_pwm` there: a slow point next to the one you changed pulls the speed down between them. Propose a higher value for that point; `min_pwm` is the speed needed at `temp_c`, not a value for the point. If a value close to the current one is refused too, finish the knob with `mark_done`.";
+        assert!(prompt.contains(sentence), "{prompt}");
     }
 
     #[test]
@@ -862,6 +869,15 @@ mod tests {
             let refusal = serde_json::to_value(refusal).unwrap();
             known.extend(refusal["reason"]["why"].as_str().map(str::to_owned));
         }
+        // The one reason of the service's own that the prompt explains.
+        let dip = aituner_schema::Rejection::SlowsCurveBelowFloor {
+            temp_c: 0,
+            pwm: 0,
+            min_pwm: 0,
+        };
+        let dip = serde_json::to_value(dip).unwrap();
+        keys(&dip, &mut known);
+        known.extend(dip["reason"].as_str().map(str::to_owned));
         // The events the prompt explains, with their fields and values.
         for event in overheat_events() {
             let value = serde_json::to_value(event).unwrap();

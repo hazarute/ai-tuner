@@ -27,6 +27,9 @@ pub enum Rejection {
         failed_at: i32,
         min_margin_steps: u32,
     },
+    /// Between two points of a fan curve the fan would run slower than its
+    /// temperature floor, and slower than the factory curve does there.
+    SlowsCurveBelowFloor { temp_c: i32, pwm: i32, min_pwm: i32 },
 }
 
 /// Error answer to a request.

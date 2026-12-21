@@ -446,6 +446,16 @@ mod tests {
                     },
                 },
             },
+            EventKind::ChangeRejected {
+                error: ApiError::KnobRejected {
+                    knob: knob.clone(),
+                    rejection: Rejection::SlowsCurveBelowFloor {
+                        temp_c: 51,
+                        pwm: 56,
+                        min_pwm: 65,
+                    },
+                },
+            },
             EventKind::FactoryOutOfRange {
                 knob: knob.clone(),
                 factory: -45,
@@ -469,9 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_two() {
+    fn protocol_version_is_three() {
         // Requests, event kinds and rejections were added since version 1.
-        assert_eq!(crate::IPC_VERSION, 2);
+        assert_eq!(crate::IPC_VERSION, 3);
     }
 
     #[test]

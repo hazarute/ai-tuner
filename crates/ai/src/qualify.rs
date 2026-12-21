@@ -348,6 +348,13 @@ fn why(reason: &RejectReason) -> String {
                 failed_at,
                 min_margin_steps,
             } => format!("less than {min_margin_steps} steps from the failure at {failed_at}"),
+            Rejection::SlowsCurveBelowFloor {
+                temp_c,
+                pwm,
+                min_pwm,
+            } => format!(
+                "between two fan curve points, at {temp_c} C, the fan would run at {pwm}, below the {min_pwm} it needs there"
+            ),
         },
     }
 }

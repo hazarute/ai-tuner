@@ -32,7 +32,7 @@ pub use plan::{
 pub use telemetry::{Sample, ThermalLimit};
 
 /// Version of the hwd IPC protocol.
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 
 /// Version of [`RISK_TEXT`]. Bump when the wording changes materially.
 pub const RISK_TEXT_VERSION: u32 = 2;

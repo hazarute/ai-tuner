@@ -1,6 +1,8 @@
 //! Contract every hardware module (real or simulated) implements.
 
-use aituner_schema::{KnobId, KnobSpec, Sample, ThermalLimit};
+use std::collections::BTreeMap;
+
+use aituner_schema::{KnobId, KnobSpec, Rejection, Sample, ThermalLimit};
 
 /// Error returned by a hardware module.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -25,6 +27,15 @@ pub enum HwError {
     ReadbackMismatch { wrote: i32, read: i32 },
 }
 
+/// Why a set of values cannot be put on the hardware.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CheckError {
+    #[error("knob {knob} rejected: {rejection:?}")]
+    Refused { knob: KnobId, rejection: Rejection },
+    #[error(transparent)]
+    Hardware(#[from] HwError),
+}
+
 /// One piece of tunable hardware, e.g. a CPU or a GPU.
 pub trait HwModule: Send {
     /// Short module name, e.g. `sim-cpu`.
@@ -43,6 +54,19 @@ pub trait HwModule: Send {
     fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError>;
     /// Writes a value to the hardware.
     fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError>;
+    /// Judges `next` as a whole, before any of it is written. `base` is the set
+    /// the change starts from. `factory` may also name knobs that are not
+    /// offered. A knob missing from a set holds what the hardware holds now.
+    /// Never writes.
+    fn check_values(
+        &self,
+        factory: &BTreeMap<KnobId, i32>,
+        base: &BTreeMap<KnobId, i32>,
+        next: &BTreeMap<KnobId, i32>,
+    ) -> Result<(), CheckError> {
+        let _ = (factory, base, next);
+        Ok(())
+    }
     /// Reads current telemetry. Values are always finite.
     fn telemetry(&mut self) -> Result<Vec<Sample>, HwError>;
     /// Temperature limits for this module's metrics.
