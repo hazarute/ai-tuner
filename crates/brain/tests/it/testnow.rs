@@ -305,7 +305,17 @@ fn loads_of(w: &World) -> Vec<(PatternKind, Option<u32>, u64)> {
 async fn test_now_runs_real_work_even_where_the_phase_only_idles() {
     // The pattern of the phase does no work. A load that does none shows
     // nothing, so the trial is tested with the heaviest one for its minutes.
-    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let only_idle = |seq| {
+        let mut session = deferred_of_minus_five(seq);
+        session.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::Idle,
+            core: CoreSelector::All,
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    };
+    let mut w = World::new(consulting(Vec::new()), only_idle).await;
     let mut h = w.spawn(Some(idle()));
     wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
     h.send(Command::TestNow).await;
@@ -321,12 +331,20 @@ async fn test_now_leaves_out_the_idle_patterns_of_a_phase_that_also_works() {
     let session = |seq| {
         let mut session = deferred_of_minus_five(seq);
         let test = &mut session.plan.as_mut().unwrap().phases[0].test;
-        test.patterns.push(PlannedPattern {
-            kind: PatternKind::CpuSingleCoreLight,
-            core: CoreSelector::One(0),
-            minutes: 2,
-            period_ms: None,
-        });
+        test.patterns = vec![
+            PlannedPattern {
+                kind: PatternKind::Idle,
+                core: CoreSelector::All,
+                minutes: 1,
+                period_ms: None,
+            },
+            PlannedPattern {
+                kind: PatternKind::CpuSingleCoreLight,
+                core: CoreSelector::One(0),
+                minutes: 2,
+                period_ms: None,
+            },
+        ];
         session
     };
     let mut w = World::new(consulting(Vec::new()), session).await;
@@ -475,5 +493,39 @@ async fn a_lock_that_never_answers_is_given_up_and_the_loads_run_without_it() {
     assert_eq!(w.bench.runs(true).len(), 1);
     assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
     assert_eq!(awake.held.load(Ordering::SeqCst), 0);
+    h.close().await;
+}
+
+/// A deferred trial of `-5` on core 0 whose phase only loads core 1.
+fn loading_the_other_core(seq: u64) -> Session {
+    let mut session = deferred_of_minus_five(seq);
+    session.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+        kind: PatternKind::CpuSingleCoreLight,
+        core: CoreSelector::One(1),
+        minutes: 1,
+        period_ms: None,
+    }];
+    session
+}
+
+#[tokio::test]
+async fn test_now_adds_a_light_load_on_every_tuned_core_the_phase_does_not_load() {
+    // P6: the phase loads core 1 only, the trial tunes core 0.
+    let mut w = World::new(consulting(Vec::new()), loading_the_other_core).await;
+    let mut h = w.spawn(Some(idle()));
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let loads = loads_of(&w);
+    assert!(
+        loads.contains(&(PatternKind::CpuSingleCoreLight, Some(1), 60)),
+        "{loads:?}"
+    );
+    assert!(
+        loads.contains(&(PatternKind::CpuSingleCoreLight, Some(0), 60)),
+        "{loads:?}"
+    );
+    assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
     h.close().await;
 }

@@ -120,6 +120,41 @@ fn misses_a_core(
     })
 }
 
+/// The core whose curve-optimizer value `knob` is.
+fn co_core(knob: &KnobId) -> Option<u32> {
+    knob.as_str().strip_prefix("cpu.co.core")?.parse().ok()
+}
+
+/// Whether `run` puts a working load on core `n`: a single-core load pinned
+/// to its first logical CPU, or the all-core load.
+fn loads_core(run: &BenchRun, n: u32, cores: &[PhysicalCore]) -> bool {
+    run.load
+        && match (run.kind, run.cpu) {
+            (PatternKind::Idle, _) => false,
+            (PatternKind::CpuAllCoreHeavy, None) => true,
+            (_, Some(cpu)) => first_cpu(cores, n) == Some(cpu),
+            (_, None) => false,
+        }
+}
+
+/// Whether, for every curve-optimizer core that `changes` touch, one of
+/// `runs` puts a working load on it. A value that was tried with the load on
+/// another core was not tried.
+fn loads_every_tuned_core(
+    changes: &[KnobChange],
+    runs: &[BenchRun],
+    cores: &[PhysicalCore],
+) -> bool {
+    changes
+        .iter()
+        .filter_map(|change| co_core(&change.knob))
+        .all(|n| runs.iter().any(|run| loads_core(run, n, cores)))
+}
+
+/// The length of the light load that test now adds on a tuned core that the
+/// phase does not load.
+const COVERING_LOAD: Duration = Duration::from_secs(60);
+
 /// The metric holding the clock of the core that `cpu` belongs to.
 fn clock_metric(cpu: u32, cores: &[PhysicalCore]) -> Option<MetricId> {
     let core = cores.iter().find(|core| core.logical_cpus.contains(&cpu))?;
@@ -235,6 +270,27 @@ impl Executor {
                 });
             }
         }
+        if self.test_now && session.test_mode != TestMode::IdleOnly {
+            // Every tuned core gets a working load: a light one on a core that
+            // the phase leaves out.
+            for core in changes.iter().filter_map(|c| co_core(&c.knob)) {
+                if runs.iter().any(|run| loads_core(run, core, &self.cores)) {
+                    continue;
+                }
+                if let Some(cpu) = first_cpu(&self.cores, core) {
+                    runs.push(BenchRun {
+                        phase_id: phase.id.clone(),
+                        kind: PatternKind::CpuSingleCoreLight,
+                        cpu: Some(cpu),
+                        period_ms: None,
+                        duration: COVERING_LOAD,
+                        sampling: Duration::from_secs(phase.sampling.interval_s.max(1).into()),
+                        metrics: phase.sampling.metrics.clone(),
+                        load: true,
+                    });
+                }
+            }
+        }
         if changes.iter().any(|c| is_boost_knob(&c.knob)) {
             // A boost step is judged by the clock of the tested core, whatever
             // metrics the plan names. An empty list samples all of them.
@@ -316,6 +372,15 @@ impl Executor {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
             self.break_trial(ConsultReason::ErrorEvent);
+            return Ok(());
+        }
+        if runs.iter().any(|run| run.load)
+            && !loads_every_tuned_core(&trial.changes, &runs, &self.cores)
+        {
+            // Tried with the load on another core, a value was not tried.
+            eprintln!("brain: no load of the plan is on a core these changes tune");
+            self.record_trials(&trial.changes, TrialOutcome::Untested);
+            self.break_trial(ConsultReason::Interrupted);
             return Ok(());
         }
         // Held until the candidate is kept or taken back.

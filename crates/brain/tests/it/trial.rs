@@ -418,7 +418,7 @@ async fn passing_trial_promotes_records_and_consults() {
     let trial = &runs[3];
     assert_eq!(
         (trial.phase_id.as_str(), trial.kind),
-        ("co", PatternKind::Idle)
+        ("co", PatternKind::CpuAllCoreHeavy)
     );
     assert_eq!((trial.cpu, trial.load), (None, false));
     assert_eq!(trial.duration, Duration::from_secs(60));

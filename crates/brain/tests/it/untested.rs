@@ -965,3 +965,35 @@ async fn one_failed_reading_at_the_end_of_a_round_does_not_pass_a_trial() {
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_load_that_never_touched_the_tuned_core_leaves_the_trial_untested_in_idle_only_mode() {
+    // The phase loads core 1 only; the trial tunes core 0. In idle-only mode
+    // that is a test of nothing: the value is not applied, and it is recorded
+    // as untested, not passed.
+    let session = |seq: u64| {
+        let mut session = with_trial(seq, &[(C0, -5)]);
+        session.test_mode = TestMode::IdleOnly;
+        let phase = &mut session.plan.as_mut().unwrap().phases[0];
+        phase.test.mode = TestMode::IdleOnly;
+        phase.test.patterns = vec![aituner_schema::PlannedPattern {
+            kind: aituner_schema::PatternKind::CpuSingleCoreLight,
+            core: aituner_schema::CoreSelector::One(1),
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let mut parts = w.parts(Some(idle()));
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
+    parts.gate = Some(IdleGate::new(user, Arc::new(FakeAwake::default())));
+    let mut h = w.rig.spawn(parts);
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert!(no_failure_points(&w.rig));
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert!(w.bench.runs(true).is_empty());
+    h.close().await;
+}

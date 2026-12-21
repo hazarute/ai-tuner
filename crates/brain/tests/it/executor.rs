@@ -51,7 +51,7 @@ pub(crate) fn plan_json(goal: Goal, mode: TestMode, after_minutes: u32) -> Strin
     let mode = serde_json::to_string(&mode).unwrap();
     format!(
         r#"{{"schema":"aituner.plan/1","goal":{goal},"phases":[{{"id":"co","knobs":["{C0}"],
-            "test":{{"mode":{mode},"patterns":[{{"kind":"idle","minutes":1}}]}},
+            "test":{{"mode":{mode},"patterns":[{{"kind":"cpu_all_core_heavy","minutes":1}}]}},
             "consult":{{"after_minutes":{after_minutes}}}}}]}}"#
     )
 }
