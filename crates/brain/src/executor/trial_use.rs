@@ -8,7 +8,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobId, PatternKind, Stage, TestMode, WaitReason};
 
-use super::trial::Attempt;
+use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
@@ -159,6 +159,14 @@ impl Executor {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
             self.break_trial(ConsultReason::ErrorEvent);
+            return Ok(false);
+        }
+        if !loads_every_tuned_core(&on.trial.changes, &loads, &self.cores) {
+            // A core the brain has no place for got no load: nothing was
+            // learnt about its value, and it is not kept.
+            eprintln!("brain: no load of the test is on a core these changes tune");
+            self.record_trials(&on.trial.changes, TrialOutcome::Untested);
+            self.break_trial(ConsultReason::Interrupted);
             return Ok(false);
         }
         for run in &loads {

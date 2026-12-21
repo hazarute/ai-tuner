@@ -577,3 +577,37 @@ async fn a_deferred_trial_that_has_nothing_left_to_try_does_not_leave_a_stale_wa
     assert!(w.rig.session().deferred_trial.is_none());
     h.close().await;
 }
+
+#[tokio::test]
+async fn test_now_on_a_waiting_trial_checks_that_its_core_got_a_load_too() {
+    // The daemon offers core 3's curve optimizer, but the brain's layout of
+    // the processor has no such core: no load can be put on it. The trial
+    // that waits for use must not be kept on loads that never touched it.
+    const C3: &str = "cpu.co.core3";
+    let session = |seq| {
+        let mut session = crate::trial::with_trial(seq, &[(C3, -5)]);
+        session.plan.as_mut().unwrap().phases[0].test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::One(0),
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    };
+    let mut w = World::new(consulting(Vec::new()), session).await;
+    let mut parts = w.parts(Some(idle()));
+    parts.cores = crate::executor::cores()[..3].to_vec();
+    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
+    let mut h = w.rig.spawn(parts);
+    let bench = w.bench.clone();
+    wait_until("the second round of the wait", || {
+        bench.runs(false).len() >= 3
+    })
+    .await;
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Untested)]);
+    assert_eq!(w.hardware(C3).await, (0, false));
+    h.close().await;
+}

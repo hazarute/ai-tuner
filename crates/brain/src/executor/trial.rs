@@ -140,7 +140,7 @@ fn loads_core(run: &BenchRun, n: u32, cores: &[PhysicalCore]) -> bool {
 /// Whether, for every curve-optimizer core that `changes` touch, one of
 /// `runs` puts a working load on it. A value that was tried with the load on
 /// another core was not tried.
-fn loads_every_tuned_core(
+pub(super) fn loads_every_tuned_core(
     changes: &[KnobChange],
     runs: &[BenchRun],
     cores: &[PhysicalCore],
