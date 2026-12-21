@@ -10,7 +10,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use aituner_hw_api::{HwError, HwModule};
+use aituner_hw_api::{CheckError, HwError, HwModule};
 use aituner_hw_hwmon_fan::FanModule;
 use aituner_hwd::{
     config::{HardwareSelect, HwdConfig},
@@ -688,6 +688,7 @@ const CPU_KNOB: &str = "cpu.co.core0";
 struct CpuState {
     value: Arc<AtomicI32>,
     busy: Arc<AtomicBool>,
+    busy_once: Arc<AtomicBool>,
 }
 
 struct Cpu(CpuState);
@@ -734,7 +735,7 @@ impl HwModule for Cpu {
     }
 
     fn write_knob(&mut self, _id: &KnobId, value: i32) -> Result<(), HwError> {
-        if self.0.busy.load(Ordering::SeqCst) {
+        if self.0.busy.load(Ordering::SeqCst) || self.0.busy_once.swap(false, Ordering::SeqCst) {
             return Err(HwError::NotReady("busy".into()));
         }
         self.0.value.store(value, Ordering::SeqCst);
@@ -866,4 +867,215 @@ fn kept_values_come_back_after_a_restart_with_the_rule_in_force() {
     let h = board.start();
     assert_eq!(board.curve()[1], 77);
     assert_eq!(lkg(&h, POINT), 77);
+}
+
+/// An hwd that keeps the CPU and the fan, with a change of the CPU alone on
+/// trial.
+fn trying_the_cpu(board: &Board, cpu: &CpuState) -> Hwd {
+    let mut h = board.kept_cpu_and_fan(cpu);
+    h.apply_candidate(&change(CPU_KNOB, -10), Instant::now())
+        .unwrap();
+    assert_eq!(cpu.value.load(Ordering::SeqCst), -10);
+    h
+}
+
+impl Board {
+    fn break_the_curve(&self) {
+        fs::remove_file(self.chip().join("pwm2_auto_point3_pwm")).unwrap();
+    }
+}
+
+fn saved_lkg(board: &Board) -> BTreeMap<KnobId, i32> {
+    match store(&board.config()).read_json(store::LKG) {
+        ReadOutcome::Ok(values) => values,
+        _ => panic!("no saved values"),
+    }
+}
+
+#[test]
+fn an_unreadable_fan_curve_still_takes_the_candidate_off_the_cpu() {
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let mut h = trying_the_cpu(&board, &cpu);
+    board.break_the_curve();
+    cpu.busy_once.store(true, Ordering::SeqCst);
+    let result = h.revert_to_lkg(RevertReason::Requested);
+    assert!(result.is_err(), "{result:?}");
+    assert_ne!(cpu.value.load(Ordering::SeqCst), -10);
+}
+
+#[test]
+fn a_change_after_a_raised_factory_stop_is_judged_against_the_true_factory_curve() {
+    let board = Board::with_curve([(30, 0), (45, 100), (60, 150), (70, 200), (85, 255)]);
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&change(POINT1, 20), Instant::now())
+        .unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    drop(h);
+
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    let result = h.apply_candidate(&change(POINT, 77), Instant::now());
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(board.curve()[..2], [20, 77]);
+}
+
+const OTHER_KNOB: &str = "gpu.core.offset";
+
+/// What the second fake device holds and how often it was written.
+#[derive(Clone, Default)]
+struct OtherState {
+    device: CpuState,
+    writes: Arc<AtomicI32>,
+    cannot_judge_once: Arc<AtomicBool>,
+}
+
+/// A device that cannot always judge its values.
+struct Other {
+    inner: Cpu,
+    state: OtherState,
+}
+
+impl HwModule for Other {
+    fn name(&self) -> &str {
+        "fake-other"
+    }
+
+    fn hardware_id(&self) -> String {
+        "fake-other".into()
+    }
+
+    fn real_hardware(&self) -> bool {
+        false
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn knobs(&self) -> Vec<KnobSpec> {
+        let mut knobs = self.inner.knobs();
+        knobs[0].id = id(OTHER_KNOB);
+        knobs
+    }
+
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        self.inner.read_knob(id)
+    }
+
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        self.state.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.write_knob(id, value)
+    }
+
+    fn check_values(
+        &self,
+        _factory: &BTreeMap<KnobId, i32>,
+        _base: &BTreeMap<KnobId, i32>,
+        _next: &BTreeMap<KnobId, i32>,
+    ) -> Result<(), CheckError> {
+        if self.state.cannot_judge_once.swap(false, Ordering::SeqCst) {
+            return Err(HwError::NotReady("busy".into()).into());
+        }
+        Ok(())
+    }
+
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        self.inner.telemetry()
+    }
+
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn saved_values_a_module_cannot_judge_yet_are_retried() {
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let other = OtherState::default();
+    let cfg = board.config();
+    let modules: Vec<Box<dyn HwModule>> = vec![
+        Box::new(Cpu(cpu.clone())),
+        Box::new(Other {
+            inner: Cpu(other.device.clone()),
+            state: other.clone(),
+        }),
+    ];
+    let mut h = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    for (knob, value) in [(CPU_KNOB, -5), (OTHER_KNOB, -3)] {
+        h.apply_candidate(&change(knob, value), Instant::now())
+            .unwrap();
+        h.promote_candidate(Instant::now()).unwrap();
+    }
+    // The devices lost their settings, as after sleep.
+    cpu.value.store(0, Ordering::SeqCst);
+    other.device.value.store(0, Ordering::SeqCst);
+    other.cannot_judge_once.store(true, Ordering::SeqCst);
+    let writes = other.writes.load(Ordering::SeqCst);
+    let saved = saved_lkg(&board);
+
+    assert_eq!(h.reapply(Instant::now(), false), ReapplyOutcome::RetryLater);
+    assert_eq!(other.writes.load(Ordering::SeqCst), writes);
+    assert_eq!((lkg(&h, CPU_KNOB), lkg(&h, OTHER_KNOB)), (-5, -3));
+    assert_eq!(saved_lkg(&board), saved);
+    let kinds = kinds(&h);
+    assert!(!revert_failed(&kinds), "{kinds:?}");
+    assert!(!h.status().monitor_only);
+
+    assert_eq!(h.reapply(Instant::now(), false), ReapplyOutcome::Done);
+    assert_eq!(cpu.value.load(Ordering::SeqCst), -5);
+    assert_eq!(other.device.value.load(Ordering::SeqCst), -3);
+}
+
+#[test]
+fn an_unreadable_fan_curve_on_a_revert_is_reported_and_keeps_the_saved_file() {
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let mut h = trying_the_cpu(&board, &cpu);
+    board.break_the_curve();
+    let result = h.revert_to_lkg(RevertReason::Requested);
+    let Err(ApiError::Hardware { message }) = result else {
+        panic!("expected a hardware error: {result:?}");
+    };
+    assert!(message.contains("saved values not written: "), "{message}");
+    let failed = kinds(&h)
+        .iter()
+        .filter(|k| matches!(k, EventKind::RevertFailed { .. }))
+        .count();
+    assert_eq!(failed, 1);
+    assert!(h.status().monitor_only);
+    assert_ne!(cpu.value.load(Ordering::SeqCst), -10);
+    let saved = saved_lkg(&board);
+    assert_eq!((saved[&id(CPU_KNOB)], saved[&id(POINT)]), (-5, 120));
+}
+
+#[test]
+fn slowing_a_point_of_an_unreadable_curve_touches_nothing() {
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let mut h = board.start_with_cpu(&cpu);
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    board.break_the_curve();
+    let changes = [
+        change(CPU_KNOB, -5)[0].clone(),
+        change(POINT, 120)[0].clone(),
+    ];
+    let result = h.apply_candidate(&changes, Instant::now());
+    assert!(
+        matches!(result, Err(ApiError::Hardware { .. })),
+        "{result:?}"
+    );
+    let kinds = kinds(&h);
+    assert!(
+        matches!(kinds.last(), Some(EventKind::ChangeRejected { .. })),
+        "{kinds:?}"
+    );
+    assert!(!h.status().candidate_active);
+    assert!(!store(&board.config()).path(store::CANDIDATE).exists());
+    assert!(!h.status().monitor_only);
+    assert_eq!(cpu.value.load(Ordering::SeqCst), 0);
 }

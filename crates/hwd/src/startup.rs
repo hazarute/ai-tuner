@@ -769,8 +769,8 @@ impl Hwd {
     ///   keeps LKG and stays writable with `reapply_pending = true`, returning
     ///   `RetryLater`; otherwise stops writing (monitor-only).
     /// - Otherwise LKG, judged by the modules first: a module's slowed cooling
-    ///   values that it refuses go back to factory, in LKG too, and if a
-    ///   module cannot check them nothing is written (see
+    ///   values that it refuses go back to factory, in LKG too, and a module
+    ///   that cannot check them is not written and counts as a failure (see
     ///   [`Hwd::restore_lkg`]). If all failures are `NotReady` and `!last_try`,
     ///   keeps LKG without falling back to factory or entering monitor-only,
     ///   sets `reapply_pending = true`, and returns `RetryLater`; otherwise

@@ -58,6 +58,11 @@ pub trait HwModule: Send {
     /// the change starts from. `factory` may also name knobs that are not
     /// offered. A knob missing from a set holds what the hardware holds now.
     /// Never writes.
+    ///
+    /// When saved values are refused, the daemon puts the module's slowed
+    /// cooling knobs (`factory_on_overheat`) back to factory and writes the
+    /// rest as saved. A module without such knobs would therefore have its
+    /// refused values written, so it needs more than this method.
     fn check_values(
         &self,
         factory: &BTreeMap<KnobId, i32>,

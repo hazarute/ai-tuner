@@ -1451,11 +1451,14 @@ impl Hwd {
     /// Writes LKG to every knob, after each module has judged it against
     /// factory. A module that refuses its saved values gets its slowed
     /// cooling knobs back at factory, in LKG too, and the rest is written as
-    /// saved. If a module cannot check them, nothing is written and that is
-    /// the only failure returned. Returns every failure.
+    /// saved. A module that cannot check them gets none of its knobs written
+    /// and counts as a failure; the other modules are still written. Every
+    /// module is judged before the first write. Returns every failure.
     pub(crate) fn restore_lkg(&mut self) -> Vec<WriteFailure> {
         let known_factory = self.known_factory();
         let mut refused = BTreeSet::new();
+        let mut unjudged = BTreeSet::new();
+        let mut failures = Vec::new();
         for (index, module) in self.modules.iter().enumerate() {
             match module.check_values(&known_factory, &self.factory, &self.lkg) {
                 Ok(()) => {}
@@ -1465,10 +1468,11 @@ impl Hwd {
                 }
                 Err(CheckError::Hardware(e)) => {
                     let message = format!("saved values not written: {e}");
-                    return vec![match e {
+                    unjudged.insert(index);
+                    failures.push(match e {
                         HwError::NotReady(_) => WriteFailure::NotReady(message),
                         _ => WriteFailure::Hardware(message),
-                    }];
+                    });
                 }
             }
         }
@@ -1492,8 +1496,14 @@ impl Hwd {
             self.log(EventKind::LkgOutOfRange { knob, lkg });
         }
         self.lower_cooling_in_lkg(lowered);
-        let lkg = self.lkg.clone();
-        self.restore(&lkg, WriteIntent::Normal)
+        let mut judged = self.lkg.clone();
+        judged.retain(|id, _| {
+            self.knobs
+                .get(id)
+                .is_none_or(|(index, _)| !unjudged.contains(index))
+        });
+        failures.extend(self.restore(&judged, WriteIntent::Normal));
+        failures
     }
 
     /// Writes one knob and reads it back if the knob supports that. Keeps
@@ -1597,7 +1607,8 @@ impl Hwd {
     ///
     /// - Boot-loop guard tripped: LKG is the setting that kept crashing, so
     ///   it is never written; see [`Hwd::restore_factory_while_tripped`].
-    /// - A module refuses its saved values: see [`Hwd::restore_lkg`].
+    /// - A module refuses its saved values, or cannot check them: see
+    ///   [`Hwd::restore_lkg`]. The latter counts as LKG not restored.
     /// - LKG restored: `Ok`. If LKG differs from factory, its stability
     ///   window restarts at the next `tick`.
     /// - Factory restored instead: LKG becomes factory (on disk too), since
