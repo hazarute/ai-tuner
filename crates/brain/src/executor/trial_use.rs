@@ -254,7 +254,11 @@ impl Executor {
             trial.applied_boot = None;
             trial.apply_unconfirmed = false;
             trial.interruptions = 0;
-            session.deferred_trial = Some(trial);
+            // Only a decision takes a trial that was put off out of the
+            // session: an older one is never overwritten.
+            if session.deferred_trial.is_none() {
+                session.deferred_trial = Some(trial);
+            }
         }
     }
 }

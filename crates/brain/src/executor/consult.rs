@@ -230,19 +230,7 @@ impl Executor {
         };
         let mut changes = review.accepted;
         let mut done_after = Vec::new();
-        // A trial that was put off stays until the model decides otherwise:
-        // by proposing another one, finishing its knob or revising the plan.
-        let deferred_decided = session.deferred_trial.as_ref().is_some_and(|deferred| {
-            let named = |knob: &KnobId| deferred.changes.iter().any(|c| &c.knob == knob);
-            !changes.is_empty()
-                || review.done.iter().any(|mark| named(&mark.knob))
-                || revised_the_plan
-        });
-        if deferred_decided {
-            session.deferred_trial = None;
-            // The test that was asked for was of that trial.
-            self.test_now = false;
-        }
+        let marked: Vec<KnobId> = review.done.iter().map(|m| m.knob.clone()).collect();
         for mark in review.done {
             let change = KnobChange {
                 knob: mark.knob,
@@ -254,6 +242,19 @@ impl Executor {
                 done_after.push(change.knob.clone());
                 changes.push(change);
             }
+        }
+        // A trial that was put off stays until the model decides otherwise:
+        // by proposing a trial (also by finishing a knob at a value that is
+        // not kept yet), finishing its knob or revising the plan. A session
+        // never holds a pending and a deferred trial at once.
+        let deferred_decided = session.deferred_trial.as_ref().is_some_and(|deferred| {
+            let named = |knob: &KnobId| deferred.changes.iter().any(|c| &c.knob == knob);
+            !changes.is_empty() || marked.iter().any(named) || revised_the_plan
+        });
+        if deferred_decided {
+            session.deferred_trial = None;
+            // The test that was asked for was of that trial.
+            self.test_now = false;
         }
         if !changes.is_empty() {
             let base = changes

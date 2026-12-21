@@ -800,3 +800,44 @@ async fn the_daemon_taking_the_candidate_back_during_the_extension_is_recorded()
     assert_eq!(w.hardware(C0).await, (0, false));
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_trial_made_by_finishing_another_knob_replaces_the_deferred_one() {
+    // Two knobs in the plan; a trial of the first was put off. The model, told
+    // of an error, finishes the second knob at a value that is not kept: that
+    // is a trial, and it replaces the one that was put off. A session never
+    // holds a pending and a deferred trial at once.
+    const C1: &str = "cpu.co.core1";
+    let finish = consulting(vec![Ok(decision(
+        "[]",
+        &format!(r#","mark_done":[{{"knob":"{C1}","final":-3}}]"#),
+    ))]);
+    let mut w = World::new(finish, |seq| Session {
+        pending_reasons: vec![ConsultReason::ErrorEvent],
+        deferred_trial: with_trial(seq, &[(C0, -5)]).trial,
+        ..planned(seq, &[C0, C1])
+    })
+    .await;
+    let parts = w.parts(Some(idle()));
+    // The trial of the second knob is held at its first run.
+    *w.bench.hold_watching_after.lock().unwrap() = Some(0);
+    let h = w.rig.spawn(parts);
+    let session = w
+        .until_saved(&h, |s| {
+            s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+        })
+        .await;
+    assert_eq!(session.trial.unwrap().changes[0].knob.as_str(), C1);
+    assert!(
+        session.deferred_trial.is_none(),
+        "{:?}",
+        session.deferred_trial
+    );
+
+    // It gets no use and is put off in its turn: the first one is not back.
+    *w.bench.hold_watching_after.lock().unwrap() = None;
+    let session = w.until_saved(&h, |s| s.deferred_trial.is_some()).await;
+    assert_eq!(session.deferred_trial.unwrap().changes[0].knob.as_str(), C1);
+    assert_eq!(w.outcomes(), [(-3, TrialOutcome::Untested)]);
+    h.close().await;
+}
