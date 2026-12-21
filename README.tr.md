@@ -62,7 +62,7 @@ AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım 
 ## Özellikler
 
 - **Üç hedef:** *Serin ve sessiz*, *Serin ama performanslı*, *Sınırları zorla*. — Beyin bunları kabul eder ve benzetimle çalışır; Ryzen ve Nuvoton fanları için gerçek donanım modülleri vardır, ancak henüz gerçek donanımda uçtan uca deneme yapılmadı
-- **Resmî olarak izin verilen her ayar:** yapay zekânın, üreticinin resmî olarak izin verdiği her ayarla çalışması amaçlanır: güç sınırları, hız sınırları, voltaj/frekans eğrisi kaydırmaları ve fan denetimi. Güç, akım ve sıcaklık sınırları hiçbir hedefte fabrikanın üstüne çıkmaz. Boost yalnızca *Sınırları zorla* altında fabrikanın üstüne çıkabilir ve bu, ölçülene kadar kapalıdır. Fanlar her hedefte fabrikadan hızlı çalışabilir, Curve Optimizer kararlılık için biraz yükseltilebilir. — `aituner-hwd` ve desteklenen Ryzen/fan modüllerinde uygulandı (bkz. [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md)); NVIDIA ve ölçülmemiş Ryzen sınırları kapalı ya da planlandı
+- **Resmî olarak izin verilen her ayar:** yapay zekânın, üreticinin resmî olarak izin verdiği her ayarla çalışması amaçlanır: güç sınırları, hız sınırları, voltaj/frekans eğrisi kaydırmaları ve fan denetimi. Güç, akım ve sıcaklık sınırları hiçbir hedefte fabrikanın üstüne çıkmaz. Boost yalnızca *Sınırları zorla* altında, adım adım fabrikanın üstüne çıkabilir. Fanlar her hedefte fabrikadan hızlı çalışabilir, Curve Optimizer kararlılık için biraz yükseltilebilir. — `aituner-hwd` ve desteklenen Ryzen/fan modüllerinde uygulandı (bkz. [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md)); NVIDIA ve ölçülmemiş Ryzen yazma yolları kapalı ya da planlandı
 - **İki test zamanı:** normal kullanım sırasında ya da yalnızca bilgisayar boştayken. — Beyin ikisini de benzetimle destekler; gerçek donanım modülleri vardır, ancak henüz gerçek donanımda uçtan uca deneme yapılmadı
 - **Dil modelinin verdiği kararlar:** model kendi takip planını sabit bir JSON biçiminde yazar ve günceller; ürettiği her sayı donanıma ulaşmadan önce denetlenir. — Beyinde benzetimle çalışıyor; OpenRouter ile benzetim üzerinde denendi
 - **Kendi modelinizi kullanın:** kendi API anahtarınızla OpenRouter ya da Groq üzerinden bağlanın. — Beyin tarafı benzetimle çalışıyor ve OpenRouter ile denendi; otomatik HTTP testleri yalnızca yerel bir sahte sunucu kullanır ve gerçek bir sağlayıcıyı çağırmaz
@@ -161,7 +161,7 @@ Benzetim örneği (`examples/hwd-sim.toml`) ayarları yalnızca benzetime yazar.
 | Temel ve donanım servisi | Sürüyor |
 | Linux platform desteği ve yük testleri | Tamamlandı |
 | Yapay zekâ katmanı ve beyin | Yazıldı ve benzetimle test edildi; OpenRouter ile benzetim üzerinde denendi |
-| Ryzen modülü | Granite Ridge CO ve aşağı boost ile Raphael izleme için uygulandı; henüz gerçek donanımda uçtan uca deneme yok |
+| Ryzen modülü | Granite Ridge CO, boost, güç, akım ve sıcaklık sınırları ile Raphael izleme için uygulandı; henüz gerçek donanımda uçtan uca deneme yok |
 | Anakart fan modülü | Nuvoton Smart Fan IV (`hwmon`) için uygulandı; henüz gerçek donanımda uçtan uca deneme yok |
 | NVIDIA modülü | Planlandı |
 | Panel | Planlandı |

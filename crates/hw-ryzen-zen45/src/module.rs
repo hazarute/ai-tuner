@@ -1119,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn default_verified_exposes_only_co_and_boost() {
+    fn default_table_exposes_every_measured_family() {
         let (fake, _handle) = FakeSmu::new();
         let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
         assert!(module.writable());
@@ -1130,18 +1130,59 @@ mod tests {
             assert!(ids.contains(&format!("cpu.co.core{i}").as_str()));
         }
         assert!(ids.contains(&"cpu.boost_limit_mhz"));
-        assert!(!ids.contains(&"cpu.ppt_w"));
-        assert!(!ids.contains(&"cpu.tdc_a"));
-        assert!(!ids.contains(&"cpu.edc_a"));
-        assert!(!ids.contains(&"cpu.temp_limit_c"));
-        assert_eq!(knobs.len(), 9);
+        for limit in ["cpu.ppt_w", "cpu.tdc_a", "cpu.edc_a", "cpu.temp_limit_c"] {
+            assert!(ids.contains(&limit), "missing {limit}");
+            let spec = knobs.iter().find(|k| k.id.as_str() == limit).unwrap();
+            assert!(spec.never_above_factory, "{limit}");
+        }
+        assert_eq!(knobs.len(), 13);
 
         let boost = knobs
             .iter()
             .find(|k| k.id.as_str() == "cpu.boost_limit_mhz")
             .unwrap();
-        assert!(boost.never_above_factory);
+        assert!(!boost.never_above_factory);
         assert!(boost.above_factory_requires_push_limits);
+    }
+
+    #[test]
+    fn default_table_keeps_power_and_temperature_closed_on_another_pm_version() {
+        // Known layouts that were not measured, and an unknown version.
+        for version in [
+            0x00621101,
+            0x00621102,
+            0x00620205,
+            0x00621201,
+            0x00621202,
+            0x1234_5678,
+        ] {
+            let (fake, handle) = FakeSmu::new();
+            handle.set_pm_version(version);
+            let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+            let mut expected: Vec<String> = (0..8).map(|i| format!("cpu.co.core{i}")).collect();
+            expected.push("cpu.boost_limit_mhz".to_owned());
+            assert_eq!(knob_ids(&module), expected, "{version:#010x}");
+        }
+    }
+
+    #[test]
+    fn default_table_keeps_x3d_and_non_ryzen_models_monitor_only() {
+        for name in [
+            "AMD Ryzen Test 8-Core X3D Processor",
+            "AMD EPYC Test 8-Core Processor",
+        ] {
+            let (fake, handle) = FakeSmu::new();
+            handle.set_identity(CpuIdentity {
+                family: 0x1A,
+                model: 0x44,
+                stepping: 0,
+                model_name: name.into(),
+                cores: 8,
+            });
+            let module = RyzenModule::new(Box::new(fake), Ok(cores8()), None).expect("module");
+            assert!(!module.writable(), "{name}");
+            assert!(module.knobs().is_empty(), "{name}");
+        }
     }
 
     #[test]

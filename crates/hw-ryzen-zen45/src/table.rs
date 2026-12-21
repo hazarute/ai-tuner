@@ -179,7 +179,8 @@ impl PmLayout {
     }
 }
 
-/// Knob families unlocked only via the unverified experimental feature.
+/// Knob families the unverified experimental feature can unlock on a CPU family
+/// that does not have them measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnverifiedFamily {
     BoostUp,
@@ -209,10 +210,10 @@ impl Verified {
             Family::GraniteRidge => Self {
                 co: true,
                 boost_down: true,
-                boost_up: false,
-                power_limits: false,
-                temp_limit: false,
-                pm_versions: &[],
+                boost_up: true,
+                power_limits: true,
+                temp_limit: true,
+                pm_versions: &[0x00620105],
             },
             Family::Raphael => Self {
                 co: false,
@@ -238,22 +239,15 @@ impl Verified {
     }
 
     /// Starts from `for_family(family)` and enables a single unverified knob family.
+    ///
+    /// Every knob family of Granite Ridge is measured, so there this adds
+    /// nothing.
     pub const fn with_one(family: Family, feature: UnverifiedFamily) -> Self {
         let mut v = Self::for_family(family);
         match feature {
             UnverifiedFamily::BoostUp => v.boost_up = true,
-            UnverifiedFamily::PowerLimits => {
-                v.power_limits = true;
-                if matches!(family, Family::GraniteRidge) {
-                    v.pm_versions = &[0x00620105];
-                }
-            }
-            UnverifiedFamily::TempLimit => {
-                v.temp_limit = true;
-                if matches!(family, Family::GraniteRidge) {
-                    v.pm_versions = &[0x00620105];
-                }
-            }
+            UnverifiedFamily::PowerLimits => v.power_limits = true,
+            UnverifiedFamily::TempLimit => v.temp_limit = true,
         }
         v
     }
@@ -299,14 +293,40 @@ mod tests {
     }
 
     #[test]
+    fn granite_ridge_verified_paths_match_measurement() {
+        assert_eq!(
+            Verified::for_family(Family::GraniteRidge),
+            Verified {
+                co: true,
+                boost_down: true,
+                boost_up: true,
+                power_limits: true,
+                temp_limit: true,
+                pm_versions: &[0x00620105],
+            }
+        );
+        assert_eq!(
+            Verified::for_family(Family::Raphael),
+            Verified {
+                co: false,
+                boost_down: false,
+                boost_up: false,
+                power_limits: false,
+                temp_limit: false,
+                pm_versions: &[],
+            }
+        );
+    }
+
+    #[test]
     fn verified_with_one_adds_only_that_family() {
         let gr = Verified::for_family(Family::GraniteRidge);
         assert!(gr.co);
         assert!(gr.boost_down);
-        assert!(!gr.boost_up);
-        assert!(!gr.power_limits);
-        assert!(!gr.temp_limit);
-        assert!(gr.pm_versions.is_empty());
+        assert!(gr.boost_up);
+        assert!(gr.power_limits);
+        assert!(gr.temp_limit);
+        assert_eq!(gr.pm_versions, &[0x00620105]);
 
         let raph = Verified::for_family(Family::Raphael);
         assert!(!raph.co);
@@ -316,27 +336,36 @@ mod tests {
         assert!(!raph.temp_limit);
         assert!(raph.pm_versions.is_empty());
 
-        let gr_boost = Verified::with_one(Family::GraniteRidge, UnverifiedFamily::BoostUp);
-        assert!(gr_boost.boost_up);
-        assert!(!gr_boost.power_limits);
-        assert!(!gr_boost.temp_limit);
-        assert!(gr_boost.pm_versions.is_empty());
+        // Every path of Granite Ridge is measured, so one more adds nothing.
+        for feature in [
+            UnverifiedFamily::BoostUp,
+            UnverifiedFamily::PowerLimits,
+            UnverifiedFamily::TempLimit,
+        ] {
+            assert_eq!(Verified::with_one(Family::GraniteRidge, feature), gr);
+        }
 
-        let gr_pwr = Verified::with_one(Family::GraniteRidge, UnverifiedFamily::PowerLimits);
-        assert!(gr_pwr.power_limits);
-        assert!(!gr_pwr.boost_up);
-        assert!(!gr_pwr.temp_limit);
-        assert_eq!(gr_pwr.pm_versions, &[0x00620105]);
-
-        let gr_temp = Verified::with_one(Family::GraniteRidge, UnverifiedFamily::TempLimit);
-        assert!(gr_temp.temp_limit);
-        assert!(!gr_temp.power_limits);
-        assert_eq!(gr_temp.pm_versions, &[0x00620105]);
-
-        let raph_pwr = Verified::with_one(Family::Raphael, UnverifiedFamily::PowerLimits);
-        assert!(raph_pwr.power_limits);
-        assert!(!raph_pwr.co);
-        assert!(raph_pwr.pm_versions.is_empty());
+        assert_eq!(
+            Verified::with_one(Family::Raphael, UnverifiedFamily::BoostUp),
+            Verified {
+                boost_up: true,
+                ..raph
+            }
+        );
+        assert_eq!(
+            Verified::with_one(Family::Raphael, UnverifiedFamily::PowerLimits),
+            Verified {
+                power_limits: true,
+                ..raph
+            }
+        );
+        assert_eq!(
+            Verified::with_one(Family::Raphael, UnverifiedFamily::TempLimit),
+            Verified {
+                temp_limit: true,
+                ..raph
+            }
+        );
 
         let all = Verified::all();
         assert!(all.co && all.boost_down && all.boost_up && all.power_limits && all.temp_limit);

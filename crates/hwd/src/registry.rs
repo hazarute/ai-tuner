@@ -102,7 +102,7 @@ pub fn selected_verified(cfg: &crate::config::HwdConfig) -> Option<Verified> {
         use aituner_hw_ryzen_zen45::{access::Backend, sysfs::SysfsBackend, table::family_of};
         let selected = cfg.unverified_family?;
         eprintln!(
-            "aituner-hwd: UNVERIFIED {} write path enabled (manual testing build); at start every exposed knob is written with the value read from it",
+            "aituner-hwd: manual testing build, {} write path selected (it opens nothing on a family where that path is already measured); at start every exposed knob is written with the value read from it",
             selected.as_str()
         );
         if !matches!(cfg.hardware, HardwareSelect::Auto) {
@@ -272,7 +272,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("proc")).unwrap();
         std::fs::write(root.path().join("proc/cpuinfo"),
-            "cpu family : 26\nmodel : 68\nstepping : 0\nmodel name : AMD Ryzen Test 8-Core Processor\ncpu cores : 8\n").unwrap();
+            "cpu family : 25\nmodel : 97\nstepping : 0\nmodel name : AMD Ryzen Test 8-Core Processor\ncpu cores : 8\n").unwrap();
         let cfg = crate::config::HwdConfig {
             hardware_root: root.path().to_path_buf(),
             unverified_family: Some(crate::config::UnverifiedFamily::TempLimit),

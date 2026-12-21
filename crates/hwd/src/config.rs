@@ -281,7 +281,7 @@ mod tests {
             let selection = cfg.unverified_family.unwrap();
             assert_eq!(selection.as_str(), family);
             let v = crate::registry::verified_for_family(
-                aituner_hw_ryzen_zen45::table::Family::GraniteRidge,
+                aituner_hw_ryzen_zen45::table::Family::Raphael,
                 selection,
             );
             assert_eq!(v.boost_up, family == "boost_up");

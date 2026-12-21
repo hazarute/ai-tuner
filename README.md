@@ -62,7 +62,7 @@ AI Tuner is designed to hand this trial-and-error loop to a language model while
 ## Features
 
 - **Three goals:** *Cool and quiet*, *Cool but performant*, *Push the limits*. — The brain accepts them and runs against the simulator; real-hardware modules exist for Ryzen and Nuvoton fans, with no end-to-end real-hardware run yet
-- **Every official adjustment:** the AI is meant to work with every adjustment the manufacturer officially allows: power limits, clock limits, voltage/frequency curve offsets and fan control. Power, current and temperature limits never go above factory in any goal. Boost may go above factory only under *Push the limits*, and that is closed until it is measured. Fans may run faster than factory in every goal, and Curve Optimizer may be raised slightly for stability. — Implemented in `aituner-hwd` and supported Ryzen/fan modules (see [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md)); NVIDIA and unmeasured Ryzen limits remain closed or planned
+- **Every official adjustment:** the AI is meant to work with every adjustment the manufacturer officially allows: power limits, clock limits, voltage/frequency curve offsets and fan control. Power, current and temperature limits never go above factory in any goal. Boost may go above factory only under *Push the limits*, one step at a time. Fans may run faster than factory in every goal, and Curve Optimizer may be raised slightly for stability. — Implemented in `aituner-hwd` and supported Ryzen/fan modules (see [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md)); NVIDIA and unmeasured Ryzen write paths remain closed or planned
 - **Two test schedules:** during normal use, or only while the computer is idle. — The brain supports both against the simulator; real-hardware modules exist, with no end-to-end real-hardware run yet
 - **LLM-driven decisions:** the model writes and updates its own monitoring plan in a fixed JSON format; every number it produces is checked before reaching hardware. — Works in the brain against the simulator; tried with OpenRouter against the simulator
 - **Bring your own model:** connect through OpenRouter or Groq with your own API key. — The brain side works against the simulator and has been tried with OpenRouter; automated HTTP tests use only a local mock server and never call a real provider
@@ -161,7 +161,7 @@ The simulator example (`examples/hwd-sim.toml`) only writes tuning settings to t
 | Foundation and hardware service | In progress |
 | Linux platform support and stress tests | Done |
 | AI layer and brain | Built and tested against the simulator; tried with OpenRouter against the simulator |
-| Ryzen module | Implemented for Granite Ridge CO & boost-down and Raphael monitoring; no end-to-end real-hardware run yet |
+| Ryzen module | Implemented for Granite Ridge CO, boost, power, current and temperature limits and Raphael monitoring; no end-to-end real-hardware run yet |
 | Motherboard fan module | Implemented for Nuvoton Smart Fan IV (`hwmon`); no end-to-end real-hardware run yet |
 | NVIDIA module | Planned |
 | Panel | Planned |

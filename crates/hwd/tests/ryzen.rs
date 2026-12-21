@@ -457,7 +457,11 @@ fn ryzen_boost_climbs_one_proven_step_at_a_time() {
     r.goal(Goal::CoolQuiet);
     assert_eq!(r.boost(), 5400);
 
-    let mut r = Rig::new(1000.0, 95.0, None, true, 0, false);
+    let closed = Verified {
+        boost_up: false,
+        ..Verified::for_family(Family::GraniteRidge)
+    };
+    let mut r = Rig::new(1000.0, 95.0, Some(closed), true, 0, false);
     r.goal(Goal::PushLimits);
     assert_eq!(
         r.apply(BOOST, 5425),
@@ -466,6 +470,65 @@ fn ryzen_boost_climbs_one_proven_step_at_a_time() {
             rejection: Rejection::NeverAboveFactory { factory: 5400 }
         })
     );
+}
+
+#[test]
+fn ryzen_default_table_holds_power_current_and_temperature_at_factory() {
+    // Factories below the safe maximum, so that only the factory rule refuses.
+    let mut r = Rig::new(120.0, 90.0, None, true, 0, false);
+    let limits = [
+        (PPT, 120),
+        ("cpu.tdc_a", 500),
+        ("cpu.edc_a", 500),
+        (TEMP, 90),
+    ];
+    for (name, _) in limits {
+        assert!(
+            r.h.knobs().iter().any(|k| k.spec.id == id(name)),
+            "{name} is not offered"
+        );
+    }
+    for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
+        r.goal(goal);
+        for (name, factory) in limits {
+            assert_eq!(
+                r.apply(name, factory + 1),
+                Err(ApiError::KnobRejected {
+                    knob: id(name),
+                    rejection: Rejection::NeverAboveFactory { factory }
+                }),
+                "{name} {goal:?}"
+            );
+            r.apply(name, factory - 1).unwrap();
+            r.h.revert_to_lkg(RevertReason::Requested).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ryzen_default_table_raises_boost_only_under_push_limits_by_one_step() {
+    let mut r = Rig::new(1000.0, 95.0, None, true, 0, false);
+    for goal in [Goal::CoolQuiet, Goal::CoolPerformance] {
+        r.goal(goal);
+        assert_eq!(
+            r.apply(BOOST, 5425),
+            Err(ApiError::KnobRejected {
+                knob: id(BOOST),
+                rejection: Rejection::GoalForbidsAboveFactory { factory: 5400 }
+            }),
+            "{goal:?}"
+        );
+    }
+    r.goal(Goal::PushLimits);
+    assert_eq!(
+        r.apply(BOOST, 5450),
+        Err(ApiError::KnobRejected {
+            knob: id(BOOST),
+            rejection: Rejection::DeltaTooLarge { max: 25 }
+        })
+    );
+    r.apply(BOOST, 5425).unwrap();
+    assert_eq!(r.boost(), 5425);
 }
 
 #[test]
@@ -918,9 +981,9 @@ fn ryzen_busy_while_building_keeps_the_co_values() {
     assert_eq!(lkg_of_core_zero(&h), -5);
 }
 
-/// An SMU that never processes a read command: the module is built, the
-/// daemon asks a bounded number of times and then runs without the knobs
-/// instead of failing to start.
+/// An SMU that never processes a read command and gives no PM table the module
+/// knows: the module is built, the daemon asks a bounded number of times and
+/// then runs without the knobs instead of failing to start.
 #[test]
 fn ryzen_never_processed_reads_leave_the_daemon_monitor_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -928,6 +991,7 @@ fn ryzen_never_processed_reads_leave_the_daemon_monitor_only() {
     plain_consent(&cfg);
     let (fake, handle) = FakeSmu::new();
     handle.echo_reads(true);
+    handle.set_pm_version(0x1234_5678);
     let module = RyzenModule::new(Box::new(fake), Ok(cores()), None).unwrap();
     let mut h = Hwd::start(&cfg, vec![Box::new(module)], &NoKernelLog, Instant::now())
         .expect("an SMU that never answers does not stop the start");
@@ -939,4 +1003,38 @@ fn ryzen_never_processed_reads_leave_the_daemon_monitor_only() {
         write_calls(&handle)
     );
     assert_eq!(h.factory_reset(), Err(ApiError::MonitorOnly));
+}
+
+/// The PM table is read without a read command, so power and temperature stay
+/// offered where Curve Optimizer and boost never answer. Only the values read
+/// are written back, and the kept Curve Optimizer value survives that run.
+#[test]
+fn ryzen_never_processed_reads_keep_the_pm_limits_and_the_kept_co_value() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_core_zero(&dir);
+    let (fake, handle) = FakeSmu::new();
+    handle.echo_reads(true);
+    let mut h = plain_start(&plain_cfg(&dir, 2), fake);
+    let mut offered: Vec<_> = h.knobs().into_iter().map(|k| k.spec.id).collect();
+    offered.sort();
+    let limits = ["cpu.edc_a", "cpu.ppt_w", "cpu.tdc_a", "cpu.temp_limit_c"];
+    assert_eq!(offered, limits.map(id));
+    for call in write_calls(&handle) {
+        let SmuCall::Command { cmd, args, .. } = call else {
+            continue;
+        };
+        let factory = match cmd {
+            table::PPT_WRITE => 1_000_000,
+            table::TDC_WRITE | table::EDC_WRITE => 500_000,
+            table::TCTL_WRITE => 95,
+            _ => panic!("unexpected write {cmd:#x}"),
+        };
+        assert_eq!(args[0], factory, "{cmd:#x}");
+    }
+    h.apply_candidate(&[ch(PPT, 900)], Instant::now()).unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    drop(h);
+    let h = plain_start(&plain_cfg(&dir, 3), FakeSmu::new().0);
+    assert_eq!(lkg_of_core_zero(&h), -5);
 }
