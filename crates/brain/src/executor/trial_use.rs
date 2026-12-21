@@ -3,6 +3,7 @@
 //! value. A trial that did not get enough use goes on with its candidate on
 //! the hardware for a while, and is then put off, not failed.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
@@ -13,6 +14,7 @@ use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
+use crate::idle_gate::IdleGate;
 use crate::pace::USE_TABLE;
 use crate::store::{
     PendingTrial, lacking_cores_of, lacking_of, lacking_whole_for, lacking_whole_of,
@@ -391,19 +393,63 @@ impl Executor {
             )
     }
 
+    /// Whether a deferred trial is allowed to restart on its own right now
+    /// (a plan exists and no consultation reason takes priority).
+    pub(super) fn deferred_restart_allowed(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.plan.is_some() && s.pending_reasons.is_empty())
+    }
+
+    /// Whether a deferred trial will actually restart on its own right now.
+    pub(super) fn deferred_will_restart(&self) -> bool {
+        self.deferred_restart_allowed() && self.deferred_ready()
+    }
+
+    /// The idle gate that may wake a wait for a deferred idle test, when
+    /// restarting a deferred trial is currently allowed.
+    pub(super) fn idle_wake_gate(&self) -> Option<Arc<IdleGate>> {
+        (self.deferred_restart_allowed() && self.deferred_idle_candidate())
+            .then(|| self.gate.clone())
+            .flatten()
+    }
+
+    /// Whether `trial` qualifies for automatic idle testing on this computer
+    /// (idle gate exists, per-core use is measurable, and the trial's remaining
+    /// need is only Curve Optimizer cores).
+    fn idle_test_eligible(&self, trial: &PendingTrial) -> bool {
+        self.gate.is_some() && self.use_meter.per_core_measurable() && idle_eligible_for(trial)
+    }
+
+    /// Which of the three idle-test states holds for the currently waiting
+    /// trial (deferred, or extended in normal use).
+    pub(super) fn waiting_trial_idle_state(&self) -> aituner_ai::DeferredIdleTest {
+        if self.gate.is_none() {
+            return aituner_ai::DeferredIdleTest::NoIdleGate;
+        }
+        let trial = self.session.as_ref().and_then(|s| {
+            s.deferred_trial
+                .as_ref()
+                .or_else(|| self.extending.then_some(s.trial.as_ref()).flatten())
+        });
+        if trial.is_some_and(|t| self.idle_test_eligible(t)) {
+            aituner_ai::DeferredIdleTest::WillTestWhileIdle
+        } else {
+            aituner_ai::DeferredIdleTest::NotEligible
+        }
+    }
+
     /// Whether a deferred trial qualifies for an idle test (ignoring whether
     /// the user is away right now).
     pub(super) fn deferred_idle_candidate(&self) -> bool {
         self.deferred_waits()
-            && self.gate.is_some()
             && !self.test_now
             && !self.idle_rearm
-            && self.use_meter.per_core_measurable()
             && self
                 .session
                 .as_ref()
                 .and_then(|s| s.deferred_trial.as_ref())
-                .is_some_and(idle_eligible_for)
+                .is_some_and(|t| self.idle_test_eligible(t))
     }
 
     /// Whether a deferred trial may start an idle test right now.
@@ -453,7 +499,7 @@ impl Executor {
                 return Ok(());
             }
         };
-        if self.inbox.is_pending() || !self.deferred_ready() {
+        if self.inbox.is_pending() || !(self.deferred_will_restart() || self.test_now_goes_on()) {
             return Ok(());
         }
         let idle_test = idle_test_wanted(
@@ -520,6 +566,9 @@ impl Executor {
         if self.clear_of_errors(on).await {
             let remaining = self.remaining_lacking(on.trial);
             let whole = on.trial.lacking_whole;
+            // Keep the previous lacking cores rather than saving an empty list:
+            // no code path expects a deferred trial with nothing left to prove,
+            // and one extra load on the next idle test is safer than stranding it.
             let lacking_cores = if remaining.is_empty() && whole != Some(true) {
                 on.trial.lacking_cores.clone()
             } else {

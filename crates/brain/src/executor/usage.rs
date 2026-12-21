@@ -401,10 +401,7 @@ impl Executor {
     /// ends as soon as the use is there (or the computer becomes idle for a
     /// deferred idle test). `true` then.
     pub(super) async fn sleep_held(&mut self, delay: Duration) -> bool {
-        let idle_gate = self
-            .deferred_idle_candidate()
-            .then(|| self.gate.clone())
-            .flatten();
+        let idle_gate = self.idle_wake_gate();
         let Some(need) = self.wake_for_use() else {
             if idle_gate.is_none() {
                 self.sleep(delay).await;
@@ -440,7 +437,7 @@ impl Executor {
     /// that is held for lack of use; `None` when none is.
     pub(super) fn wake_for_use(&self) -> Option<Wake> {
         let ms = u64::from(USE_TABLE.busy_minutes_needed) * 60_000;
-        if self.deferred_waits() {
+        if self.deferred_restart_allowed() && self.deferred_waits() {
             if self.use_meter.per_core_measurable() {
                 let cores = self.deferred_use_cores();
                 let whole = self.deferred_use_whole();

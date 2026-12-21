@@ -418,6 +418,22 @@ pub struct ConsultContext {
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
     pub real_hardware: bool,
+    /// Whether a waiting deferred trial will be tested automatically while
+    /// idle; only selects the system prompt text, so it is not sent.
+    #[serde(skip)]
+    pub deferred_idle_test: DeferredIdleTest,
+}
+
+/// Whether a waiting deferred trial will be tested automatically while idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeferredIdleTest {
+    /// No idle gate is available on this system.
+    #[default]
+    NoIdleGate,
+    /// An idle gate is available and the trial qualifies for automatic idle testing.
+    WillTestWhileIdle,
+    /// An idle gate is available, but this trial does not qualify for automatic idle testing.
+    NotEligible,
 }
 
 #[cfg(test)]

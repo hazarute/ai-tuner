@@ -49,7 +49,7 @@ impl Executor {
         if self.inbox.is_pending() {
             return;
         }
-        if woke && (self.deferred_ready() || self.consult_wanted()) {
+        if woke && (self.deferred_will_restart() || self.consult_wanted()) {
             // The use is there: the status stops saying it was missing.
             self.publish(Stage::Monitoring, None);
         }

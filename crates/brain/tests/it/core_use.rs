@@ -1272,3 +1272,260 @@ async fn a_two_core_deferred_trial_restarts_only_when_both_lacking_cores_get_use
     assert_eq!(w.hardware(C1).await, (-5, false));
     h.close().await;
 }
+
+#[tokio::test]
+async fn monitoring_with_blocked_model_and_idle_deferred_trial_does_not_spin() {
+    let model = aituner_ai::testing::FakeProvider::responder(|_| Err(aituner_ai::AiError::Auth));
+    let session = |seq| {
+        let mut s = deferred_lacking(seq);
+        s.phase_index = s.plan.as_ref().unwrap().phases.len();
+        s.co_recheck = true;
+        s.pending_reasons = vec![ConsultReason::ErrorEvent];
+        s.next_consult_minutes = Some(60);
+        s
+    };
+    let mut w = World::new(model, session).await;
+    let (mut parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let counting = Arc::new(CountingHwd::new(parts.hwd));
+    parts.hwd = counting.clone();
+    let h = w.rig.spawn(parts);
+
+    let end = START_MS + 6 * 60 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .expect("6 simulated hours pass without busy loop");
+
+    let status = h.status.borrow().clone();
+    // At most ~1 reconcile + 1 check/cleanup per 60-minute round over 6 hours,
+    // comfortably below 4/hour vs thousands/sec in a busy loop.
+    assert!(
+        counting.count("status") <= 24,
+        "status called {} times, waiting={:?}, stage={:?}",
+        counting.count("status"),
+        status.waiting,
+        status.stage
+    );
+    assert_eq!(counting.count("apply_candidate"), 0);
+    assert_eq!(status.stage, Stage::Waiting, "status: {status:?}");
+    assert!(
+        matches!(
+            status.waiting,
+            Some(WaitReason::TrialNeedsUse | WaitReason::ProviderRefused)
+        ),
+        "unexpected wait reason: {:?}",
+        status.waiting
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn status_and_prompt_distinguish_all_three_idle_test_states() {
+    use aituner_ai::{Purpose, testing::FakeProvider};
+
+    async fn probe(
+        label: &str,
+        session_fn: impl FnOnce(u64) -> Session,
+        use_reading: Reading,
+        with_gate: bool,
+    ) -> ((bool, bool), String) {
+        let captured: Arc<Mutex<Option<String>>> = Arc::default();
+        let cap = captured.clone();
+        let model = FakeProvider::responder(move |req| {
+            if req.purpose == Purpose::Decision {
+                *cap.lock().unwrap() = Some(req.messages[0].content.clone());
+            }
+            Ok(decision("[]", r#","next_consult_minutes":60"#))
+        });
+        let mut w = World::new(model, session_fn).await;
+        let how: crate::untested::Use = Box::new(move |_| use_reading);
+        let mut parts = w.parts(Some(how));
+        let _user_keep = if with_gate {
+            let user = Arc::new(FakeActivity::new(Activity::Active));
+            parts.gate = Some(IdleGate::new(user.clone(), Arc::new(FakeAwake::default())));
+            Some(user)
+        } else {
+            None
+        };
+        let mut h = w.rig.spawn(parts);
+
+        // Let at least one observation settle whether per-CPU shares exist.
+        let bench = w.bench.clone();
+        wait_until(&format!("{label}: observation ran"), || {
+            !bench.runs(false).is_empty()
+        })
+        .await;
+        until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+        let status_flags = {
+            let st = h.status.borrow();
+            (st.idle_test_possible, st.idle_test_for_trial)
+        };
+
+        // Trigger an immediate consultation while the trial stays deferred.
+        w.bench.next_look.lock().unwrap().push(KernelError {
+            kind: KernelErrorKind::Mce,
+            at_unix_ms: w.rig.clock.now_unix_ms(),
+            line: "mce".into(),
+            cpu: None,
+        });
+        wait_until(&format!("{label}: consult prompt captured"), || {
+            captured.lock().unwrap().is_some()
+        })
+        .await;
+        let prompt = captured.lock().unwrap().clone().unwrap();
+        h.close().await;
+        (status_flags, prompt)
+    }
+
+    const WILL: &str = "will also test its lacking cores by itself";
+    const NO_GATE: &str = "cannot tell when the user is away";
+    const NOT_ELIGIBLE: &str = "will not test it by itself while the user is away";
+
+    // Case 1: CO deferred trial + gate + per-CPU shares -> State A.
+    let (flags, prompt) = probe("co+gate+per_cpu", deferred_lacking, Reading::Idle, true).await;
+    assert_eq!(flags, (true, true), "co+gate+per_cpu");
+    assert!(prompt.contains(WILL), "co+gate+per_cpu: {prompt}");
+    assert!(!prompt.contains(NOT_ELIGIBLE), "co+gate+per_cpu: {prompt}");
+
+    // Case 2: Non-CO deferred trial (cpu.boost_override_mhz) + gate -> State C.
+    let non_co = |seq| {
+        let mut s = with_trial(seq, &[("cpu.boost_override_mhz", 25)]);
+        let mut deferred = s.trial.take().unwrap();
+        deferred.lacking_cores = Some(Vec::new());
+        deferred.lacking_whole = Some(true);
+        s.deferred_trial = Some(deferred);
+        s
+    };
+    let (flags, prompt) = probe("non_co+gate", non_co, Reading::Idle, true).await;
+    assert_eq!(flags, (true, false), "non_co+gate");
+    assert!(prompt.contains(NOT_ELIGIBLE), "non_co+gate: {prompt}");
+    assert!(!prompt.contains(WILL), "non_co+gate: {prompt}");
+
+    // Case 3: Whole-only source + CO deferred trial + gate -> State C.
+    let (flags, prompt) = probe(
+        "co+gate+whole_only",
+        deferred_lacking,
+        Reading::IdleWholeOnly,
+        true,
+    )
+    .await;
+    assert_eq!(flags, (true, false), "co+gate+whole_only");
+    assert!(
+        prompt.contains(NOT_ELIGIBLE),
+        "co+gate+whole_only: {prompt}"
+    );
+    assert!(!prompt.contains(WILL), "co+gate+whole_only: {prompt}");
+
+    // Case 4: Mixed CO + non-CO deferred trial still owing whole-computer use + gate -> State C.
+    let mixed = |seq| {
+        let mut s = with_trial(seq, &[(C0, -5), ("cpu.boost_override_mhz", 25)]);
+        let mut deferred = s.trial.take().unwrap();
+        deferred.lacking_cores = Some(vec![0]);
+        deferred.lacking_whole = Some(true);
+        s.deferred_trial = Some(deferred);
+        s
+    };
+    let (flags, prompt) = probe("mixed+gate", mixed, Reading::Idle, true).await;
+    assert_eq!(flags, (true, false), "mixed+gate");
+    assert!(prompt.contains(NOT_ELIGIBLE), "mixed+gate: {prompt}");
+    assert!(!prompt.contains(WILL), "mixed+gate: {prompt}");
+
+    // Case 5: CO deferred trial + no gate -> State B.
+    let (flags, prompt) = probe("co+no_gate", deferred_lacking, Reading::Idle, false).await;
+    assert_eq!(flags, (false, false), "co+no_gate");
+    assert!(prompt.contains(NO_GATE), "co+no_gate: {prompt}");
+    assert!(!prompt.contains(WILL), "co+no_gate: {prompt}");
+    assert!(!prompt.contains(NOT_ELIGIBLE), "co+no_gate: {prompt}");
+}
+
+#[tokio::test]
+async fn a_cut_after_the_last_lacking_core_reloads_it_on_the_next_idle_test() {
+    struct StartDuringClear {
+        inner: Box<dyn TestBench>,
+        bench: crate::untested::BenchHandles,
+        tx: Arc<Mutex<Option<mpsc::WeakSender<Command>>>>,
+        sent: Arc<AtomicBool>,
+    }
+
+    impl TestBench for StartDuringClear {
+        fn run<'a>(
+            &'a mut self,
+            run: &'a BenchRun,
+            cancel: CancelToken,
+        ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+            self.inner.run(run, cancel)
+        }
+
+        fn errors_since<'a>(
+            &'a mut self,
+            since_unix_ms: u64,
+        ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+            if !self.sent.load(Ordering::SeqCst)
+                && !self.bench.runs(true).is_empty()
+                && !self.sent.swap(true, Ordering::SeqCst)
+                && let Some(weak) = self.tx.lock().unwrap().as_ref()
+                && let Some(tx) = weak.upgrade()
+            {
+                let _ = tx.try_send(Command::Start {
+                    goal: Goal::CoolQuiet,
+                    test_mode: TestMode::NormalUse,
+                });
+            }
+            self.inner.errors_since(since_unix_ms)
+        }
+
+        fn boot_id(&self) -> Option<String> {
+            self.inner.boot_id()
+        }
+    }
+
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let (mut parts, _user, _awake) = away_for_good(w.parts(Some(idle())));
+    let tx_slot: Arc<Mutex<Option<mpsc::WeakSender<Command>>>> = Arc::default();
+    let sent = Arc::new(AtomicBool::new(false));
+    parts.bench = Box::new(StartDuringClear {
+        inner: parts.bench,
+        bench: w.bench.clone(),
+        tx: tx_slot.clone(),
+        sent: sent.clone(),
+    });
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let mut h = w.rig.spawn(parts);
+    *tx_slot.lock().unwrap() = Some(h.commands.downgrade());
+
+    wait_until("first idle test load started", || {
+        !w.bench.runs(true).is_empty()
+    })
+    .await;
+    w.until_saved(&h, |s| {
+        s.trial
+            .as_ref()
+            .is_some_and(|t| t.idle_test && t.candidate_id.is_some())
+    })
+    .await;
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+
+    wait_until("Start sent during clear_of_errors", || {
+        sent.load(Ordering::SeqCst)
+    })
+    .await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    let loads = w.bench.runs(true);
+    assert_eq!(loads.len(), 2, "{loads:?}");
+    assert!(loads.iter().all(|r| r.cpu == Some(0)), "{loads:?}");
+    assert_eq!(
+        w.outcomes(),
+        [(-5, TrialOutcome::Untested), (-5, TrialOutcome::Passed)]
+    );
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    let session = w.rig.session();
+    assert!(session.deferred_trial.is_none());
+    assert!(session.trial.is_none());
+    h.close().await;
+}

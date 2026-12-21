@@ -188,14 +188,22 @@ fn render_status(status: &BrainStatus) -> String {
             );
         }
         if why == WaitReason::TrialNeedsUse {
-            let line = if status.idle_test_possible {
-                "the trial needs the cores it tunes to be used; the brain also tests them by \
-                 itself while you are away; run `aituner-brainctl test-now` to test it at once, \
-                 or choose `idle-only` mode"
-            } else {
-                "the trial needs the cores it tunes to be used; this system cannot tell when \
-                 you are away, so run `aituner-brainctl test-now` to test it at once, or \
-                 choose `idle-only` mode"
+            let line = match (status.idle_test_possible, status.idle_test_for_trial) {
+                (true, true) => {
+                    "the trial needs the cores it tunes to be used; the brain also tests them by \
+                     itself while you are away; run `aituner-brainctl test-now` to test it at once, \
+                     or choose `idle-only` mode"
+                }
+                (false, _) => {
+                    "the trial needs the cores it tunes to be used; this system cannot tell when \
+                     you are away, so run `aituner-brainctl test-now` to test it at once, or \
+                     choose `idle-only` mode"
+                }
+                (true, false) => {
+                    "the trial waits for the computer to be used while its setting is on; the brain \
+                     does not test this trial by itself while you are away; run `aituner-brainctl \
+                     test-now` to test it at once, or choose `idle-only` mode"
+                }
             };
             lines.push(line.into());
         }
@@ -539,6 +547,7 @@ mod tests {
             trial_waits: false,
             awake_lock_missing: false,
             idle_test_possible: false,
+            idle_test_for_trial: false,
         }
     }
 
@@ -565,6 +574,7 @@ mod tests {
             trial_waits: false,
             awake_lock_missing: false,
             idle_test_possible: false,
+            idle_test_for_trial: false,
         });
         for line in [
             "stage: waiting",
@@ -613,6 +623,7 @@ mod tests {
             test_mode: Some(TestMode::NormalUse),
             waiting: Some(WaitReason::TrialNeedsUse),
             idle_test_possible: true,
+            idle_test_for_trial: true,
             ..status()
         });
         assert!(
@@ -646,6 +657,58 @@ mod tests {
                     choose `idle-only` mode"),
             "{without_idle}"
         );
+    }
+
+    #[test]
+    fn a_trial_that_waits_for_use_renders_all_three_idle_states() {
+        let state_a = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            test_mode: Some(TestMode::NormalUse),
+            waiting: Some(WaitReason::TrialNeedsUse),
+            idle_test_possible: true,
+            idle_test_for_trial: true,
+            ..status()
+        });
+        assert!(
+            state_a.lines().any(|l| l
+                == "the trial needs the cores it tunes to be used; the brain also tests them by \
+                    itself while you are away; run `aituner-brainctl test-now` to test it at once, \
+                    or choose `idle-only` mode"),
+            "{state_a}"
+        );
+
+        let state_b = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            test_mode: Some(TestMode::NormalUse),
+            waiting: Some(WaitReason::TrialNeedsUse),
+            idle_test_possible: false,
+            idle_test_for_trial: false,
+            ..status()
+        });
+        assert!(
+            state_b.lines().any(|l| l
+                == "the trial needs the cores it tunes to be used; this system cannot tell when \
+                    you are away, so run `aituner-brainctl test-now` to test it at once, or \
+                    choose `idle-only` mode"),
+            "{state_b}"
+        );
+
+        let state_c = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            test_mode: Some(TestMode::NormalUse),
+            waiting: Some(WaitReason::TrialNeedsUse),
+            idle_test_possible: true,
+            idle_test_for_trial: false,
+            ..status()
+        });
+        assert!(
+            state_c.lines().any(|l| l
+                == "the trial waits for the computer to be used while its setting is on; the brain \
+                    does not test this trial by itself while you are away; run `aituner-brainctl \
+                    test-now` to test it at once, or choose `idle-only` mode"),
+            "{state_c}"
+        );
+        assert!(!state_c.contains("the cores it tunes"), "{state_c}");
     }
 
     #[test]

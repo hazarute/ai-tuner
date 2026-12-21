@@ -410,6 +410,7 @@ fn consult_context(
         deferred_trial: Vec::new(),
         minutes_since_last_consult: 30,
         real_hardware: false,
+        deferred_idle_test: crate::context::DeferredIdleTest::default(),
     }
 }
 

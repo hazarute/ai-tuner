@@ -140,6 +140,7 @@ async fn run(args: Args) -> Result<(), String> {
         trial_waits: false,
         awake_lock_missing: false,
         idle_test_possible: false,
+        idle_test_for_trial: false,
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {

@@ -139,6 +139,7 @@ impl Executor {
                 .unwrap_or_default(),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
+            deferred_idle_test: self.waiting_trial_idle_state(),
         })
     }
 

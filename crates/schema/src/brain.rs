@@ -119,10 +119,16 @@ pub struct BrainStatus {
     /// during the loads.
     #[serde(default)]
     pub awake_lock_missing: bool,
-    /// The brain can tell when the user is away, so a trial put off for want
-    /// of use is also tested by itself while the computer is idle.
+    /// The brain can tell when the user is away (an idle gate is present).
+    /// Whether the waiting trial itself will be tested while idle is reported
+    /// by `idle_test_for_trial`.
     #[serde(default)]
     pub idle_test_possible: bool,
+    /// The waiting trial will be tested automatically while the computer is
+    /// idle (an idle gate is present, per-core use is measurable, and the
+    /// remaining need is only Curve Optimizer cores).
+    #[serde(default)]
+    pub idle_test_for_trial: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +199,7 @@ mod tests {
             trial_waits: false,
             awake_lock_missing: false,
             idle_test_possible: false,
+            idle_test_for_trial: false,
         }
     }
 
@@ -326,6 +333,25 @@ mod tests {
         );
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.idle_test_possible);
+    }
+
+    #[test]
+    fn old_status_without_idle_test_for_trial_reads_false() {
+        let mut value = serde_json::to_value(status()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert!(obj.remove("idle_test_possible").is_some());
+        assert!(obj.remove("idle_test_for_trial").is_some());
+        let without_both: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!without_both.idle_test_possible);
+        assert!(!without_both.idle_test_for_trial);
+
+        let mut value = serde_json::to_value(status()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("idle_test_possible".into(), serde_json::Value::Bool(true));
+        assert!(obj.remove("idle_test_for_trial").is_some());
+        let gate_only: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(gate_only.idle_test_possible);
+        assert!(!gate_only.idle_test_for_trial);
     }
 
     #[test]

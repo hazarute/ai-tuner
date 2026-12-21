@@ -401,7 +401,7 @@ impl Executor {
         }
         // A trial that was put off is tried again, with nobody asked, once the
         // computer has been used; anything the model is to be told comes first.
-        if !planless && !reasons && self.deferred_ready() {
+        if self.deferred_will_restart() {
             return self.restart_deferred().await;
         }
         if planless || reasons {
@@ -480,6 +480,7 @@ impl Executor {
             unknown_calls: 0,
         });
         let session = self.session.as_ref();
+        let idle_state = self.waiting_trial_idle_state();
         let status = BrainStatus {
             stage,
             goal: session.map(|s| s.goal),
@@ -497,6 +498,7 @@ impl Executor {
             trial_waits: self.extending || self.deferred_waits(),
             awake_lock_missing: self.lock_given_up,
             idle_test_possible: self.gate.is_some(),
+            idle_test_for_trial: idle_state == aituner_ai::DeferredIdleTest::WillTestWhileIdle,
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

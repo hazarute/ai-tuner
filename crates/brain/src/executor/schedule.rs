@@ -207,10 +207,7 @@ impl Executor {
             let before = meter.counted();
             let token = CancelToken::new();
             let wake = self.wake_for_use();
-            let idle_gate = self
-                .deferred_idle_candidate()
-                .then(|| self.gate.clone())
-                .flatten();
+            let idle_gate = self.idle_wake_gate();
             // The use is counted for as long as the run takes; when the wait
             // is for use and enough has come, or the computer goes idle for an
             // idle test, the run ends there.
@@ -255,7 +252,7 @@ impl Executor {
                 Some(Err(e)) => eprintln!("brain: observation failed: {e}"),
             }
             if woke {
-                if self.deferred_ready() || self.consult_wanted() {
+                if self.deferred_will_restart() || self.consult_wanted() {
                     self.publish(Stage::Testing, None);
                 }
                 return Ok(());

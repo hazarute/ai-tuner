@@ -7,7 +7,7 @@ use crate::check::{
     CONSULT_MINUTES, MAX_TRIAL_MINUTES, PATTERN_MINUTES, PATTERNS_PER_PHASE, PERIOD_MS, PHASES,
     SAMPLING_INTERVAL_S,
 };
-use crate::context::{ConsultContext, PlanContext};
+use crate::context::{ConsultContext, DeferredIdleTest, PlanContext};
 use crate::provider::{ChatMessage, Role};
 
 /// Language of the texts the model writes for the user.
@@ -19,15 +19,31 @@ pub enum Lang {
 
 /// The fixed instructions that precede every request.
 pub fn system_prompt(lang: Lang) -> String {
-    instructions(lang, false)
+    instructions(lang, false, None)
 }
 
 /// [`system_prompt`], with the rule that only real hardware has.
-fn instructions(lang: Lang, real_hardware: bool) -> String {
+fn instructions(
+    lang: Lang,
+    real_hardware: bool,
+    deferred_idle_test: Option<DeferredIdleTest>,
+) -> String {
     let co_rule = if real_hardware {
         "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`."
     } else {
         ""
+    };
+    let deferred_note = match deferred_idle_test {
+        Some(DeferredIdleTest::WillTestWhileIdle) => {
+            "\nFor the current `deferred_trial`: the program can tell when the user is away and will also test its lacking cores by itself while the computer is idle."
+        }
+        Some(DeferredIdleTest::NoIdleGate) => {
+            "\nFor the current `deferred_trial`: this system cannot tell when the user is away, so it waits for use or for the user to test it at once."
+        }
+        Some(DeferredIdleTest::NotEligible) => {
+            "\nFor the current `deferred_trial`: this trial waits for the computer to be used while its setting is on; the program will not test it by itself while the user is away."
+        }
+        None => "",
     };
     let language = match lang {
         Lang::Tr => "Turkish",
@@ -57,7 +73,7 @@ In `normal_use` mode the service runs no artificial load of its own. The windows
 In `normal_use` mode a trial passes only when the computer was used enough while it ran. The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
 The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.
 In `normal_use` mode a trial that changes `cpu.co.coreN` passes only when each such core was used enough on its own: an observation lists `core_busy_minutes`, the minutes in which each tuned core was busy, where that can be told, and use of the other cores is no evidence for it.
-A trial that lacks that evidence for some cores is put off, not failed: where the program can tell that the user is away, it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you; the history outcome `untested` is still no failure.
+A trial that lacks evidence is put off, not failed: automatic idle testing runs only when the remaining need is Curve Optimizer cores, per-core use can be told, and the program can tell when the user is away (it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you); non-CO trials, sources without per-CPU figures, or mixed trials still owing whole-computer use are not tested while idle; the history outcome `untested` is still no failure.{deferred_note}
 In `idle_only` mode the tests are loads of ours: a phase that tunes a `cpu.co.coreN` knob must put a working load on that core, with `cpu_single_core_light`, `cpu_single_core_heavy` or `cpu_transitions` with `core` `all`, `each` or that core's number, or with `cpu_all_core_heavy`; an `idle` pattern does no work. A plan that does not is refused, and a value for a core that its phase does not load is rejected with the reason `no_load_on_core`.
 While monitoring, one trial runs the tests of one phase: the last phase of the plan that has one of the knobs you change. Propose the values of one phase at a time: a value whose knob that phase does not have is rejected with the reason `another_phase`, and you may propose it again in a later answer.
 A value for a core that the program cannot place a load on, because its layout of the processor has no such core, is rejected with the reason `cannot_load_core`: no plan changes that, so stop proposing values for that core.
@@ -138,7 +154,7 @@ pub fn plan_messages(lang: Lang, context: &PlanContext) -> Vec<ChatMessage> {
         "Propose a tuning plan for the context below. \
          Reply with only an `{PLAN_SCHEMA}` JSON object."
     );
-    messages(lang, &instruction, context, context.real_hardware)
+    messages(lang, &instruction, context, context.real_hardware, None)
 }
 
 /// Messages asking for the next decision.
@@ -147,7 +163,15 @@ pub fn consult_messages(lang: Lang, context: &ConsultContext) -> Vec<ChatMessage
         "Decide the next step from the context below. \
          Reply with only an `{DECISION_SCHEMA}` JSON object."
     );
-    messages(lang, &instruction, context, context.real_hardware)
+    let deferred_idle_test =
+        (!context.deferred_trial.is_empty()).then_some(context.deferred_idle_test);
+    messages(
+        lang,
+        &instruction,
+        context,
+        context.real_hardware,
+        deferred_idle_test,
+    )
 }
 
 fn messages(
@@ -155,6 +179,7 @@ fn messages(
     instruction: &str,
     context: &impl Serialize,
     real_hardware: bool,
+    deferred_idle_test: Option<DeferredIdleTest>,
 ) -> Vec<ChatMessage> {
     // The context types hold only strings, numbers, lists and string-keyed
     // maps, which always serialize.
@@ -162,7 +187,7 @@ fn messages(
     vec![
         ChatMessage {
             role: Role::System,
-            content: instructions(lang, real_hardware),
+            content: instructions(lang, real_hardware, deferred_idle_test),
         },
         ChatMessage {
             role: Role::User,
@@ -258,6 +283,7 @@ mod tests {
             deferred_trial: Vec::new(),
             minutes_since_last_consult: 30,
             real_hardware: false,
+            deferred_idle_test: DeferredIdleTest::default(),
         }
     }
 
@@ -887,10 +913,49 @@ mod tests {
             );
             assert!(
                 prompt.contains(
-                    "A trial that lacks that evidence for some cores is put off, not failed: where the program can tell that the user is away, it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you; the history outcome `untested` is still no failure."
+                    "A trial that lacks evidence is put off, not failed: automatic idle testing runs only when the remaining need is Curve Optimizer cores, per-core use can be told, and the program can tell when the user is away (it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you); non-CO trials, sources without per-CPU figures, or mixed trials still owing whole-computer use are not tested while idle; the history outcome `untested` is still no failure."
                 ),
                 "{lang:?}: {prompt}"
             );
         }
+    }
+
+    #[test]
+    fn consult_messages_distinguishes_deferred_idle_test_states() {
+        let with_deferred = |state| {
+            let mut ctx = consult_context();
+            ctx.deferred_trial = vec![KnobChange {
+                knob: knob(),
+                value: -5,
+            }];
+            ctx.deferred_idle_test = state;
+            consult_messages(Lang::En, &ctx)[0].content.clone()
+        };
+
+        let s_will = "For the current `deferred_trial`: the program can tell when the user is away and will also test its lacking cores by itself while the computer is idle.";
+        let s_none = "For the current `deferred_trial`: this system cannot tell when the user is away, so it waits for use or for the user to test it at once.";
+        let s_not_eligible = "For the current `deferred_trial`: this trial waits for the computer to be used while its setting is on; the program will not test it by itself while the user is away.";
+
+        let a = with_deferred(DeferredIdleTest::WillTestWhileIdle);
+        assert!(a.contains(s_will), "{a}");
+        assert!(!a.contains(s_none), "{a}");
+        assert!(!a.contains(s_not_eligible), "{a}");
+
+        let b = with_deferred(DeferredIdleTest::NoIdleGate);
+        assert!(b.contains(s_none), "{b}");
+        assert!(!b.contains(s_will), "{b}");
+        assert!(!b.contains(s_not_eligible), "{b}");
+
+        let c = with_deferred(DeferredIdleTest::NotEligible);
+        assert!(c.contains(s_not_eligible), "{c}");
+        assert!(!c.contains(s_will), "{c}");
+        assert!(!c.contains(s_none), "{c}");
+
+        let mut empty = consult_context();
+        empty.deferred_idle_test = DeferredIdleTest::WillTestWhileIdle;
+        let none_deferred = consult_messages(Lang::En, &empty)[0].content.clone();
+        assert!(!none_deferred.contains(s_will), "{none_deferred}");
+        assert!(!none_deferred.contains(s_none), "{none_deferred}");
+        assert!(!none_deferred.contains(s_not_eligible), "{none_deferred}");
     }
 }
