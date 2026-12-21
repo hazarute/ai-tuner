@@ -773,3 +773,30 @@ async fn an_idle_computer_no_longer_makes_the_model_propose_again_and_again() {
     assert_eq!(measured.1, 0, "{counts:?}");
     assert_eq!(measured.0, 1, "{counts:?}");
 }
+
+#[tokio::test]
+async fn the_daemon_taking_the_candidate_back_during_the_extension_is_recorded() {
+    // As when the computer goes to sleep under a candidate: the daemon puts
+    // the kept values back. The trial is neither passed nor put off; it is
+    // recorded as interrupted, and the model is told.
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut h = w.spawn(Some(idle()));
+    until(&mut h, |s| s.waiting == Some(WaitReason::TrialNeedsUse)).await;
+    w.until_saved(&h, |s| {
+        s.trial.as_ref().is_some_and(|t| t.candidate_id.is_some())
+    })
+    .await;
+    w.hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(aituner_schema::RevertReason::HeartbeatLost)
+        .unwrap();
+    until(&mut h, |_| !w.rig.consults().is_empty()).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Interrupted)]);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::Interrupted]);
+    assert!(w.rig.session().deferred_trial.is_none());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    h.close().await;
+}

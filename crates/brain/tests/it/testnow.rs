@@ -261,3 +261,33 @@ async fn test_now_does_not_wait_for_a_model_that_cannot_be_asked() {
     assert!(w.rig.consults().is_empty());
     h.close().await;
 }
+
+#[tokio::test]
+async fn test_now_waits_out_the_sleep_of_the_computer_and_then_runs_the_loads() {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let counting = Arc::new(CountingHwd::new(parts.hwd.clone()));
+    // The daemon refuses to put anything on while the computer sleeps.
+    counting.set_refusing("apply_candidate", aituner_schema::ApiError::Sleeping);
+    parts.hwd = counting.clone();
+    let mut h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+
+    h.send(Command::TestNow).await;
+    let tries = counting.clone();
+    wait_until("the apply was tried", || {
+        tries.count("apply_candidate") >= 2
+    })
+    .await;
+    // Nothing was run, nothing was decided, and the request is still there.
+    assert!(w.bench.runs(true).is_empty());
+    assert!(w.outcomes().is_empty());
+    assert!(w.rig.session().trial.is_some());
+
+    // Awake again: the loads run.
+    counting.set_refusing_none("apply_candidate");
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.bench.runs(true).len(), 1);
+    h.close().await;
+}

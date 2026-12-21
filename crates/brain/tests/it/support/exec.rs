@@ -170,6 +170,11 @@ impl CountingHwd {
         self.refusing.lock().unwrap().insert(method, error);
     }
 
+    /// Lets `method` through to the daemon again.
+    pub fn set_refusing_none(&self, method: &'static str) {
+        self.refusing.lock().unwrap().remove(method);
+    }
+
     /// Executes the next call successfully but loses its reply.
     pub fn lose_next_reply(&self, method: &'static str) {
         self.losing_reply.lock().unwrap().insert(method);
