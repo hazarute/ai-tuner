@@ -312,6 +312,10 @@ fn why(reason: &RejectReason) -> String {
             "idle-only tests of a core's curve optimizer need a pattern that loads that core"
                 .to_string()
         }
+        RejectReason::AnotherPhase => {
+            "while monitoring a trial runs the tests of one phase, and this knob is not in it; propose it on its own"
+                .to_string()
+        }
         RejectReason::RealHardwareAutomaticBoostIncrease => {
             "on real hardware boost is only raised one proven step above the kept value under `push_limits`"
                 .to_string()

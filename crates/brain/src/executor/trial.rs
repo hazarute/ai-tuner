@@ -151,27 +151,42 @@ pub(super) fn loads_every_tuned_core(
         .all(|n| runs.iter().any(|run| loads_core(run, n, cores)))
 }
 
-/// Whether `change` tunes the curve optimizer of a core that no load of the
-/// phase it belongs to puts a working load on. The phase is the current one,
-/// or while monitoring the last that has the knob.
-pub(super) fn core_without_load(
+/// The phase whose tests a trial of `changes` runs: the current one, or
+/// while monitoring the last phase that has one of their knobs (the last
+/// phase if none has). The decision and the run both choose by this, so they
+/// look at the same phase.
+pub(super) fn trial_phase<'a>(
+    plan: &'a Plan,
+    phase_index: usize,
+    changes: &[KnobChange],
+) -> Option<&'a Phase> {
+    plan.phases.get(phase_index).or_else(|| {
+        let touches = |of: &[KnobId]| changes.iter().any(|c| of.contains(&c.knob));
+        let found = plan.phases.iter().rev().find(|p| touches(&p.knobs));
+        found.or(plan.phases.last())
+    })
+}
+
+/// The values of `changes` that a trial of them cannot test, each with the
+/// reason the model is told. The one check made at the decision and again
+/// before the apply, so that both refuse the same values for the same
+/// reasons:
+/// - while monitoring, a trial runs the tests of one phase ([`trial_phase`]):
+///   a value of a knob that phase does not have is refused;
+/// - in idle-only mode the tests are loads of ours: a curve-optimizer value
+///   for a core that none of that phase's loads puts work on is refused.
+pub(super) fn untestable(
     plan: &Plan,
     phase_index: usize,
-    change: &KnobChange,
+    test_mode: TestMode,
+    changes: &[KnobChange],
     knobs: &[KnobState],
     cores: &[PhysicalCore],
-) -> bool {
-    let Some(core) = co_core(&change.knob) else {
-        return false;
+) -> Vec<(KnobChange, RejectReason)> {
+    let Some(phase) = trial_phase(plan, phase_index, changes) else {
+        return Vec::new();
     };
-    let in_phase = |p: &&Phase| p.knobs.contains(&change.knob);
-    let phase = plan
-        .phases
-        .get(phase_index)
-        .or_else(|| plan.phases.iter().rev().find(in_phase));
-    let Some(phase) = phase else {
-        return false;
-    };
+    let monitoring = plan.phases.get(phase_index).is_none();
     let loads = expand(
         &phase.test,
         &phase.id,
@@ -180,7 +195,22 @@ pub(super) fn core_without_load(
         cores,
         true,
     );
-    !loads.iter().any(|run| loads_core(run, core, cores))
+    changes
+        .iter()
+        .filter_map(|change| {
+            let reason = if monitoring && !phase.knobs.contains(&change.knob) {
+                RejectReason::AnotherPhase
+            } else if test_mode == TestMode::IdleOnly
+                && co_core(&change.knob)
+                    .is_some_and(|n| !loads.iter().any(|run| loads_core(run, n, cores)))
+            {
+                RejectReason::NoLoadOnCore
+            } else {
+                return None;
+            };
+            Some((change.clone(), reason))
+        })
+        .collect()
 }
 
 /// The length of the light load that test now adds on a tuned core that the
@@ -257,12 +287,7 @@ impl Executor {
     /// `changes`' knobs.
     fn phase_for(&self, changes: &[KnobChange]) -> Option<&Phase> {
         let session = self.session.as_ref()?;
-        let plan = session.plan.as_ref()?;
-        plan.phases.get(session.phase_index).or_else(|| {
-            let touches = |of: &[KnobId]| changes.iter().any(|c| of.contains(&c.knob));
-            let found = plan.phases.iter().rev().find(|p| touches(&p.knobs));
-            found.or(plan.phases.last())
-        })
+        trial_phase(session.plan.as_ref()?, session.phase_index, changes)
     }
 
     /// The runs of the phase that `changes` belong to.
@@ -393,6 +418,31 @@ impl Executor {
             })
             .collect();
         if !refused.is_empty() {
+            self.refuse_trial(refused);
+            return Ok(());
+        }
+        // What the decision refused for want of a test, the run refuses too:
+        // a trial saved before the decision checked it, or one whose plan
+        // changed since.
+        let untried = self
+            .session
+            .as_ref()
+            .and_then(|session| {
+                Some(untestable(
+                    session.plan.as_ref()?,
+                    session.phase_index,
+                    session.test_mode,
+                    &trial.changes,
+                    &knobs,
+                    &self.cores,
+                ))
+            })
+            .unwrap_or_default();
+        if !untried.is_empty() {
+            let refused = untried
+                .iter()
+                .map(|(c, why)| refusal(c, why.clone()))
+                .collect();
             self.refuse_trial(refused);
             return Ok(());
         }

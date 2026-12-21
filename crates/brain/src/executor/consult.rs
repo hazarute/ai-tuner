@@ -4,16 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
-    AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose,
-    RejectReason, Rejected, WindowBrief, ask, check_decision, check_plan, consult_messages,
-    parse_decision,
+    AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
+    WindowBrief, ask, check_decision, check_plan, consult_messages, parse_decision,
 };
-use aituner_schema::{
-    ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, TestMode,
-};
+use aituner_schema::{ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
 
 use super::plan::HISTORY_LIMIT;
-use super::trial::core_without_load;
+use super::trial::untestable;
 use super::{Executor, add_reason};
 use crate::store::{PendingTrial, Session};
 
@@ -234,40 +231,9 @@ impl Executor {
         };
         let mut changes = review.accepted;
         let mut done_after = Vec::new();
-        // In idle-only mode a value for a core that no load of its phase
-        // touches would be tried with nothing: it is refused, with its reason,
-        // like any other value the checks refuse.
-        let unloaded: Vec<KnobId> = if session.test_mode == TestMode::IdleOnly {
-            let finals = review.done.iter().map(|m| KnobChange {
-                knob: m.knob.clone(),
-                value: m.final_value,
-            });
-            let plan = session.plan.as_ref();
-            changes
-                .iter()
-                .cloned()
-                .chain(finals)
-                .filter(|c| {
-                    plan.is_some_and(|plan| {
-                        core_without_load(plan, session.phase_index, c, &context.knobs, &self.cores)
-                    })
-                })
-                .map(|c| c.knob)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (loaded, refused_changes): (Vec<_>, Vec<_>) = changes
-            .into_iter()
-            .partition(|c| !unloaded.contains(&c.knob));
-        changes = loaded;
-        for change in refused_changes {
-            rejected.push(Rejected::Action {
-                knob: change.knob,
-                value: change.value,
-                reason: RejectReason::NoLoadOnCore,
-            });
-        }
+        // A knob finished where it is kept is finished; one finished at
+        // another value is a trial like the values proposed.
+        let mut finals = Vec::new();
         let marked: Vec<KnobId> = review.done.iter().map(|m| m.knob.clone()).collect();
         for mark in review.done {
             let change = KnobChange {
@@ -276,13 +242,50 @@ impl Executor {
             };
             if lkg_of(&change) == Some(change.value) {
                 finish(session, change.knob);
-            } else if unloaded.contains(&change.knob) {
-                rejected.push(Rejected::MarkDone {
-                    knob: change.knob,
-                    value: change.value,
-                    reason: RejectReason::NoLoadOnCore,
-                });
             } else {
+                finals.push(change);
+            }
+        }
+        // What the trial of these values could not test is refused now, with
+        // its reason, by the same check the run makes before the apply.
+        let all: Vec<KnobChange> = changes.iter().chain(&finals).cloned().collect();
+        let untried: Vec<KnobChange> = session
+            .plan
+            .as_ref()
+            .map(|plan| {
+                untestable(
+                    plan,
+                    session.phase_index,
+                    session.test_mode,
+                    &all,
+                    &context.knobs,
+                    &self.cores,
+                )
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(change, reason)| {
+                let refused = change.clone();
+                let told = if finals.contains(&change) {
+                    Rejected::MarkDone {
+                        knob: change.knob,
+                        value: change.value,
+                        reason,
+                    }
+                } else {
+                    Rejected::Action {
+                        knob: change.knob,
+                        value: change.value,
+                        reason,
+                    }
+                };
+                rejected.push(told);
+                refused
+            })
+            .collect();
+        changes.retain(|c| !untried.contains(c));
+        for change in finals {
+            if !untried.contains(&change) {
                 done_after.push(change.knob.clone());
                 changes.push(change);
             }

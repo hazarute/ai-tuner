@@ -181,6 +181,9 @@ pub enum RejectReason {
     /// An idle-only test of the curve optimizer of a core that no pattern of
     /// the phase puts a working load on.
     NoLoadOnCore,
+    /// While monitoring, a value of a knob that the phase whose tests the
+    /// trial runs does not have.
+    AnotherPhase,
     Limit {
         rejection: Rejection,
     },

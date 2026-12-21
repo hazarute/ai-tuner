@@ -132,19 +132,32 @@ fn told(consults: &[ConsultContext], wanted: fn(&RejectReason) -> bool) -> bool 
 #[tokio::test]
 async fn values_of_two_phases_proposed_while_monitoring_do_not_make_the_model_ask_for_ever() {
     // Monitoring in idle-only mode. Each phase loads its own core; the model
-    // proposes a value for both cores together every time it is asked.
+    // proposes a value for both cores together every time it is asked, and
+    // asks to be asked again in half an hour. Core 1, of the phase the trial
+    // runs, is tried on its own load and core 0 refused, until core 1 is at
+    // its limit and core 0 is proposed alone. Only a judged trial earns a
+    // consultation beyond what the pace allows.
     let mut w = World::new(stepping_down_on(&[C0, C1], -5), monitoring_two_phases).await;
     let parts = away(w.parts(Some(idle())));
     let consults = a_day(&w.rig, parts).await;
     let allowed = pace_allows(DAY_MINUTES, ASKED);
+    let judged = w.outcomes().len();
     eprintln!(
         "idle_only, monitoring, values of two phases, 24 h: {} consultations \
-         (the pace allows {allowed}), {} outcomes recorded, {} loads run",
+         (the pace allows {allowed} besides one for each of {judged} judged trials), \
+         {} loads run",
         consults.len(),
-        w.outcomes().len(),
         w.bench.runs(true).len()
     );
-    assert!(consults.len() <= allowed, "{} > {allowed}", consults.len());
+    assert!(
+        consults.len() <= allowed + judged,
+        "{} > {allowed} + {judged}",
+        consults.len()
+    );
+    // The model is told the reason it can act on, never that its plan does
+    // not load a core that one of its phases does load.
+    assert!(!told(&consults, |r| *r == RejectReason::NoLoadOnCore));
+    assert!(told(&consults, |r| *r == RejectReason::AnotherPhase));
 }
 
 #[tokio::test]
@@ -247,4 +260,99 @@ async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle()
     assert_eq!(w.rig.consults().len(), 1);
     assert_eq!(w.rig.session().idle_consults, 3);
     assert_eq!(session.idle_consults, 3);
+}
+
+/// Both cores five steps down, once; the plan is finished after that.
+fn both_down_once() -> FakeProvider {
+    consulting(vec![Ok(decision(
+        &format!(
+            "[{},{}]",
+            crate::trial::set(C0, -5),
+            crate::trial::set(C1, -5)
+        ),
+        "",
+    ))])
+}
+
+/// What was recorded, knob by knob.
+fn records(w: &World) -> Vec<(String, i32, aituner_ai::TrialOutcome)> {
+    let trials = w.rig.store().trials().unwrap();
+    trials
+        .iter()
+        .map(|t| (t.knob.to_string(), t.value, t.outcome))
+        .collect()
+}
+
+/// Waits until the model has been asked `n` times.
+async fn until_asked(w: &World, h: &ExecHarness, n: usize) {
+    let wait = async {
+        while w.rig.consults().len() < n {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the model is asked again");
+}
+
+#[tokio::test]
+async fn while_monitoring_a_value_of_another_phase_is_refused_at_the_decision_and_the_rest_tried() {
+    // Monitoring in idle-only mode; each phase loads its own core. A decision
+    // over both cores is a trial of the last phase with one of its knobs,
+    // `co1`: core 1 is tried on that phase's load, and core 0, of phase `co`,
+    // is refused at once with a reason the model can act on.
+    let mut w = World::new(both_down_once(), |seq| Session {
+        pending_reasons: vec![ConsultReason::Scheduled],
+        ..monitoring_two_phases(seq)
+    })
+    .await;
+    let parts = away(w.parts(Some(idle())));
+    let h = w.rig.spawn(parts);
+    until_asked(&w, &h, 2).await;
+    h.close().await;
+
+    assert_eq!(
+        records(&w),
+        [(C1.to_owned(), -5, aituner_ai::TrialOutcome::Passed)]
+    );
+    let core1 = crate::executor::cores()[1].logical_cpus[0];
+    assert!(w.bench.runs(true).iter().all(|r| r.cpu == Some(core1)));
+    let second = &w.rig.consults()[1];
+    assert_eq!(
+        second.rejections,
+        [Rejected::Action {
+            knob: C0.parse().unwrap(),
+            value: -5,
+            reason: RejectReason::AnotherPhase,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn while_monitoring_a_saved_trial_over_two_phases_is_refused_before_the_apply_for_the_same_reason()
+ {
+    // A trial saved before the decision checked this: the check before the
+    // apply is the same one, so it refuses the same value for the same
+    // reason, and nothing is applied.
+    let mut w = World::new(consulting(Vec::new()), |seq| Session {
+        trial: crate::trial::with_trial(seq, &[(C0, -5), (C1, -5)]).trial,
+        ..monitoring_two_phases(seq)
+    })
+    .await;
+    let parts = away(w.parts(Some(idle())));
+    let h = w.rig.spawn(parts);
+    until_asked(&w, &h, 1).await;
+    h.close().await;
+
+    assert!(records(&w).is_empty(), "{:?}", records(&w));
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(
+        w.rig.consults()[0].rejections,
+        [Rejected::Action {
+            knob: C0.parse().unwrap(),
+            value: -5,
+            reason: RejectReason::AnotherPhase,
+        }]
+    );
 }

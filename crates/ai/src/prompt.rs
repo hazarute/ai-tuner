@@ -57,6 +57,7 @@ In `normal_use` mode the service runs no artificial load of its own. The windows
 In `normal_use` mode a trial passes only when the computer was used enough while it ran. The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
 The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.
 In `idle_only` mode the tests are loads of ours: a phase that tunes a `cpu.co.coreN` knob must put a working load on that core, with `cpu_single_core_light`, `cpu_single_core_heavy` or `cpu_transitions` with `core` `all`, `each` or that core's number, or with `cpu_all_core_heavy`; an `idle` pattern does no work. A plan that does not is refused, and a value for a core that its phase does not load is rejected with the reason `no_load_on_core`.
+While monitoring, one trial runs the tests of one phase: the last phase of the plan that has one of the knobs you change. Propose the values of one phase at a time: a value whose knob that phase does not have is rejected with the reason `another_phase`, and you may propose it again in a later answer.
 
 # Tuning plan, `schema` "{PLAN_SCHEMA}"
 - `schema`
@@ -443,6 +444,19 @@ mod tests {
     }
 
     #[test]
+    fn prompt_says_that_a_trial_while_monitoring_is_of_one_phase() {
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            for sentence in [
+                "While monitoring, one trial runs the tests of one phase: the last phase of the plan that has one of the knobs you change.",
+                "Propose the values of one phase at a time: a value whose knob that phase does not have is rejected with the reason `another_phase`, and you may propose it again in a later answer.",
+            ] {
+                assert!(prompt.contains(sentence), "{lang:?}, missing: {sentence}");
+            }
+        }
+    }
+
+    #[test]
     fn a_trial_put_off_goes_out_in_the_context_and_the_history() {
         let mut context = consult_context();
         // Nothing put off: the field is not sent at all.
@@ -793,13 +807,15 @@ mod tests {
         known.extend(enum_names());
         known.extend(wire(&outcomes()));
         // The reasons a value is rejected for, as they are told.
-        let refusal = Rejected::Action {
-            knob: knob(),
-            value: 0,
-            reason: RejectReason::NoLoadOnCore,
-        };
-        let refusal = serde_json::to_value(refusal).unwrap();
-        known.extend(refusal["reason"]["why"].as_str().map(str::to_owned));
+        for reason in [RejectReason::NoLoadOnCore, RejectReason::AnotherPhase] {
+            let refusal = Rejected::Action {
+                knob: knob(),
+                value: 0,
+                reason,
+            };
+            let refusal = serde_json::to_value(refusal).unwrap();
+            known.extend(refusal["reason"]["why"].as_str().map(str::to_owned));
+        }
         // The events the prompt explains, with their fields and values.
         for event in overheat_events() {
             let value = serde_json::to_value(event).unwrap();
