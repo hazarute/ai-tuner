@@ -20,7 +20,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aituner_hw_api::{HwError, HwModule};
+use aituner_hw_api::{CheckError, HwError, HwModule};
 use aituner_schema::{
     ApiError, CoolingEmergency, Event, EventKind, Goal, KnobChange, KnobId, KnobSpec, KnobState,
     RISK_TEXT_VERSION, Rejection, RevertReason, Sample, Status,
@@ -213,6 +213,10 @@ pub struct Hwd {
     pub(crate) store: Store,
     pub(crate) events: EventLog,
     pub(crate) factory: Values,
+    /// Stored factory values of the knobs not offered because factory is out
+    /// of their range. Only [`HwModule::check_values`] sees them: what such a
+    /// knob holds now may be a value hwd wrote itself.
+    pub(crate) factory_hidden: Values,
     pub(crate) lkg: Values,
     /// Saved last-known-good values of knobs this run does not offer. They
     /// are written back with every save of `lkg.json`, so a knob that is
@@ -340,6 +344,7 @@ impl Hwd {
             store,
             events,
             factory: Values::new(),
+            factory_hidden: Values::new(),
             lkg: Values::new(),
             lkg_aside: Values::new(),
             aside_off_factory: Vec::new(),
@@ -847,6 +852,12 @@ impl Hwd {
                 lowered.insert(id.clone(), factory);
             }
         }
+        self.lower_cooling_in_lkg(lowered);
+    }
+
+    /// Puts `lowered`, factory values of cooling knobs, into LKG, in memory
+    /// and on disk.
+    fn lower_cooling_in_lkg(&mut self, lowered: Values) {
         if lowered.is_empty() {
             return;
         }
@@ -1274,6 +1285,20 @@ impl Hwd {
             }
             next.insert(change.knob.clone(), change.value);
         }
+        // Rules over several knobs at once, on the set the changes add up to.
+        let known_factory = self.known_factory();
+        for module in &self.modules {
+            module
+                .check_values(&known_factory, base, &next)
+                .map_err(|error| match error {
+                    CheckError::Refused { knob, rejection } => {
+                        ApiError::KnobRejected { knob, rejection }
+                    }
+                    CheckError::Hardware(e) => ApiError::Hardware {
+                        message: e.to_string(),
+                    },
+                })?;
+        }
         Ok(next)
     }
 
@@ -1416,6 +1441,61 @@ impl Hwd {
             .collect()
     }
 
+    /// Every factory value hwd knows, of offered knobs and of hidden ones.
+    fn known_factory(&self) -> Values {
+        let mut known = self.factory_hidden.clone();
+        known.extend(self.factory.clone());
+        known
+    }
+
+    /// Writes LKG to every knob, after each module has judged it against
+    /// factory. A module that refuses its saved values gets its slowed
+    /// cooling knobs back at factory, in LKG too, and the rest is written as
+    /// saved. If a module cannot check them, nothing is written and that is
+    /// the only failure returned. Returns every failure.
+    pub(crate) fn restore_lkg(&mut self) -> Vec<WriteFailure> {
+        let known_factory = self.known_factory();
+        let mut refused = BTreeSet::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            match module.check_values(&known_factory, &self.factory, &self.lkg) {
+                Ok(()) => {}
+                Err(CheckError::Refused { knob, rejection }) => {
+                    eprintln!("hwd: saved values refused at {knob}: {rejection:?}");
+                    refused.insert(index);
+                }
+                Err(CheckError::Hardware(e)) => {
+                    let message = format!("saved values not written: {e}");
+                    return vec![match e {
+                        HwError::NotReady(_) => WriteFailure::NotReady(message),
+                        _ => WriteFailure::Hardware(message),
+                    }];
+                }
+            }
+        }
+        // Factory is never slower than itself, so what is left needs no
+        // second check.
+        let mut lowered = Values::new();
+        let mut was = Vec::new();
+        for (id, (index, spec)) in &self.knobs {
+            if !refused.contains(index) || !spec.factory_on_overheat {
+                continue;
+            }
+            let (Some(&factory), Some(&lkg)) = (self.factory.get(id), self.lkg.get(id)) else {
+                continue;
+            };
+            if guard::moved_away(spec, factory, lkg) {
+                lowered.insert(id.clone(), factory);
+                was.push((id.clone(), lkg));
+            }
+        }
+        for (knob, lkg) in was {
+            self.log(EventKind::LkgOutOfRange { knob, lkg });
+        }
+        self.lower_cooling_in_lkg(lowered);
+        let lkg = self.lkg.clone();
+        self.restore(&lkg, WriteIntent::Normal)
+    }
+
     /// Writes one knob and reads it back if the knob supports that. Keeps
     /// `on_hardware` up to date with what the hardware reports.
     pub(crate) fn write_one(
@@ -1517,6 +1597,7 @@ impl Hwd {
     ///
     /// - Boot-loop guard tripped: LKG is the setting that kept crashing, so
     ///   it is never written; see [`Hwd::restore_factory_while_tripped`].
+    /// - A module refuses its saved values: see [`Hwd::restore_lkg`].
     /// - LKG restored: `Ok`. If LKG differs from factory, its stability
     ///   window restarts at the next `tick`.
     /// - Factory restored instead: LKG becomes factory (on disk too), since
@@ -1531,8 +1612,7 @@ impl Hwd {
             self.restore_factory_while_tripped("restoring factory values")
         } else {
             self.lower_overheated_cooling_in_lkg();
-            let lkg = self.lkg.clone();
-            let to_lkg = self.restore(&lkg, WriteIntent::Normal);
+            let to_lkg = self.restore_lkg();
             if to_lkg.is_empty() {
                 // LKG is on the hardware again; core has no clock here, so
                 // the next tick starts its stability window.

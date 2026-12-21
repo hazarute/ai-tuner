@@ -72,7 +72,8 @@ impl Hwd {
     ///    the goal is `push_limits`, brings raised limits in LKG back to
     ///    factory and saves it.
     /// 7. Unless monitor-only, writes LKG (factory if the guard is tripped)
-    ///    to every knob and verifies it, falling back to factory.
+    ///    to every knob and verifies it, falling back to factory. LKG is
+    ///    judged by the modules first (see [`Hwd::reapply`]).
     /// 8. Starts the heartbeat clock at `now`.
     ///
     /// Every read of a knob at start waits for a device that answers "not
@@ -502,6 +503,9 @@ impl Hwd {
         for (id, factory, min, max) in bad_factory {
             self.knobs.remove(&id);
             self.factory.remove(&id);
+            if let Some(&stored) = saved_factory.get(&id) {
+                self.factory_hidden.insert(id.clone(), stored);
+            }
             self.lkg.remove(&id);
             if let Some(&saved) = saved_lkg.get(&id) {
                 self.lkg_aside.insert(id.clone(), saved);
@@ -764,10 +768,13 @@ impl Hwd {
     /// - Guard tripped: factory. If all failures are `NotReady` and `!last_try`,
     ///   keeps LKG and stays writable with `reapply_pending = true`, returning
     ///   `RetryLater`; otherwise stops writing (monitor-only).
-    /// - Otherwise LKG. If all failures are `NotReady` and `!last_try`, keeps
-    ///   LKG without falling back to factory or entering monitor-only, sets
-    ///   `reapply_pending = true`, and returns `RetryLater`; otherwise falls
-    ///   back to factory (or monitor-only if factory also fails).
+    /// - Otherwise LKG, judged by the modules first: a module's slowed cooling
+    ///   values that it refuses go back to factory, in LKG too, and if a
+    ///   module cannot check them nothing is written (see
+    ///   [`Hwd::restore_lkg`]). If all failures are `NotReady` and `!last_try`,
+    ///   keeps LKG without falling back to factory or entering monitor-only,
+    ///   sets `reapply_pending = true`, and returns `RetryLater`; otherwise
+    ///   falls back to factory (or monitor-only if factory also fails).
     pub fn reapply(&mut self, now: Instant, last_try: bool) -> ReapplyOutcome {
         if self.monitor_only() {
             self.reapply_pending = false;
@@ -800,8 +807,7 @@ impl Hwd {
         }
 
         self.lower_overheated_cooling_in_lkg();
-        let lkg = self.lkg.clone();
-        let failures = self.restore(&lkg, WriteIntent::Normal);
+        let failures = self.restore_lkg();
         if failures.is_empty() {
             self.reapply_pending = false;
             self.reapply_gen = self.reapply_gen.wrapping_add(1);

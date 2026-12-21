@@ -1,20 +1,27 @@
 //! hwd on the real fan module, over a fake `hwmon` tree in a temporary
 //! directory.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicI32, Ordering},
+};
 use std::time::{Duration, Instant};
 
+use aituner_hw_api::{HwError, HwModule};
 use aituner_hw_hwmon_fan::FanModule;
 use aituner_hwd::{
     config::{HardwareSelect, HwdConfig},
-    core::Hwd,
+    core::{Hwd, ReapplyOutcome},
     registry,
-    store::{self, ConsentFile, FailuresFile, Store},
+    store::{self, ConsentFile, FailuresFile, ReadOutcome, Store},
 };
 use aituner_platform::NoKernelLog;
 use aituner_schema::{
-    ApiError, CoolingEmergency, EventKind, Goal, KnobChange, KnobId, RISK_TEXT_VERSION, Rejection,
+    ApiError, CoolingEmergency, Direction, EventKind, Goal, KnobChange, KnobId, KnobSpec,
+    RISK_TEXT_VERSION, Rejection, RevertReason, Sample, ThermalLimit, Unit,
 };
 use tempfile::TempDir;
 
@@ -29,9 +36,9 @@ fn id(name: &str) -> KnobId {
     name.parse().unwrap()
 }
 
-fn change(value: i32) -> [KnobChange; 1] {
+fn change(knob: &str, value: i32) -> [KnobChange; 1] {
     [KnobChange {
-        knob: id(POINT),
+        knob: id(knob),
         value,
     }]
 }
@@ -40,6 +47,10 @@ struct Board(TempDir);
 
 impl Board {
     fn new() -> Board {
+        Board::with_curve(CURVE)
+    }
+
+    fn with_curve(curve: [(i32, i32); 5]) -> Board {
         let board = Board(tempfile::tempdir().unwrap());
         fs::create_dir_all(board.chip()).unwrap();
         board.write("name", "nct6799");
@@ -47,7 +58,7 @@ impl Board {
         board.write("pwm2", "100");
         board.write("pwm2_enable", "5");
         board.write("pwm2_temp_sel", "1");
-        for (index, (temp_c, pwm)) in CURVE.iter().enumerate() {
+        for (index, (temp_c, pwm)) in curve.iter().enumerate() {
             let point = format!("pwm2_auto_point{}", index + 1);
             board.write(&format!("{point}_temp"), &(temp_c * 1000).to_string());
             board.write(&format!("{point}_pwm"), &pwm.to_string());
@@ -102,7 +113,8 @@ impl Board {
     fn slowed(&self) -> Hwd {
         let mut h = self.start();
         h.set_goal(Goal::CoolPerformance).unwrap();
-        h.apply_candidate(&change(120), Instant::now()).unwrap();
+        h.apply_candidate(&change(POINT, 120), Instant::now())
+            .unwrap();
         h.promote_candidate(Instant::now()).unwrap();
         assert_eq!(self.curve(), [90, 120, 160, 200, 255]);
         h
@@ -113,10 +125,10 @@ fn store(cfg: &HwdConfig) -> Store {
     Store::open(&cfg.state_dir).unwrap()
 }
 
-fn lkg(h: &Hwd) -> i32 {
+fn lkg(h: &Hwd, knob: &str) -> i32 {
     h.knobs()
         .into_iter()
-        .find(|k| k.spec.id == id(POINT))
+        .find(|k| k.spec.id == id(knob))
         .expect("knob")
         .lkg
 }
@@ -126,9 +138,10 @@ fn fan_point_below_floor_is_rejected() {
     let board = Board::new();
     let mut h = board.start();
     h.set_goal(Goal::CoolPerformance).unwrap();
-    h.apply_candidate(&change(90), Instant::now()).unwrap();
+    h.apply_candidate(&change(POINT, 90), Instant::now())
+        .unwrap();
     assert!(matches!(
-        h.apply_candidate(&change(76), Instant::now()),
+        h.apply_candidate(&change(POINT, 76), Instant::now()),
         Err(ApiError::KnobRejected {
             rejection: Rejection::OutOfSafeRange { .. },
             ..
@@ -145,7 +158,7 @@ fn fan_sensor_overheat_without_cpu_module_restores_curve() {
     board.write("temp1_input", "98000");
     h.tick(Instant::now() + Duration::from_secs(1));
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
-    assert_eq!(lkg(&h), 150);
+    assert_eq!(lkg(&h, POINT), 150);
     let new: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
     assert!(
         matches!(
@@ -178,7 +191,7 @@ fn measured_overheat_without_consent_restores_the_factory_curve() {
     board.write("temp1_input", "98000");
     h.tick(Instant::now() + Duration::from_secs(1));
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
-    assert_eq!(lkg(&h), 150);
+    assert_eq!(lkg(&h, POINT), 150);
     let new: Vec<EventKind> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
     assert!(
         new.contains(&EventKind::CoolingRestored {
@@ -195,7 +208,8 @@ fn measured_overheat_restores_a_curve_left_by_a_crash_without_consent() {
     let board = Board::new();
     let mut h = board.start();
     h.set_goal(Goal::CoolPerformance).unwrap();
-    h.apply_candidate(&change(100), Instant::now()).unwrap();
+    h.apply_candidate(&change(POINT, 100), Instant::now())
+        .unwrap();
     // No shutdown: the candidate stays on the hardware, LKG is factory.
     drop(h);
     fs::remove_file(store(&board.config()).path(store::CONSENT)).unwrap();
@@ -216,7 +230,7 @@ fn unreadable_temperature_without_consent_writes_nothing() {
         h.tick(now + Duration::from_secs(n));
     }
     assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
-    assert_eq!(lkg(&h), 120);
+    assert_eq!(lkg(&h, POINT), 120);
 }
 
 #[test]
@@ -239,7 +253,7 @@ fn a_start_never_puts_an_overheated_value_back() {
 
     let h = board.start();
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
-    assert_eq!(lkg(&h), 150);
+    assert_eq!(lkg(&h, POINT), 150);
     assert!(h.events_since(0).iter().any(|e| matches!(
         &e.kind,
         EventKind::LkgOutOfRange { knob, lkg: 120 } if *knob == id(POINT)
@@ -270,13 +284,14 @@ fn overheated_curve_leaves_factory_usable_after_a_restart() {
     )));
     h.set_goal(Goal::CoolPerformance).unwrap();
     assert!(matches!(
-        h.apply_candidate(&change(120), Instant::now()),
+        h.apply_candidate(&change(POINT, 120), Instant::now()),
         Err(ApiError::KnobRejected {
             rejection: Rejection::MarginTooSmall { failed_at: 120, .. },
             ..
         })
     ));
-    h.apply_candidate(&change(150), Instant::now()).unwrap();
+    h.apply_candidate(&change(POINT, 150), Instant::now())
+        .unwrap();
     h.factory_reset().unwrap();
     assert_eq!(board.curve(), [90, 150, 160, 200, 255]);
 }
@@ -328,7 +343,8 @@ const ALL_POINTS: [&str; 4] = [
 fn keep_in_steps(h: &mut Hwd, values: &[i32]) {
     h.set_goal(Goal::CoolPerformance).unwrap();
     for &value in values {
-        h.apply_candidate(&change(value), Instant::now()).unwrap();
+        h.apply_candidate(&change(POINT, value), Instant::now())
+            .unwrap();
         h.promote_candidate(Instant::now()).unwrap();
     }
 }
@@ -492,7 +508,7 @@ fn an_unlisted_cpu_gets_no_fan_knob_and_nothing_is_written_even_with_consent() {
             "{metrics:?}"
         );
         h.set_goal(Goal::CoolPerformance).unwrap();
-        let result = h.apply_candidate(&change(120), Instant::now());
+        let result = h.apply_candidate(&change(POINT, 120), Instant::now());
         assert!(
             matches!(result, Err(ApiError::MonitorOnly)),
             "{cpu:?}: {result:?}"
@@ -517,7 +533,8 @@ fn a_listed_cpu_keeps_the_fan_points_offered() {
         let mut h = board.start_auto();
         assert_eq!(offered(&h), ALL_POINTS, "{cpuinfo}");
         h.set_goal(Goal::CoolPerformance).unwrap();
-        h.apply_candidate(&change(120), Instant::now()).unwrap();
+        h.apply_candidate(&change(POINT, 120), Instant::now())
+            .unwrap();
         assert_eq!(board.curve(), [90, 120, 160, 200, 255], "{cpuinfo}");
     }
 }
@@ -529,7 +546,8 @@ fn a_listed_cpu_without_the_smu_driver_still_has_its_temperature_watched() {
     board.set_tctl(50_000);
     let mut h = board.start_auto();
     h.set_goal(Goal::CoolPerformance).unwrap();
-    h.apply_candidate(&change(120), Instant::now()).unwrap();
+    h.apply_candidate(&change(POINT, 120), Instant::now())
+        .unwrap();
     h.promote_candidate(Instant::now()).unwrap();
     assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
     // Only the CPU is hot: the fan sensor stays at 42 degrees.
@@ -562,4 +580,290 @@ fn fan_values_saved_before_the_cpu_was_unlisted_are_kept_and_reported() {
     )));
     // Nothing was applied or taken back.
     assert_eq!(board.curve(), [90, 120, 160, 200, 255]);
+}
+
+/// A curve whose second point is far below its floor: a chip that draws a
+/// straight line between points dips under the floor next to it.
+const DIP_CURVE: [(i32, i32); 5] = [(30, 255), (50, 40), (60, 255), (70, 255), (75, 255)];
+const POINT1: &str = "fan.nct6799.pwm2_point1";
+const POINT3: &str = "fan.nct6799.pwm2_point3";
+const POINT4: &str = "fan.nct6799.pwm2_point4";
+
+fn kinds(h: &Hwd) -> Vec<EventKind> {
+    h.events_since(0).into_iter().map(|e| e.kind).collect()
+}
+
+fn revert_failed(kinds: &[EventKind]) -> bool {
+    kinds
+        .iter()
+        .any(|k| matches!(k, EventKind::RevertFailed { .. }))
+}
+
+fn slows_below_floor<T>(result: &Result<T, ApiError>) -> bool {
+    matches!(
+        result,
+        Err(ApiError::KnobRejected {
+            rejection: Rejection::SlowsCurveBelowFloor { .. },
+            ..
+        })
+    )
+}
+
+#[test]
+fn a_change_that_dips_between_two_points_is_refused_and_nothing_is_written() {
+    let board = Board::with_curve(DIP_CURVE);
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    let result = h.apply_candidate(&change(POINT3, 191), Instant::now());
+    assert!(slows_below_floor(&result), "{result:?}");
+    assert_eq!(board.curve(), [255, 40, 255, 255, 255]);
+    assert!(!h.status().candidate_active);
+    assert!(!h.status().monitor_only);
+    let kinds = kinds(&h);
+    assert!(
+        matches!(kinds.last(), Some(EventKind::ChangeRejected { .. })),
+        "{kinds:?}"
+    );
+    assert!(!store(&board.config()).path(store::CANDIDATE).exists());
+}
+
+#[test]
+fn a_second_change_is_judged_on_top_of_the_active_candidate() {
+    let board = Board::with_curve(DIP_CURVE);
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    h.apply_candidate(&change(POINT4, 200), Instant::now())
+        .unwrap();
+    let result = h.apply_candidate(&change(POINT3, 191), Instant::now());
+    assert!(slows_below_floor(&result), "{result:?}");
+    assert!(h.status().candidate_active);
+    assert_eq!(board.curve(), [255, 40, 255, 200, 255]);
+}
+
+impl Board {
+    /// What a firmware update can leave behind: point 2 back at its factory
+    /// speed and hotter point temperatures.
+    fn heat_up_the_points(&self) {
+        for (point, temp_c) in [64, 68, 68, 70, 75].into_iter().enumerate() {
+            let file = format!("pwm2_auto_point{}_temp", point + 1);
+            self.write(&file, &(temp_c * 1000).to_string());
+        }
+    }
+}
+
+#[test]
+fn a_saved_curve_that_no_longer_holds_the_floor_goes_back_to_factory_at_boot() {
+    let board = Board::new();
+    let mut h = board.slowed();
+    h.shutdown();
+    drop(h);
+    board.write("pwm2_auto_point2_pwm", "150");
+    board.heat_up_the_points();
+    // The point alone would still take the saved value.
+    FanModule::detect(&board.config().hardware_root)
+        .expect("fan module")
+        .write_knob(&id(POINT), 120)
+        .unwrap();
+    board.write("pwm2_auto_point2_pwm", "150");
+
+    let h = board.start();
+    assert_eq!(board.curve()[1], 150);
+    assert_eq!(lkg(&h, POINT), 150);
+    assert!(!h.status().monitor_only);
+    let kinds = kinds(&h);
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            EventKind::LkgOutOfRange { knob, lkg: 120 } if *knob == id(POINT)
+        )),
+        "{kinds:?}"
+    );
+    assert!(!revert_failed(&kinds), "{kinds:?}");
+}
+
+const CPU_KNOB: &str = "cpu.co.core0";
+
+/// What the fake CPU holds, across restarts of the daemon.
+#[derive(Clone, Default)]
+struct CpuState {
+    value: Arc<AtomicI32>,
+    busy: Arc<AtomicBool>,
+}
+
+struct Cpu(CpuState);
+
+impl HwModule for Cpu {
+    fn name(&self) -> &str {
+        "fake-cpu"
+    }
+
+    fn hardware_id(&self) -> String {
+        "fake-cpu".into()
+    }
+
+    fn real_hardware(&self) -> bool {
+        false
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn knobs(&self) -> Vec<KnobSpec> {
+        vec![KnobSpec {
+            id: id(CPU_KNOB),
+            unit: Unit::Step,
+            step: 1,
+            hw_min: -50,
+            hw_max: 30,
+            safe_min: -30,
+            safe_max: 10,
+            max_delta_per_change: 10,
+            stable_direction: Direction::Increase,
+            min_margin_steps: 2,
+            above_factory_requires_push_limits: false,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        }]
+    }
+
+    fn read_knob(&mut self, _id: &KnobId) -> Result<i32, HwError> {
+        Ok(self.0.value.load(Ordering::SeqCst))
+    }
+
+    fn write_knob(&mut self, _id: &KnobId, value: i32) -> Result<(), HwError> {
+        if self.0.busy.load(Ordering::SeqCst) {
+            return Err(HwError::NotReady("busy".into()));
+        }
+        self.0.value.store(value, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        Ok(Vec::new())
+    }
+
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        Vec::new()
+    }
+}
+
+impl Board {
+    /// Starts hwd with a CPU module beside the fan module.
+    fn start_with_cpu(&self, cpu: &CpuState) -> Hwd {
+        let cfg = self.config();
+        let fan = FanModule::detect(&cfg.hardware_root).expect("fan module");
+        let modules: Vec<Box<dyn HwModule>> = vec![Box::new(Cpu(cpu.clone())), Box::new(fan)];
+        Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).unwrap()
+    }
+
+    /// An hwd that keeps the CPU at -5 and [`POINT`] at 120.
+    fn kept_cpu_and_fan(&self, cpu: &CpuState) -> Hwd {
+        let mut h = self.start_with_cpu(cpu);
+        h.set_goal(Goal::CoolPerformance).unwrap();
+        for (knob, value) in [(CPU_KNOB, -5), (POINT, 120)] {
+            h.apply_candidate(&change(knob, value), Instant::now())
+                .unwrap();
+            h.promote_candidate(Instant::now()).unwrap();
+        }
+        h
+    }
+}
+
+#[test]
+fn a_refused_fan_curve_leaves_the_saved_cpu_value_alone() {
+    // At boot, while the CPU is not ready to be written.
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let mut h = board.kept_cpu_and_fan(&cpu);
+    h.shutdown();
+    drop(h);
+    board.write("pwm2_auto_point2_pwm", "150");
+    board.heat_up_the_points();
+    cpu.busy.store(true, Ordering::SeqCst);
+
+    let mut h = board.start_with_cpu(&cpu);
+    assert_eq!(h.reapply(Instant::now(), false), ReapplyOutcome::RetryLater);
+    assert!(!h.status().monitor_only);
+    assert_eq!(lkg(&h, POINT), 150);
+    assert_eq!(lkg(&h, CPU_KNOB), -5);
+    assert_eq!(board.curve()[1], 150);
+    let saved: BTreeMap<KnobId, i32> = match store(&board.config()).read_json(store::LKG) {
+        ReadOutcome::Ok(values) => values,
+        _ => panic!("no saved values"),
+    };
+    assert_eq!((saved[&id(CPU_KNOB)], saved[&id(POINT)]), (-5, 150));
+
+    // While running, taking back a change of the CPU alone.
+    let board = Board::new();
+    let cpu = CpuState::default();
+    let mut h = board.kept_cpu_and_fan(&cpu);
+    board.heat_up_the_points();
+    h.apply_candidate(&change(CPU_KNOB, -10), Instant::now())
+        .unwrap();
+    assert_eq!(h.revert_to_lkg(RevertReason::Requested), Ok(()));
+    assert_eq!(cpu.value.load(Ordering::SeqCst), -5);
+    assert_eq!(board.curve()[1], 150);
+}
+
+#[test]
+fn a_raised_factory_stop_keeps_the_saved_curve_after_a_daemon_restart() {
+    let board = Board::with_curve([(30, 0), (45, 100), (60, 150), (70, 200), (85, 255)]);
+    let mut h = board.start();
+    h.set_goal(Goal::CoolPerformance).unwrap();
+    for (knob, value) in [(POINT1, 20), (POINT, 77)] {
+        h.apply_candidate(&change(knob, value), Instant::now())
+            .unwrap();
+        h.promote_candidate(Instant::now()).unwrap();
+    }
+    h.shutdown();
+    drop(h);
+
+    let h = board.start();
+    assert_eq!(board.curve()[..2], [20, 77]);
+    let kinds = kinds(&h);
+    assert!(!revert_failed(&kinds), "{kinds:?}");
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::LkgOutOfRange { .. })),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn an_unreadable_fan_curve_does_not_stop_a_change_elsewhere() {
+    let board = Board::new();
+    let other = board.0.path().join("hardware/sys/class/hwmon/hwmon2");
+    fs::create_dir_all(&other).unwrap();
+    for entry in fs::read_dir(board.chip()).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), other.join(entry.file_name())).unwrap();
+    }
+    fs::write(other.join("name"), "nct6798\n").unwrap();
+
+    let mut h = board.start();
+    keep_in_steps(&mut h, &[120]);
+    fs::remove_file(board.chip().join("pwm2_auto_point3_pwm")).unwrap();
+    h.apply_candidate(&change("fan.nct6798.pwm2_point2", 120), Instant::now())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(other.join("pwm2_auto_point2_pwm")).unwrap(),
+        "120\n"
+    );
+}
+
+#[test]
+fn kept_values_come_back_after_a_restart_with_the_rule_in_force() {
+    let board = Board::new();
+    let mut h = board.start();
+    keep_in_steps(&mut h, &[90, 77]);
+    h.shutdown();
+    drop(h);
+
+    let h = board.start();
+    assert_eq!(board.curve()[1], 77);
+    assert_eq!(lkg(&h, POINT), 77);
 }
