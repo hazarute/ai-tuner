@@ -244,6 +244,8 @@ impl Executor {
             .filter_map(|c| Some((c.knob.clone(), kept(&c.knob)?)))
             .collect();
         session.trial = Some(trial);
+        // It no longer waits as a deferred trial.
+        self.publish(Stage::Testing, None);
         Ok(())
     }
 
@@ -270,5 +272,7 @@ impl Executor {
                 session.deferred_trial = Some(trial);
             }
         }
+        // Tell at once that it waits, so that a request to test it is taken.
+        self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
     }
 }

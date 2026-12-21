@@ -281,9 +281,9 @@ impl Executor {
 
     /// Whether a trial that was put off waits for the computer to be used.
     pub(super) fn deferred_waits(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.test_mode == TestMode::NormalUse && s.deferred_trial.is_some())
+        self.session.as_ref().is_some_and(|s| {
+            !s.user_stopped && s.test_mode == TestMode::NormalUse && s.deferred_trial.is_some()
+        })
     }
 
     /// Whether the computer is used enough to ask the model about it again:

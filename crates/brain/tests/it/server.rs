@@ -273,6 +273,34 @@ async fn test_now_is_refused_when_nothing_waits_and_taken_up_when_a_trial_waits(
 }
 
 #[tokio::test]
+async fn test_now_is_refused_while_stopped_even_if_a_trial_is_deferred() {
+    let mut w = World::new(consulting(Vec::new()), |seq| aituner_brain::Session {
+        user_stopped: true,
+        ..deferred_of_minus_five(seq)
+    })
+    .await;
+    let parts = w.parts(Some(idle()));
+    let service = start(&w.rig, parts, w.rig.providers());
+    let now = status(&service.socket).await;
+    assert_eq!(now.stage, Stage::Stopped);
+    assert!(!now.trial_waits);
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Err(BrainError::NothingToTest));
+    assert!(w.bench.runs(true).is_empty());
+
+    // A stop of a running brain says the same from then on.
+    let answer = ask(&service.socket, START).await;
+    assert_eq!(answer, BrainResponseBody::Ok(BrainResponse::Done));
+    status_until(&service.socket, |s| s.trial_waits && s.waiting.is_some()).await;
+    ask(&service.socket, BrainRequest::Stop).await;
+    let stopped = status_until(&service.socket, |s| s.stage == Stage::Stopped).await;
+    assert!(!stopped.trial_waits);
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Err(BrainError::NothingToTest));
+    service.end().await.unwrap();
+}
+
+#[tokio::test]
 async fn version_mismatch_rejected() {
     let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
     let service = start(&rig, rig.parts(&hwd), rig.providers());
