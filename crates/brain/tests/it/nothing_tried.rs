@@ -4,6 +4,7 @@
 //! clock runs a whole day.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aituner_ai::testing::FakeProvider;
@@ -19,7 +20,7 @@ use crate::executor::{C0, Parts, Rig, START_MS, decision};
 use crate::support::{ExecHarness, FakeActivity, FakeAwake};
 use crate::trial::{act, consulting, planned};
 use crate::untested::{World, idle};
-use crate::usage::MINUTE;
+use crate::usage::{MINUTE, Reading};
 
 const C1: &str = "cpu.co.core1";
 /// What the model asks for every time.
@@ -214,15 +215,18 @@ async fn a_trial_put_off_for_want_of_use_leaves_the_consultation_idle() {
 
 #[tokio::test]
 async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle() {
-    // Normal use on a computer nobody uses. The scheduled consultation, the
-    // third in a row, makes a trial on core 3, which the brain's layout of
-    // the processor lacks. The user asks to test it now: no load can be put
-    // on that core, so the value is left untested. Nothing was tried, so the
-    // consultation led to nothing, and nobody is asked at once.
+    // Normal use. The scheduled consultation, the third in a row, makes a
+    // trial on core 3, which the brain's layout of the processor lacks; the
+    // model asks to be asked again in half an hour. The user asks to test it
+    // now: no load can be put on that core, so the value is left untested.
+    // Nothing was tried, so the consultation led to nothing: nobody is asked
+    // at once, and once the computer is used the next consultation waits as
+    // the pace says after three such consultations, the apply and the taking
+    // back of the candidate the daemon logged notwithstanding.
     const C3: &str = "cpu.co.core3";
     let model = consulting(vec![Ok(decision(
         &format!("[{}]", crate::trial::set(C3, -5)),
-        "",
+        &format!(r#","next_consult_minutes":{ASKED}"#),
     ))]);
     let mut w = World::new(model, |seq| {
         let mut session = Session {
@@ -239,7 +243,16 @@ async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle()
         session
     })
     .await;
-    let mut parts = w.parts(Some(idle()));
+    let busy = Arc::new(AtomicBool::new(false));
+    let used = busy.clone();
+    let how: crate::untested::Use = Box::new(move |_| {
+        if used.load(Ordering::SeqCst) {
+            Reading::Busy
+        } else {
+            Reading::Idle
+        }
+    });
+    let mut parts = w.parts(Some(how));
     parts.cores = crate::executor::cores()[..3].to_vec();
     *w.bench.hold_watching_after.lock().unwrap() = Some(2);
     let h = w.rig.spawn(parts);
@@ -254,12 +267,19 @@ async fn a_value_left_untested_for_want_of_a_load_leaves_the_consultation_idle()
     h.send(aituner_brain::Command::TestNow).await;
     let session = w.until_saved(&h, |s| s.trial.is_none()).await;
     tokio::time::sleep(crate::executor::SETTLE).await;
-    h.close().await;
 
     assert_eq!(w.outcomes(), [(-5, aituner_ai::TrialOutcome::Untested)]);
     assert_eq!(w.rig.consults().len(), 1);
     assert_eq!(w.rig.session().idle_consults, 3);
     assert_eq!(session.idle_consults, 3);
+
+    *w.bench.hold_watching_after.lock().unwrap() = None;
+    busy.store(true, Ordering::SeqCst);
+    until_asked(&w, &h, 2).await;
+    h.close().await;
+    let waited = w.rig.consults()[1].minutes_since_last_consult;
+    let wanted = wait_minutes(ConsultPace::default(), ASKED, 3);
+    assert!(waited >= wanted, "{waited} < {wanted}");
 }
 
 /// Both cores five steps down, once; the plan is finished after that.

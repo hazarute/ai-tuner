@@ -302,8 +302,10 @@ impl Executor {
 
     /// A trial was judged, passed or failed: the consultation that made it
     /// led to something, and the wait before the next one is the asked one
-    /// again. This is the only way a trial ends the count of consultations
-    /// that led to nothing; any other end of it leaves the count as it is.
+    /// again. A trial that ends without a verdict leaves the count as the
+    /// decision left it; only a reason that ending gives (an error, an
+    /// interruption) ends the count, at the consultation it brings, as any
+    /// other reason does.
     fn learnt_from_trial(&mut self) {
         if let Some(session) = &mut self.session {
             session.idle_consults = 0;

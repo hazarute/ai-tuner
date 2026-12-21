@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use aituner_ai::{CONSULT_MINUTES, ConsultReason};
-use aituner_schema::{PatternKind, Stage, TestMode};
+use aituner_ai::{CONSULT_MINUTES, ConsultReason, EventBrief};
+use aituner_schema::{PatternKind, RevertReason, Stage, TestMode};
 
 use super::usage::Counted;
 use super::{Executor, MachineCrashed, add_reason};
@@ -28,12 +28,11 @@ impl Executor {
     fn consult_at(&self) -> Option<u64> {
         let session = self.session.as_ref()?;
         // What the daemon logged is told after the asked interval, whatever
-        // the wait had grown to.
-        let idle = if session.pending_events.is_empty() {
-            session.idle_consults
-        } else {
-            0
-        };
+        // the wait had grown to. The brain's own apply of a candidate, and
+        // the taking back it asked for, are no news: a trial that ended
+        // without being tried leaves them, and they must not undo the wait.
+        let news = session.pending_events.iter().any(|event| !own_doing(event));
+        let idle = if news { 0 } else { session.idle_consults };
         let minutes = wait_minutes(self.pace.current(), self.asked_minutes()?, idle);
         Some(
             session
@@ -252,4 +251,15 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+/// Whether the daemon logged `event` only because the brain asked for it.
+fn own_doing(event: &EventBrief) -> bool {
+    matches!(
+        event,
+        EventBrief::CandidateApplied { .. }
+            | EventBrief::CandidateReverted {
+                reason: RevertReason::Requested
+            }
+    )
 }
