@@ -898,10 +898,11 @@ impl Executor {
             HwdError::Api(ApiError::GuardTripped) => unusable(WaitReason::HwdGuardTripped),
             HwdError::Api(ApiError::StateChanged) => unusable(WaitReason::HwdUnavailable),
             HwdError::Api(ApiError::Malformed { .. }) => unusable(WaitReason::HwdUnavailable),
-            error @ HwdError::Unavailable(_) => {
-                self.end_trial(ConsultReason::ErrorEvent);
-                NotApplied::Blocked(self.hwd_blocked(&error))
-            }
+            // Like the other answers of a daemon that cannot be used: the
+            // trial is kept and tried again after the wait, and nobody is
+            // asked, the model having nothing to learn from it. Whether the
+            // candidate reached the hardware is the cleanup's to find out.
+            error @ HwdError::Unavailable(_) => NotApplied::Blocked(self.hwd_blocked(&error)),
             HwdError::Api(_) | HwdError::Protocol(_) => {
                 self.break_trial(ConsultReason::ErrorEvent);
                 NotApplied::Settled

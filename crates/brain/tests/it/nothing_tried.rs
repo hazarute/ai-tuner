@@ -422,3 +422,72 @@ async fn a_value_for_a_core_the_brain_cannot_load_is_refused_with_its_own_reason
         }]
     );
 }
+
+#[tokio::test]
+async fn an_apply_the_daemon_never_answers_waits_and_asks_nobody() {
+    // Idle-only, the model proposes a step every time it is asked. The
+    // daemon never answers the apply: the brain waits and tries again, the
+    // trial kept, and asks the model no more than the pace allows. Once the
+    // daemon answers again the trial goes on.
+    let (rig, hwd) = Rig::new(stepping_down_on(&[C0], -5)).await;
+    let seq = crate::trial::goal_set(&hwd).await;
+    let mut session = planned(seq, &[C0]);
+    session.test_mode = TestMode::IdleOnly;
+    session.next_consult_minutes = Some(ASKED);
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::IdleOnly;
+    rig.store().save_session(&session).unwrap();
+    let client = Arc::new(crate::support::CountingHwd::new(Arc::new(
+        aituner_brain::SocketHwdClient::new(&hwd.socket),
+    )));
+    client.set_failing("apply_candidate", true);
+    let mut parts = away(rig.parts(&hwd));
+    parts.hwd = client.clone();
+    let retry = parts.cfg.hwd_retry;
+    let h: ExecHarness = rig.spawn(parts);
+    let end = START_MS + DAY_MINUTES * MINUTE;
+    let day = async {
+        while rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), day)
+        .await
+        .unwrap();
+    let asked = rig.consults().len();
+    let tries = client.count("apply_candidate");
+    let allowed = pace_allows(DAY_MINUTES, ASKED);
+    let retries = usize::try_from(DAY_MINUTES * 60 / retry.as_secs().max(1)).unwrap() + 2;
+    eprintln!(
+        "idle_only, an apply the daemon never answers, 24 h: {asked} consultations \
+         (the pace allows {allowed}), {tries} applies tried (at most {retries} with the waits)"
+    );
+    assert!(asked <= allowed, "{asked} > {allowed}");
+    assert!(tries > 1 && tries <= retries, "{tries}");
+    assert!(rig.session().trial.is_some());
+
+    client.set_failing("apply_candidate", false);
+    let wait = async {
+        while !outcomes_of(&rig)
+            .iter()
+            .any(|o| *o == aituner_ai::TrialOutcome::Passed)
+        {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the trial goes on once the daemon answers");
+    h.close().await;
+}
+
+fn outcomes_of(rig: &Rig) -> Vec<aituner_ai::TrialOutcome> {
+    rig.store()
+        .trials()
+        .unwrap()
+        .iter()
+        .map(|t| t.outcome)
+        .collect()
+}
