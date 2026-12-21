@@ -72,10 +72,12 @@ impl CpuUsage for FakeUse {
             Reading::Idle => Ok(Some(CpuUtilisation {
                 whole: 0.02,
                 busiest: 0.1,
+                cpus: std::collections::BTreeMap::new(),
             })),
             Reading::Busy => Ok(Some(CpuUtilisation {
                 whole: 0.5,
                 busiest: 0.9,
+                cpus: std::collections::BTreeMap::new(),
             })),
             Reading::Unreadable => Err(PlatformError::Io("cannot read the counters".into())),
         }

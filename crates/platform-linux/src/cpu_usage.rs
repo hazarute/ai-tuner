@@ -103,6 +103,7 @@ impl CpuUsage for ProcStatUsage {
         };
         let mut whole = None;
         let mut busiest: Option<f64> = None;
+        let mut cpus = BTreeMap::new();
         for (name, counters) in &now {
             // A CPU that was not there before has nothing to compare with.
             let Some(&earlier) = before.get(name) else {
@@ -110,7 +111,15 @@ impl CpuUsage for ProcStatUsage {
             };
             match share(earlier, *counters) {
                 Ok(Some(share)) if name == WHOLE => whole = Some(share),
-                Ok(Some(share)) => busiest = Some(busiest.map_or(share, |b| b.max(share))),
+                Ok(Some(share)) => {
+                    busiest = Some(busiest.map_or(share, |b| b.max(share)));
+                    if let Some(index) = name
+                        .strip_prefix(WHOLE)
+                        .and_then(|rest| rest.parse::<u32>().ok())
+                    {
+                        cpus.insert(index, share);
+                    }
+                }
                 Ok(None) => {}
                 // The counters started over: begin again from here.
                 Err(()) => {
@@ -128,6 +137,7 @@ impl CpuUsage for ProcStatUsage {
         Ok(Some(CpuUtilisation {
             whole,
             busiest: busiest.unwrap_or(whole),
+            cpus,
         }))
     }
 }
@@ -266,5 +276,55 @@ mod tests {
         write_stat(root.path(), (50, 50), &[(50, 50)]);
         let seen = usage.since_last_reading().unwrap().unwrap();
         assert!(near(seen.whole, 0.5), "{seen:?}");
+    }
+
+    #[test]
+    fn each_logical_cpu_has_its_own_share() {
+        let root = tempfile::tempdir().unwrap();
+        write_stat(root.path(), (0, 0), &[(0, 0), (0, 0), (0, 0)]);
+        let usage = ProcStatUsage::new(root.path());
+        usage.since_last_reading().unwrap();
+        write_stat(root.path(), (100, 200), &[(90, 10), (10, 90), (0, 100)]);
+        let seen = usage.since_last_reading().unwrap().unwrap();
+        assert_eq!(seen.cpus.len(), 3, "{seen:?}");
+        assert!(near(seen.cpus[&0], 0.9), "{seen:?}");
+        assert!(near(seen.cpus[&1], 0.1), "{seen:?}");
+        assert!(near(seen.cpus[&2], 0.0), "{seen:?}");
+        assert!(near(seen.busiest, 0.9), "{seen:?}");
+    }
+
+    #[test]
+    fn a_cpu_that_was_not_there_before_has_no_share() {
+        let root = tempfile::tempdir().unwrap();
+        write_stat(root.path(), (0, 0), &[(0, 0), (0, 0)]);
+        let usage = ProcStatUsage::new(root.path());
+        usage.since_last_reading().unwrap();
+        write_stat(root.path(), (100, 200), &[(90, 10), (10, 90), (50, 50)]);
+        let seen = usage.since_last_reading().unwrap().unwrap();
+        assert!(!seen.cpus.contains_key(&2), "{seen:?}");
+        assert_eq!(seen.cpus.len(), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn the_cpu_numbers_come_from_the_line_names_not_their_position() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("stat"),
+            "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu8 0 0 0 0 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let usage = ProcStatUsage::new(root.path());
+        usage.since_last_reading().unwrap();
+        fs::write(
+            dir.join("stat"),
+            "cpu  100 0 0 100 0 0 0 0 0 0\ncpu0 20 0 0 80 0 0 0 0 0 0\ncpu8 80 0 0 20 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let seen = usage.since_last_reading().unwrap().unwrap();
+        assert_eq!(seen.cpus.keys().copied().collect::<Vec<_>>(), [0, 8]);
+        assert!(near(seen.cpus[&0], 0.2), "{seen:?}");
+        assert!(near(seen.cpus[&8], 0.8), "{seen:?}");
     }
 }

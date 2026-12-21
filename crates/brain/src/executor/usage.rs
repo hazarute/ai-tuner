@@ -59,7 +59,7 @@ impl Counted {
 }
 
 /// Whether a stretch counts as use.
-fn is_busy(reading: CpuUtilisation) -> bool {
+fn is_busy(reading: &CpuUtilisation) -> bool {
     // A little over, so that exactly the percent asked for counts.
     let percent = |share: f64| share * 100.0 + 1e-6;
     percent(reading.whole) >= f64::from(USE_TABLE.whole_cpu_percent)
@@ -146,7 +146,7 @@ impl UseMeter {
                     return;
                 }
                 state.read_ms = state.read_ms.saturating_add(stretch);
-                if is_busy(reading) {
+                if is_busy(&reading) {
                     state.busy_ms = state.busy_ms.saturating_add(stretch);
                 }
             }
@@ -388,7 +388,11 @@ mod tests {
     }
 
     fn reading(whole: f64, busiest: f64) -> Result<Option<CpuUtilisation>, PlatformError> {
-        Ok(Some(CpuUtilisation { whole, busiest }))
+        Ok(Some(CpuUtilisation {
+            whole,
+            busiest,
+            cpus: std::collections::BTreeMap::new(),
+        }))
     }
 
     /// A clock whose wall time is moved by hand while it sleeps, and that

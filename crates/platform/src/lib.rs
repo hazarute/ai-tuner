@@ -3,7 +3,7 @@
 //! Traits and types only, plus empty implementations for platforms that
 //! offer nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -65,12 +65,16 @@ pub trait Topology {
 }
 
 /// How busy the processors were over a stretch of time.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CpuUtilisation {
     /// All logical CPUs together: 0.0 is all idle, 1.0 is all busy.
     pub whole: f64,
     /// The busiest logical CPU on its own, on the same scale.
     pub busiest: f64,
+    /// Busy share per logical CPU number (the `N` of `cpuN`), on the same
+    /// scale. Empty where the source cannot tell per CPU; a CPU with no time
+    /// elapsed, or absent at the previous reading, is omitted.
+    pub cpus: BTreeMap<u32, f64>,
 }
 
 /// How much the computer is used: the busy share of its processors.
