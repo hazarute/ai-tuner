@@ -1,12 +1,21 @@
 //! Per-core evidence for Curve Optimizer trials in normal use.
 
-use aituner_ai::{ConsultReason, TrialOutcome};
-use aituner_brain::Clock;
+use std::time::Duration;
 
-use crate::executor::{C0, START_MS, until};
+use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_brain::{Clock, Session};
+
+use crate::executor::{C0, START_MS, decision, until};
+use crate::testnow::deferred_of_minus_five;
 use crate::trial::{consulting, with_trial};
 use crate::untested::{World, no_failure_points, trial_of_minus_five, trial_of_minutes};
 use crate::usage::{MINUTE, Reading};
+
+pub(crate) fn deferred_lacking(seq: u64) -> Session {
+    let mut session = deferred_of_minus_five(seq);
+    session.deferred_trial.as_mut().unwrap().lacking_cores = Some(vec![0]);
+    session
+}
 
 #[tokio::test]
 async fn use_on_other_cores_does_not_pass_a_trial_of_a_core_it_never_touched() {
@@ -115,6 +124,59 @@ async fn a_source_that_gives_no_cpu_shares_judges_by_the_whole_computer_as_befor
     let mut h = w.spawn(Some(Box::new(|_| Reading::BusyWholeOnly)));
     until(&mut h, |_| w.rig.consults().len() == 1).await;
     assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.hardware(C0).await, (-5, false));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn use_on_other_cores_does_not_restart_a_deferred_trial() {
+    let model = consulting(
+        (0..50)
+            .map(|_| Ok(decision("[]", r#","next_consult_minutes":30"#)))
+            .collect(),
+    );
+    let mut w = World::new(model, deferred_lacking).await;
+    let h = w.spawn(Some(Box::new(|_| Reading::BusyOn(&[3, 11]))));
+    let end = START_MS + 180 * MINUTE;
+    let wait = async {
+        while w.rig.clock.now_unix_ms() < end {
+            assert!(!h.task.is_finished(), "the executor ended");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("180 simulated minutes pass");
+
+    let session = w.rig.session();
+    assert!(session.deferred_trial.is_some());
+    assert!(session.trial.is_none());
+    assert!(w.outcomes().is_empty());
+    assert_eq!(w.hardware(C0).await, (0, false));
+    for consult in w.rig.consults() {
+        assert_eq!(consult.reasons, [ConsultReason::Scheduled]);
+    }
+    let obs = w.bench.runs(false).len();
+    assert!(obs <= 18, "too many observation runs: {obs}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn ten_busy_minutes_on_its_core_restart_it_and_it_then_passes() {
+    let mut w = World::new(consulting(Vec::new()), deferred_lacking).await;
+    let mut h = w.spawn(Some(Box::new(|m| {
+        if m < 20 {
+            Reading::Idle
+        } else {
+            Reading::BusyOn(&[0])
+        }
+    })));
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    assert_eq!(w.outcomes(), [(-5, TrialOutcome::Passed)]);
+    assert_eq!(w.rig.consults()[0].reasons, [ConsultReason::TrialPassed]);
+    let elapsed = (w.rig.clock.now_unix_ms() - START_MS) / MINUTE;
+    assert!((30..=75).contains(&elapsed), "elapsed {elapsed} minutes");
     assert_eq!(w.hardware(C0).await, (-5, false));
     h.close().await;
 }

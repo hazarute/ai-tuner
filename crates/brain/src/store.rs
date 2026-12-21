@@ -438,13 +438,11 @@ pub(crate) fn lacking_whole_for(
 }
 
 /// Curve Optimizer cores of `trial` that still lack evidence.
-#[cfg(test)]
 pub(crate) fn lacking_of(trial: &PendingTrial) -> Vec<u32> {
     lacking_cores_of(&trial.changes, trial.lacking_cores.as_deref())
 }
 
 /// Whether `trial` still owes whole-computer use.
-#[cfg(test)]
 pub(crate) fn lacking_whole_of(trial: &PendingTrial) -> bool {
     lacking_whole_for(
         &trial.changes,

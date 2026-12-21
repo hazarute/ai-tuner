@@ -13,7 +13,7 @@ use super::usage::Counted;
 use super::{Executor, MachineCrashed};
 use crate::bench::{BenchRun, CancelToken};
 use crate::pace::USE_TABLE;
-use crate::store::{lacking_cores_of, lacking_whole_for};
+use crate::store::{lacking_cores_of, lacking_of, lacking_whole_for, lacking_whole_of};
 
 const MINUTE_MS: u64 = 60_000;
 
@@ -57,6 +57,24 @@ fn needed_ms(runs: &[BenchRun]) -> u64 {
         .fold(0, u64::saturating_add);
     let share = total.saturating_mul(u64::from(USE_TABLE.trial_busy_share_percent)) / 100;
     share.max(u64::from(USE_TABLE.trial_min_busy_minutes) * MINUTE_MS)
+}
+
+/// Whether a deferred trial's use requirement is satisfied.
+fn use_ready(
+    cores: &[u32],
+    whole: bool,
+    per_core: bool,
+    whole_ms: u64,
+    core_ms: impl Fn(u32) -> u64,
+) -> bool {
+    let need_ms = u64::from(USE_TABLE.busy_minutes_needed) * MINUTE_MS;
+    if per_core && !cores.is_empty() {
+        let cores_ok = cores.iter().all(|&core| core_ms(core) >= need_ms);
+        let whole_ok = !whole || whole_ms >= need_ms;
+        cores_ok && whole_ok
+    } else {
+        whole_ms >= need_ms
+    }
 }
 
 impl Executor {
@@ -318,13 +336,52 @@ impl Executor {
         self.test_now && self.deferred_waits()
     }
 
+    /// The Curve Optimizer cores that the deferred trial still owes use on,
+    /// when per-core use is measurable; empty otherwise.
+    pub(super) fn deferred_use_cores(&self) -> Vec<u32> {
+        if !self.use_meter.per_core_measurable() {
+            return Vec::new();
+        }
+        self.session
+            .as_ref()
+            .and_then(|s| s.deferred_trial.as_ref())
+            .map(lacking_of)
+            .unwrap_or_default()
+    }
+
+    /// Whether the deferred trial still owes whole-computer use.
+    pub(super) fn deferred_use_whole(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.deferred_trial.as_ref())
+            .is_some_and(lacking_whole_of)
+    }
+
+    /// Whether the deferred trial still has lacking Curve Optimizer cores.
+    pub(super) fn deferred_has_co_cores(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.deferred_trial.as_ref())
+            .is_some_and(|t| !lacking_of(t).is_empty())
+    }
+
+    /// Whether the deferred trial has gathered enough use to restart.
+    pub(super) fn deferred_use_ready(&self) -> bool {
+        self.deferred_waits()
+            && use_ready(
+                &self.deferred_use_cores(),
+                self.deferred_use_whole(),
+                self.use_meter.per_core_measurable(),
+                self.use_meter.busy_ms(),
+                |core| self.use_meter.core_busy_ms(core),
+            )
+    }
+
     /// Whether a trial that was put off is to be tried again: the computer has
     /// been used since, or use cannot be told any more and nothing holds it.
     pub(super) fn deferred_ready(&self) -> bool {
         self.deferred_waits()
-            && (self.test_now
-                || self.use_meter.unreadable()
-                || self.use_meter.busy_ms() >= u64::from(USE_TABLE.busy_minutes_needed) * MINUTE_MS)
+            && (self.test_now || self.use_meter.unreadable() || self.deferred_use_ready())
     }
 
     /// Takes the trial that was put off up again, from the beginning: it
@@ -475,5 +532,18 @@ mod tests {
                 ms: 300_000,
             }
         );
+    }
+
+    #[test]
+    fn use_ready_asks_each_core_for_ten_minutes_or_the_whole_computer() {
+        assert!(use_ready(&[0, 1], false, true, 0, |_| 600_000));
+        assert!(!use_ready(&[0, 1], false, true, 0, |c| {
+            if c == 1 { 599_999 } else { 600_000 }
+        }));
+        assert!(!use_ready(&[0, 1], true, true, 599_999, |_| 600_000));
+        assert!(use_ready(&[0, 1], true, true, 600_000, |_| 600_000));
+        assert!(use_ready(&[0], false, false, 600_000, |_| 0));
+        assert!(!use_ready(&[], true, true, 599_999, |_| 600_000));
+        assert!(use_ready(&[], true, true, 600_000, |_| 600_000));
     }
 }
