@@ -93,6 +93,14 @@ impl Inbox {
         self.is_closed() || self.queued.contains(&Command::Stop)
     }
 
+    /// Returns once a stop is waiting or the channel closed. Other commands
+    /// come in and wait their turn.
+    pub(super) async fn until_stop(&mut self) {
+        while !self.stop_requested() {
+            self.arrival().await;
+        }
+    }
+
     /// Waits for one more command or for the channel to close.
     async fn arrival(&mut self) {
         let Some(channel) = &mut self.channel else {

@@ -16,6 +16,10 @@ use crate::pace::USE_TABLE;
 
 const MINUTE_MS: u64 = 60_000;
 
+/// How long the request to keep the computer awake for a test the user asked
+/// for may go unanswered before the test is run without the lock.
+const AWAKE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Busy time a trial of `runs` needs: its share of its own minutes, and at
 /// least the least the table sets.
 fn needed_ms(runs: &[BenchRun]) -> u64 {
@@ -176,14 +180,28 @@ impl Executor {
     /// where there is a way to. It does not wait for the user to be away.
     pub(super) async fn keep_awake_for_test(&mut self) -> Option<Box<dyn Send>> {
         let gate = self.gate.clone()?;
-        // Not abandoned for a command: a lock that is given up for one leaves
-        // the loads to a computer that may go to sleep.
-        match gate.keep_awake("testing a candidate now").await {
-            Ok(awake) => Some(awake),
-            Err(e) => {
-                eprintln!("brain: cannot keep the computer awake: {e}");
-                None
-            }
+        // Not given up for a command, which would leave the loads to a
+        // computer that may go to sleep; only a stop, a closed channel (the
+        // end of the brain) or the time that is set take the request away.
+        // Without the lock the test runs as where there is no idle gate.
+        let request = tokio::time::timeout(
+            AWAKE_LOCK_TIMEOUT,
+            gate.keep_awake("testing a candidate now"),
+        );
+        tokio::select! {
+            biased;
+            () = self.inbox.until_stop() => None,
+            answer = request => match answer {
+                Ok(Ok(awake)) => Some(awake),
+                Ok(Err(e)) => {
+                    eprintln!("brain: cannot keep the computer awake: {e}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("brain: the request to keep the computer awake got no answer");
+                    None
+                }
+            },
         }
     }
 

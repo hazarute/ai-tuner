@@ -402,3 +402,78 @@ async fn the_awake_lock_for_test_now_is_taken_even_if_another_request_comes_mean
     assert_eq!(awake.held.load(Ordering::SeqCst), 1);
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_stop_takes_the_candidate_back_even_while_the_awake_lock_does_not_answer() {
+    // An extended trial, a lock that never answers, test-now, then stop: the
+    // candidate is off within a second.
+    let mut w = World::new(consulting(Vec::new()), trial_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    *w.bench.hold_watching_after.lock().unwrap() = Some(2);
+    let mut h = w.rig.spawn(parts);
+    let bench = w.bench.clone();
+    wait_until("the second round of the wait", || {
+        bench.runs(false).len() >= 3
+    })
+    .await;
+    h.send(Command::TestNow).await;
+    wait_until("the lock is asked for", || {
+        awake.taken.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert!(w.hardware(C0).await.1);
+
+    h.send(Command::Stop).await;
+    let off = async {
+        until(&mut h, |s| s.stage == Stage::Stopped).await;
+        w.until_clean(&h).await;
+    };
+    tokio::time::timeout(Duration::from_secs(1), off)
+        .await
+        .expect("the candidate is taken back within a second");
+    assert_eq!(w.hardware(C0).await, (0, false));
+    assert!(w.bench.runs(true).is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_closed_channel_ends_the_wait_for_the_awake_lock_too() {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    let h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    wait_until("the lock is asked for", || {
+        awake.taken.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // The brain is shut down.
+    let ended = tokio::time::timeout(Duration::from_secs(1), h.close()).await;
+    assert!(ended.is_ok(), "the executor ends within a second");
+    assert!(w.bench.runs(true).is_empty());
+}
+
+#[tokio::test]
+async fn a_lock_that_never_answers_is_given_up_and_the_loads_run_without_it() {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    let mut h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+
+    // As when there is no idle gate: tested, without the lock.
+    assert_eq!(w.bench.runs(true).len(), 1);
+    assert_eq!(w.outcomes().last().unwrap().1, TrialOutcome::Passed);
+    assert_eq!(awake.held.load(Ordering::SeqCst), 0);
+    h.close().await;
+}
