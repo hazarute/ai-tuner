@@ -195,6 +195,11 @@ fn render_status(status: &BrainStatus) -> String {
             );
         }
     }
+    if status.awake_lock_missing {
+        lines.push(
+            "the computer was not kept awake for the test; it may sleep during the loads".into(),
+        );
+    }
     if let Some(goal) = status.goal {
         lines.push(format!("goal: {}", argument(wire_name(&goal))));
     }
@@ -527,6 +532,7 @@ mod tests {
             waiting: None,
             consult_pace: ConsultPace::Gradual,
             trial_waits: false,
+            awake_lock_missing: false,
         }
     }
 
@@ -551,6 +557,7 @@ mod tests {
             waiting: Some(WaitReason::NoApiKey),
             consult_pace: ConsultPace::Rare,
             trial_waits: false,
+            awake_lock_missing: false,
         });
         for line in [
             "stage: waiting",
@@ -617,6 +624,21 @@ mod tests {
         assert!(lines[0].contains("minutes"), "{shown}");
         // What the brain said is still there, after it.
         assert_eq!(lines.last(), Some(&"done"), "{shown}");
+    }
+
+    #[test]
+    fn a_test_run_without_the_awake_lock_says_the_computer_may_sleep() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Testing,
+            awake_lock_missing: true,
+            ..status()
+        });
+        assert!(
+            shown.lines().any(|l| l
+                == "the computer was not kept awake for the test; it may sleep during the loads"),
+            "{shown}"
+        );
+        assert!(!render_status(&status()).contains("may sleep"));
     }
 
     #[test]

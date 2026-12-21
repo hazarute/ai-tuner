@@ -191,6 +191,9 @@ pub struct Executor {
     /// run, whatever the use of the computer. Held while that trial is not
     /// over.
     test_now: bool,
+    /// The request to keep the computer awake for the test was given up for
+    /// lack of an answer.
+    lock_given_up: bool,
     /// Sweeps in a row of the test of the kept curve-optimizer values that
     /// were cut by a failure of the bench or the daemon.
     cut_sweeps: u32,
@@ -257,6 +260,7 @@ impl Executor {
             broken_trials: 0,
             extending: false,
             test_now: false,
+            lock_given_up: false,
             cut_sweeps: 0,
             last_explain: None,
             unsaved_pass: None,
@@ -341,6 +345,7 @@ impl Executor {
         // A request to test now is spent with the trial it was for.
         if !trial && session.deferred_trial.is_none() {
             self.test_now = false;
+            self.lock_given_up = false;
         }
         if self.inbox.is_pending() {
             return Ok(());
@@ -465,6 +470,7 @@ impl Executor {
             waiting,
             consult_pace: self.pace.current(),
             trial_waits: self.extending || self.deferred_waits(),
+            awake_lock_missing: self.lock_given_up,
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

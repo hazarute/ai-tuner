@@ -114,6 +114,11 @@ pub struct BrainStatus {
     /// reason shown in `waiting`; `test_now` is answered by this.
     #[serde(default)]
     pub trial_waits: bool,
+    /// A test the user asked for runs (or ran) without the computer being
+    /// kept awake, because the request for that got no answer: it may sleep
+    /// during the loads.
+    #[serde(default)]
+    pub awake_lock_missing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +187,7 @@ mod tests {
             waiting: Some(WaitReason::CallLimit),
             consult_pace: ConsultPace::Rare,
             trial_waits: false,
+            awake_lock_missing: false,
         }
     }
 
@@ -291,6 +297,16 @@ mod tests {
         );
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.trial_waits);
+        let mut value = serde_json::to_value(status()).unwrap();
+        assert!(
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("awake_lock_missing")
+                .is_some()
+        );
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!older.awake_lock_missing);
     }
 
     #[test]

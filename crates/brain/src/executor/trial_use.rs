@@ -188,6 +188,7 @@ impl Executor {
     /// where there is a way to. It does not wait for the user to be away.
     pub(super) async fn keep_awake_for_test(&mut self) -> Option<Box<dyn Send>> {
         let gate = self.gate.clone()?;
+        self.lock_given_up = false;
         // Not given up for a command, which would leave the loads to a
         // computer that may go to sleep; only a stop, a closed channel (the
         // end of the brain) or the time that is set take the request away.
@@ -203,14 +204,23 @@ impl Executor {
                 Ok(Ok(awake)) => Some(awake),
                 Ok(Err(e)) => {
                     eprintln!("brain: cannot keep the computer awake: {e}");
+                    self.lock_given_up_and_told();
                     None
                 }
                 Err(_) => {
                     eprintln!("brain: the request to keep the computer awake got no answer");
+                    self.lock_given_up_and_told();
                     None
                 }
             },
         }
+    }
+
+    /// The test goes on without the computer being kept awake: the status
+    /// says so, for as long as the test is not over.
+    fn lock_given_up_and_told(&mut self) {
+        self.lock_given_up = true;
+        self.publish(Stage::Testing, None);
     }
 
     /// Notes that the user asked to test now, if a trial waits to be tested.

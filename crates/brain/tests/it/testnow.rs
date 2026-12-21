@@ -611,3 +611,32 @@ async fn test_now_on_a_waiting_trial_checks_that_its_core_got_a_load_too() {
     assert_eq!(w.hardware(C3).await, (0, false));
     h.close().await;
 }
+
+#[tokio::test]
+async fn the_status_says_the_computer_may_sleep_when_the_awake_lock_was_given_up() {
+    let mut w = World::new(consulting(Vec::new()), deferred_of_minus_five).await;
+    let mut parts = w.parts(Some(idle()));
+    let awake = Arc::new(SlowAwake::default());
+    let user = Arc::new(FakeActivity::new(Activity::Active));
+    parts.gate = Some(IdleGate::new(user, awake.clone()));
+    // The loads are held, so that the status can be read while they run.
+    w.bench.hold_loads.store(true, Ordering::SeqCst);
+    let mut h = w.rig.spawn(parts);
+    wait_until("a deferred trial waits", || h.status.borrow().trial_waits).await;
+    assert!(!h.status.borrow().awake_lock_missing);
+
+    h.send(Command::TestNow).await;
+    let bench = w.bench.clone();
+    wait_until("the load run", || bench.runs(true).len() == 1).await;
+    // The lock never answered: the test runs without it, and says so.
+    assert!(h.status.borrow().awake_lock_missing);
+
+    // Once the test is over it does not say it any more.
+    w.bench.hold_loads.store(false, Ordering::SeqCst);
+    until(&mut h, |_| w.rig.consults().len() == 1).await;
+    wait_until("the status forgets it", || {
+        !h.status.borrow().awake_lock_missing
+    })
+    .await;
+    h.close().await;
+}

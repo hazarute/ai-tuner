@@ -268,6 +268,7 @@ impl Rig {
             waiting: None,
             consult_pace: Default::default(),
             trial_waits: false,
+            awake_lock_missing: false,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));
