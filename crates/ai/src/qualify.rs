@@ -308,6 +308,10 @@ fn why(reason: &RejectReason) -> String {
             "moving curve optimizer away from stability on real hardware needs idle-only tests"
                 .to_string()
         }
+        RejectReason::NoLoadOnCore => {
+            "idle-only tests of a core's curve optimizer need a pattern that loads that core"
+                .to_string()
+        }
         RejectReason::RealHardwareAutomaticBoostIncrease => {
             "on real hardware boost is only raised one proven step above the kept value under `push_limits`"
                 .to_string()

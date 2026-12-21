@@ -73,6 +73,12 @@ pub enum PlanIssue {
         minutes: u64,
         max: u32,
     },
+    /// An idle-only phase tunes the curve optimizer of a core that none of
+    /// its patterns puts a working load on.
+    NoLoadOnCore {
+        phase: String,
+        core: u32,
+    },
 }
 
 impl PlanIssue {
@@ -104,6 +110,10 @@ impl PlanIssue {
             Self::EmptyKnobs { phase } => format!("Phase {phase:?} lists no knobs."),
             Self::BoostWithoutSingleCoreLight { phase } => format!(
                 "Phase {phase:?} lists a boost knob but has no `cpu_single_core_light` pattern."
+            ),
+            Self::NoLoadOnCore { phase, core } => format!(
+                "Phase {phase:?} tunes `cpu.co.core{core}` but no pattern loads core {core}: \
+                 use `cpu_single_core_light`, `cpu_single_core_heavy` or `cpu_transitions` with `core` `all`, `each` or {core}, or `cpu_all_core_heavy`. An `idle` pattern does no work."
             ),
             Self::TrialTooLong {
                 phase,
@@ -168,6 +178,9 @@ pub enum RejectReason {
     /// A boost raise on real hardware that is no proven step under
     /// `push_limits`.
     RealHardwareAutomaticBoostIncrease,
+    /// An idle-only test of the curve optimizer of a core that no pattern of
+    /// the phase puts a working load on.
+    NoLoadOnCore,
     Limit {
         rejection: Rejection,
     },
@@ -288,6 +301,33 @@ fn check_phase(
         };
         trial_minutes =
             trial_minutes.saturating_add(u64::from(pattern.minutes).saturating_mul(runs.into()));
+    }
+    // Idle-only tests are loads of ours: a core whose curve optimizer is
+    // tuned has to get a working one, or what passes was never tried.
+    if mode == TestMode::IdleOnly {
+        for knob in &phase.knobs {
+            let Some(core) = knob
+                .as_str()
+                .strip_prefix("cpu.co.core")
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let loaded = phase.test.patterns.iter().any(|p| match p.kind {
+                PatternKind::Idle => false,
+                PatternKind::CpuAllCoreHeavy => true,
+                _ => {
+                    matches!(p.core, CoreSelector::All | CoreSelector::Each)
+                        || p.core == CoreSelector::One(core)
+                }
+            });
+            if !loaded {
+                issues.push(PlanIssue::NoLoadOnCore {
+                    phase: name(),
+                    core,
+                });
+            }
+        }
     }
     if trial_minutes > u64::from(MAX_TRIAL_MINUTES) {
         issues.push(PlanIssue::TrialTooLong {
@@ -575,7 +615,7 @@ mod tests {
             strategy: String::new(),
             test: PhaseTest {
                 mode: TestMode::IdleOnly,
-                patterns: vec![pattern(PatternKind::Idle, CoreSelector::All, 5)],
+                patterns: vec![pattern(PatternKind::CpuAllCoreHeavy, CoreSelector::All, 5)],
             },
             sampling: Sampling::default(),
             watch_logs: Vec::new(),
@@ -591,6 +631,14 @@ mod tests {
             rationale: String::new(),
             phases: vec![phase("p1")],
         }
+    }
+
+    /// [`plan`] over a knob that is not a curve optimizer, so that what a
+    /// test is about is not mixed with the load that those need.
+    fn plan_over_boost() -> Plan {
+        let mut p = plan();
+        p.phases[0].knobs = vec![id(BOOST)];
+        p
     }
 
     fn check(p: &Plan) -> Result<(), Vec<PlanIssue>> {
@@ -693,6 +741,73 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_only_phase_must_load_every_core_it_tunes() {
+        let planned = |patterns: Vec<PlannedPattern>| {
+            let mut p = plan();
+            p.phases[0].test.patterns = patterns;
+            p
+        };
+        let missing = |core| PlanIssue::NoLoadOnCore {
+            phase: "p1".into(),
+            core,
+        };
+        // Idling loads nothing: both tuned cores are named.
+        let idle = planned(vec![pattern(PatternKind::Idle, CoreSelector::All, 5)]);
+        assert_eq!(check(&idle), Err(vec![missing(0), missing(1)]));
+        // A single-core load on one of them leaves the other.
+        let one = planned(vec![pattern(
+            PatternKind::CpuSingleCoreLight,
+            CoreSelector::One(0),
+            5,
+        )]);
+        assert_eq!(check(&one), Err(vec![missing(1)]));
+        // On another core is no help at all.
+        let other = planned(vec![pattern(
+            PatternKind::CpuSingleCoreLight,
+            CoreSelector::One(5),
+            5,
+        )]);
+        assert_eq!(check(&other), Err(vec![missing(0), missing(1)]));
+        // Every way to load them.
+        for patterns in [
+            vec![
+                pattern(PatternKind::CpuSingleCoreLight, CoreSelector::One(0), 5),
+                pattern(PatternKind::CpuSingleCoreHeavy, CoreSelector::One(1), 5),
+            ],
+            vec![pattern(
+                PatternKind::CpuSingleCoreLight,
+                CoreSelector::All,
+                1,
+            )],
+            vec![pattern(
+                PatternKind::CpuSingleCoreHeavy,
+                CoreSelector::Each,
+                1,
+            )],
+            vec![pattern(PatternKind::CpuAllCoreHeavy, CoreSelector::All, 5)],
+        ] {
+            assert_eq!(check(&planned(patterns.clone())), Ok(()), "{patterns:?}");
+        }
+        // In normal use nothing of ours is run: the watching needs no load.
+        let mut normal = idle.clone();
+        normal.phases[0].test.mode = TestMode::NormalUse;
+        assert_eq!(
+            check_plan(
+                &normal,
+                &knobs(),
+                Goal::CoolPerformance,
+                TestMode::NormalUse
+            ),
+            Ok(())
+        );
+        // And a phase with no curve-optimizer knob is not asked for a load.
+        let mut boost_only = idle;
+        boost_only.phases[0].knobs = vec![id(BOOST)];
+        assert_eq!(check(&boost_only), Ok(()));
+        assert!(missing(3).describe().contains("`cpu.co.core3`"));
+    }
+
+    #[test]
     fn valid_plan_passes() {
         assert_eq!(check(&plan()), Ok(()));
     }
@@ -736,23 +851,23 @@ mod tests {
     #[test]
     fn sampling_phase_pattern_and_period_bounds() {
         for (interval, ok) in [(0, false), (1, true), (60, true), (61, false)] {
-            let mut p = plan();
+            let mut p = plan_over_boost();
             p.phases[0].sampling.interval_s = interval;
             assert_eq!(check(&p).is_ok(), ok, "interval {interval}");
         }
         for (count, ok) in [(0, false), (1, true), (20, true), (21, false)] {
-            let mut p = plan();
+            let mut p = plan_over_boost();
             p.phases = (0..count).map(|i| phase(&format!("p{i}"))).collect();
             assert_eq!(check(&p).is_ok(), ok, "phases {count}");
         }
         for (count, ok) in [(0, false), (1, true), (10, true), (11, false)] {
-            let mut p = plan();
+            let mut p = plan_over_boost();
             p.phases[0].test.patterns =
                 vec![pattern(PatternKind::Idle, CoreSelector::All, 1); count];
             assert_eq!(check(&p).is_ok(), ok, "patterns {count}");
         }
         for (period, ok) in [(99, false), (100, true), (60_000, true), (60_001, false)] {
-            let mut p = plan();
+            let mut p = plan_over_boost();
             p.phases[0].test.patterns[0] =
                 pattern(PatternKind::CpuTransitions, CoreSelector::One(0), 5);
             p.phases[0].test.patterns[0].period_ms = Some(period);
@@ -825,7 +940,7 @@ mod tests {
                 (CoreSelector::Each, false),
                 (CoreSelector::One(7), true),
             ] {
-                let mut p = plan();
+                let mut p = plan_over_boost();
                 p.phases[0].test.patterns = vec![pattern(kind, selector, 61)];
                 p.phases[0].test.patterns[0].period_ms = Some(1000);
                 assert_eq!(check(&p).is_ok(), ok, "{kind:?} {selector:?}");
@@ -833,7 +948,7 @@ mod tests {
         }
         for kind in [PatternKind::CpuAllCoreHeavy, PatternKind::Idle] {
             for selector in [CoreSelector::All, CoreSelector::Each, CoreSelector::One(99)] {
-                let mut p = plan();
+                let mut p = plan_over_boost();
                 p.phases[0].test.patterns = vec![pattern(kind, selector, 120)];
                 assert_eq!(check(&p), Ok(()), "{kind:?} {selector:?}");
             }
@@ -842,7 +957,7 @@ mod tests {
 
     #[test]
     fn core_out_of_range_counts_only_core_knobs() {
-        let mut p = plan();
+        let mut p = plan_over_boost();
         p.phases[0].test.patterns = vec![pattern(
             PatternKind::CpuSingleCoreHeavy,
             CoreSelector::One(8),
