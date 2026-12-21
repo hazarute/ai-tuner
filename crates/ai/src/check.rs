@@ -184,6 +184,10 @@ pub enum RejectReason {
     /// While monitoring, a value of a knob that the phase whose tests the
     /// trial runs does not have.
     AnotherPhase,
+    /// An idle-only test of the curve optimizer of a core that the brain's
+    /// layout of the processor does not have, so that no load can be put on
+    /// it.
+    CannotLoadCore,
     Limit {
         rejection: Rejection,
     },

@@ -174,7 +174,8 @@ pub(super) fn trial_phase<'a>(
 /// - while monitoring, a trial runs the tests of one phase ([`trial_phase`]):
 ///   a value of a knob that phase does not have is refused;
 /// - in idle-only mode the tests are loads of ours: a curve-optimizer value
-///   for a core that none of that phase's loads puts work on is refused.
+///   for a core that the brain's layout of the processor lacks, or that none
+///   of that phase's loads puts work on, is refused.
 pub(super) fn untestable(
     plan: &Plan,
     phase_index: usize,
@@ -198,12 +199,13 @@ pub(super) fn untestable(
     changes
         .iter()
         .filter_map(|change| {
+            let core = co_core(&change.knob).filter(|_| test_mode == TestMode::IdleOnly);
             let reason = if monitoring && !phase.knobs.contains(&change.knob) {
                 RejectReason::AnotherPhase
-            } else if test_mode == TestMode::IdleOnly
-                && co_core(&change.knob)
-                    .is_some_and(|n| !loads.iter().any(|run| loads_core(run, n, cores)))
-            {
+            } else if core.is_some_and(|n| first_cpu(cores, n).is_none()) {
+                // No plan can change that: the model is told to stop.
+                RejectReason::CannotLoadCore
+            } else if core.is_some_and(|n| !loads.iter().any(|run| loads_core(run, n, cores))) {
                 RejectReason::NoLoadOnCore
             } else {
                 return None;

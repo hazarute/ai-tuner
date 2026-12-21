@@ -356,3 +356,49 @@ async fn while_monitoring_a_saved_trial_over_two_phases_is_refused_before_the_ap
         }]
     );
 }
+
+#[tokio::test]
+async fn a_value_for_a_core_the_brain_cannot_load_is_refused_with_its_own_reason() {
+    // Idle-only; the daemon offers core 3's curve optimizer, the brain's
+    // layout of the processor has three cores. Each core is loaded in turn,
+    // but no load can be put on core 3: no plan can change that, and the
+    // model is told so.
+    const C3: &str = "cpu.co.core3";
+    let model = consulting(vec![Ok(decision(
+        &format!("[{}]", crate::trial::set(C3, -5)),
+        "",
+    ))]);
+    let mut w = World::new(model, |seq| {
+        let mut session = Session {
+            pending_reasons: vec![ConsultReason::Scheduled],
+            ..planned(seq, &[C3])
+        };
+        session.test_mode = TestMode::IdleOnly;
+        let phase = &mut session.plan.as_mut().unwrap().phases[0];
+        phase.test.mode = TestMode::IdleOnly;
+        phase.test.patterns = vec![PlannedPattern {
+            kind: PatternKind::CpuSingleCoreLight,
+            core: CoreSelector::Each,
+            minutes: 1,
+            period_ms: None,
+        }];
+        session
+    })
+    .await;
+    let mut parts = away(w.parts(Some(idle())));
+    parts.cores = crate::executor::cores()[..3].to_vec();
+    let h = w.rig.spawn(parts);
+    until_asked(&w, &h, 2).await;
+    h.close().await;
+
+    assert!(records(&w).is_empty(), "{:?}", records(&w));
+    assert!(w.bench.runs(true).is_empty());
+    assert_eq!(
+        w.rig.consults()[1].rejections,
+        [Rejected::Action {
+            knob: C3.parse().unwrap(),
+            value: -5,
+            reason: RejectReason::CannotLoadCore,
+        }]
+    );
+}

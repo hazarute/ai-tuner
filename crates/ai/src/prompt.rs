@@ -58,6 +58,7 @@ In `normal_use` mode a trial passes only when the computer was used enough while
 The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it.
 In `idle_only` mode the tests are loads of ours: a phase that tunes a `cpu.co.coreN` knob must put a working load on that core, with `cpu_single_core_light`, `cpu_single_core_heavy` or `cpu_transitions` with `core` `all`, `each` or that core's number, or with `cpu_all_core_heavy`; an `idle` pattern does no work. A plan that does not is refused, and a value for a core that its phase does not load is rejected with the reason `no_load_on_core`.
 While monitoring, one trial runs the tests of one phase: the last phase of the plan that has one of the knobs you change. Propose the values of one phase at a time: a value whose knob that phase does not have is rejected with the reason `another_phase`, and you may propose it again in a later answer.
+A value for a core that the program cannot place a load on, because its layout of the processor has no such core, is rejected with the reason `cannot_load_core`: no plan changes that, so stop proposing values for that core.
 
 # Tuning plan, `schema` "{PLAN_SCHEMA}"
 - `schema`
@@ -457,6 +458,15 @@ mod tests {
     }
 
     #[test]
+    fn prompt_says_to_stop_proposing_values_for_a_core_that_cannot_be_loaded() {
+        for lang in [Lang::En, Lang::Tr] {
+            let prompt = system_prompt(lang);
+            let sentence = "A value for a core that the program cannot place a load on, because its layout of the processor has no such core, is rejected with the reason `cannot_load_core`: no plan changes that, so stop proposing values for that core.";
+            assert!(prompt.contains(sentence), "{lang:?}, missing: {sentence}");
+        }
+    }
+
+    #[test]
     fn a_trial_put_off_goes_out_in_the_context_and_the_history() {
         let mut context = consult_context();
         // Nothing put off: the field is not sent at all.
@@ -807,7 +817,11 @@ mod tests {
         known.extend(enum_names());
         known.extend(wire(&outcomes()));
         // The reasons a value is rejected for, as they are told.
-        for reason in [RejectReason::NoLoadOnCore, RejectReason::AnotherPhase] {
+        for reason in [
+            RejectReason::NoLoadOnCore,
+            RejectReason::AnotherPhase,
+            RejectReason::CannotLoadCore,
+        ] {
             let refusal = Rejected::Action {
                 knob: knob(),
                 value: 0,
