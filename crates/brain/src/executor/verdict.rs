@@ -235,6 +235,7 @@ impl Executor {
             let mut blameable_trial_named = false;
             let mut blameable_kept_named: Vec<(KnobId, i32)> = Vec::new();
             let mut softened: Vec<(KnobId, i32)> = Vec::new();
+            let mut kept_under_factory_trial: Vec<(KnobId, i32)> = Vec::new();
             for n in &named {
                 let name = format!("cpu.co.core{n}");
                 if let Some(change) = trial.changes.iter().find(|c| c.knob.as_str() == name) {
@@ -244,24 +245,30 @@ impl Executor {
                             .find(|k| k.spec.id == change.knob)
                             .map(|k| k.factory)
                     });
+                    let kept = trial
+                        .limit_kept
+                        .iter()
+                        .find(|c| c.knob == change.knob)
+                        .map(|c| c.value)
+                        .or_else(|| {
+                            knobs
+                                .iter()
+                                .find(|k| k.spec.id == change.knob)
+                                .map(|k| k.lkg)
+                        });
                     if factory.is_none_or(|f| change.value < f) {
                         blameable_trial_named = true;
                         // A kept value further out than the one that failed
                         // goes back too.
-                        let kept = trial
-                            .limit_kept
-                            .iter()
-                            .find(|c| c.knob == change.knob)
-                            .map(|c| c.value)
-                            .or_else(|| {
-                                knobs
-                                    .iter()
-                                    .find(|k| k.spec.id == change.knob)
-                                    .map(|k| k.lkg)
-                            });
                         if kept.is_some_and(|kept| kept < change.value) {
                             softened.push((change.knob.clone(), change.value));
                         }
+                    } else if let Some(kept) = kept
+                        && factory.is_some_and(|f| kept < f)
+                    {
+                        // The core failed even at factory: what is kept of it
+                        // is not to be trusted either.
+                        kept_under_factory_trial.push((change.knob.clone(), kept));
                     }
                     continue;
                 }
@@ -282,7 +289,10 @@ impl Executor {
                     blameable_kept_named.push(entry);
                 }
             }
-            if blameable_trial_named || !blameable_kept_named.is_empty() {
+            if blameable_trial_named
+                || !blameable_kept_named.is_empty()
+                || !kept_under_factory_trial.is_empty()
+            {
                 let mut direct_failed = Vec::new();
                 let mut direct_interrupted = Vec::new();
                 for c in &trial.changes {
@@ -308,6 +318,9 @@ impl Executor {
                 for (knob, value) in softened {
                     // A margin's worth: one step would stay within it.
                     self.queue_owed_step_back(&knob, value, StepBackTarget::Margin);
+                }
+                for (knob, value) in kept_under_factory_trial {
+                    self.owe_step_back_with(&knob, value, outcome, StepBackTarget::Margin);
                 }
                 for (knob, value) in blameable_kept_named {
                     if !under_test.contains(&knob) {
@@ -441,12 +454,16 @@ impl Executor {
             if self.real_hardware && trial.limit_trial {
                 session.limit_crash_streak = 0;
             }
-            if trial
-                .changes
-                .iter()
-                .any(|c| c.knob.as_str() == GPU_POWER_LIMIT)
-                && session.gpu_power_return_failures < 2
-            {
+            // A lowering that passes says nothing about a raise.
+            if trial.changes.iter().any(|c| {
+                c.knob.as_str() == GPU_POWER_LIMIT
+                    && trial
+                        .base
+                        .get(&c.knob)
+                        .copied()
+                        .or_else(|| knobs.iter().find(|k| k.spec.id == c.knob).map(|k| k.lkg))
+                        .is_some_and(|kept| c.value > kept)
+            }) {
                 session.gpu_power_return_failures = 0;
             }
             for knob in &trial.done_after {

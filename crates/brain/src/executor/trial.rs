@@ -922,11 +922,7 @@ impl Executor {
             Some(Ok(errors)) if errors.is_empty() => true,
             // Not the doing of values that were never applied.
             Some(Ok(errors)) => {
-                self.end_trial(ConsultReason::ErrorEvent);
-                // As in a round of monitoring, whatever phase is open.
-                if self.take_up_errors(began, &errors, None).await {
-                    let _ = self.settle_step_backs().await;
-                }
+                self.end_before_apply(began, &errors).await;
                 false
             }
             Some(Err(e)) => {
@@ -937,17 +933,28 @@ impl Executor {
         }
     }
 
+    /// Ends the pending trial over `errors` found in a look that began at
+    /// `began`, before its values were applied.
+    async fn end_before_apply(&mut self, began: u64, errors: &[aituner_platform::KernelError]) {
+        self.end_trial(ConsultReason::ErrorEvent);
+        // As in a round of monitoring, whatever phase is open.
+        if self.take_up_errors(began, errors, None).await {
+            let _ = self.settle_step_backs().await;
+        }
+    }
+
     /// Waits for a knob of the pending trial, which is kept. A hardware
     /// error logged meanwhile ends it, as one found before the apply does.
     async fn wait_with_trial(&mut self) {
         let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
             return;
         };
+        let began = self.clock.now_unix_ms();
         let read = self.bench.errors_since(since);
         match self.inbox.unless_command(read).await {
             None => return,
             Some(Ok(errors)) if !errors.is_empty() => {
-                self.clear_to_apply().await;
+                self.end_before_apply(began, &errors).await;
                 return;
             }
             Some(Ok(_)) => {}

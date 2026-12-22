@@ -9,7 +9,6 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
 
-use super::model::Blocked;
 use super::plan::IdleWait;
 use super::trial::lowered_since_decided;
 use super::trial::{Attempt, loads_every_tuned_core};
@@ -351,7 +350,7 @@ impl Executor {
     /// Whether the trial that was put off is to be tested now whether or not
     /// the model can be asked.
     pub(super) fn test_now_goes_on(&self) -> bool {
-        self.test_now && self.deferred_waits()
+        self.test_now && self.deferred_waits() && self.deferred_missing.is_empty()
     }
 
     /// The Curve Optimizer cores that the deferred trial still owes use on,
@@ -396,11 +395,14 @@ impl Executor {
     }
 
     /// Whether a deferred trial is allowed to restart on its own right now
-    /// (a plan exists and no consultation reason takes priority).
+    /// (a plan exists, no consultation reason takes priority and every knob
+    /// of the trial is offered).
     pub(super) fn deferred_restart_allowed(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.plan.is_some() && s.pending_reasons.is_empty())
+        self.deferred_missing.is_empty()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.plan.is_some() && s.pending_reasons.is_empty())
     }
 
     /// Whether a deferred trial will actually restart on its own right now.
@@ -542,9 +544,10 @@ impl Executor {
             .and_then(|s| s.deferred_trial.as_ref())
             .map(|t| t.changes.clone())
             .unwrap_or_default();
-        if self.misses_knob(&changes, &knobs) {
-            let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
-            self.hold_for_model(blocked).await;
+        // Gone since the step looked: the trial is not ready after all.
+        let missing = self.missing_of(&changes, &knobs);
+        if !missing.is_empty() {
+            self.deferred_missing = missing;
             return Ok(());
         }
         let idle_test = idle_test_wanted(

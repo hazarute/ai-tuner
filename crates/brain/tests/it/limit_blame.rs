@@ -1540,14 +1540,14 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
         store.trials().unwrap()
     );
 
-    // 2) Pass on GPU power limit resets count to 0.
+    // 2) A passed raise of the GPU power limit resets count to 0.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
         Goal::PushLimits,
         TestMode::IdleOnly,
         seq,
         &[GPU_PWR],
-        &[(GPU_PWR, 180)],
+        &[(GPU_PWR, 210)],
         &[(GPU_PWR, 200)],
     );
     s.gpu_power_return_failures = 1;

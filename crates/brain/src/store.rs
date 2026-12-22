@@ -220,10 +220,14 @@ pub struct Session {
     /// row without a passed limit trial in between.
     #[serde(default)]
     pub limit_crash_streak: u32,
-    /// Limit trials are stopped until the user starts again because the
-    /// computer crashed with everything else at factory voltage settings.
+    /// Limit trials are stopped until the user starts again because they
+    /// failed repeatedly or one failed with every CPU voltage at factory.
     #[serde(default)]
     pub limit_trials_stopped: bool,
+    /// Failed limit trials that blamed no named core since the user started;
+    /// the third stops limit trials. No passed trial takes it back.
+    #[serde(default)]
+    pub limit_failures: u32,
     /// Failed raises of `gpu.power_limit_w` (crash, MCE, wrong computation,
     /// GPU error) without a passed trial of that knob in between.
     #[serde(default)]
@@ -289,6 +293,7 @@ impl Session {
             co_recheck_kept: Vec::new(),
             limit_crash_streak: 0,
             limit_trials_stopped: false,
+            limit_failures: 0,
             gpu_power_return_failures: 0,
             invalid_answers: 0,
             rejected_only_consults: 0,
@@ -1234,6 +1239,7 @@ mod tests {
             }],
             limit_crash_streak: 0,
             limit_trials_stopped: false,
+            limit_failures: 0,
             gpu_power_return_failures: 0,
             invalid_answers: 2,
             rejected_only_consults: 1,
@@ -2351,6 +2357,7 @@ mod tests {
         for name in [
             "limit_crash_streak",
             "limit_trials_stopped",
+            "limit_failures",
             "gpu_power_return_failures",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
@@ -2366,6 +2373,7 @@ mod tests {
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.limit_crash_streak, 0);
         assert!(!old.limit_trials_stopped);
+        assert_eq!(old.limit_failures, 0);
         assert_eq!(old.gpu_power_return_failures, 0);
         assert_eq!(old.owed_step_backs[0].target, StepBackTarget::OneStep);
         let t = old.trial.unwrap();

@@ -213,6 +213,9 @@ pub struct Executor {
     unsaved_pass: Option<(String, Option<i64>)>,
     /// Knobs of the current phase that are not currently offered by `hwd`.
     missing_knobs: Vec<KnobId>,
+    /// Knobs of the deferred trial that are not offered; it is not ready for
+    /// as long as there is one.
+    deferred_missing: Vec<KnobId>,
 }
 
 impl Executor {
@@ -253,7 +256,7 @@ impl Executor {
         let last_explain = session
             .as_ref()
             .filter(|s| s.limit_trials_stopped)
-            .map(|_| factory_crash_message(cfg.lang).to_owned());
+            .map(|_| limit_stop_message(cfg.lang).to_owned());
         let mut executor = Executor {
             hwd,
             providers,
@@ -283,6 +286,7 @@ impl Executor {
             last_explain,
             unsaved_pass: None,
             missing_knobs: Vec::new(),
+            deferred_missing: Vec::new(),
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),
@@ -355,6 +359,7 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.note_deferred_knobs().await;
         let Some(session) = &self.session else {
             return Ok(());
         };
@@ -496,19 +501,43 @@ impl Executor {
         }
     }
 
-    /// Whether a knob of `changes` is not offered on real hardware, in which
-    /// case the status is to name it: such a trial is kept until it is back.
-    fn misses_knob(&mut self, changes: &[KnobChange], offered: &[KnobState]) -> bool {
-        let missing: Vec<KnobId> = changes
+    /// The knobs of `changes` that are not offered on real hardware. A trial
+    /// with such a knob is kept until it is back.
+    fn missing_of(&self, changes: &[KnobChange], offered: &[KnobState]) -> Vec<KnobId> {
+        changes
             .iter()
-            .filter(|c| !offered.iter().any(|k| k.spec.id == c.knob))
+            .filter(|c| self.real_hardware && !offered.iter().any(|k| k.spec.id == c.knob))
             .map(|c| c.knob.clone())
-            .collect();
-        let misses = self.real_hardware && !missing.is_empty();
+            .collect()
+    }
+
+    /// Whether a knob of `changes` is missing, in which case the status is to
+    /// name it.
+    fn misses_knob(&mut self, changes: &[KnobChange], offered: &[KnobState]) -> bool {
+        let missing = self.missing_of(changes, offered);
+        let misses = !missing.is_empty();
         if misses {
             self.missing_knobs = missing;
         }
         misses
+    }
+
+    /// Notes which knobs a deferred trial waits for. Knobs that cannot be
+    /// read now leave what was known.
+    async fn note_deferred_knobs(&mut self) {
+        let changes = self
+            .session
+            .as_ref()
+            .filter(|_| self.real_hardware && self.deferred_waits())
+            .and_then(|s| s.deferred_trial.as_ref())
+            .map(|t| t.changes.clone());
+        let Some(changes) = changes else {
+            self.deferred_missing.clear();
+            return;
+        };
+        if let Ok(knobs) = self.hwd.knobs().await {
+            self.deferred_missing = self.missing_of(&changes, &knobs);
+        }
     }
 
     async fn wait(&mut self, blocked: Blocked) {
@@ -554,11 +583,19 @@ impl Executor {
         });
         // A trial that waits for a knob also does so once every phase is done.
         let waits_for_knob = waiting == Some(WaitReason::KnobNotOffered);
-        let missing_knobs = if stage == Stage::Stopped || (phase_id.is_none() && !waits_for_knob) {
-            Vec::new()
-        } else {
-            self.missing_knobs.clone()
-        };
+        let mut missing_knobs =
+            if stage == Stage::Stopped || (phase_id.is_none() && !waits_for_knob) {
+                Vec::new()
+            } else {
+                self.missing_knobs.clone()
+            };
+        if stage != Stage::Stopped {
+            for knob in &self.deferred_missing {
+                if !missing_knobs.contains(knob) {
+                    missing_knobs.push(knob.clone());
+                }
+            }
+        }
         let status = BrainStatus {
             stage,
             goal: session.map(|s| s.goal),
@@ -680,22 +717,27 @@ impl Executor {
         self.record_trials(&direct_failed, outcome);
         self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
         self.record_other_changes(trial, knobs, outcome);
+        let failures = self.session.as_mut().map_or(0, |session| {
+            session.limit_failures = session.limit_failures.saturating_add(1);
+            session.limit_failures
+        });
         let kept_still_active = trial.limit_kept.iter().any(|k| {
             match trial.changes.iter().find(|c| c.knob == k.knob) {
                 Some(tc) => is_off_factory(trial, tc),
                 None => true,
             }
         });
-        if !kept_still_active && !trial_off_factory {
-            // With a fan or GPU value off factory under test the failure is
-            // not one at factory settings.
-            if other_value_off_factory(trial, knobs, outcome) {
-                return;
-            }
+        let nothing_to_step_back = !kept_still_active && !trial_off_factory;
+        // With a fan or GPU value off factory under test the failure is not
+        // one at factory settings.
+        let at_factory = nothing_to_step_back && !other_value_off_factory(trial, knobs, outcome);
+        if at_factory || failures >= MAX_LIMIT_FAILURES {
             if let Some(session) = &mut self.session {
                 session.limit_trials_stopped = true;
             }
-            self.last_explain = Some(factory_crash_message(self.cfg.lang).to_owned());
+            self.last_explain = Some(limit_stop_message(self.cfg.lang).to_owned());
+        }
+        if nothing_to_step_back {
             return;
         }
         let target = {
@@ -775,13 +817,16 @@ impl Executor {
 
 pub(super) const GPU_POWER_LIMIT: &str = "gpu.power_limit_w";
 
-pub(super) fn factory_crash_message(lang: Lang) -> &'static str {
+/// How many failed limit trials stop further ones, whatever each of them held.
+const MAX_LIMIT_FAILURES: u32 = 3;
+
+pub(super) fn limit_stop_message(lang: Lang) -> &'static str {
     match lang {
         Lang::Tr => {
-            "sınır denemeleri durduruldu: bilgisayar fabrika gerilim ayarlarında çöktü, donanım hatası verdi ya da yanlış hesap yaptı; yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı); yeniden başlatana kadar izin verilmez"
         }
         Lang::En => {
-            "limit trials stopped: the computer crashed, raised a machine check or computed wrongly at factory voltage settings; start again to allow them"
+            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly); start again to allow them"
         }
     }
 }
@@ -823,8 +868,8 @@ fn failed_other_value(
 
 /// Whether the trial holds a value of another module than the CPU that is off
 /// factory and is recorded as failed. Only such a value counts: it is barred,
-/// while a kept one, or one on its way back to factory, can come again, and
-/// crashes would go on for ever without the stop.
+/// while a kept one, or one on its way back to factory, says nothing about
+/// what made the trial fail.
 fn other_value_off_factory(
     trial: &PendingTrial,
     knobs: &[KnobState],

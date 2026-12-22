@@ -463,7 +463,10 @@ impl Executor {
     /// Why the brain waits when it is for use: a trial that was put off waits
     /// to be tried again, which says more than a consultation that waits.
     pub(super) fn use_wait_reason(&self) -> Option<WaitReason> {
-        if self.deferred_waits() {
+        if self.deferred_waits() && !self.deferred_missing.is_empty() {
+            // No amount of use helps: the knob has to come back first.
+            Some(WaitReason::KnobNotOffered)
+        } else if self.deferred_waits() {
             Some(WaitReason::TrialNeedsUse)
         } else if self.held_for_use() {
             Some(WaitReason::NotEnoughUse)

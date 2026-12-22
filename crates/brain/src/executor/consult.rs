@@ -352,6 +352,11 @@ impl Executor {
                 .collect();
         changes.retain(|c| !braked.contains(c));
         done_after.retain(|k| !braked.iter().any(|c| &c.knob == k));
+        // What is kept already has nothing to try: a trial of it would pass
+        // and have the model asked again at once, for ever.
+        if changes.iter().all(|c| lkg_of(c) == Some(c.value)) {
+            changes.clear();
+        }
         // A trial that was put off stays until the model decides otherwise:
         // by proposing a trial (also by finishing a knob at a value that is
         // not kept yet), finishing its knob or revising the plan. A session

@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
-    AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, Rejected, TrialOutcome,
+    AiError, BoxFuture, CompletionRequest, ConsultReason, Purpose, RejectReason, Rejected,
+    TrialOutcome,
 };
 use aituner_brain::{
-    BenchRun, Clock, Command, ExecOutcome, Executor, ExecutorParts, HistoryStore, IdleGate,
-    ManualClock, PaceSetting, PendingTrial, Session, SocketHwdClient,
+    BenchError, BenchRun, CancelToken, Clock, Command, ExecOutcome, Executor, ExecutorParts,
+    HistoryStore, IdleGate, ManualClock, Observation, PaceSetting, PendingTrial, Session,
+    SocketHwdClient, TestBench,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{EventKind, Goal, KnobChange, Stage, TestMode, WaitReason};
@@ -826,6 +828,19 @@ async fn sim_trial(
     base: &[(&str, i32)],
     errors: Vec<KernelError>,
 ) -> (usize, Vec<Rejected>) {
+    sim_trial_with(dir, hwd, store, changes, base, errors, |_| {}).await
+}
+
+/// [`sim_trial`] with the daemon's answers changed by `prepare`.
+async fn sim_trial_with(
+    dir: &std::path::Path,
+    hwd: &SimHwd,
+    store: &HistoryStore,
+    changes: &[(&str, i32)],
+    base: &[(&str, i32)],
+    errors: Vec<KernelError>,
+    prepare: fn(&CountingHwd),
+) -> (usize, Vec<Rejected>) {
     let mut s = store.load_session().unwrap().unwrap_or_else(|| {
         let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
         s.plan = Some(plan_with(
@@ -859,6 +874,7 @@ async fn sim_trial(
     let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
         &hwd.socket,
     ))));
+    prepare(&client);
     let clock = Arc::new(ManualClock::new(START_MS));
     let gate = IdleGate::new(
         Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
@@ -1241,4 +1257,389 @@ async fn crash_with_a_fan_value_raised_part_of_the_way_stops_limit_trials() {
         env.trials()
     );
     assert!(env.session().limit_trials_stopped);
+}
+
+// An answer that proposes only what is already kept.
+
+async fn consults_over_a_day(model: fn(&CompletionRequest) -> Result<String, AiError>) -> usize {
+    let env = RealEnv::new(EN, model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let co0 = co(0);
+    keep_real_step(&hwd, &[(&co0, -5)]).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[&co0], ALL_CORE).await;
+    s.pending_reasons = vec![ConsultReason::PhaseStart];
+    env.store().save_session(&s).unwrap();
+    let h = env.spawn(client(&hwd), bench(&hwd, &env));
+    let end = START_MS + 24 * 3_600_000;
+    let day = async {
+        while env.clock.now_unix_ms() < end {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let consults = env.consults.clone();
+    tokio::time::timeout(Duration::from_secs(120), day)
+        .await
+        .expect("a day passes");
+    let count = consults.lock().unwrap().len();
+    h.close().await;
+    count
+}
+
+fn kept_value_model(req: &CompletionRequest) -> Result<String, AiError> {
+    if req.purpose == Purpose::Decision {
+        return Ok(decision_json(&[(&co(0), -5)], &[], "again"));
+    }
+    good_model(req)
+}
+
+#[tokio::test]
+async fn a_model_that_proposes_the_kept_value_is_asked_at_the_usual_pace() {
+    let usual = consults_over_a_day(waiting_model).await;
+    let kept = consults_over_a_day(kept_value_model).await;
+    // Simulated time may be a little past the day when it is read.
+    assert!(kept <= usual + 1, "{kept} consultations, usually {usual}");
+}
+
+// A deferred trial of a knob that is not offered holds up nothing else.
+
+/// Normal use with core 0 kept at -10 and a deferred trial of a fan this
+/// computer does not offer.
+async fn deferred_fan_scene(phase_index: usize, deferred: bool) -> (RealEnv, RealHwd, Session) {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10)]).await;
+    let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT], ALL_CORE).await;
+    s.phase_index = phase_index;
+    if deferred {
+        s.deferred_trial = Some(pending(&[(FAN, 100)], &[(FAN, 150)]));
+    }
+    (env, hwd, s)
+}
+
+#[tokio::test]
+async fn the_retest_runs_while_a_deferred_trial_misses_its_knob() {
+    let (env, hwd, mut s) = deferred_fan_scene(1, true).await;
+    s.co_recheck = true;
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    let runs = bench.clone();
+    let mut h = env.spawn(client(&hwd), bench);
+    wait_for(|| !env.session().co_recheck).await;
+    let status = until(&mut h, |s| !s.missing_knobs.is_empty()).await;
+    h.close().await;
+    assert!(!runs.runs().is_empty());
+    assert_eq!(status.missing_knobs, [id(FAN)]);
+    assert_eq!(
+        env.session().deferred_trial.map(|t| t.changes),
+        Some(vec![change(FAN, 100)])
+    );
+}
+
+async fn consults_in_six_hours(deferred: bool) -> usize {
+    let (env, hwd, s) = deferred_fan_scene(0, deferred).await;
+    env.store().save_session(&s).unwrap();
+    let h = env.spawn(client(&hwd), bench(&hwd, &env));
+    pass_time(&h, Duration::from_secs(6 * 3600)).await;
+    let count = env.consults().len();
+    h.close().await;
+    assert_eq!(env.session().deferred_trial.is_some(), deferred);
+    count
+}
+
+#[tokio::test]
+async fn an_open_phase_goes_on_while_a_deferred_trial_misses_its_knob() {
+    let without = consults_in_six_hours(false).await;
+    let with = consults_in_six_hours(true).await;
+    assert!(without > 0);
+    assert!(
+        with.abs_diff(without) <= 1,
+        "{with} with it, {without} without"
+    );
+}
+
+// The GPU power brake and a lowering that passes.
+
+#[tokio::test]
+async fn a_passed_lowering_does_not_reset_the_gpu_brake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hwd, store) = sim_gpu_scene(dir.path()).await;
+    let trial = async |value: i32, base: i32, fails: bool| {
+        let errors = if fails {
+            vec![mce(START_MS + 1000, None)]
+        } else {
+            Vec::new()
+        };
+        sim_trial(
+            dir.path(),
+            &hwd,
+            &store,
+            &[(GPU_PWR, value)],
+            &[(GPU_PWR, base)],
+            errors,
+        )
+        .await
+        .0
+    };
+    assert_eq!(trial(285, 200, true).await, 1);
+    assert_eq!(trial(199, 200, false).await, 1);
+    assert_eq!(trial(285, 199, true).await, 1);
+    assert_eq!(trial(198, 199, false).await, 1);
+    assert_eq!(trial(285, 198, true).await, 0, "the third raise is refused");
+}
+
+// A named core that failed with its trial value at factory.
+
+async fn named_core_at_factory_in_the_trial(fault: RunFault) {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let co0 = co(0);
+    keep_real_step(&hwd, &[(&co0, -5)]).await;
+    keep_real_step(&hwd, &[(&co0, -10), (REAL_PPT, 90)]).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT, &co0], ALL_CORE).await;
+    s.trial = Some(pending(
+        &[(REAL_PPT, 1000), (&co0, 0)],
+        &[(REAL_PPT, 90), (&co0, -10)],
+    ));
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    bench.fault_at(0, fault);
+    let h = env.spawn(client(&hwd), bench);
+    wait_for(|| !env.trials().is_empty() && env.session().owed_step_backs.is_empty()).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    h.close().await;
+    // A margin's worth back from the kept value.
+    assert_eq!(real_lkg(&hwd, &co0).await, -7);
+    assert!(!env.session().limit_trials_stopped);
+    // Factory itself is not barred.
+    assert!(
+        env.trials()
+            .iter()
+            .all(|t| t.knob != id(&co0) || t.value != 0 || t.outcome == TrialOutcome::Interrupted),
+        "{:?}",
+        env.trials()
+    );
+}
+
+#[tokio::test]
+async fn a_core_at_factory_named_by_a_machine_check_leaves_its_kept_value() {
+    named_core_at_factory_in_the_trial(RunFault::Kernel(mce(START_MS + 1000, Some(0)))).await;
+}
+
+#[tokio::test]
+async fn a_core_at_factory_named_by_a_mismatch_leaves_its_kept_value() {
+    named_core_at_factory_in_the_trial(RunFault::Mismatch {
+        count: 1,
+        cpus: vec![8],
+    })
+    .await;
+}
+
+// Guards of the wait for a missing knob.
+
+#[tokio::test]
+async fn knob_that_goes_away_just_before_the_apply_keeps_the_trial() {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let co0 = co(0);
+    keep_real_step(&hwd, &[(&co0, -5)]).await;
+    // A step toward stability in normal use is applied without a wait for
+    // the user.
+    let mut s = open_session(&hwd, TestMode::NormalUse, &[&co0], ALL_CORE).await;
+    s.trial = Some(pending(&[(&co0, -3)], &[(&co0, -5)]));
+    env.store().save_session(&s).unwrap();
+    let client = client(&hwd);
+    let weak = Arc::downgrade(&client);
+    client.on_call(
+        "status",
+        Box::new(move || {
+            // The status asked for after the knobs were read the first time
+            // is the one right before the apply.
+            if let Some(client) = weak.upgrade()
+                && client.count("knobs") > 0
+            {
+                client.hide_co_knobs(true);
+            }
+        }),
+    );
+    let mut h = env.spawn(client.clone(), bench(&hwd, &env));
+    until(&mut h, waits_for_co0).await;
+    h.close().await;
+    assert_eq!(applies(&client), 0);
+    assert!(env.session().pending_rejections.is_empty());
+    assert_eq!(
+        waiting_trial(&env.session()),
+        Some(vec![change(&co(0), -3)])
+    );
+}
+
+#[tokio::test]
+async fn the_simulator_does_not_wait_for_a_missing_knob() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hwd, store) = sim_gpu_scene(dir.path()).await;
+    let (applied, _) = sim_trial_with(
+        dir.path(),
+        &hwd,
+        &store,
+        &[(&co(0), -3)],
+        &[(&co(0), -5)],
+        Vec::new(),
+        |client| client.hide_co_knobs(true),
+    )
+    .await;
+    // The trial is over, however the daemon takes it.
+    assert!(applied <= 1);
+}
+
+// A hardware error while a pending trial waits.
+
+/// A bench whose kernel log cannot be read again once it has told of an
+/// error.
+struct OnceBench {
+    inner: RealBench,
+    told: bool,
+}
+
+impl TestBench for OnceBench {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        self.inner.run(run, cancel)
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        Box::pin(async move {
+            if self.told {
+                return Err(BenchError::ZeroSampling);
+            }
+            let found = self.inner.errors_since(since_unix_ms).await?;
+            self.told = !found.is_empty();
+            Ok(found)
+        })
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        self.inner.boot_id()
+    }
+}
+
+#[tokio::test]
+async fn an_error_read_while_a_trial_waits_is_taken_up_without_a_second_read() {
+    let w = missing_co_scene(false, 0).await;
+    // Core 1 is offered and kept off factory: the error names it.
+    keep_real_step(&w.hwd, &[(&co(1), -5)]).await;
+    w.client.hide_co_knobs(false);
+    w.client.hide_knob(&co(0));
+    let (tx, _) = watch::channel(empty_status());
+    let exec = Executor::new(ExecutorParts {
+        hwd: w.client.clone(),
+        providers: provider_source(w.env.provider.clone()),
+        bench: Box::new(OnceBench {
+            inner: w.bench.clone(),
+            told: false,
+        }),
+        store: w.env.store(),
+        clock: w.env.clock.clone(),
+        gate: Some(IdleGate::new(
+            Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
+            Arc::new(FakeAwake::default()),
+        )),
+        cfg: cfg_for(EN),
+        status: tx,
+        cores: cores(),
+        pace: Arc::new(PaceSetting::open(w.env.dir.path())),
+        cpu_use: None,
+    });
+    let mut h = crate::support::spawn_executor(exec, w.env.clock.clone());
+    until(&mut h, |s| s.waiting == Some(WaitReason::KnobNotOffered)).await;
+    w.bench
+        .push_error(mce(w.env.clock.now_unix_ms() + 60_000, Some(1)));
+    wait_for(|| w.env.session().trial.is_none()).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    h.close().await;
+    assert!(
+        w.env
+            .trials()
+            .iter()
+            .any(|t| t.knob == real_co_id(1) && t.outcome == TrialOutcome::Mce),
+        "{:?}",
+        w.env.trials()
+    );
+}
+
+/// The stop has two causes and, after a restart, only the flag is known.
+#[tokio::test]
+async fn the_stop_is_told_with_both_of_its_causes() {
+    for (lang, repeated, factory) in [
+        (EN, "repeated failures", "CPU's factory voltage settings"),
+        (
+            aituner_ai::Lang::Tr,
+            "birkaç kez",
+            "işlemcinin fabrika gerilim ayarlarında",
+        ),
+    ] {
+        let env = RealEnv::new(lang, waiting_model);
+        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
+        s.limit_trials_stopped = true;
+        env.store().save_session(&s).unwrap();
+        let mut h = env.spawn(client(&hwd), bench(&hwd, &env));
+        let status = until(&mut h, |s| s.limit_trials_stopped).await;
+        h.close().await;
+        let told = status.last_explain.unwrap_or_default();
+        assert!(told.contains(repeated) && told.contains(factory), "{told}");
+    }
+}
+
+// The count of failed limit trials.
+
+#[tokio::test]
+async fn the_third_failure_still_steps_the_kept_value_back() {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let co0 = co(0);
+    keep_real_step(&hwd, &[(&co0, -5)]).await;
+    keep_real_step(&hwd, &[(&co0, -10), (REAL_PPT, 90)]).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
+    s.limit_failures = 2;
+    s.trial = Some(pending(&[(REAL_PPT, 1000)], &[(REAL_PPT, 90)]));
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    bench.fault_at(
+        0,
+        RunFault::Mismatch {
+            count: 1,
+            cpus: Vec::new(),
+        },
+    );
+    let h = env.spawn(client(&hwd), bench);
+    wait_for(|| !env.trials().is_empty() && env.session().owed_step_backs.is_empty()).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    h.close().await;
+    assert!(env.session().limit_trials_stopped);
+    assert_eq!(real_lkg(&hwd, &co0).await, -7);
+}
+
+#[tokio::test]
+async fn a_start_sets_the_count_of_failures_back() {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
+    s.limit_failures = 3;
+    s.limit_trials_stopped = true;
+    env.store().save_session(&s).unwrap();
+    let h = env.spawn(client(&hwd), bench(&hwd, &env));
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    wait_for(|| env.session().limit_failures == 0).await;
+    h.close().await;
+    assert!(!env.session().limit_trials_stopped);
 }

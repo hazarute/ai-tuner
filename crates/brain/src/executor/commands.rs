@@ -44,6 +44,7 @@ impl Executor {
         // No test of ours runs any more, with or without the lock.
         self.lock_given_up = false;
         self.missing_knobs.clear();
+        self.deferred_missing.clear();
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
         self.revert_trial_candidate().await;
@@ -67,6 +68,7 @@ impl Executor {
         self.idle_proven.clear();
         self.lock_given_up = false;
         self.missing_knobs.clear();
+        self.deferred_missing.clear();
         self.use_meter.forget();
         let previous = self.session.take();
         // Unreadable knobs leave the plan to be checked by the reconciliation.
@@ -95,6 +97,7 @@ impl Executor {
         session.idle_consults = 0;
         session.limit_crash_streak = 0;
         session.limit_trials_stopped = false;
+        session.limit_failures = 0;
         session.gpu_power_return_failures = 0;
         session.waiting = None;
         if was_limit_stopped {

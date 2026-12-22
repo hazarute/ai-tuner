@@ -137,8 +137,8 @@ pub struct BrainStatus {
     /// been back at the computer and leaves it.
     #[serde(default)]
     pub idle_test_after_return: bool,
-    /// Limit trials are stopped until the user starts again because the
-    /// computer crashed while everything else was at factory voltage
+    /// Limit trials are stopped until the user starts again because they
+    /// failed repeatedly or one failed at the CPU's factory voltage
     /// settings.
     #[serde(default)]
     pub limit_trials_stopped: bool,

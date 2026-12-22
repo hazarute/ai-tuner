@@ -29,7 +29,7 @@ fn instructions(
     deferred_idle_test: Option<DeferredIdleTest>,
 ) -> String {
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming an off-factory core, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between); such a failure with everything else at factory, and no fan or GPU value under test moved off factory, stops limit trials until the user starts again and rejects them with `limit_trials_stopped`.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming a core whose trial or kept value is off `factory`, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between). Limit trials stop at once on such a failure with every CPU voltage value at factory, unless a fan or GPU value of that trial failed off `factory` (a fan or GPU value that is merely kept changes nothing). The third such failure since the user started also stops them, whatever it held and whatever passed in between. Stopped limit trials are rejected with `limit_trials_stopped` until the user starts again.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
     } else {
         ""
     };
@@ -1084,7 +1084,15 @@ mod tests {
                 ("After two failed trials", false),
                 ("that raised `gpu.power_limit_w` above its `lkg`", false),
                 ("whatever else it changes", true),
-                ("such a failure with everything else at factory", true),
+                (
+                    "such a failure with every CPU voltage value at factory",
+                    true,
+                ),
+                ("The third such failure since the user started", true),
+                (
+                    "a fan or GPU value that is merely kept changes nothing",
+                    true,
+                ),
                 ("a limit whose saved value is not offered", true),
                 ("a crash while that re-test is due", true),
                 ("A trial of a knob that is not offered is kept", true),

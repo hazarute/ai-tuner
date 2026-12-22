@@ -197,8 +197,8 @@ pub enum RejectReason {
     /// and the value would put it back above what is kept now.
     LoweredSinceDecided,
     /// On real hardware: limit trials were stopped until the user starts
-    /// again because a limit trial crashed, raised a machine check or computed
-    /// wrongly at factory voltage settings.
+    /// again, because they failed repeatedly or one failed at the CPU's
+    /// factory voltage settings.
     LimitTrialsStopped,
     /// Raising `gpu.power_limit_w` failed twice without a passed trial of
     /// that knob in between; further raises are stopped until the user starts

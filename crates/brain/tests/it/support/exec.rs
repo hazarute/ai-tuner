@@ -102,6 +102,7 @@ pub struct CountingHwd {
     renamed_boost: Mutex<Option<&'static str>>,
     boost_factory: Mutex<Option<i32>>,
     co_hidden: Mutex<bool>,
+    hidden_knob: Mutex<Option<String>>,
     lkg_stable_in: Mutex<Option<u64>>,
     injected_events: Mutex<Vec<EventKind>>,
 }
@@ -119,6 +120,7 @@ impl CountingHwd {
             renamed_boost: Mutex::default(),
             boost_factory: Mutex::default(),
             co_hidden: Mutex::default(),
+            hidden_knob: Mutex::default(),
             lkg_stable_in: Mutex::default(),
             injected_events: Mutex::default(),
         }
@@ -158,6 +160,11 @@ impl CountingHwd {
     /// a boot without its driver does, or puts them back.
     pub fn hide_co_knobs(&self, hidden: bool) {
         *self.co_hidden.lock().unwrap() = hidden;
+    }
+
+    /// Leaves one knob out of the list the daemon gives.
+    pub fn hide_knob(&self, knob: &str) {
+        *self.hidden_knob.lock().unwrap() = Some(knob.to_owned());
     }
 
     pub fn pretend_ryzen_boost(&self) {
@@ -258,6 +265,9 @@ impl HwdClient for CountingHwd {
     fn knobs(&self) -> BoxFuture<'_, Result<Vec<KnobState>, HwdError>> {
         Box::pin(async move {
             let mut knobs = self.call("knobs", self.inner.knobs()).await?;
+            if let Some(hidden) = self.hidden_knob.lock().unwrap().as_deref() {
+                knobs.retain(|k| k.spec.id.as_str() != hidden);
+            }
             if let Some(factory) = *self.boost_factory.lock().unwrap() {
                 for knob in &mut knobs {
                     if knob.spec.id.as_str() == "cpu.boost_override_mhz" {
