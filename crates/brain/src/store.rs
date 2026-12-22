@@ -9,15 +9,22 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use aituner_ai::check::{DecisionReview, Rejected};
-use aituner_ai::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord, WindowSummary};
+use aituner_ai::context::{
+    ConsultReason, EventBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
+};
 use aituner_ai::{CallFailure, CallRecord};
 use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Version 2 keeps the verdicts of the model exam; version 1 did not.
-const SCHEMA_VERSION: i64 = 2;
+use crate::executor::is_ceiling;
+
+/// Version 3 keeps what a trial measured. Version 2 added the verdicts of the
+/// model exam to version 1.
+const SCHEMA_VERSION: i64 = 3;
+/// The last version without measurements.
+const UNMEASURED_VERSION: i64 = 2;
 /// The oldest version that is carried over to the current one.
 const FIRST_VERSION: i64 = 1;
 /// Name of the database inside the data directory.
@@ -60,7 +67,8 @@ CREATE TABLE trials (
     goal TEXT NOT NULL,
     knob TEXT NOT NULL,
     value INTEGER NOT NULL,
-    outcome TEXT NOT NULL
+    outcome TEXT NOT NULL,
+    measured TEXT
 );
 CREATE TABLE windows (
     id INTEGER PRIMARY KEY,
@@ -556,6 +564,11 @@ impl HistoryStore {
             }
             FIRST_VERSION => {
                 carry_over_from_first(&tx)?;
+                add_measurements(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            UNMEASURED_VERSION => {
+                add_measurements(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -765,14 +778,19 @@ impl HistoryStore {
 
     pub fn record_trial(&self, trial: &TrialRecord) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO trials (at_ms, goal, knob, value, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 db_ms(trial.at_unix_ms),
                 wire_name(&trial.goal)?,
                 trial.knob.as_str(),
                 trial.value,
                 wire_name(&trial.outcome)?,
+                trial
+                    .measured
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         Ok(())
@@ -780,9 +798,10 @@ impl HistoryStore {
 
     /// All trials, oldest first.
     pub fn trials(&self) -> Result<Vec<TrialRecord>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT at_ms, goal, knob, value, outcome FROM trials ORDER BY at_ms, id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT at_ms, goal, knob, value, outcome, measured FROM trials
+             ORDER BY at_ms, id",
+        )?;
         let mut rows = statement.query([])?;
         let mut trials = Vec::new();
         while let Some(row) = rows.next()? {
@@ -792,22 +811,28 @@ impl HistoryStore {
                 knob: from_wire_name(row.get(2)?)?,
                 value: row.get(3)?,
                 outcome: from_wire_name(row.get(4)?)?,
+                measured: row
+                    .get::<_, Option<String>>(5)?
+                    .map(|json| serde_json::from_str::<Measured>(&json))
+                    .transpose()?,
             });
         }
         Ok(trials)
     }
 
-    /// One trial for each knob value, newest first, at most `limit`. A value
-    /// that ever failed is shown by its newest failure.
+    /// One trial for each knob value, newest first, at most `limit`: the
+    /// newest one, except that a failure is shown until a later one, and
+    /// that a failed or measured result is not hidden by a row that tells
+    /// nothing. A limit that crashed and passed since is shown as passed.
     pub fn history_for_prompt(&self, limit: usize) -> Result<Vec<TrialRecord>, StoreError> {
         // The position in `trials` orders the rows in time.
         let mut chosen: BTreeMap<(KnobId, i32), (usize, TrialRecord)> = BTreeMap::new();
         for (position, trial) in self.trials()?.into_iter().enumerate() {
             let key = (trial.knob.clone(), trial.value);
-            let hides_failure = chosen
+            let hides = chosen
                 .get(&key)
-                .is_some_and(|(_, kept)| is_failure(kept.outcome) && !is_failure(trial.outcome));
-            if !hides_failure {
+                .is_some_and(|(_, kept)| !replaces(&trial, kept));
+            if !hides {
                 chosen.insert(key, (position, trial));
             }
         }
@@ -963,6 +988,29 @@ fn is_failure(outcome: TrialOutcome) -> bool {
     )
 }
 
+/// Whether `new` takes the place of the older `kept` result of the same knob
+/// value in the history shown to the model.
+fn replaces(new: &TrialRecord, kept: &TrialRecord) -> bool {
+    use TrialOutcome::*;
+    if is_failure(new.outcome) {
+        return true;
+    }
+    if is_failure(kept.outcome) {
+        // A crash of a limit is outlived by a later pass.
+        return kept.outcome == Crashed && new.outcome == Passed && is_ceiling(&new.knob);
+    }
+    let tells_nothing = matches!(new.outcome, Untested | Interrupted | Rejected)
+        || (new.outcome == Passed && new.measured.is_none());
+    let measured = kept.measured.is_some() || kept.outcome == TooSlow;
+    !(measured && tells_nothing)
+}
+
+/// What version 3 added to the tables of version 2.
+fn add_measurements(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("ALTER TABLE trials ADD COLUMN measured TEXT")?;
+    Ok(())
+}
+
 /// SQLite integers are signed.
 fn db_ms(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
@@ -1032,6 +1080,7 @@ mod tests {
             value,
             outcome,
             at_unix_ms: at,
+            measured: None,
         }
     }
 
@@ -1407,6 +1456,7 @@ mod tests {
             plan_revision: Some(plan),
             explain: "why".into(),
             next_consult_minutes: Some(999),
+            max_slowdown_pct: Some(20),
         };
         let review = DecisionReview {
             accepted: vec![change],
@@ -1461,6 +1511,157 @@ mod tests {
         ];
         assert_eq!(store.history_for_prompt(200).unwrap(), all);
         assert_eq!(store.history_for_prompt(2).unwrap(), all[..2]);
+    }
+
+    fn ppt() -> KnobId {
+        KnobId::try_from("cpu.ppt_w").unwrap()
+    }
+
+    fn measurement(slowdown_pct: i32) -> Measured {
+        Measured {
+            slowdown_pct,
+            accepted_pct: 8,
+            limits: BTreeMap::from([(ppt(), 90)]),
+            co: BTreeMap::from([(knob(0), -10)]),
+            factory: BTreeMap::from([(ppt(), 162), (knob(0), 0)]),
+            package_w: Some(88),
+            max_temp_c: None,
+        }
+    }
+
+    /// Records `rows` of one value of `knob` in order and returns the row the
+    /// history shows for it, as its position in `rows`.
+    fn shown(knob: &KnobId, rows: &[(TrialOutcome, Option<i32>)]) -> usize {
+        let store = store();
+        let records: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, &(outcome, slowdown))| TrialRecord {
+                knob: knob.clone(),
+                measured: slowdown.map(measurement),
+                ..trial(0, 90, outcome, at as u64)
+            })
+            .collect();
+        for record in &records {
+            store.record_trial(record).unwrap();
+        }
+        let history = store.history_for_prompt(10).unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        // Each row was written at its position.
+        usize::try_from(history[0].at_unix_ms).unwrap()
+    }
+
+    #[test]
+    fn a_measured_result_is_not_hidden_by_rows_without_evidence() {
+        use TrialOutcome::*;
+        for knob in [ppt(), knob(0)] {
+            for later in [Untested, Interrupted, Rejected] {
+                for (first, slowdown) in [(Passed, Some(2)), (TooSlow, Some(12)), (TooSlow, None)] {
+                    assert_eq!(
+                        shown(&knob, &[(first, slowdown), (later, None)]),
+                        0,
+                        "{knob:?} {first:?} {slowdown:?} then {later:?}"
+                    );
+                }
+                for failure in [Mce, NvidiaXid, ComputeMismatch, Crashed, Overheated] {
+                    assert_eq!(shown(&knob, &[(failure, None), (later, None)]), 0);
+                }
+                // A pass nobody measured is no such result.
+                assert_eq!(shown(&knob, &[(Passed, None), (later, None)]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_without_a_measurement_does_not_replace_a_measured_result() {
+        use TrialOutcome::*;
+        for (first, slowdown) in [(Passed, Some(2)), (TooSlow, Some(12))] {
+            assert_eq!(shown(&ppt(), &[(first, slowdown), (Passed, None)]), 0);
+        }
+    }
+
+    #[test]
+    fn a_newer_measured_or_failed_result_replaces_a_measured_one() {
+        use TrialOutcome::*;
+        for (first, second) in [
+            ((Passed, Some(2)), (TooSlow, Some(12))),
+            ((TooSlow, Some(12)), (Passed, Some(2))),
+            ((Passed, Some(2)), (Passed, Some(4))),
+            ((Passed, Some(2)), (Crashed, None)),
+            ((TooSlow, Some(12)), (Mce, None)),
+        ] {
+            assert_eq!(shown(&ppt(), &[first, second]), 1, "{first:?} {second:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_pass_replaces_a_crash_of_a_limit_knob_only() {
+        use TrialOutcome::*;
+        let boost = KnobId::try_from("cpu.boost_limit_mhz").unwrap();
+        for limit in [ppt(), boost] {
+            assert_eq!(shown(&limit, &[(Crashed, None), (Passed, None)]), 1);
+            assert_eq!(shown(&limit, &[(Crashed, None), (Passed, Some(2))]), 1);
+            // What tells nothing does not bring back the crash, nor hide
+            // that the value passed since.
+            assert_eq!(
+                shown(&limit, &[(Crashed, None), (Passed, None), (Untested, None)]),
+                2
+            );
+            assert_eq!(
+                shown(
+                    &limit,
+                    &[(Crashed, None), (Passed, Some(2)), (Untested, None)]
+                ),
+                1
+            );
+            // Only a crash, and only a pass.
+            for failure in [Mce, NvidiaXid, ComputeMismatch, Overheated] {
+                assert_eq!(shown(&limit, &[(failure, None), (Passed, None)]), 0);
+            }
+            assert_eq!(shown(&limit, &[(Crashed, None), (TooSlow, Some(12))]), 0);
+        }
+        let gpu = KnobId::try_from("gpu.power_limit_w").unwrap();
+        for other in [knob(0), gpu] {
+            assert_eq!(shown(&other, &[(Crashed, None), (Passed, Some(2))]), 0);
+        }
+    }
+
+    #[test]
+    fn a_later_pass_does_not_take_a_crash_out_of_the_failure_points() {
+        let store = store();
+        for (value, outcome, at) in [
+            (90, TrialOutcome::Crashed, 1),
+            (90, TrialOutcome::Passed, 2),
+            (80, TrialOutcome::TooSlow, 3),
+        ] {
+            store
+                .record_trial(&TrialRecord {
+                    knob: ppt(),
+                    ..trial(0, value, outcome, at)
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.failure_points().unwrap(),
+            BTreeMap::from([(ppt(), vec![90])])
+        );
+    }
+
+    #[test]
+    fn a_measurement_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let record = TrialRecord {
+            knob: ppt(),
+            measured: Some(measurement(-1)),
+            ..trial(0, 90, TrialOutcome::Passed, DEC_8)
+        };
+        HistoryStore::open(&path)
+            .unwrap()
+            .record_trial(&record)
+            .unwrap();
+        let reopened = HistoryStore::open(&path).unwrap();
+        assert_eq!(reopened.trials().unwrap(), vec![record]);
     }
 
     #[test]
@@ -1538,8 +1739,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_2() {
-        assert_eq!(version(&store().conn), 2);
+    fn schema_version_is_3() {
+        assert_eq!(version(&store().conn), 3);
     }
 
     fn version(conn: &Connection) -> i64 {
@@ -1553,13 +1754,13 @@ mod tests {
         let path = dir.path().join("history.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 3")
+            .execute_batch("PRAGMA user_version = 4")
             .unwrap();
         assert!(matches!(
             HistoryStore::open(&path),
-            Err(StoreError::Version(3))
+            Err(StoreError::Version(4))
         ));
-        assert_eq!(version(&Connection::open(&path).unwrap()), 3);
+        assert_eq!(version(&Connection::open(&path).unwrap()), 4);
     }
 
     /// The tables of a database made before the exam verdicts were kept and
@@ -1614,9 +1815,18 @@ mod tests {
 
         let store = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&store.conn), 2);
+        assert_eq!(version(&store.conn), 3);
         // What was there is still there.
         assert_eq!(store.trials().unwrap().len(), 1);
+        assert_eq!(store.trials().unwrap()[0].measured, None);
+        // And a measurement can now be kept.
+        store
+            .record_trial(&TrialRecord {
+                measured: Some(measurement(2)),
+                ..trial(0, -6, TrialOutcome::Passed, NOW)
+            })
+            .unwrap();
+        assert_eq!(store.trials().unwrap()[1].measured, Some(measurement(2)));
         assert_eq!(store.calls_on_day(1_796_688_600_000).unwrap(), 1);
         // A failed call can now be stored with its kind.
         store
@@ -1638,11 +1848,11 @@ mod tests {
         assert!(store.is_qualified("openrouter", "m").unwrap());
         drop(store);
 
-        // Opened again, it is a v2 database and is left as it is.
+        // Opened again, it is a current database and is left as it is.
         let again = HistoryStore::open(&path).unwrap();
-        assert_eq!(version(&again.conn), 2);
+        assert_eq!(version(&again.conn), 3);
         assert!(again.is_qualified("openrouter", "m").unwrap());
-        assert_eq!(again.trials().unwrap().len(), 1);
+        assert_eq!(again.trials().unwrap().len(), 2);
     }
 
     #[test]
@@ -1658,7 +1868,7 @@ mod tests {
 
         let store = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&store.conn), 2);
+        assert_eq!(version(&store.conn), 3);
         store
             .record_call("openrouter", &failed_call(CallFailure::Timeout), NOW)
             .unwrap();
@@ -1669,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_database_is_opened_as_it_is() {
+    fn a_current_database_is_opened_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.db");
         let first = HistoryStore::open(&path).unwrap();
@@ -1680,8 +1890,78 @@ mod tests {
 
         let second = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&second.conn), 2);
+        assert_eq!(version(&second.conn), 3);
         assert!(second.is_qualified("groq", "m").unwrap());
+    }
+
+    /// The tables of a version 2 database, holding one trial and one verdict.
+    fn old_v2() -> String {
+        OLD_V1
+            .replace("ok INTEGER NOT NULL", "ok INTEGER NOT NULL, failure TEXT")
+            .replace(
+                "response_text TEXT NOT NULL,",
+                "response_text TEXT NOT NULL, http_status INTEGER,",
+            )
+            .replace(
+                "PRAGMA user_version = 1;",
+                &format!(
+                    "{QUALIFICATIONS}
+                     INSERT INTO qualifications (at_ms, provider, model, passed, summary)
+                         VALUES (1796688600000, 'groq', 'm', 1, 'passed');
+                     PRAGMA user_version = 2;"
+                ),
+            )
+    }
+
+    #[test]
+    fn a_v2_database_is_migrated_and_keeps_its_rows() {
+        let (_dir, path) = old_database(&old_v2());
+
+        let store = HistoryStore::open(&path).unwrap();
+
+        assert_eq!(version(&store.conn), 3);
+        assert!(store.is_qualified("groq", "m").unwrap());
+        let old = store.trials().unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!((old[0].value, old[0].measured.clone()), (-5, None));
+        let record = TrialRecord {
+            measured: Some(measurement(2)),
+            ..trial(0, -6, TrialOutcome::Passed, NOW)
+        };
+        store.record_trial(&record).unwrap();
+        assert_eq!(store.trials().unwrap()[1], record);
+    }
+
+    #[test]
+    fn a_migration_that_fails_changes_nothing() {
+        // The last step has no table to work on, after the earlier ones ran.
+        let (before, rest) = OLD_V1.split_once("CREATE TABLE trials").unwrap();
+        let (_, after) = rest.split_once("CREATE TABLE windows").unwrap();
+        let after = after
+            .split_once("INSERT INTO trials")
+            .map(|(tables, _)| tables)
+            .unwrap();
+        let (_dir, path) = old_database(&format!(
+            "{before}CREATE TABLE windows{after}PRAGMA user_version = 1;"
+        ));
+
+        assert!(matches!(
+            HistoryStore::open(&path),
+            Err(StoreError::Sqlite(_))
+        ));
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(version(&conn), 1);
+        let added: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM pragma_table_info('llm_calls')
+                         WHERE name IN ('failure', 'http_status'))
+                      + (SELECT COUNT(*) FROM sqlite_master WHERE name = 'qualifications')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(added, 0);
     }
 
     const NOW: u64 = 1_796_688_600_000;

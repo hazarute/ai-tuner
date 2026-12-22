@@ -132,6 +132,8 @@ pub enum TrialOutcome {
     /// enough while the value was on, so there is no evidence for or against
     /// it. It is no failure; the value may be proposed again.
     Untested,
+    /// Stable, but slower than accepted. It is no failure.
+    TooSlow,
 }
 
 /// One tried knob value and its result.
@@ -142,6 +144,33 @@ pub struct TrialRecord {
     pub value: i32,
     pub outcome: TrialOutcome,
     pub at_unix_ms: u64,
+    /// What the value cost, where that was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Measured>,
+}
+
+/// The performance measured for a trial, and what it was measured under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measured {
+    /// Loss against the reference in percent; negative if faster.
+    pub slowdown_pct: i32,
+    pub accepted_pct: u32,
+    /// All limit knobs during the measurement.
+    pub limits: BTreeMap<KnobId, i32>,
+    /// All curve optimizer knobs during the measurement.
+    pub co: BTreeMap<KnobId, i32>,
+    /// The factory values of both.
+    pub factory: BTreeMap<KnobId, i32>,
+    pub package_w: Option<i32>,
+    pub max_temp_c: Option<i32>,
+}
+
+impl Measured {
+    /// Whether the factory values of the limit and curve optimizer knobs are
+    /// still those the measurement was taken with.
+    pub fn is_valid_for(&self, factory: &BTreeMap<KnobId, i32>) -> bool {
+        self.factory == *factory
+    }
 }
 
 /// An [`EventKind`] without the fields that must not leave the machine.
@@ -389,6 +418,7 @@ pub enum ConsultReason {
     Monitoring,
     Rejected,
     Interrupted,
+    TrialTooSlow,
 }
 
 /// What the model gets when asked for the next decision.
@@ -450,6 +480,44 @@ mod tests {
 
     fn brief(event: EventKind) -> Value {
         serde_json::to_value(EventBrief::from(&event)).unwrap()
+    }
+
+    #[test]
+    fn a_measurement_is_valid_only_under_the_factory_values_it_was_taken_with() {
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+        let factory = BTreeMap::from([(ppt.clone(), 162), (knob(), 0)]);
+        let measured = Measured {
+            slowdown_pct: 2,
+            accepted_pct: 3,
+            limits: BTreeMap::from([(ppt.clone(), 120)]),
+            co: BTreeMap::from([(knob(), -10)]),
+            factory: factory.clone(),
+            package_w: None,
+            max_temp_c: None,
+        };
+        assert!(measured.is_valid_for(&factory));
+        let mut changed = factory.clone();
+        changed.insert(ppt.clone(), 142);
+        assert!(!measured.is_valid_for(&changed));
+        let mut fewer = factory.clone();
+        fewer.remove(&ppt);
+        assert!(!measured.is_valid_for(&fewer));
+    }
+
+    #[test]
+    fn a_trial_record_saved_before_measurements_loads_without_one() {
+        let record: TrialRecord = serde_json::from_value(json!({
+            "goal": "cool_quiet",
+            "knob": "cpu.co.core0",
+            "value": -5,
+            "outcome": "passed",
+            "at_unix_ms": 1
+        }))
+        .unwrap();
+        assert_eq!(record.measured, None);
+        // And the model is not sent an empty field.
+        let value = serde_json::to_value(&record).unwrap();
+        assert!(value.get("measured").is_none(), "{value}");
     }
 
     #[test]

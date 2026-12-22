@@ -1,7 +1,7 @@
 //! Checks of parsed plans and decisions against the knobs and limit rules.
 //!
-//! Nothing is clamped: a value that breaks a rule is refused with the reason,
-//! so the reason can be told to the model.
+//! No knob value is clamped: one that breaks a rule is refused with the
+//! reason, so the reason can be told to the model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +23,21 @@ pub(crate) const MAX_TRIAL_MINUTES: u32 = 480;
 
 /// The boost ceiling knob, as the real module and the simulator name it.
 pub const BOOST_KNOBS: &[&str] = &["cpu.boost_limit_mhz", "cpu.boost_override_mhz"];
+
+/// Performance loss in percent that a lowered limit may cost when the model
+/// has no say. An estimate until measured on real hardware.
+pub const SLOWDOWN_ALLOWANCE_PCT: u32 = 3;
+
+/// The loss accepted under `goal`, given the model's `asked`. Only
+/// `cool_quiet` lets the model widen it.
+pub fn accepted_slowdown(goal: Goal, asked: Option<u32>) -> u32 {
+    match goal {
+        Goal::CoolQuiet => asked
+            .unwrap_or(SLOWDOWN_ALLOWANCE_PCT)
+            .clamp(SLOWDOWN_ALLOWANCE_PCT, 100),
+        Goal::CoolPerformance | Goal::PushLimits => SLOWDOWN_ALLOWANCE_PCT,
+    }
+}
 
 /// What decides, besides the limit rules, whether a knob may be moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -716,6 +731,7 @@ mod tests {
             plan_revision: None,
             explain: "x".into(),
             next_consult_minutes: None,
+            max_slowdown_pct: None,
         }
     }
 
@@ -1098,6 +1114,31 @@ mod tests {
         assert_eq!(r.done, d.mark_done);
         assert!(r.rejected.is_empty());
         assert_eq!(r.next_consult_minutes, Some(45));
+    }
+
+    #[test]
+    fn only_cool_quiet_lets_the_model_widen_the_accepted_slowdown() {
+        assert_eq!(SLOWDOWN_ALLOWANCE_PCT, 3);
+        for (asked, quiet) in [
+            (None, 3),
+            (Some(0), 3),
+            (Some(2), 3),
+            (Some(3), 3),
+            (Some(4), 4),
+            (Some(20), 20),
+            (Some(100), 100),
+            (Some(101), 100),
+            (Some(u32::MAX), 100),
+        ] {
+            assert_eq!(
+                accepted_slowdown(Goal::CoolQuiet, asked),
+                quiet,
+                "{asked:?}"
+            );
+            for goal in [Goal::CoolPerformance, Goal::PushLimits] {
+                assert_eq!(accepted_slowdown(goal, asked), 3, "{goal:?} {asked:?}");
+            }
+        }
     }
 
     #[test]

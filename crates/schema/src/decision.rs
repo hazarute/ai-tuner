@@ -1,5 +1,8 @@
 //! Decision document the model returns after a consultation.
 
+use std::fmt;
+
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::KnobId;
@@ -22,6 +25,70 @@ pub struct Decision {
     pub explain: String,
     #[serde(default)]
     pub next_consult_minutes: Option<u32>,
+    /// Performance loss in percent the model accepts for a lowered limit.
+    #[serde(
+        default,
+        deserialize_with = "tolerant_pct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_slowdown_pct: Option<u32>,
+}
+
+/// Reads a percentage from a number or a numeric string, rounded down.
+/// Anything else counts as left out, so it never spoils the answer.
+fn tolerant_pct<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    deserializer.deserialize_any(Pct)
+}
+
+struct Pct;
+
+impl Pct {
+    fn of(value: f64) -> Option<u32> {
+        // The cast rounds down and stops at `u32::MAX`.
+        (value.is_finite() && value >= 0.0).then_some(value as u32)
+    }
+}
+
+impl<'de> Visitor<'de> for Pct {
+    type Value = Option<u32>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a percentage")
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Self::of(value as f64))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Self::of(value as f64))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(Self::of(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value.trim().parse().ok().and_then(Self::of))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
 }
 
 /// Declares a knob finished at its final value.

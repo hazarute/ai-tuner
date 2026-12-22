@@ -531,12 +531,51 @@ mod tests {
             value: -5,
             outcome: TrialOutcome::Untested,
             at_unix_ms: 1,
+            measured: None,
         }];
         let value = serde_json::to_value(&context).unwrap();
         assert_eq!(value["deferred_trial"][0]["value"], -5);
         assert_eq!(value["history"][0]["outcome"], "untested");
         let back: ConsultContext = serde_json::from_value(value).unwrap();
         assert_eq!(back.deferred_trial, context.deferred_trial);
+    }
+
+    #[test]
+    fn a_measured_result_goes_out_in_the_history() {
+        let ppt = KnobId::try_from("cpu.ppt_w").unwrap();
+        let mut context = consult_context();
+        context.reasons = vec![ConsultReason::TrialTooSlow];
+        context.history = vec![TrialRecord {
+            goal: Goal::CoolQuiet,
+            knob: ppt.clone(),
+            value: 90,
+            outcome: TrialOutcome::TooSlow,
+            at_unix_ms: 1,
+            measured: Some(crate::context::Measured {
+                slowdown_pct: 12,
+                accepted_pct: 8,
+                limits: [(ppt.clone(), 90)].into(),
+                co: [(knob(), -10)].into(),
+                factory: [(ppt, 162), (knob(), 0)].into(),
+                package_w: Some(88),
+                max_temp_c: Some(71),
+            }),
+        }];
+        let value = embedded(&consult_messages(Lang::En, &context));
+        assert_eq!(value["reasons"][0], "trial_too_slow");
+        assert_eq!(value["history"][0]["outcome"], "too_slow");
+        assert_eq!(
+            value["history"][0]["measured"],
+            serde_json::json!({
+                "slowdown_pct": 12,
+                "accepted_pct": 8,
+                "limits": {"cpu.ppt_w": 90},
+                "co": {"cpu.co.core0": -10},
+                "factory": {"cpu.co.core0": 0, "cpu.ppt_w": 162},
+                "package_w": 88,
+                "max_temp_c": 71
+            })
+        );
     }
 
     #[test]
@@ -772,6 +811,8 @@ mod tests {
             plan_revision: Some(plan.clone()),
             explain: "e".into(),
             next_consult_minutes: Some(30),
+            // No prompt text asks for it yet.
+            max_slowdown_pct: None,
         }
     }
 
@@ -800,7 +841,8 @@ mod tests {
             Interrupted => Some(SteppedBack),
             SteppedBack => Some(Overheated),
             Overheated => Some(Untested),
-            Untested => None,
+            Untested => Some(TooSlow),
+            TooSlow => None,
         })
     }
 

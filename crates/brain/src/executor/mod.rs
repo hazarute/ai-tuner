@@ -620,6 +620,7 @@ impl Executor {
                 value: change.value,
                 outcome,
                 at_unix_ms,
+                measured: None,
             });
         }
     }
@@ -824,7 +825,7 @@ pub(super) fn is_brake_reason(reason: &RejectReason) -> bool {
 
 /// Whether `id` is a power, boost or temperature ceiling of the CPU: any of
 /// its knobs but a curve-optimizer one.
-fn is_ceiling(id: &KnobId) -> bool {
+pub(crate) fn is_ceiling(id: &KnobId) -> bool {
     aituner_schema::limits::is_cpu_limit(id)
 }
 

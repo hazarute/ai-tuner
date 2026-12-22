@@ -132,6 +132,43 @@ mod tests {
     }
 
     #[test]
+    fn max_slowdown_pct_is_read_tolerantly() {
+        let answer = |field: &str| {
+            parse_decision(&format!(
+                r#"{{"schema":"aituner.decision/1","explain":"ok"{field}}}"#
+            ))
+            .map(|d| (d.explain, d.max_slowdown_pct))
+        };
+        let ok = |pct| Ok(("ok".to_string(), pct));
+        assert_eq!(answer(""), ok(None));
+        for (value, expected) in [
+            ("20", Some(20)),
+            (r#""20""#, Some(20)),
+            ("20.9", Some(20)),
+            (r#"" 20.9 ""#, Some(20)),
+            ("0", Some(0)),
+            // Too large to hold is still "very large", not "left out".
+            ("1e20", Some(u32::MAX)),
+            ("null", None),
+            (r#""abc""#, None),
+            ("-1", None),
+            ("-0.5", None),
+            (r#""-3""#, None),
+            (r#""NaN""#, None),
+            (r#""inf""#, None),
+            ("true", None),
+            ("[20]", None),
+            (r#"{"pct":20}"#, None),
+        ] {
+            assert_eq!(
+                answer(&format!(r#","max_slowdown_pct":{value}"#)),
+                ok(expected),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn no_json_is_error() {
         assert_eq!(parse_plan("nothing here"), Err(AnswerError::NoJson));
     }

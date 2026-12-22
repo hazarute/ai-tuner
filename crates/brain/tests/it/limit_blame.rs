@@ -1074,6 +1074,7 @@ async fn to_factory_respects_barred_factory_and_keeps_safer_co() {
             value: -2,
             outcome: TrialOutcome::Mce,
             at_unix_ms: START_MS,
+            measured: None,
         })
         .unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;

@@ -586,6 +586,7 @@ async fn known_failure_blocks_trial_before_apply() {
             value: -20,
             outcome: TrialOutcome::Mce,
             at_unix_ms: START_MS,
+            measured: None,
         })
         .unwrap();
     let hwd_calls = counting(&hwd);
