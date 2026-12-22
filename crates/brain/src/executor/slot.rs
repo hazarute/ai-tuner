@@ -3,12 +3,12 @@
 //! While it runs it is the pending trial like any other; what cuts it without
 //! saying anything about its values puts it back.
 
-use aituner_ai::{RejectReason, Rejected, TrialOutcome, is_boost_knob};
+use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome, is_boost_knob};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
 use super::trial_use::base_of;
-use super::{Executor, has_urgent_reason, is_ceiling, is_limit_trial};
+use super::{Executor, add_reason, has_urgent_reason, is_ceiling, is_limit_trial};
 use crate::store::{PendingTrial, Session};
 
 /// What stands between a waiting limit trial and its start.
@@ -102,13 +102,17 @@ impl Executor {
     }
 
     /// Takes the running limit trial off and lets it wait again. Its values
-    /// are neither recorded nor blamed here.
-    pub(super) fn return_to_slot(&mut self) {
+    /// are neither recorded nor blamed here. `false` where no limit trial of
+    /// the slot is pending, and nothing is changed.
+    pub(super) fn return_to_slot(&mut self) -> bool {
+        if !self.running_limit_trial() {
+            return false;
+        }
         let Some(session) = &mut self.session else {
-            return;
+            return false;
         };
         let Some(mut trial) = session.take_trial() else {
-            return;
+            return false;
         };
         trial.applied_ms = None;
         trial.applied_boot = None;
@@ -119,6 +123,32 @@ impl Executor {
         trial.retests_co = false;
         // The slot is empty for as long as its trial runs.
         session.load_trial.get_or_insert(trial);
+        true
+    }
+
+    /// Cuts the pending trial short over something that is not its own doing
+    /// and that the model is to hear of: a limit trial of the slot waits
+    /// again, any other ends.
+    pub(super) fn cut_trial(&mut self, reason: ConsultReason) {
+        if !self.return_to_slot() {
+            self.end_trial(reason);
+        } else if let Some(session) = &mut self.session {
+            add_reason(&mut session.pending_reasons, reason);
+        }
+    }
+
+    /// An attempt of the limit trial could not be carried out: it waits again
+    /// and is not repeated at once, and after a few in a row not before the
+    /// user has been seen or asks for the test.
+    pub(super) fn break_limit_trial(&mut self, reason: ConsultReason, for_good: bool) {
+        self.return_to_slot();
+        self.slot_backoff = true;
+        self.test_now = false;
+        if for_good {
+            self.slot_held = true;
+        } else if let Some(session) = &mut self.session {
+            add_reason(&mut session.pending_reasons, reason);
+        }
     }
 
     /// Drops the waiting trial where it may not be run any more.

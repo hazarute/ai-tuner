@@ -10,16 +10,18 @@ use aituner_ai::{
     TrialOutcome,
 };
 use aituner_brain::{
-    Clock, Executor, ExecutorParts, IdleGate, PaceSetting, PendingTrial, Session, SocketHwdClient,
+    Clock, Command, Executor, ExecutorParts, IdleGate, Interrupt, PaceSetting, PendingTrial,
+    Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{Goal, KnobChange, KnobId, TestMode};
+use aituner_schema::{EventKind, Goal, KnobChange, KnobId, TestMode};
 use tokio::sync::watch;
 
 use crate::executor::{START_MS, cores, good_model};
 use crate::limit_blame::*;
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, REAL_PPT, REAL_TDC, RealBench, RealHwd,
+    RunFault,
 };
 
 pub(crate) const EN: aituner_ai::Lang = aituner_ai::Lang::En;
@@ -127,6 +129,10 @@ impl Scene {
 
     pub(crate) fn away(&self) {
         self.user.set(IDLE);
+    }
+
+    pub(crate) fn back(&self) {
+        self.user.set(Activity::Active);
     }
 
     pub(crate) fn applies(&self) -> usize {
@@ -553,4 +559,256 @@ async fn a_plan_without_a_knob_that_is_not_offered_drops_the_waiting_trial() {
     wait_for(|| scene.waiting().is_none()).await;
     h.close().await;
     assert_eq!(phase_knobs(&scene), [vec![id(REAL_TDC)]]);
+}
+
+// A running limit trial that is cut by something that says nothing about its
+// values waits again.
+
+const AWAY_AT_ONCE: Duration = Duration::from_secs(60);
+
+/// A scene with `PPT 900` waiting for the user to leave.
+async fn waiting_ppt(mode: TestMode) -> (Scene, ExecHarness) {
+    let scene = Scene::new(mode, &[REAL_PPT], vec![propose(&[(REAL_PPT, 900)])]).await;
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    (scene, h)
+}
+
+/// The first run under load is cut as `fault` says, after `act`.
+fn cut_first_load(scene: &Scene, fault: RunFault, mut act: impl FnMut() + Send + 'static) {
+    let mut fault = Some(fault);
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        let fault = fault.take_if(|_| run.load);
+        if fault.is_some() {
+            act();
+        }
+        fault
+    }));
+}
+
+#[tokio::test]
+async fn a_user_who_returns_sends_the_trial_back_to_wait() {
+    for mode in BOTH_MODES {
+        let (scene, h) = waiting_ppt(mode).await;
+        let user = scene.user.clone();
+        cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), move || {
+            user.set(Activity::Active)
+        });
+        scene.away();
+        wait_for(|| scene.outcomes(REAL_PPT, 900) == [TrialOutcome::Interrupted]).await;
+        pass_time(&h, 8 * HOUR).await;
+        assert_eq!(scene.applies(), 1, "{mode:?}");
+        assert_eq!(scene.waiting().unwrap().interruptions, 1, "{mode:?}");
+        assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+        scene.away();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        assert_eq!(scene.applies(), 2, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_third_return_ends_the_limit_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let user = scene.user.clone();
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        run.load.then(|| {
+            user.set(Activity::Active);
+            RunFault::Cut(Interrupt::UserReturned)
+        })
+    }));
+    for n in 1..=3 {
+        scene.away();
+        wait_for(|| scene.outcomes(REAL_PPT, 900).len() == n).await;
+    }
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.waiting(), None);
+    assert!(scene.env.session().trial.is_none());
+    assert_eq!(scene.applies(), 3);
+}
+
+#[tokio::test]
+async fn a_stop_keeps_the_running_limit_trial_waiting_until_the_next_start() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    // Taken by the hook, or the channel would never close.
+    let mut commands = Some(h.commands.clone());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if let Some(commands) = commands.take_if(|_| run.load) {
+            commands.try_send(Command::Stop).unwrap();
+        }
+    }));
+    scene.away();
+    wait_for(|| scene.env.session().user_stopped).await;
+    wait_for(|| scene.waiting().is_some()).await;
+    assert_eq!(scene.applies(), 1);
+    assert!(!scene.passed(REAL_PPT, 900));
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_restart_of_the_brain_keeps_the_waiting_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    h.close().await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(scene.applies(), 0);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_brain_that_ends_under_a_limit_trial_starts_it_again() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let brain = h.task.abort_handle();
+    let mut once = Some(());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && once.take().is_some() {
+            brain.abort();
+        }
+    }));
+    scene.away();
+    wait_for(|| h.task.is_finished()).await;
+    scene.back();
+    assert_eq!(scene.applies(), 1);
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(scene.applies(), 1, "not applied over the user");
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    assert!(!scene.passed(REAL_PPT, 900), "nothing passes unmeasured");
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 2);
+}
+
+fn foreign_error(at_unix_ms: u64) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms,
+        line: "mce".into(),
+        cpu: None,
+    }
+}
+
+#[tokio::test]
+async fn an_event_of_the_daemon_that_is_not_the_trials_own_sends_it_back() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let client = scene.client.clone();
+    let mut once = Some(());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && once.take().is_some() {
+            client.inject_event(EventKind::KernelErrorsInPreviousBoot {
+                mce: 1,
+                nvidia_xid: 0,
+                samples: Vec::new(),
+            });
+        }
+    }));
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 2);
+    assert!(
+        scene
+            .env
+            .consults()
+            .iter()
+            .any(|c| c.reasons.contains(&ConsultReason::ErrorEvent))
+    );
+}
+
+#[tokio::test]
+async fn an_error_found_before_the_apply_is_told_first() {
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], Vec::new()).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.load_trial = Some(PendingTrial {
+        limit_trial: true,
+        ..saved_limit_trial()
+    });
+    // Logged since the last look, which the look before the apply finds.
+    session.last_check_ms = START_MS - 100;
+    scene.save(&session);
+    scene.bench.push_error(foreign_error(START_MS - 10));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 1);
+    let first = &scene.env.consults()[0];
+    assert_eq!(first.reasons, [ConsultReason::ErrorEvent]);
+}
+
+#[tokio::test]
+async fn a_thermal_trip_under_the_limit_trial_is_its_own() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let client = scene.client.clone();
+    let mut once = Some(());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && once.take().is_some() {
+            client.inject_event(EventKind::ThermalTrip {
+                metric: "cpu.temp_c".parse().unwrap(),
+                value_c: 99.0,
+                limit_c: 95.0,
+                cooling: std::collections::BTreeMap::new(),
+            });
+        }
+    }));
+    scene.away();
+    wait_for(|| scene.applies() == 1).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.waiting(), None);
+    assert_eq!(scene.applies(), 1);
+}
+
+#[tokio::test]
+async fn a_bench_that_always_fails_is_not_tried_again_and_again() {
+    for mode in BOTH_MODES {
+        let (scene, h) = waiting_ppt(mode).await;
+        scene.bench.on_fault(Box::new(|_, run, _| {
+            run.load.then(|| RunFault::Error("no bench".into()))
+        }));
+        scene.away();
+        pass_time(&h, 8 * HOUR).await;
+        assert_eq!(scene.applies(), 3, "{mode:?}");
+        assert!(scene.env.consults().len() <= 3, "{mode:?}");
+        assert!(scene.waiting().is_some(), "{mode:?}");
+        // The user was there: one more attempt.
+        scene.back();
+        pass_time(&h, AWAY_AT_ONCE).await;
+        scene.away();
+        pass_time(&h, 8 * HOUR).await;
+        assert_eq!(scene.applies(), 4, "{mode:?}");
+        assert!(scene.env.consults().len() <= 3, "{mode:?}");
+        // And one for a request.
+        h.send(Command::TestNow).await;
+        wait_for(|| scene.applies() == 5).await;
+        pass_time(&h, 8 * HOUR).await;
+        h.close().await;
+        assert_eq!(scene.applies(), 5, "{mode:?}");
+        assert!(scene.waiting().is_some(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_that_takes_the_candidate_back_leaves_the_trial_waiting() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    cut_first_load(&scene, RunFault::Cut(Interrupt::HwdReverted), || ());
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 2);
+    assert_eq!(
+        scene.outcomes(REAL_PPT, 900),
+        [TrialOutcome::Interrupted, TrialOutcome::Passed]
+    );
 }

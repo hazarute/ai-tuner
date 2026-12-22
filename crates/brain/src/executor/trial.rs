@@ -973,7 +973,7 @@ impl Executor {
     /// Ends the pending trial over `errors` found in a look that began at
     /// `began`, before its values were applied.
     async fn end_before_apply(&mut self, began: u64, errors: &[aituner_platform::KernelError]) {
-        self.end_trial(ConsultReason::ErrorEvent);
+        self.cut_trial(ConsultReason::ErrorEvent);
         // As in a round of monitoring, whatever phase is open.
         if self.take_up_errors(began, errors, None).await {
             let _ = self.settle_step_backs().await;
@@ -1172,10 +1172,14 @@ impl Executor {
                 NotApplied::Settled
             }
             HwdError::Api(ApiError::Stopped) => {
+                if !self.return_to_slot()
+                    && let Some(session) = &mut self.session
+                {
+                    session.take_trial();
+                }
                 if let Some(session) = &mut self.session {
                     session.user_stopped = true;
                     session.factory_reset_seen = true;
-                    session.take_trial();
                 }
                 NotApplied::Settled
             }
@@ -1299,7 +1303,9 @@ impl Executor {
     /// is no longer asked at once.
     pub(super) fn break_trial(&mut self, reason: ConsultReason) {
         self.broken_trials = self.broken_trials.saturating_add(1);
-        if self.broken_trials < MAX_BROKEN_TRIALS {
+        if self.running_limit_trial() {
+            self.break_limit_trial(reason, self.broken_trials >= MAX_BROKEN_TRIALS);
+        } else if self.broken_trials < MAX_BROKEN_TRIALS {
             self.end_trial(reason);
         } else if let Some(session) = &mut self.session {
             session.take_trial();
@@ -1319,7 +1325,7 @@ impl Executor {
         pending.interruptions = pending.interruptions.saturating_add(1);
         if pending.interruptions >= MAX_INTERRUPTIONS {
             self.end_trial(ConsultReason::Interrupted);
-        } else {
+        } else if !self.return_to_slot() {
             self.retire_attempt();
         }
         self.revert_trial_candidate().await;

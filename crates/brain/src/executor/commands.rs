@@ -19,6 +19,8 @@ impl Executor {
     }
 
     async fn stop(&mut self) {
+        // A running limit trial waits for the next start.
+        self.return_to_slot();
         let Some(session) = &mut self.session else {
             return;
         };

@@ -384,7 +384,15 @@ impl Executor {
                     }
                 }
                 self.note_verdict(event.candidate_id.as_deref());
-                self.forget_trial();
+                // A limit trial whose candidate crashed is over; a crash of
+                // another is none of its doing.
+                if matching_trial.is_some()
+                    && let Some(session) = &mut self.session
+                {
+                    session.take_trial();
+                } else {
+                    self.forget_trial();
+                }
                 Some(ConsultReason::Crash)
             }
             EventKind::UncleanBootAtLkg { .. } => {
@@ -525,14 +533,35 @@ impl Executor {
         }
     }
 
+    /// The pending trial is gone with no verdict of its own here; a limit
+    /// trial of the slot waits again.
     fn forget_trial(&mut self) {
-        if let Some(session) = &mut self.session {
+        if !self.return_to_slot()
+            && let Some(session) = &mut self.session
+        {
             session.take_trial();
         }
     }
 
-    /// Ends the pending trial, recording its values with `outcome`.
+    /// Ends the pending trial, recording its values with `outcome`. A limit
+    /// trial of the slot waits again instead, unless it was on the hardware
+    /// for what ends it: an interruption is not its own doing.
     fn drop_trial(&mut self, outcome: TrialOutcome) {
+        let cut = self
+            .session
+            .as_ref()
+            .and_then(|s| s.trial.as_ref())
+            .filter(|t| self.is_slot_trial(t))
+            .filter(|t| outcome == TrialOutcome::Interrupted || t.applied_ms.is_none())
+            .cloned();
+        if let Some(trial) = cut {
+            if trial.applied_ms.is_some() {
+                self.record_trials(&trial.changes, outcome);
+                self.note_verdict(trial.candidate_id.as_deref());
+            }
+            self.return_to_slot();
+            return;
+        }
         if let Some(trial) = self.session.as_mut().and_then(|s| s.take_trial()) {
             self.record_trials(&trial.changes, outcome);
             self.note_verdict(trial.candidate_id.as_deref());

@@ -135,9 +135,20 @@ impl Executor {
             let thermal = events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
+            let asleep = events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::CandidateReverted {
+                        reason: RevertReason::Sleep
+                    }
+                )
+            });
             if thermal {
                 self.record_trials(&trial.changes, TrialOutcome::Thermal);
                 self.end_trial(ConsultReason::Thermal);
+            } else if asleep && self.return_to_slot() {
+                // The computer slept under a limit trial: nothing was learnt
+                // and nobody is asked.
             } else {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
                 // A daemon that keeps taking the candidate back would have
@@ -149,7 +160,21 @@ impl Executor {
         let demanding = events.iter().any(|e| {
             e.kind.is_mandatory_consult() && !matches!(e.kind, EventKind::GoalChanged { .. })
         });
-        if demanding {
+        // A limit trial whose own run saw nothing is not judged by an event
+        // of the daemon that says nothing about its values.
+        let foreign = demanding
+            && self.running_limit_trial()
+            && seen.mismatches == 0
+            && seen.kernel_errors.is_empty()
+            && !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
+        if foreign {
+            if self.clear_of_errors(on).await {
+                self.return_to_slot();
+            }
+            false
+        } else if demanding {
             let began = self.clock.now_unix_ms();
             if self.clear_of_errors(on).await {
                 self.fail_trial(
@@ -194,9 +219,19 @@ impl Executor {
         let Some(session) = &mut self.session else {
             return false;
         };
-        let goes_on = !crashed && session.plan.is_some();
+        let planned = session.plan.is_some();
+        let goes_on = !crashed && planned;
         session.trial = Some(trial.clone());
-        if !goes_on {
+        // A crash of its own candidate, or a plan that is gone, ends it; a
+        // limit trial waits again after any other.
+        let own_crash = events.iter().any(|e| {
+            matches!(e.kind, EventKind::CandidateCrashed { .. })
+                && (e.candidate_id.is_none() || e.candidate_id == trial.candidate_id)
+        });
+        if !goes_on
+            && (own_crash || !planned || !self.return_to_slot())
+            && let Some(session) = &mut self.session
+        {
             session.take_trial();
         }
         goes_on

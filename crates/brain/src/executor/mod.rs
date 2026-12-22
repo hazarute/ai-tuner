@@ -355,7 +355,9 @@ impl Executor {
     }
 
     async fn stay_stopped(&mut self) {
-        if let Some(session) = &mut self.session {
+        if !self.return_to_slot()
+            && let Some(session) = &mut self.session
+        {
             session.take_trial();
         }
         self.missing_knobs.clear();
