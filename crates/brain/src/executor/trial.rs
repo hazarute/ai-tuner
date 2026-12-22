@@ -706,9 +706,9 @@ impl Executor {
             // stable, which the daemon asks for too.
             let steps_up = trial.changes.iter().any(|change| {
                 is_boost_knob(&change.knob)
-                    && knobs
-                        .iter()
-                        .any(|k| k.spec.id == change.knob && change.value > k.factory.max(k.lkg))
+                    && knobs.iter().any(|k| {
+                        k.spec.id == change.knob && raises_boost(k.factory, k.lkg, change.value)
+                    })
             });
             if steps_up && let Some(left) = status.lkg_stable_in_s {
                 drop(hold);

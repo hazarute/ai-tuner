@@ -493,15 +493,15 @@ async fn boost_kept_at_factory_by_hand_does_not_stop_the_climb() {
     assert!(!rig.session().boost_plateau);
 }
 
-/// A step decided at 25 toward `value`, after which boost was lowered to
+/// A step decided at `base` toward `value`, after which boost was lowered to
 /// `by_hand` and kept, on real hardware with factory 50.
-async fn lowered_by_hand_and_kept(value: i32, by_hand: i32) -> Real {
+async fn lowered_by_hand_and_kept(base: i32, value: i32, by_hand: i32) -> Real {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
     push_goal(&hwd).await;
-    keep_boost(&hwd, 25).await;
+    keep_boost(&hwd, base).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut session = boost_trial(seq, REAL, value);
-    session.trial.as_mut().unwrap().base = [(id(REAL), 25)].into();
+    session.trial.as_mut().unwrap().base = [(id(REAL), base)].into();
     rig.store().save_session(&session).unwrap();
     keep_boost(&hwd, by_hand).await;
     let client = settled(&hwd);
@@ -513,7 +513,7 @@ async fn lowered_by_hand_and_kept(value: i32, by_hand: i32) -> Real {
 
 #[tokio::test]
 async fn real_boost_lowered_and_kept_by_hand_is_not_overwritten() {
-    let real = lowered_by_hand_and_kept(50, 0).await;
+    let real = lowered_by_hand_and_kept(25, 50, 0).await;
     real.assert_refused(50, RejectReason::LoweredSinceDecided)
         .await;
     assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
@@ -524,7 +524,7 @@ async fn real_boost_lowered_and_kept_by_hand_is_not_overwritten() {
 #[tokio::test]
 async fn real_power_limit_lowered_and_kept_by_hand_is_not_overwritten() {
     const PPT: &str = "cpu.ppt_w";
-    let real = lowered_by_hand_and_kept(50, 0).await;
+    let real = lowered_by_hand_and_kept(25, 50, 0).await;
     let mut session = real.rig.session();
     let trial = session.trial.as_mut().unwrap();
     trial.changes[0].knob = id(PPT);
@@ -546,7 +546,7 @@ async fn real_power_limit_lowered_and_kept_by_hand_is_not_overwritten() {
 /// still does not undo what the user did meanwhile.
 #[tokio::test]
 async fn real_boost_lowered_by_hand_is_not_overwritten_by_a_deferred_trial() {
-    let real = lowered_by_hand_and_kept(50, 0).await;
+    let real = lowered_by_hand_and_kept(25, 50, 0).await;
     let mut session = real.rig.session();
     session.test_mode = TestMode::NormalUse;
     session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::NormalUse;
@@ -559,9 +559,10 @@ async fn real_boost_lowered_by_hand_is_not_overwritten_by_a_deferred_trial() {
 
 #[tokio::test]
 async fn real_boost_below_the_hand_lowered_one_is_still_tried() {
-    let real = lowered_by_hand_and_kept(0, 0).await;
+    let real = lowered_by_hand_and_kept(50, 0, 25).await;
     real.run().await;
     assert_eq!(real.client.count("apply_candidate"), 1);
+    assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
     assert!(!told(&real.rig).iter().any(|r| matches!(
         r,
         Rejected::Action {
