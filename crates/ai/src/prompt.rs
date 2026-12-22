@@ -265,6 +265,7 @@ mod tests {
         ConsultContext {
             goal: Goal::CoolQuiet,
             test_mode: TestMode::NormalUse,
+            cpu_cores: 8,
             phase: None,
             monitoring: true,
             reasons: vec![ConsultReason::Rejected],

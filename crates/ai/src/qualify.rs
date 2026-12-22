@@ -424,9 +424,11 @@ fn consult_context(
         success: String::new(),
         consult: ConsultRule::default(),
     };
+    let cpu_cores = cores_of(Some(CORES), core_count(&knobs));
     ConsultContext {
         goal,
         test_mode: TestMode::IdleOnly,
+        cpu_cores,
         phase: Some(phase),
         monitoring: false,
         reasons: vec![reason],

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
-    WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages, parse_decision,
+    WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages, core_count,
+    cores_of, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
@@ -107,7 +108,7 @@ impl Executor {
         let session = self.session.as_ref()?;
         let plan = session.plan.as_ref()?;
         let phase = plan.phases.get(session.phase_index).cloned();
-        let (allowed_knobs, done_knobs) = match &phase {
+        let (mut allowed_knobs, done_knobs) = match &phase {
             Some(phase) => (phase.knobs.clone(), session.done_knobs.clone()),
             // Monitoring: anything the plan ever touched.
             None => {
@@ -120,6 +121,7 @@ impl Executor {
                 (all, Vec::new())
             }
         };
+        allowed_knobs.retain(|id| knobs.iter().any(|k| &k.spec.id == id));
         let windows = self
             .store
             .windows_since(session.last_consult_ms, WINDOW_LIMIT);
@@ -131,6 +133,7 @@ impl Executor {
         Some(ConsultContext {
             goal: session.goal,
             test_mode: session.test_mode,
+            cpu_cores: cores_of(self.layout_cores(), core_count(&knobs)),
             monitoring: phase.is_none(),
             phase,
             reasons: session.pending_reasons.clone(),
@@ -393,6 +396,11 @@ impl Executor {
         }
 
         advance_phase(session);
+        self.missing_knobs = if self.real_hardware {
+            missing_phase_knobs(session, &context.knobs)
+        } else {
+            Vec::new()
+        };
         // Another phase is one whose work differs, also when a revision put
         // it where the session stands. A phase that only has another name or
         // other words is the same phase.

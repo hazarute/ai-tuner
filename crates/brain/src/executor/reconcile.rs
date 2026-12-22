@@ -9,7 +9,7 @@ use aituner_schema::{
 use crate::store::PendingTrial;
 
 use super::model::{Blocked, Hold};
-use super::{Executor, add_reason, is_ceiling};
+use super::{Executor, add_reason, is_ceiling, missing_plan_knobs};
 use crate::hwd_client::HwdError;
 
 /// Most events kept for the next consultation, the newest ones.
@@ -149,6 +149,17 @@ impl Executor {
                 status = updated;
             }
             if status.goal == Some(goal) && !status.stopped {
+                if self.real_hardware
+                    && let Some(plan) = session.plan.clone()
+                {
+                    let knobs = match self.hwd.knobs().await {
+                        Ok(knobs) => knobs,
+                        Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
+                    };
+                    if !missing_plan_knobs(&plan, &knobs).is_empty() {
+                        session.drop_plan();
+                    }
+                }
                 session.goal_pending = false;
                 session.goal_pending_reset = None;
             }

@@ -396,6 +396,9 @@ pub enum ConsultReason {
 pub struct ConsultContext {
     pub goal: Goal,
     pub test_mode: TestMode,
+    /// Processor core count used when checking a `plan_revision`.
+    #[serde(default)]
+    pub cpu_cores: u32,
     /// `None` while monitoring.
     pub phase: Option<Phase>,
     pub monitoring: bool,
@@ -447,6 +450,27 @@ mod tests {
 
     fn brief(event: EventKind) -> Value {
         serde_json::to_value(EventBrief::from(&event)).unwrap()
+    }
+
+    #[test]
+    fn consult_context_without_cpu_cores_defaults_to_zero() {
+        let value = json!({
+            "goal": "cool_quiet",
+            "test_mode": "normal_use",
+            "phase": null,
+            "monitoring": true,
+            "reasons": ["scheduled"],
+            "knobs": [],
+            "allowed_knobs": [],
+            "done_knobs": [],
+            "windows": [],
+            "events": [],
+            "history": [],
+            "rejections": [],
+            "minutes_since_last_consult": 5
+        });
+        let ctx: ConsultContext = serde_json::from_value(value).unwrap();
+        assert_eq!(ctx.cpu_cores, 0);
     }
 
     #[test]

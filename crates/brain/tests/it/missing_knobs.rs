@@ -334,8 +334,10 @@ async fn lkg_out_of_range_for_boost_forgets_gain_but_bios_limit_lowered_does_not
 }
 
 /// While a CO knob of the current phase is missing, 24 simulated hours produce
-/// zero scheduled paid consultations, errors are still reported at once, and
-/// work resumes when the knob returns.
+/// zero scheduled paid consultations, errors are still reported at once (and a
+/// rejected action on the missing knob does not trigger repeated paid calls),
+/// `allowed_knobs` omits the missing knob, `cpu_cores` still reports the layout
+/// count, and work resumes when the knob returns.
 #[tokio::test]
 async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resumes() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,7 +370,12 @@ async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resu
     drop(store);
 
     let clock = Arc::new(ManualClock::new(START_MS));
-    let provider = Arc::new(FakeProvider::responder(|_| Ok(decision_json("ok"))));
+    let provider = Arc::new(FakeProvider::responder(|_| {
+        Ok(
+            r#"{"schema":"aituner.decision/1","explain":"try missing","actions":[{"knob":"cpu.co.core0","value":-5}],"mark_done":[],"next_consult_minutes":5}"#
+                .into(),
+        )
+    }));
     let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
     let (_client, cmd_tx, mut status_rx, task) =
         spawn_real(&hwd, &db, provider.clone(), clock.clone(), bench.clone()).await;
@@ -407,9 +414,37 @@ async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resu
     });
     clock.advance(Duration::from_secs(360));
     wait_for(Duration::from_secs(5), || provider.requests().len() == 1).await;
+    {
+        let reqs = provider.requests();
+        assert_eq!(reqs[0].purpose, Purpose::Decision);
+        let text = &reqs[0].messages[1].content;
+        let (_, json) = text.split_once("```json\n").expect("json block");
+        let ctx_val: serde_json::Value =
+            serde_json::from_str(json.trim_end_matches("\n```")).expect("consult context json");
+        let ctx: aituner_ai::ConsultContext =
+            serde_json::from_value(ctx_val.clone()).expect("consult context");
+        assert!(
+            !ctx.allowed_knobs.contains(&id("cpu.co.core0")),
+            "allowed_knobs must omit missing knob: {:?}",
+            ctx.allowed_knobs
+        );
+        assert_eq!(
+            ctx_val.get("cpu_cores").and_then(|v| v.as_u64()),
+            Some(8),
+            "cpu_cores must come from processor layout"
+        );
+    }
+
+    // The rejected action on missing cpu.co.core0 must NOT trigger follow-up
+    // paid consultations while the knob remains missing.
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(3600));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
-        provider.requests().last().map(|r| r.purpose),
-        Some(Purpose::Decision)
+        provider.requests().len(),
+        1,
+        "ConsultReason::Rejected while knob is missing must not cause extra paid calls"
     );
 
     // Bring the CO knob back by restarting hwd with CO knobs offered again.
@@ -420,6 +455,149 @@ async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resu
         status_rx.borrow().missing_knobs.is_empty(),
         "missing_knobs should clear when the knob returns"
     );
+
+    finish_exec(cmd_tx, task).await;
+}
+
+/// `BrainStatus::missing_knobs` clears immediately on `Stop` and when entering
+/// `Monitoring`.
+#[tokio::test]
+async fn missing_knobs_clears_on_stop_and_monitoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.db");
+    let opts = RealHwdOptions {
+        hide_co: true,
+        ..RealHwdOptions::default()
+    };
+    let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store
+        .save_baseline(true, &[], START_MS)
+        .expect("baseline saved");
+    let mut session = Session::new(Goal::CoolPerformance, TestMode::NormalUse);
+    session.user_stopped = false;
+    session.plan = Some(plan_with(
+        Goal::CoolPerformance,
+        TestMode::NormalUse,
+        &["cpu.co.core0"],
+        r#"{"kind":"idle","minutes":1}"#,
+    ));
+    session.last_consult_ms = START_MS;
+    session.last_check_ms = START_MS;
+    session.last_look_ms = START_MS;
+    store.save_session(&session).unwrap();
+    drop(store);
+
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(FakeProvider::responder(|_| Ok(decision_json("ok"))));
+    let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
+    let (_client, cmd_tx, mut status_rx, task) =
+        spawn_real(&hwd, &db, provider, clock.clone(), bench).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while status_rx.borrow().missing_knobs.is_empty() {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("missing_knobs should be reported");
+
+    cmd_tx.send(Command::Stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while status_rx.borrow().stage != Stage::Stopped
+            || !status_rx.borrow().missing_knobs.is_empty()
+        {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Stop must clear missing_knobs");
+
+    finish_exec(cmd_tx, task).await;
+
+    // Now test monitoring transition: phase already completed -> monitoring clears missing_knobs.
+    let mut session = load_session(&db).unwrap();
+    session.user_stopped = false;
+    session.phase_index = session.plan.as_ref().unwrap().phases.len();
+    HistoryStore::open(&db)
+        .unwrap()
+        .save_session(&session)
+        .unwrap();
+    let provider = Arc::new(FakeProvider::responder(|_| Ok(decision_json("ok"))));
+    let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
+    let (_client, cmd_tx, status_rx, task) = spawn_real(&hwd, &db, provider, clock, bench).await;
+    wait_for(Duration::from_secs(2), || {
+        status_rx.borrow().stage == Stage::Monitoring
+    })
+    .await;
+    assert!(
+        status_rx.borrow().missing_knobs.is_empty(),
+        "monitoring must not report missing_knobs"
+    );
+    finish_exec(cmd_tx, task).await;
+}
+
+/// Deferred `Start` while `hwd` is temporarily unreachable still drops a plan
+/// with missing knobs once `hwd` becomes reachable during reconciliation.
+#[tokio::test]
+async fn deferred_start_when_hwd_returns_without_plan_knob_drops_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.db");
+    let opts = RealHwdOptions {
+        hide_co: true,
+        ..RealHwdOptions::default()
+    };
+    let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store
+        .save_baseline(true, &[], START_MS)
+        .expect("baseline saved");
+    // Simulate a Start that ran while hwd was unreachable: goal_pending is true
+    // and goal_pending_reset is None, while the saved plan names missing cpu.co.core0.
+    let mut session = Session::new(Goal::CoolPerformance, TestMode::NormalUse);
+    session.user_stopped = false;
+    session.goal_pending = true;
+    session.goal_pending_reset = None;
+    session.plan = Some(plan_with(
+        Goal::CoolPerformance,
+        TestMode::NormalUse,
+        &["cpu.co.core0"],
+        r#"{"kind":"idle","minutes":1}"#,
+    ));
+    store.save_session(&session).unwrap();
+    drop(store);
+
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(FakeProvider::responder(|req| {
+        if req.purpose == Purpose::Plan {
+            Ok(r#"{"schema":"aituner.plan/1","goal":"cool_performance","rationale":"r","phases":[{"id":"p1","knobs":["cpu.ppt_w"],"strategy":"s","test":{"mode":"normal_use","patterns":[{"kind":"idle","minutes":1}]},"sampling":{"interval_s":1,"metrics":[]},"watch_logs":["mce","nvidia_xid","compute_mismatch"],"success":"ok","consult":{"after_minutes":5,"on":["phase_end","error_event"]}}]}"#.into())
+        } else {
+            Ok(decision_json("ok"))
+        }
+    }));
+    let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
+    let (_client, cmd_tx, _status_rx, task) =
+        spawn_real(&hwd, &db, provider.clone(), clock, bench).await;
+
+    wait_for(Duration::from_secs(2), || {
+        provider
+            .requests()
+            .iter()
+            .any(|r| r.purpose == Purpose::Plan)
+            && load_session(&db).is_some_and(|s| {
+                !s.goal_pending
+                    && s.plan
+                        .as_ref()
+                        .is_some_and(|p| p.phases[0].knobs == [id(REAL_PPT)])
+            })
+    })
+    .await;
 
     finish_exec(cmd_tx, task).await;
 }

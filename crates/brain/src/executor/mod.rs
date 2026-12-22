@@ -335,6 +335,7 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.take_trial();
         }
+        self.missing_knobs.clear();
         let settled = self.revert_trial_candidate().await;
         self.publish(Stage::Stopped, None);
         if settled {
@@ -415,7 +416,9 @@ impl Executor {
         if self.deferred_will_restart() {
             return self.restart_deferred().await;
         }
-        if !planless && !monitoring && !trial {
+        if planless || monitoring {
+            self.missing_knobs.clear();
+        } else if !trial {
             if self.real_hardware {
                 let offered = match self.hwd.knobs().await {
                     Ok(knobs) => knobs,
@@ -517,14 +520,20 @@ impl Executor {
             unknown_calls: 0,
         });
         let session = self.session.as_ref();
+        let phase_id = session.and_then(|s| {
+            let phase = s.plan.as_ref()?.phases.get(s.phase_index)?;
+            Some(phase.id.clone())
+        });
+        let missing_knobs = if stage == Stage::Stopped || phase_id.is_none() {
+            Vec::new()
+        } else {
+            self.missing_knobs.clone()
+        };
         let status = BrainStatus {
             stage,
             goal: session.map(|s| s.goal),
             test_mode: session.map(|s| s.test_mode),
-            phase_id: session.and_then(|s| {
-                let phase = s.plan.as_ref()?.phases.get(s.phase_index)?;
-                Some(phase.id.clone())
-            }),
+            phase_id,
             last_explain: self.last_explain.clone(),
             month_cost_usd: cost.usd,
             cost_unknown_calls: cost.unknown_calls,
@@ -537,7 +546,7 @@ impl Executor {
             idle_test_for_trial: self.status_idle_test_for_trial(),
             idle_test_after_return: self.status_idle_test_after_return(),
             limit_trials_stopped: session.is_some_and(|s| s.limit_trials_stopped),
-            missing_knobs: self.missing_knobs.clone(),
+            missing_knobs,
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;
@@ -837,12 +846,18 @@ pub(super) fn missing_plan_knobs(
     missing
 }
 
-/// Whether `reasons` contains anything that must not be delayed while a knob
-/// of the current phase is missing.
+/// Whether `reasons` contains an urgent error/event reason that must not be
+/// delayed while a knob of the current phase is missing.
 pub(super) fn has_urgent_reason(reasons: &[ConsultReason]) -> bool {
-    reasons
-        .iter()
-        .any(|r| !matches!(r, ConsultReason::Scheduled | ConsultReason::PhaseStart))
+    reasons.iter().any(|r| {
+        matches!(
+            r,
+            ConsultReason::ErrorEvent
+                | ConsultReason::Crash
+                | ConsultReason::Thermal
+                | ConsultReason::Monitoring
+        )
+    })
 }
 
 fn add_reason(reasons: &mut Vec<ConsultReason>, reason: ConsultReason) {
