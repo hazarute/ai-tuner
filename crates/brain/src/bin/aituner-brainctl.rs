@@ -238,7 +238,7 @@ fn render_status(status: &BrainStatus) -> String {
     }
     if status.limit_trials_stopped {
         lines.push(
-            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them".into(),
+            "limit trials stopped: the computer crashed, raised a machine check or computed wrongly at factory voltage settings; start again to allow them".into(),
         );
     }
     if let Some(goal) = status.goal {
@@ -1068,5 +1068,6 @@ mod tests {
             ..status()
         });
         assert!(shown.contains("factory voltage settings"), "{shown}");
+        assert!(shown.contains("computed wrongly"), "{shown}");
     }
 }

@@ -490,6 +490,10 @@ impl Executor {
             }
         };
         self.refresh_missing_knobs(&knobs);
+        if self.misses_knob(&trial.changes, &knobs) {
+            self.wait_with_trial().await;
+            return Ok(());
+        }
         // Also for a trial resumed after more failures became known.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,
@@ -627,6 +631,20 @@ impl Executor {
                 self.sleep(self.cfg.hwd_retry).await;
                 return Ok(());
             }
+            // A knob can go away during the wait too.
+            knobs = match self.hwd.knobs().await {
+                Ok(knobs) => knobs,
+                Err(e) => {
+                    drop(hold);
+                    self.wait(self.hwd_blocked(&e)).await;
+                    return Ok(());
+                }
+            };
+            if self.misses_knob(&trial.changes, &knobs) {
+                drop(hold);
+                self.wait_with_trial().await;
+                return Ok(());
+            }
             Some(hold)
         } else {
             None
@@ -675,6 +693,11 @@ impl Executor {
                 }
             };
             self.refresh_missing_knobs(&knobs);
+            if self.misses_knob(&trial.changes, &knobs) {
+                drop(hold);
+                self.wait_with_trial().await;
+                return Ok(());
+            }
             let mut refused = Vec::new();
             if status.real_hardware {
                 let single_light = runs
@@ -770,12 +793,7 @@ impl Executor {
         } else {
             Vec::new()
         };
-        let limit_factory = if limit_trial
-            || trial
-                .changes
-                .iter()
-                .any(|c| c.knob.as_str() == GPU_POWER_LIMIT)
-        {
+        let limit_factory = if limit_trial {
             trial
                 .changes
                 .iter()
@@ -917,6 +935,30 @@ impl Executor {
                 false
             }
         }
+    }
+
+    /// Waits for a knob of the pending trial, which is kept. A hardware
+    /// error logged meanwhile ends it, as one found before the apply does.
+    async fn wait_with_trial(&mut self) {
+        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
+            return;
+        };
+        let read = self.bench.errors_since(since);
+        match self.inbox.unless_command(read).await {
+            None => return,
+            Some(Ok(errors)) if !errors.is_empty() => {
+                self.clear_to_apply().await;
+                return;
+            }
+            Some(Ok(_)) => {}
+            // A log that cannot be read for a moment does not end the wait.
+            Some(Err(e)) => eprintln!("brain: cannot look for hardware errors: {e}"),
+        }
+        self.wait(Blocked::after(
+            WaitReason::KnobNotOffered,
+            self.cfg.hwd_retry,
+        ))
+        .await;
     }
 
     /// A command comes first: the candidate goes and the trial is begun again

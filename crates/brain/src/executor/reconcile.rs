@@ -9,6 +9,7 @@ use aituner_schema::{
 use crate::store::PendingTrial;
 
 use super::model::{Blocked, Hold};
+use super::recheck::{note_kept_co, tuned_changes};
 use super::{Executor, add_reason, is_ceiling, missing_plan_knobs};
 use crate::hwd_client::HwdError;
 
@@ -23,6 +24,17 @@ pub(super) enum Reconciled {
     /// The daemon was put back to factory settings; tuning stops.
     Stopped,
     Blocked(Blocked),
+}
+
+/// Whether `event` says a CPU ceiling was kept, put back or set aside.
+fn changes_ceiling(event: &EventKind) -> bool {
+    match event {
+        EventKind::LkgOutOfRange { knob, .. } => is_ceiling(knob),
+        EventKind::LimitsSnappedToFactory { knobs }
+        | EventKind::SavedValuesNotOffered { knobs } => knobs.iter().any(is_ceiling),
+        EventKind::CandidatePromoted { values } => values.keys().any(is_ceiling),
+        _ => false,
+    }
 }
 
 impl Executor {
@@ -273,11 +285,12 @@ impl Executor {
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.co_recheck_kept.is_empty())
+                .is_some_and(|s| !s.co_recheck_running || s.co_recheck_kept.is_empty())
             && events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
         let needed = unclean_needs_knobs
+            || events.iter().any(|e| changes_ceiling(&e.kind))
             || events.iter().any(|e| match &e.kind {
                 EventKind::CandidateCrashed { .. } => true,
                 EventKind::CandidatePromoted { values } => values.keys().any(is_boost_knob),
@@ -310,17 +323,19 @@ impl Executor {
     ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
-            // The daemon put a ceiling back to factory because its saved
-            // value was out of range, as it does for a raised one under
-            // another goal: what was kept was tested under the old ceiling.
-            if let EventKind::LkgOutOfRange { knob, .. } = &event.kind {
-                if is_ceiling(knob) {
-                    session.co_recheck = true;
-                }
-                if is_boost_knob(knob) {
-                    session.forget_boost_gain();
-                }
-            }
+        }
+        // A ceiling changed or was set aside: what is kept was tested under
+        // the old one.
+        if changes_ceiling(&event.kind) {
+            self.mark_co_recheck_due(knobs);
+        }
+        // The daemon put a knob back to factory because its saved value was
+        // out of range, as it does for a raised one under another goal.
+        if let EventKind::LkgOutOfRange { knob, .. } = &event.kind
+            && is_boost_knob(knob)
+            && let Some(session) = &mut self.session
+        {
+            session.forget_boost_gain();
         }
         let reason = match &event.kind {
             EventKind::CandidateCrashed { .. }
@@ -342,7 +357,7 @@ impl Executor {
                     // Outcome and blame of a limit trial come from the stored
                     // trial, not the daemon event (which is empty when the
                     // candidate equals the kept values).
-                    self.blame_limit_failure(t, TrialOutcome::Crashed);
+                    self.blame_limit_failure(t, knobs, TrialOutcome::Crashed);
                     self.note_gpu_power_failure(t, knobs, TrialOutcome::Crashed);
                 } else {
                     // The only record of the trial that crashed.
@@ -392,36 +407,13 @@ impl Executor {
                 }
                 None
             }
-            // What was kept may have been tested under a ceiling that is gone.
-            EventKind::LimitsSnappedToFactory { knobs } => {
-                if knobs.iter().any(is_ceiling)
-                    && let Some(session) = &mut self.session
-                {
-                    session.co_recheck = true;
-                }
-                None
-            }
-            // A limit knob whose saved value was set aside because the knob is
-            // not offered may leave kept curve-optimizer values untested under
-            // the ceiling now in force.
-            EventKind::SavedValuesNotOffered { knobs } => {
-                if knobs.iter().any(is_ceiling)
-                    && let Some(session) = &mut self.session
-                {
-                    session.co_recheck = true;
-                }
-                None
-            }
             // What the daemon keeps is what the brain's own verdict did not
             // reach if the reply of the promote was lost, or somebody kept it
-            // by hand. A kept ceiling puts the kept values to the test again,
-            // and a boost raise nobody judged by the clock it reached stops
-            // the climb, as one without a reading does.
+            // by hand. A kept ceiling puts the kept values to the test again
+            // (above), and a boost raise nobody judged by the clock it
+            // reached stops the climb, as one without a reading does.
             EventKind::CandidatePromoted { values } => {
                 if let Some(session) = &mut self.session {
-                    if values.keys().any(is_ceiling) {
-                        session.co_recheck = true;
-                    }
                     let judged = session
                         .judged_promotes
                         .iter()
@@ -486,24 +478,47 @@ impl Executor {
         }
     }
 
-    /// Blames a crash during the kept-value re-test on the values that were
-    /// under test, owing one step back for each and ending the re-test so it
-    /// is not repeated. The values are those stored when the re-test began,
-    /// so the daemon is not asked: what it offers after the crash may lack
-    /// the knobs.
+    /// Blames a crash during the kept-value re-test, or while it is due, on
+    /// the kept values, owing one step back for each and ending the re-test so
+    /// it is not repeated. A running test is blamed on the values it loaded.
+    /// One still due is blamed on what `knobs` say is kept, and on the stored
+    /// value of a knob that is not offered. With neither, it stays due.
     fn blame_recheck_crash(&mut self, knobs: &[KnobState]) {
-        let kept = self
-            .session
-            .as_ref()
-            .map(|s| s.co_recheck_kept.clone())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| super::recheck::tuned_changes(knobs));
+        let Some(session) = &self.session else {
+            return;
+        };
+        let mut kept = session.co_recheck_kept.clone();
+        if !session.co_recheck_running {
+            note_kept_co(&mut kept, knobs);
+        } else if kept.is_empty() {
+            kept = tuned_changes(knobs);
+        }
         for change in &kept {
             self.owe_step_back(&change.knob, change.value, TrialOutcome::Crashed);
         }
+        // The simulator's brain ends the test with any such crash.
+        let known = !self.real_hardware
+            || !kept.is_empty()
+            || knobs
+                .iter()
+                .any(|k| k.spec.id.as_str().starts_with("cpu.co."));
         if let Some(session) = &mut self.session {
-            session.co_recheck = false;
+            if known {
+                session.co_recheck = false;
+            }
             session.clear_recheck_mark();
+        }
+    }
+
+    /// Makes the test of the kept values due, and stores what is kept: a
+    /// crash before the test is blamed on it whatever the daemon offers then.
+    /// While a test runs, the values it loaded stay.
+    fn mark_co_recheck_due(&mut self, knobs: &[KnobState]) {
+        if let Some(session) = &mut self.session {
+            session.co_recheck = true;
+            if !session.co_recheck_running {
+                note_kept_co(&mut session.co_recheck_kept, knobs);
+            }
         }
     }
 

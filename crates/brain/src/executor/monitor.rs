@@ -15,6 +15,7 @@ use crate::hwd_client::HwdError;
 use crate::store::{CandidateCleanup, OwedStepBack, Session, StepBackTarget};
 
 use super::model::{Blocked, Hold};
+use super::recheck::note_kept_co;
 use super::{Executor, add_reason};
 
 impl Executor {
@@ -449,7 +450,19 @@ impl Executor {
             .step_one_back(knob, owed.target, target_value, &knobs)
             .await
         {
-            Ok(()) => Settled::Done,
+            Ok(value) => {
+                // A later crash is blamed on what is kept now.
+                if let Some(session) = &mut self.session
+                    && session.co_recheck
+                {
+                    let now = KnobState {
+                        lkg: value,
+                        ..knob.clone()
+                    };
+                    note_kept_co(&mut session.co_recheck_kept, &[now]);
+                }
+                Settled::Done
+            }
             Err(e) => {
                 eprintln!("brain: cannot step back: {e}");
                 Settled::Owed
@@ -465,7 +478,7 @@ impl Executor {
         target: StepBackTarget,
         mut value: i32,
         expected: &[KnobState],
-    ) -> Result<(), HwdError> {
+    ) -> Result<i32, HwdError> {
         let mut stepped = self.apply_and_keep(change(knob, value), expected).await;
         // The daemon keeps its own distance from values that failed on it.
         // A step inside that distance is refused; the nearest value outside
@@ -491,7 +504,7 @@ impl Executor {
         }
         stepped?;
         self.record_trials(&change(knob, value), TrialOutcome::SteppedBack);
-        Ok(())
+        Ok(value)
     }
 
     async fn apply_and_keep(

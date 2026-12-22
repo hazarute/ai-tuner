@@ -6,11 +6,12 @@ use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
 
 use super::consult::finish;
+use super::recheck::note_kept_co;
 use super::trial::Attempt;
 use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
-use crate::store::{PendingTrial, Session};
+use crate::store::{PendingTrial, Session, StepBackTarget};
 
 /// The least a boost step has to add to the reached clock for another one to
 /// follow.
@@ -233,6 +234,7 @@ impl Executor {
             let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
             let mut blameable_trial_named = false;
             let mut blameable_kept_named: Vec<(KnobId, i32)> = Vec::new();
+            let mut softened: Vec<(KnobId, i32)> = Vec::new();
             for n in &named {
                 let name = format!("cpu.co.core{n}");
                 if let Some(change) = trial.changes.iter().find(|c| c.knob.as_str() == name) {
@@ -244,6 +246,22 @@ impl Executor {
                     });
                     if factory.is_none_or(|f| change.value < f) {
                         blameable_trial_named = true;
+                        // A kept value further out than the one that failed
+                        // goes back too.
+                        let kept = trial
+                            .limit_kept
+                            .iter()
+                            .find(|c| c.knob == change.knob)
+                            .map(|c| c.value)
+                            .or_else(|| {
+                                knobs
+                                    .iter()
+                                    .find(|k| k.spec.id == change.knob)
+                                    .map(|k| k.lkg)
+                            });
+                        if kept.is_some_and(|kept| kept < change.value) {
+                            softened.push((change.knob.clone(), change.value));
+                        }
                     }
                     continue;
                 }
@@ -286,13 +304,18 @@ impl Executor {
                 }
                 self.record_trials(&direct_failed, outcome);
                 self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
+                self.record_other_changes(trial, knobs, outcome);
+                for (knob, value) in softened {
+                    // A margin's worth: one step would stay within it.
+                    self.queue_owed_step_back(&knob, value, StepBackTarget::Margin);
+                }
                 for (knob, value) in blameable_kept_named {
                     if !under_test.contains(&knob) {
                         self.owe_step_back(&knob, value, outcome);
                     }
                 }
             } else {
-                self.blame_limit_failure(trial, outcome);
+                self.blame_limit_failure(trial, knobs, outcome);
             }
         } else {
             let (blamed, others): (Vec<_>, Vec<_>) =
@@ -308,13 +331,13 @@ impl Executor {
             // A machine check that names a kept core outside the trial was not
             // raised by the trial: that kept value is recorded and owed a step
             // back, and the trial's own values are blamed as above. Do not
-            // blame CPU cores for GPU-only trials.
-            let gpu_only = !trial.changes.is_empty()
+            // blame CPU cores for a trial of the GPU power limit alone.
+            let gpu_power_only = !trial.changes.is_empty()
                 && trial
                     .changes
                     .iter()
-                    .all(|c| c.knob.as_str().starts_with("gpu."));
-            if !gpu_only {
+                    .all(|c| c.knob.as_str() == GPU_POWER_LIMIT);
+            if !gpu_power_only {
                 let under_test: Vec<KnobId> =
                     trial.changes.iter().map(|c| c.knob.clone()).collect();
                 self.owe_named_cores(errors, knobs, &under_test);
@@ -404,6 +427,16 @@ impl Executor {
             });
             if moved {
                 session.co_recheck = true;
+            }
+            if session.co_recheck && !session.co_recheck_running {
+                // Kept are now the values of the trial.
+                let mut now_kept = knobs.to_vec();
+                for k in &mut now_kept {
+                    if let Some(c) = trial.changes.iter().find(|c| c.knob == k.spec.id) {
+                        k.lkg = c.value;
+                    }
+                }
+                note_kept_co(&mut session.co_recheck_kept, &now_kept);
             }
             if self.real_hardware && trial.limit_trial {
                 session.limit_crash_streak = 0;

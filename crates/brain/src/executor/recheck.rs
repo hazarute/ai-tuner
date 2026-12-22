@@ -225,10 +225,10 @@ impl Executor {
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
         if let Some(session) = &mut self.session {
-            session.clear_recheck_mark();
             if clear {
                 session.co_recheck = false;
             }
+            session.clear_recheck_mark();
             if let Some(reason) = reason {
                 add_reason(&mut session.pending_reasons, reason);
             }
@@ -570,6 +570,13 @@ pub(super) fn tuned_changes(knobs: &[KnobState]) -> Vec<KnobChange> {
             value: k.lkg,
         })
         .collect()
+}
+
+/// Brings `kept` in line with `knobs`, which say what is kept now. What it
+/// holds of a knob that is not among them stays.
+pub(super) fn note_kept_co(kept: &mut Vec<KnobChange>, knobs: &[KnobState]) {
+    kept.retain(|c| !knobs.iter().any(|k| k.spec.id == c.knob));
+    kept.extend(tuned_changes(knobs));
 }
 
 /// The kept value of every curve-optimizer knob.

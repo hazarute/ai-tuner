@@ -21,5 +21,6 @@ mod server;
 mod support;
 mod testnow;
 mod trial;
+mod trial_safety;
 mod untested;
 mod usage;

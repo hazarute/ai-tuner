@@ -224,8 +224,8 @@ pub struct Session {
     /// computer crashed with everything else at factory voltage settings.
     #[serde(default)]
     pub limit_trials_stopped: bool,
-    /// Failed returns of `gpu.power_limit_w` to factory (crash, MCE, wrong
-    /// computation, GPU error) in a row without a passed trial of that knob.
+    /// Failed raises of `gpu.power_limit_w` (crash, MCE, wrong computation,
+    /// GPU error) without a passed trial of that knob in between.
     #[serde(default)]
     pub gpu_power_return_failures: u32,
     pub invalid_answers: u32,
@@ -314,7 +314,11 @@ impl Session {
     pub(crate) fn clear_recheck_mark(&mut self) {
         self.co_recheck_running = false;
         self.co_recheck_boot = None;
-        self.co_recheck_kept.clear();
+        // While the test is still due, the values are what a crash is
+        // blamed on.
+        if !self.co_recheck {
+            self.co_recheck_kept.clear();
+        }
     }
 
     /// Forgets the plan and the progress made on it. What was learned from

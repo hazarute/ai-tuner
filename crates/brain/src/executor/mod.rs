@@ -496,6 +496,21 @@ impl Executor {
         }
     }
 
+    /// Whether a knob of `changes` is not offered on real hardware, in which
+    /// case the status is to name it: such a trial is kept until it is back.
+    fn misses_knob(&mut self, changes: &[KnobChange], offered: &[KnobState]) -> bool {
+        let missing: Vec<KnobId> = changes
+            .iter()
+            .filter(|c| !offered.iter().any(|k| k.spec.id == c.knob))
+            .map(|c| c.knob.clone())
+            .collect();
+        let misses = self.real_hardware && !missing.is_empty();
+        if misses {
+            self.missing_knobs = missing;
+        }
+        misses
+    }
+
     async fn wait(&mut self, blocked: Blocked) {
         self.publish(Stage::Waiting, Some(blocked.reason));
         match blocked.hold {
@@ -537,7 +552,9 @@ impl Executor {
             let phase = s.plan.as_ref()?.phases.get(s.phase_index)?;
             Some(phase.id.clone())
         });
-        let missing_knobs = if stage == Stage::Stopped || phase_id.is_none() {
+        // A trial that waits for a knob also does so once every phase is done.
+        let waits_for_knob = waiting == Some(WaitReason::KnobNotOffered);
+        let missing_knobs = if stage == Stage::Stopped || (phase_id.is_none() && !waits_for_knob) {
             Vec::new()
         } else {
             self.missing_knobs.clone()
@@ -634,12 +651,18 @@ impl Executor {
     /// Blames an unattributed failure (crash, MCE or wrong computation) of a
     /// limit trial on kept curve-optimizer and raised boost values, using the
     /// values stored before apply.
-    pub(super) fn blame_limit_failure(&mut self, trial: &PendingTrial, outcome: TrialOutcome) {
+    pub(super) fn blame_limit_failure(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        outcome: TrialOutcome,
+    ) {
         let mut direct_failed = Vec::new();
         let mut direct_interrupted = Vec::new();
-        let mut trial_co_off_factory = false;
+        let mut trial_off_factory = false;
         for c in &trial.changes {
             if is_ceiling(&c.knob) {
+                trial_off_factory |= is_boost_knob(&c.knob) && is_off_factory(trial, c);
                 direct_failed.push(c.clone());
             } else if c.knob.as_str().starts_with("cpu.co.") {
                 let off_factory = trial
@@ -647,7 +670,7 @@ impl Executor {
                     .get(&c.knob)
                     .is_none_or(|&f| c.value < f);
                 if off_factory {
-                    trial_co_off_factory = true;
+                    trial_off_factory = true;
                     direct_failed.push(c.clone());
                 } else {
                     direct_interrupted.push(c.clone());
@@ -656,13 +679,19 @@ impl Executor {
         }
         self.record_trials(&direct_failed, outcome);
         self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
+        self.record_other_changes(trial, knobs, outcome);
         let kept_still_active = trial.limit_kept.iter().any(|k| {
             match trial.changes.iter().find(|c| c.knob == k.knob) {
                 Some(tc) => is_off_factory(trial, tc),
                 None => true,
             }
         });
-        if !kept_still_active && !trial_co_off_factory {
+        if !kept_still_active && !trial_off_factory {
+            // With a fan or GPU value off factory under test the failure is
+            // not one at factory settings.
+            if other_value_off_factory(trial, knobs) {
+                return;
+            }
             if let Some(session) = &mut self.session {
                 session.limit_trials_stopped = true;
             }
@@ -694,8 +723,36 @@ impl Executor {
         }
     }
 
-    /// Counts a failed return of `gpu.power_limit_w` to factory (crash, MCE,
-    /// wrong computation or GPU error) for the brake.
+    /// Records the values of a failed limit trial that are neither a CPU
+    /// limit nor a curve-optimizer value: as failed if they moved away from
+    /// stability, otherwise as interrupted.
+    pub(super) fn record_other_changes(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        outcome: TrialOutcome,
+    ) {
+        let (failed, others): (Vec<_>, Vec<_>) = trial
+            .changes
+            .iter()
+            .filter(|c| !c.knob.as_str().starts_with("cpu."))
+            .cloned()
+            .partition(|c| {
+                knobs.iter().find(|k| k.spec.id == c.knob).map_or(
+                    // As for any trial: a crash blames what cannot be judged.
+                    outcome == TrialOutcome::Crashed,
+                    |k| {
+                        let from = trial.base.get(&c.knob).unwrap_or(&k.lkg);
+                        moved_away(&k.spec, *from, c.value)
+                    },
+                )
+            });
+        self.record_trials(&failed, outcome);
+        self.record_trials(&others, TrialOutcome::Interrupted);
+    }
+
+    /// Counts a failed raise of `gpu.power_limit_w` (crash, MCE, wrong
+    /// computation or GPU error) for the brake.
     pub(super) fn note_gpu_power_failure(
         &mut self,
         trial: &PendingTrial,
@@ -711,24 +768,15 @@ impl Executor {
         ) {
             return;
         }
-        let returned_to_factory = trial.changes.iter().any(|c| {
-            if c.knob.as_str() != GPU_POWER_LIMIT {
-                return false;
-            }
-            let factory = trial.limit_factory.get(&c.knob).copied().or_else(|| {
-                knobs
-                    .iter()
-                    .find(|k| k.spec.id == c.knob)
-                    .map(|k| k.factory)
-            });
-            let base = trial
+        let raised = trial.changes.iter().any(|c| {
+            let kept = trial
                 .base
                 .get(&c.knob)
                 .copied()
                 .or_else(|| knobs.iter().find(|k| k.spec.id == c.knob).map(|k| k.lkg));
-            matches!((factory, base), (Some(f), Some(b)) if c.value == f && c.value > b)
+            c.knob.as_str() == GPU_POWER_LIMIT && kept.is_some_and(|kept| c.value > kept)
         });
-        if returned_to_factory && let Some(session) = &mut self.session {
+        if raised && let Some(session) = &mut self.session {
             session.gpu_power_return_failures = session.gpu_power_return_failures.saturating_add(1);
         }
     }
@@ -739,26 +787,46 @@ pub(super) const GPU_POWER_LIMIT: &str = "gpu.power_limit_w";
 pub(super) fn factory_crash_message(lang: Lang) -> &'static str {
     match lang {
         Lang::Tr => {
-            "sınır denemeleri durduruldu: bilgisayar fabrika gerilim ayarlarında çöktü; yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: bilgisayar fabrika gerilim ayarlarında çöktü, donanım hatası verdi ya da yanlış hesap yaptı; yeniden başlatana kadar izin verilmez"
         }
         Lang::En => {
-            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them"
+            "limit trials stopped: the computer crashed, raised a machine check or computed wrongly at factory voltage settings; start again to allow them"
         }
     }
 }
 
-/// Whether `changes` is a limit trial: changes a CPU limit knob and is not a
-/// boost raise above both factory and the kept value.
+/// Whether `changes` is a limit trial: one of them changes a CPU limit knob
+/// and is not itself a boost raise.
 pub(super) fn is_limit_trial(changes: &[KnobChange], knobs: &[KnobState]) -> bool {
-    let has_limit = changes.iter().any(|c| is_ceiling(&c.knob));
-    let has_boost_raise = changes.iter().any(|c| {
-        is_boost_knob(&c.knob)
-            && knobs
+    changes
+        .iter()
+        .any(|c| is_ceiling(&c.knob) && !is_boost_raise(c, knobs))
+}
+
+/// Whether `change` raises boost above both factory and the kept value.
+fn is_boost_raise(change: &KnobChange, knobs: &[KnobState]) -> bool {
+    is_boost_knob(&change.knob)
+        && knobs
+            .iter()
+            .find(|k| k.spec.id == change.knob)
+            .is_some_and(|k| raises_boost(k.factory, k.lkg, change.value))
+}
+
+/// Whether the trial holds a value of another module than the CPU that moved
+/// away from factory. A value of a knob that cannot be judged counts. Only a
+/// held value counts: it is recorded as failed and barred, while a kept one
+/// stays on, and crashes would go on for ever without the stop.
+fn other_value_off_factory(trial: &PendingTrial, knobs: &[KnobState]) -> bool {
+    trial
+        .changes
+        .iter()
+        .filter(|c| !c.knob.as_str().starts_with("cpu."))
+        .any(|c| {
+            knobs
                 .iter()
                 .find(|k| k.spec.id == c.knob)
-                .is_some_and(|k| raises_boost(k.factory, k.lkg, c.value))
-    });
-    has_limit && !has_boost_raise
+                .is_none_or(|k| moved_away(&k.spec, k.factory, c.value))
+        })
 }
 
 /// Kept CO values off factory and boost values kept above factory.
@@ -801,7 +869,7 @@ pub(super) fn brake_refusal(
         real_hardware && session.limit_trials_stopped && is_limit_trial(changes, knobs);
     let mut out = Vec::new();
     for change in changes {
-        if limit_stopped && is_ceiling(&change.knob) {
+        if limit_stopped && is_ceiling(&change.knob) && !is_boost_raise(change, knobs) {
             out.push((change.clone(), RejectReason::LimitTrialsStopped));
         } else if session.gpu_power_return_failures >= 2
             && change.knob.as_str() == GPU_POWER_LIMIT
@@ -841,6 +909,7 @@ pub(super) fn missing_phase_knobs(session: &Session, offered: &[KnobState]) -> V
     phase
         .knobs
         .iter()
+        .filter(|id| !session.done_knobs.contains(*id))
         .filter(|id| !offered.iter().any(|k| &k.spec.id == *id))
         .cloned()
         .collect()

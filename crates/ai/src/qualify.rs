@@ -337,11 +337,11 @@ fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::LimitTrialsStopped => {
-            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them"
+            "limit trials stopped: the computer crashed, raised a machine check or computed wrongly at factory voltage settings; start again to allow them"
                 .to_string()
         }
         RejectReason::GpuPowerLimitRaiseStopped => {
-            "returning gpu.power_limit_w to factory failed twice; further raises are stopped until you start again"
+            "raising gpu.power_limit_w failed twice; further raises are stopped until you start again"
                 .to_string()
         }
         RejectReason::Limit { rejection } => match rejection {
@@ -867,5 +867,13 @@ mod tests {
         fn send<F: Send>(_: F) {}
         let provider = FakeProvider::scripted(Vec::new());
         send(qualify(&provider, Lang::En));
+    }
+
+    #[test]
+    fn brake_refusals_say_what_stopped_them() {
+        let stopped = why(&RejectReason::LimitTrialsStopped);
+        assert!(stopped.contains("computed wrongly"), "{stopped}");
+        let gpu = why(&RejectReason::GpuPowerLimitRaiseStopped);
+        assert!(gpu.contains("raising gpu.power_limit_w"), "{gpu}");
     }
 }

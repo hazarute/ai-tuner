@@ -69,10 +69,15 @@ impl Executor {
         self.missing_knobs.clear();
         self.use_meter.forget();
         let previous = self.session.take();
+        // Unreadable knobs leave the plan to be checked by the reconciliation.
+        let mut plan_unchecked = false;
         let missing_plan_knob = match previous.as_ref().and_then(|s| s.plan.as_ref()) {
             Some(plan) if self.real_hardware => match self.hwd.knobs().await {
                 Ok(knobs) => !missing_plan_knobs(plan, &knobs).is_empty(),
-                Err(_) => false,
+                Err(_) => {
+                    plan_unchecked = true;
+                    false
+                }
             },
             _ => false,
         };
@@ -128,6 +133,7 @@ impl Executor {
                 .set_goal_if_reset_unchanged(goal, reset_id)
                 .await
                 .is_ok()
+            && !plan_unchecked
             && let Some(session) = &mut self.session
         {
             session.goal_pending = false;

@@ -9,6 +9,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
 
+use super::model::Blocked;
 use super::plan::IdleWait;
 use super::trial::lowered_since_decided;
 use super::trial::{Attempt, loads_every_tuned_core};
@@ -533,6 +534,17 @@ impl Executor {
         };
         self.refresh_missing_knobs(&knobs);
         if self.inbox.is_pending() || !(self.deferred_will_restart() || self.test_now_goes_on()) {
+            return Ok(());
+        }
+        let changes = self
+            .session
+            .as_ref()
+            .and_then(|s| s.deferred_trial.as_ref())
+            .map(|t| t.changes.clone())
+            .unwrap_or_default();
+        if self.misses_knob(&changes, &knobs) {
+            let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
+            self.hold_for_model(blocked).await;
             return Ok(());
         }
         let idle_test = idle_test_wanted(

@@ -30,21 +30,25 @@ use crate::support::{
     run_until, spawn_executor, start_real_hwd, start_sim_hwd,
 };
 
-fn id(s: &str) -> KnobId {
+pub(crate) fn id(s: &str) -> KnobId {
     s.parse().unwrap()
 }
 
-fn co(n: u8) -> String {
+pub(crate) fn co(n: u8) -> String {
     format!("cpu.co.core{n}")
 }
 
-fn embedded<T: serde::de::DeserializeOwned>(req: &CompletionRequest) -> T {
+pub(crate) fn embedded<T: serde::de::DeserializeOwned>(req: &CompletionRequest) -> T {
     let text = &req.messages[1].content;
     let (_, json) = text.split_once("```json\n").expect("json block");
     serde_json::from_str(json.trim_end_matches("\n```")).expect("context")
 }
 
-fn decision_json(actions: &[(&str, i32)], mark_done: &[(&str, i32)], explain: &str) -> String {
+pub(crate) fn decision_json(
+    actions: &[(&str, i32)],
+    mark_done: &[(&str, i32)],
+    explain: &str,
+) -> String {
     let a: Vec<String> = actions
         .iter()
         .map(|(k, v)| format!(r#"{{"knob":"{k}","value":{v}}}"#))
@@ -60,7 +64,12 @@ fn decision_json(actions: &[(&str, i32)], mark_done: &[(&str, i32)], explain: &s
     )
 }
 
-fn plan_with(goal: Goal, mode: TestMode, knobs: &[&str], pattern: &str) -> aituner_schema::Plan {
+pub(crate) fn plan_with(
+    goal: Goal,
+    mode: TestMode,
+    knobs: &[&str],
+    pattern: &str,
+) -> aituner_schema::Plan {
     let goal_s = serde_json::to_string(&goal).unwrap();
     let mode_s = serde_json::to_string(&mode).unwrap();
     let knobs_s: Vec<String> = knobs.iter().map(|k| format!("\"{k}\"")).collect();
@@ -77,7 +86,7 @@ fn plan_with(goal: Goal, mode: TestMode, knobs: &[&str], pattern: &str) -> aitun
     serde_json::from_str(&raw).unwrap()
 }
 
-fn empty_status() -> BrainStatus {
+pub(crate) fn empty_status() -> BrainStatus {
     BrainStatus {
         stage: Stage::Stopped,
         goal: None,
@@ -99,7 +108,7 @@ fn empty_status() -> BrainStatus {
     }
 }
 
-fn cfg_for(lang: aituner_ai::Lang) -> ExecConfig {
+pub(crate) fn cfg_for(lang: aituner_ai::Lang) -> ExecConfig {
     let mut cfg = ExecConfig::from(&BrainConfig::default());
     cfg.lang = lang;
     cfg.model = "model".into();
@@ -115,14 +124,17 @@ fn cfg_for(lang: aituner_ai::Lang) -> ExecConfig {
     cfg
 }
 
-fn provider_source(provider: Arc<FakeProvider>) -> ProviderSource {
+pub(crate) fn provider_source(provider: Arc<FakeProvider>) -> ProviderSource {
     Arc::new(move || {
         let p = provider.clone();
         Box::pin(async move { ProviderLookup::Ready(p) })
     })
 }
 
-fn keep_real_step(hwd: &RealHwd, changes: &[(&str, i32)]) -> impl std::future::Future<Output = ()> {
+pub(crate) fn keep_real_step(
+    hwd: &RealHwd,
+    changes: &[(&str, i32)],
+) -> impl std::future::Future<Output = ()> {
     let changes: Vec<KnobChange> = changes
         .iter()
         .map(|(k, v)| KnobChange {
@@ -139,7 +151,7 @@ fn keep_real_step(hwd: &RealHwd, changes: &[(&str, i32)]) -> impl std::future::F
     }
 }
 
-async fn setup_real_hwd(dir: &std::path::Path, goal: Goal) -> RealHwd {
+pub(crate) async fn setup_real_hwd(dir: &std::path::Path, goal: Goal) -> RealHwd {
     let hwd = start_real_hwd(dir, RealHwdOptions::default()).await;
     {
         let mut core = hwd.hwd.lock().await;
@@ -150,7 +162,7 @@ async fn setup_real_hwd(dir: &std::path::Path, goal: Goal) -> RealHwd {
     hwd
 }
 
-async fn real_lkg(hwd: &RealHwd, name: &str) -> i32 {
+pub(crate) async fn real_lkg(hwd: &RealHwd, name: &str) -> i32 {
     hwd.hwd
         .lock()
         .await
@@ -161,17 +173,17 @@ async fn real_lkg(hwd: &RealHwd, name: &str) -> i32 {
         .lkg
 }
 
-struct RealEnv {
-    dir: tempfile::TempDir,
-    db: std::path::PathBuf,
-    clock: Arc<ManualClock>,
-    consults: Arc<Mutex<Vec<ConsultContext>>>,
-    provider: Arc<FakeProvider>,
-    lang: aituner_ai::Lang,
+pub(crate) struct RealEnv {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) db: std::path::PathBuf,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) consults: Arc<Mutex<Vec<ConsultContext>>>,
+    pub(crate) provider: Arc<FakeProvider>,
+    pub(crate) lang: aituner_ai::Lang,
 }
 
 impl RealEnv {
-    fn new(
+    pub(crate) fn new(
         lang: aituner_ai::Lang,
         responder: impl Fn(&CompletionRequest) -> Result<String, AiError> + Send + Sync + 'static,
     ) -> Self {
@@ -201,23 +213,23 @@ impl RealEnv {
         }
     }
 
-    fn store(&self) -> HistoryStore {
+    pub(crate) fn store(&self) -> HistoryStore {
         HistoryStore::open(&self.db).unwrap()
     }
 
-    fn session(&self) -> Session {
+    pub(crate) fn session(&self) -> Session {
         self.store().load_session().unwrap().unwrap()
     }
 
-    fn trials(&self) -> Vec<TrialRecord> {
+    pub(crate) fn trials(&self) -> Vec<TrialRecord> {
         self.store().trials().unwrap()
     }
 
-    fn consults(&self) -> Vec<ConsultContext> {
+    pub(crate) fn consults(&self) -> Vec<ConsultContext> {
         self.consults.lock().unwrap().clone()
     }
 
-    fn spawn(&self, client: Arc<dyn HwdClient>, bench: RealBench) -> ExecHarness {
+    pub(crate) fn spawn(&self, client: Arc<dyn HwdClient>, bench: RealBench) -> ExecHarness {
         let (tx, _) = watch::channel(empty_status());
         let gate = IdleGate::new(
             Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
@@ -240,11 +252,11 @@ impl RealEnv {
     }
 }
 
-fn finish_all_model(req: &CompletionRequest) -> Result<String, AiError> {
+pub(crate) fn finish_all_model(req: &CompletionRequest) -> Result<String, AiError> {
     good_model(req)
 }
 
-fn make_trial_session(
+pub(crate) fn make_trial_session(
     goal: Goal,
     mode: TestMode,
     seq: u64,
@@ -286,7 +298,7 @@ fn make_trial_session(
     session
 }
 
-async fn run_until_crash(h: ExecHarness) -> ExecOutcome {
+pub(crate) async fn run_until_crash(h: ExecHarness) -> ExecOutcome {
     tokio::time::timeout(Duration::from_secs(20), h.task)
         .await
         .expect("finishes in real time")

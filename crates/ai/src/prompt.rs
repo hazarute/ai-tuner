@@ -29,7 +29,7 @@ fn instructions(
     deferred_idle_test: Option<DeferredIdleTest>,
 ) -> String {
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (not a boost raise) fails with a crash, machine check or wrong computation without naming an off-factory core, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between); a crash with everything else at factory stops limit trials until the user starts again and rejects them with `limit_trials_stopped`.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming an off-factory core, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between); such a failure with everything else at factory, and no fan or GPU value under test moved off factory, stops limit trials until the user starts again and rejects them with `limit_trials_stopped`.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
     } else {
         ""
     };
@@ -131,7 +131,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises. A lowered boost limit may come back to `factory` under any goal and test mode.{co_rule}
 - When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated.
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed. For a knob with `never_above_factory` or `above_factory_requires_push_limits`, the margin rule always allows `factory` (and for a CPU power, current, temperature or boost limit, every value below it), unless raises or limit trials have been stopped.
-- Returning `gpu.power_limit_w` to factory after two failures (crash, machine check, wrong computation or GPU error) without a passed trial of that knob in between stops further raises until the user starts again; they are rejected with `gpu_power_limit_raise_stopped`, and the knob may be finished at its `lkg` with `mark_done`.
+- After two failed trials (crash, machine check, wrong computation or GPU error) that raised `gpu.power_limit_w` above its `lkg`, without a passed trial of that knob in between, every further raise of it is rejected with `gpu_power_limit_raise_stopped` until the user starts again; lowering it stays free, and the knob may be finished at its `lkg` with `mark_done`.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
 - When consultations lead to nothing, the program may wait longer than the `next_consult_minutes` you asked for; errors are still reported to you at once.
@@ -1080,6 +1080,21 @@ mod tests {
                 real_hardware,
                 "limit_trials_stopped mismatch for real_hardware={real_hardware}"
             );
+            for (sentence, real_only) in [
+                ("After two failed trials", false),
+                ("that raised `gpu.power_limit_w` above its `lkg`", false),
+                ("whatever else it changes", true),
+                ("such a failure with everything else at factory", true),
+                ("a limit whose saved value is not offered", true),
+                ("a crash while that re-test is due", true),
+                ("A trial of a knob that is not offered is kept", true),
+            ] {
+                assert_eq!(
+                    prompt.contains(sentence),
+                    real_hardware || !real_only,
+                    "{sentence:?} for real_hardware={real_hardware}"
+                );
+            }
         }
     }
 }
