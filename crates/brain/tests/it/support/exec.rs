@@ -167,6 +167,11 @@ impl CountingHwd {
         *self.hidden_knob.lock().unwrap() = Some(knob.to_owned());
     }
 
+    /// Lists the knob of [`CountingHwd::hide_knob`] again.
+    pub fn show_hidden_knob(&self) {
+        *self.hidden_knob.lock().unwrap() = None;
+    }
+
     pub fn pretend_ryzen_boost(&self) {
         *self.renamed_boost.lock().unwrap() = Some("cpu.boost_limit_mhz");
     }

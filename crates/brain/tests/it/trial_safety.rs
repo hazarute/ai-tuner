@@ -1,8 +1,8 @@
 //! Who is blamed when a limit trial fails, what the brakes refuse, and what
 //! a trial that waits for a missing knob goes through.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aituner_ai::testing::FakeProvider;
@@ -12,8 +12,8 @@ use aituner_ai::{
 };
 use aituner_brain::{
     BenchError, BenchRun, CancelToken, Clock, Command, ExecOutcome, Executor, ExecutorParts,
-    HistoryStore, IdleGate, Interrupt, ManualClock, Observation, PaceSetting, PendingTrial,
-    Session, SocketHwdClient, TestBench,
+    HistoryStore, IdleGate, Interrupt, ManualClock, Observation, OwedStepBack, PaceSetting,
+    PendingTrial, Session, SocketHwdClient, TestBench,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{EventKind, Goal, KnobChange, Rejection, Stage, TestMode, WaitReason};
@@ -2143,4 +2143,81 @@ async fn a_crash_in_the_follow_up_test_is_blamed_on_the_core_under_test() {
         .map(|t| t.knob)
         .collect();
     assert_eq!(crashed, [id(&co(0))]);
+}
+
+// A step back that can be taken goes before the test.
+
+/// The kept value of `core` when each run of `bench` starts.
+fn kept_at_each_run(bench: &RealBench, hwd: &RealHwd, core: u8) -> Arc<Mutex<Vec<i32>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (values, shared, knob) = (seen.clone(), hwd.hwd.clone(), id(&co(core)));
+    bench.on_run(Box::new(move |_, _| {
+        let core = shared.try_lock().expect("free during a run");
+        let lkg = core
+            .knobs()
+            .iter()
+            .find(|k| k.spec.id == knob)
+            .map(|k| k.lkg);
+        values.lock().unwrap().push(lkg.expect("offered"));
+    }));
+    seen
+}
+
+fn owed(core: u8, kept: i32) -> OwedStepBack {
+    OwedStepBack {
+        knob: id(&co(core)),
+        kept,
+        target: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn an_owed_step_back_goes_before_the_retest() {
+    let (env, hwd) = absent_core_scene().await;
+    let mut s = env.session();
+    s.owed_step_backs = vec![owed(1, -5)];
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    let kept = kept_at_each_run(&bench, &hwd, 1);
+    let h = env.spawn(client(&hwd), bench);
+    wait_for(|| !env.session().co_recheck).await;
+    h.close().await;
+    assert_eq!(*kept.lock().unwrap(), [-4, -4, -4]);
+}
+
+#[tokio::test]
+async fn a_step_back_that_can_be_taken_after_the_idle_wait_goes_before_the_retest() {
+    let (env, hwd) = absent_core_scene().await;
+    let mut s = env.session();
+    s.owed_step_backs = vec![owed(0, -5)];
+    env.store().save_session(&s).unwrap();
+    let daemon = without_core_0(&hwd);
+    let bench = bench(&hwd, &env);
+    let kept = kept_at_each_run(&bench, &hwd, 0);
+    let activity = Arc::new(FakeActivity::new(Activity::Active));
+    let gate = IdleGate::new(activity.clone(), Arc::new(FakeAwake::default()));
+    let (tx, _) = watch::channel(empty_status());
+    let exec = Executor::new(ExecutorParts {
+        hwd: daemon.clone(),
+        providers: provider_source(env.provider.clone()),
+        bench: Box::new(bench),
+        store: env.store(),
+        clock: env.clock.clone(),
+        gate: Some(gate),
+        cfg: cfg_for(EN),
+        status: tx,
+        cores: cores(),
+        pace: Arc::new(PaceSetting::open(env.dir.path())),
+        cpu_use: None,
+    });
+    let mut h = crate::support::spawn_executor(exec, env.clock.clone());
+    until(&mut h, |s| s.waiting == Some(WaitReason::NotIdle)).await;
+    // The core comes back while the test waits for the user to leave.
+    daemon.show_hidden_knob();
+    activity.set(Activity::Idle { since_unix_ms: 1 });
+    wait_for(|| !env.session().co_recheck).await;
+    h.close().await;
+    let kept = kept.lock().unwrap();
+    assert!(!kept.is_empty());
+    assert!(kept.iter().all(|&value| value == -4), "{kept:?}");
 }
