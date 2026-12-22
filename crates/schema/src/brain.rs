@@ -146,6 +146,9 @@ pub struct BrainStatus {
     /// currently offered by the daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_knobs: Vec<KnobId>,
+    /// That a limit trial waits and what runs it, in the user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_trial_wait: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +226,7 @@ mod tests {
             idle_test_after_return: false,
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
+            limit_trial_wait: None,
         }
     }
 
@@ -508,6 +512,7 @@ mod tests {
     fn old_status_without_missing_knobs_reads_empty() {
         let mut value = serde_json::to_value(BrainStatus {
             missing_knobs: vec![KnobId::try_from("cpu.co.core0").unwrap()],
+            limit_trial_wait: None,
             ..status()
         })
         .unwrap();

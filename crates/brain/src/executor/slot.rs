@@ -3,7 +3,7 @@
 //! While it runs it is the pending trial like any other; what cuts it without
 //! saying anything about its values puts it back.
 
-use aituner_ai::{ConsultReason, RejectReason, Rejected, TrialOutcome, is_boost_knob};
+use aituner_ai::{ConsultReason, Lang, RejectReason, Rejected, TrialOutcome, is_boost_knob};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
@@ -372,6 +372,37 @@ impl Executor {
                     .filter(|k| !session.done_knobs.contains(k))
                     .all(|k| value_of(trial, k).is_some())
             })
+    }
+
+    /// What the status says of the waiting limit trial: what it waits for
+    /// and what runs it. `None` where none waits, or a knob of it is missing,
+    /// which the status names.
+    pub(super) fn limit_trial_note(&self) -> Option<String> {
+        let start = self.waiting_start()?;
+        if start == Start::MissingKnob {
+            return None;
+        }
+        let (tr, en) = if self.gate.is_none() {
+            (
+                "Bir sınır denemesi bekliyor. Bu bilgisayarda ne zaman uzakta olduğunuz anlaşılamadığı için onu yalnız \"şimdi test et\" dener.",
+                "A limit trial waits. This computer cannot tell when you are away, so only \"test now\" tests it.",
+            )
+        } else if start == Start::HeldAfterBreak {
+            (
+                "Bir sınır denemesi art arda yapılamadı. Bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde tekrar denenir.",
+                "A limit trial could not be run several times in a row. It is tried again after you have been back at the computer and left it, or on \"test now\".",
+            )
+        } else {
+            (
+                "Bir sınır denemesi bilgisayarın boşta kalmasını bekliyor. \"Şimdi test et\" onu hemen çalıştırır.",
+                "A limit trial waits for the computer to be idle. \"Test now\" runs it at once.",
+            )
+        };
+        let text = match self.cfg.lang {
+            Lang::Tr => tr,
+            Lang::En => en,
+        };
+        Some(text.to_owned())
     }
 
     /// Whether a limit trial waits to be tested, which a request to test now

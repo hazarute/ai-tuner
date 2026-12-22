@@ -686,6 +686,7 @@ impl Executor {
             idle_test_after_return: self.status_idle_test_after_return(),
             limit_trials_stopped: session.is_some_and(|s| s.limit_trials_stopped),
             missing_knobs,
+            limit_trial_wait: self.limit_trial_note(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

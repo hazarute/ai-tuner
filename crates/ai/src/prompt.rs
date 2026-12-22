@@ -28,8 +28,20 @@ fn instructions(
     real_hardware: bool,
     deferred_idle_test: Option<DeferredIdleTest>,
 ) -> String {
+    // On real hardware a limit trial runs under a load in both test modes.
+    let (own_load, use_rule) = if real_hardware {
+        (
+            "In `normal_use` mode the service runs no artificial load of its own, except for a limit trial (see the decision rules).",
+            "In `normal_use` mode a trial other than a limit trial passes only when the computer was used enough while it ran.",
+        )
+    } else {
+        (
+            "In `normal_use` mode the service runs no artificial load of its own.",
+            "In `normal_use` mode a trial passes only when the computer was used enough while it ran.",
+        )
+    };
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming a core whose trial or kept value is off `factory`, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between). Limit trials stop at once on such a failure with every CPU voltage value at factory and no boost above factory, unless a fan or GPU value of that trial failed off `factory` (a fan or GPU value that is merely kept changes nothing). The third such failure since the user started also stops them, whatever it held and whatever passed in between. Stopped limit trials are rejected with `limit_trials_stopped` until the user starts again.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming a core whose trial or kept value is off `factory`, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between). Limit trials stop at once on such a failure with every CPU voltage value at factory and no boost above factory, unless a fan or GPU value of that trial failed off `factory` (a fan or GPU value that is merely kept changes nothing). The third such failure since the user started also stops them, whatever it held and whatever passed in between. Stopped limit trials are rejected with `limit_trials_stopped` until the user starts again.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase, unless only a trial that is kept waits for it and another knob of the phase can be worked on; errors are still reported at once.\n- A trial that changes a CPU limit other than by a boost raise (a limit trial) is run only under the program's own load, in both test modes: while the user is away, or when the user asks for it. Until then `waiting_trial` lists its values; it has not failed, needs no use and needs no new proposal. Proposing the same values keeps it. Another value for one of its limit knobs replaces it, and its `lkg` value takes it back; what is no longer tried is reported as `waiting_trial_dropped`. Any other limit trial, or one that shares only another knob with it, and `mark_done` of one of its knobs at `lkg`, are rejected with `trial_waits`. A plan revision must keep a phase for each offered knob of it; the phases may be reordered so that work on other knobs goes on. Stopped limit trials drop it.\n- A limit trial that raises a limit while a curve optimizer value is off `factory` runs those re-tests itself before it is kept, and none follows it. A re-test of the kept values waits while a limit trial waits."
     } else {
         ""
     };
@@ -66,11 +78,11 @@ The user chose the goal and the test mode; you cannot change either.
 - `cool_performance`: performance must not fall below the baseline; lower temperature and power.
 - `push_limits`: performance first, with temperatures inside the safety limits.
 Test modes: `idle_only` (test only while the user is away) and `normal_use` (test while the user works).
-In `normal_use` mode the service runs no artificial load of its own. The windows in the context are of two kinds.
+{own_load} The windows in the context are of two kinds.
 - A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.
 - A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used. These observations of real use are the evidence to decide on in `normal_use` mode.
 - An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.
-In `normal_use` mode a trial passes only when the computer was used enough while it ran. The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
+{use_rule} The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
 The program tries a trial that was put off again by itself when the computer has been used, without asking you; the user can also test it at once with a command. While one waits, `deferred_trial` lists its values. A trial you propose replaces it; finishing its knob with `mark_done` or a plan revision that changes the plan drops it; an answer that proposes nothing leaves it. Naming a knob of it at its `lkg` takes it back.
 In `normal_use` mode a trial that changes `cpu.co.coreN` passes only when each such core was used enough on its own: an observation lists `core_busy_minutes`, the minutes in which each tuned core was busy, where that can be told, and use of the other cores is no evidence for it.
 A trial that lacks evidence is put off, not failed: automatic idle testing runs only when the remaining need is Curve Optimizer cores, per-core use can be told, and the program can tell when the user is away (it applies the trial again by itself while the computer is idle and runs a verified load on those cores, without asking you); non-CO trials, sources without per-CPU figures, or mixed trials still owing whole-computer use are not tested while idle; the history outcome `untested` is still no failure.{deferred_note}
@@ -283,6 +295,7 @@ mod tests {
                 },
             }],
             deferred_trial: Vec::new(),
+            waiting_trial: Vec::new(),
             minutes_since_last_consult: 30,
             real_hardware: false,
             deferred_idle_test: DeferredIdleTest::default(),
@@ -899,6 +912,12 @@ mod tests {
             .collect();
         let mut consult_context = consult_context();
         consult_context.knobs = vec![state];
+        consult_context.waiting_trial = vec![KnobChange {
+            knob: knob(),
+            value: -5,
+        }];
+        let dropped = serde_json::to_value(Rejected::WaitingTrialDropped { knobs: Vec::new() });
+        let dropped = dropped.unwrap()["kind"].as_str().map(str::to_owned);
         // A trial that was put off, so that its fields are known too.
         consult_context.deferred_trial = vec![KnobChange {
             knob: knob(),
@@ -906,6 +925,7 @@ mod tests {
         }];
 
         let mut known = Vec::new();
+        known.extend(dropped);
         keys(&serde_json::to_value(&plan_context).unwrap(), &mut known);
         keys(&serde_json::to_value(&consult_context).unwrap(), &mut known);
         keys(&serde_json::to_value(full_decision()).unwrap(), &mut known);
@@ -919,6 +939,7 @@ mod tests {
             RejectReason::LoweredSinceDecided,
             RejectReason::LimitTrialsStopped,
             RejectReason::GpuPowerLimitRaiseStopped,
+            RejectReason::TrialWaits,
         ] {
             let refusal = Rejected::Action {
                 knob: knob(),
@@ -966,6 +987,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// On real hardware a limit trial runs under the program's own load, so
+    /// what the prompt says of `normal_use` and of a trial changes with it.
+    #[test]
+    fn only_the_real_hardware_prompt_speaks_of_the_waiting_limit_trial() {
+        let (sim, real) = (
+            instructions(Lang::En, false, None),
+            instructions(Lang::En, true, None),
+        );
+        for said in [
+            "`waiting_trial`",
+            "it has not failed",
+            "`waiting_trial_dropped`",
+            "`trial_waits`",
+            "phases may be reordered",
+            "runs those re-tests itself",
+            "A re-test of the kept values waits",
+        ] {
+            assert!(real.contains(said), "{said}");
+            assert!(!sim.contains(said), "{said}");
+        }
+        for plain in [
+            "In `normal_use` mode the service runs no artificial load of its own.",
+            "In `normal_use` mode a trial passes only when",
+        ] {
+            assert!(sim.contains(plain), "{plain}");
+            assert!(!real.contains(plain), "{plain}");
+        }
+        assert!(real.contains("except for a limit trial"), "{real}");
     }
 
     /// The struct literals fail to compile when a field is added, and the

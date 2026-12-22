@@ -231,6 +231,9 @@ fn render_status(status: &BrainStatus) -> String {
             lines.push(line.into());
         }
     }
+    if let Some(wait) = &status.limit_trial_wait {
+        lines.push(printable(wait));
+    }
     if status.awake_lock_missing {
         lines.push(
             "the computer was not kept awake for the test; it may sleep during the loads".into(),
@@ -579,6 +582,7 @@ mod tests {
             idle_test_after_return: false,
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
+            limit_trial_wait: None,
         }
     }
 
@@ -588,6 +592,7 @@ mod tests {
             stage: Stage::Waiting,
             waiting: Some(WaitReason::KnobNotOffered),
             missing_knobs: vec![aituner_schema::KnobId::try_from("cpu.co.core0").unwrap()],
+            limit_trial_wait: None,
             ..status()
         });
         assert!(shown.contains("knob_not_offered"), "{shown}");
@@ -621,6 +626,7 @@ mod tests {
             idle_test_after_return: false,
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
+            limit_trial_wait: None,
         });
         for line in [
             "stage: waiting",
@@ -1058,6 +1064,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("set-key"), "{error}");
+    }
+
+    #[test]
+    fn a_waiting_limit_trial_is_said_in_the_language_the_brain_wrote_it_in() {
+        for text in [
+            "A limit trial waits for the computer to be idle.",
+            "Bir sınır denemesi bilgisayarın boşta kalmasını bekliyor.",
+        ] {
+            let mut waiting = status();
+            waiting.limit_trial_wait = Some(text.to_owned());
+            let shown = render_status(&waiting);
+            assert!(shown.contains(&format!("{text}\n")), "{shown}");
+        }
     }
 
     #[test]

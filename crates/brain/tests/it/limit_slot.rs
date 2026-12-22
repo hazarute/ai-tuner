@@ -14,7 +14,7 @@ use aituner_brain::{
     Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{EventKind, Goal, KnobChange, KnobId, PatternKind, TestMode};
+use aituner_schema::{EventKind, Goal, KnobChange, KnobId, PatternKind, TestMode, WaitReason};
 use tokio::sync::watch;
 
 use crate::executor::{START_MS, cores, good_model};
@@ -1172,4 +1172,91 @@ async fn the_limit_trial_goes_before_another_that_waits_for_the_user_to_leave() 
     let trials = scene.env.trials();
     let first = trials.first().map(|t| t.knob.clone());
     assert_eq!(first, Some(id(REAL_PPT)), "{trials:?}");
+}
+
+// A request to test now, and a computer that cannot tell who is away.
+
+#[tokio::test]
+async fn test_now_runs_the_waiting_trial_with_the_user_at_the_computer() {
+    for mode in BOTH_MODES {
+        let (scene, h) = waiting_ppt(mode).await;
+        wait_for(|| h.status.borrow().trial_waits).await;
+        h.send(Command::TestNow).await;
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        assert_eq!(scene.applies(), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn without_an_idle_gate_only_test_now_runs_the_waiting_trial() {
+    for mode in BOTH_MODES {
+        let mut scene = Scene::new(mode, &[REAL_PPT], Vec::new()).await;
+        scene.gate = false;
+        let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+        session.load_trial = Some(waiting_ppt_trial());
+        scene.save(&session);
+        scene.away();
+        let h = scene.spawn();
+        pass_time(&h, 8 * HOUR).await;
+        assert_eq!(scene.applies(), 0, "{mode:?}");
+        h.send(Command::TestNow).await;
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+// What the user and the model are told.
+
+#[tokio::test]
+async fn the_status_says_what_the_waiting_limit_trial_waits_for() {
+    use aituner_ai::Lang;
+    for (lang, gate, says, not) in [
+        (Lang::En, true, "idle", "cannot tell"),
+        (Lang::En, false, "only \"test now\"", "idle"),
+        (Lang::Tr, true, "boşta kalmasını", "yalnız"),
+        (Lang::Tr, false, "yalnız \"şimdi test et\"", "kalmasını"),
+    ] {
+        let mut scene = Scene::new(
+            TestMode::NormalUse,
+            &[REAL_PPT],
+            vec![propose(&[(REAL_PPT, 900)])],
+        )
+        .await;
+        scene.env.lang = lang;
+        scene.gate = gate;
+        let h = scene.spawn();
+        let case = format!("{lang:?} gate={gate}");
+        wait_for(|| {
+            h.status.borrow().limit_trial_wait.is_some()
+                && h.status.borrow().waiting == Some(WaitReason::NotIdle)
+        })
+        .await;
+        let status = h.status.borrow().clone();
+        let text = status.limit_trial_wait.unwrap();
+        assert!(text.contains(says) && !text.contains(not), "{case}: {text}");
+        assert!(status.trial_waits, "{case}");
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_status_drops_the_waiting_note_once_the_trial_has_run() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    wait_for(|| h.status.borrow().limit_trial_wait.is_some()).await;
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    wait_for(|| h.status.borrow().limit_trial_wait.is_none()).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_model_is_told_the_waiting_trial() {
+    let knobs = [REAL_PPT, &co(0)];
+    let (scene, h) = answered(&knobs, vec![propose(&[(REAL_PPT, 900)])]).await;
+    h.close().await;
+    let consults = scene.env.consults();
+    assert!(consults[0].waiting_trial.is_empty());
+    assert_eq!(consults[1].waiting_trial, [change(REAL_PPT, 900)]);
+    assert!(consults[1].history.is_empty(), "it has not failed");
 }

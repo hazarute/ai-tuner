@@ -479,6 +479,8 @@ impl Executor {
             Some(WaitReason::KnobNotOffered)
         } else if self.deferred_waits() {
             Some(WaitReason::TrialNeedsUse)
+        } else if self.waiting_start().is_some() {
+            Some(WaitReason::NotIdle)
         } else if self.held_for_use() {
             Some(WaitReason::NotEnoughUse)
         } else {

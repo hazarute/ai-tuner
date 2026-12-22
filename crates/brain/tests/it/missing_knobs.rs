@@ -48,6 +48,7 @@ fn empty_status() -> BrainStatus {
         idle_test_after_return: false,
         limit_trials_stopped: false,
         missing_knobs: Vec::new(),
+        limit_trial_wait: None,
     }
 }
 
@@ -730,6 +731,16 @@ async fn missing_knobs_refreshes_live_on_entering_testing() {
         line: "mce error".into(),
     });
     clock.advance(Duration::from_secs(360));
+    // The PPT trial is a limit trial, which without an idle gate is run only
+    // when the user asks.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !status_rx.borrow().trial_waits {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the limit trial should wait");
+    cmd_tx.send(Command::TestNow).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while status_rx.borrow().stage != Stage::Testing {
             status_rx.changed().await.unwrap();

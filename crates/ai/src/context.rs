@@ -447,6 +447,10 @@ pub struct ConsultContext {
     /// been tried again yet. Empty (and not sent) when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_trial: Vec<KnobChange>,
+    /// The values of a limit trial that waits to be run; it has not failed.
+    /// Empty (and not sent) when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_trial: Vec<KnobChange>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
