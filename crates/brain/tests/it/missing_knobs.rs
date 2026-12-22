@@ -154,6 +154,39 @@ async fn spawn_real(
     (client, cmd_tx, status_rx, task)
 }
 
+async fn spawn_real_with_co_hidden(
+    hwd: &RealHwd,
+    db: &Path,
+    client: Arc<CountingHwd>,
+    provider: Arc<FakeProvider>,
+    clock: Arc<ManualClock>,
+    bench: RealBench,
+) -> (
+    tokio::sync::mpsc::Sender<Command>,
+    watch::Receiver<BrainStatus>,
+    tokio::task::JoinHandle<ExecOutcome>,
+) {
+    let _ = hwd;
+    let store = HistoryStore::open(db).unwrap();
+    let (status_tx, status_rx) = watch::channel(empty_status());
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+    let mut exec = Executor::new(ExecutorParts {
+        hwd: client,
+        providers: provider_source(provider),
+        bench: Box::new(bench),
+        store,
+        clock,
+        gate: None,
+        cfg: cfg(),
+        status: status_tx,
+        cores: eight_cores(),
+        pace: Arc::new(PaceSetting::in_memory()),
+        cpu_use: None,
+    });
+    let task = tokio::spawn(async move { exec.run(cmd_rx).await });
+    (cmd_tx, status_rx, task)
+}
+
 fn load_session(db: &Path) -> Option<Session> {
     HistoryStore::open(db).unwrap().load_session().unwrap()
 }
@@ -537,6 +570,174 @@ async fn missing_knobs_clears_on_stop_and_monitoring() {
         status_rx.borrow().missing_knobs.is_empty(),
         "monitoring must not report missing_knobs"
     );
+    finish_exec(cmd_tx, task).await;
+}
+
+/// Live executor that published non-empty `missing_knobs` clears them when
+/// transitioning directly into `Stage::Monitoring` (without restarting the
+/// executor).
+#[tokio::test]
+async fn missing_knobs_clears_live_on_monitoring_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.db");
+    let opts = RealHwdOptions {
+        hide_co: true,
+        ..RealHwdOptions::default()
+    };
+    let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store
+        .save_baseline(true, &[], START_MS)
+        .expect("baseline saved");
+    let mut session = Session::new(Goal::CoolPerformance, TestMode::NormalUse);
+    session.user_stopped = false;
+    session.plan = Some(plan_with(
+        Goal::CoolPerformance,
+        TestMode::NormalUse,
+        &["cpu.co.core0"],
+        r#"{"kind":"idle","minutes":1}"#,
+    ));
+    session.done_knobs.push(id(REAL_PPT));
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    session.last_consult_ms = START_MS;
+    session.last_check_ms = START_MS;
+    session.last_look_ms = START_MS;
+    store.save_session(&session).unwrap();
+    drop(store);
+
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(FakeProvider::responder(|_| {
+        Ok(
+            r#"{"schema":"aituner.decision/1","explain":"switch to done knob","actions":[],"mark_done":[],"next_consult_minutes":5,"plan_revision":{"schema":"aituner.plan/1","goal":"cool_performance","rationale":"r","phases":[{"id":"p1","knobs":["cpu.ppt_w"],"strategy":"s","test":{"mode":"normal_use","patterns":[{"kind":"idle","minutes":1}]},"sampling":{"interval_s":1,"metrics":[]},"watch_logs":["mce","nvidia_xid","compute_mismatch"],"success":"ok","consult":{"after_minutes":5,"on":["phase_end","error_event"]}}]}}"#
+                .into(),
+        )
+    }));
+    let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
+    let (_client, cmd_tx, mut status_rx, task) =
+        spawn_real(&hwd, &db, provider.clone(), clock.clone(), bench.clone()).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while status_rx.borrow().missing_knobs.is_empty() {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("missing_knobs should be reported while cpu.co.core0 is hidden");
+    assert_eq!(status_rx.borrow().missing_knobs, vec![id("cpu.co.core0")]);
+
+    // Trigger an urgent consultation that revises the plan to a phase whose
+    // only knob is already done, transitioning live into Stage::Monitoring.
+    bench.push_error(KernelError {
+        kind: KernelErrorKind::Mce,
+        cpu: Some(0),
+        at_unix_ms: clock.now_unix_ms(),
+        line: "mce error".into(),
+    });
+    clock.advance(Duration::from_secs(360));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while status_rx.borrow().stage != Stage::Monitoring {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live executor should transition into Stage::Monitoring");
+    assert!(
+        status_rx.borrow().missing_knobs.is_empty(),
+        "live transition to Stage::Monitoring must clear missing_knobs, got {:?}",
+        status_rx.borrow().missing_knobs
+    );
+
+    finish_exec(cmd_tx, task).await;
+}
+
+/// Live executor that published non-empty `missing_knobs` refreshes them when
+/// entering `Stage::Testing` after the missing knob returns.
+#[tokio::test]
+async fn missing_knobs_refreshes_live_on_entering_testing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.db");
+    let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, RealHwdOptions::default()).await;
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store
+        .save_baseline(true, &[], START_MS)
+        .expect("baseline saved");
+    let mut session = Session::new(Goal::CoolPerformance, TestMode::NormalUse);
+    session.user_stopped = false;
+    session.plan = Some(plan_with(
+        Goal::CoolPerformance,
+        TestMode::NormalUse,
+        &[REAL_PPT, "cpu.co.core0"],
+        r#"{"kind":"idle","minutes":1}"#,
+    ));
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    session.last_consult_ms = START_MS;
+    session.last_check_ms = START_MS;
+    session.last_look_ms = START_MS;
+    store.save_session(&session).unwrap();
+    drop(store);
+
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    client.hide_co_knobs(true);
+    let client_for_cb = client.clone();
+    let provider = Arc::new(FakeProvider::responder(move |_| {
+        // Bring the missing CO knob back right as the urgent consultation
+        // starts a trial on the offered PPT knob.
+        client_for_cb.hide_co_knobs(false);
+        Ok(
+            r#"{"schema":"aituner.decision/1","explain":"try ppt","actions":[{"knob":"cpu.ppt_w","value":990}],"mark_done":[],"next_consult_minutes":5}"#
+                .into(),
+        )
+    }));
+    let bench = RealBench::new(hwd.cpu.clone(), Some(clock.clone()));
+    let (cmd_tx, mut status_rx, task) = spawn_real_with_co_hidden(
+        &hwd,
+        &db,
+        client,
+        provider.clone(),
+        clock.clone(),
+        bench.clone(),
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while status_rx.borrow().missing_knobs.is_empty() {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("missing_knobs should be reported while cpu.co.core0 is hidden");
+    assert_eq!(status_rx.borrow().missing_knobs, vec![id("cpu.co.core0")]);
+
+    // Trigger an urgent consultation that starts a trial on the offered knob.
+    bench.push_error(KernelError {
+        kind: KernelErrorKind::Mce,
+        cpu: Some(0),
+        at_unix_ms: clock.now_unix_ms(),
+        line: "mce error".into(),
+    });
+    clock.advance(Duration::from_secs(360));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while status_rx.borrow().stage != Stage::Testing {
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live executor should enter Stage::Testing");
+    assert!(
+        status_rx.borrow().missing_knobs.is_empty(),
+        "entering Stage::Testing after the missing knob returned must clear missing_knobs, got {:?}",
+        status_rx.borrow().missing_knobs
+    );
+
     finish_exec(cmd_tx, task).await;
 }
 

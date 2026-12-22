@@ -483,6 +483,19 @@ impl Executor {
         Ok(())
     }
 
+    /// Refreshes `self.missing_knobs` from the latest `offered` knobs on real
+    /// hardware and clears it on the simulator.
+    pub(super) fn refresh_missing_knobs(&mut self, offered: &[KnobState]) {
+        if self.real_hardware {
+            self.missing_knobs = self
+                .session
+                .as_ref()
+                .map_or_else(Vec::new, |session| missing_phase_knobs(session, offered));
+        } else {
+            self.missing_knobs.clear();
+        }
+    }
+
     async fn wait(&mut self, blocked: Blocked) {
         self.publish(Stage::Waiting, Some(blocked.reason));
         match blocked.hold {

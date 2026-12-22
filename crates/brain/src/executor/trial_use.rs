@@ -531,6 +531,7 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.refresh_missing_knobs(&knobs);
         if self.inbox.is_pending() || !(self.deferred_will_restart() || self.test_now_goes_on()) {
             return Ok(());
         }

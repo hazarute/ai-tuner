@@ -489,6 +489,7 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.refresh_missing_knobs(&knobs);
         // Also for a trial resumed after more failures became known.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,
@@ -673,6 +674,7 @@ impl Executor {
                     return Ok(());
                 }
             };
+            self.refresh_missing_knobs(&knobs);
             let mut refused = Vec::new();
             if status.real_hardware {
                 let single_light = runs
