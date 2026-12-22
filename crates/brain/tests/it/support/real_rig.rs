@@ -1,0 +1,596 @@
+//! Reusable real-hardware test rig for brain integration tests.
+//!
+//! Provides a [`RealCpu`] module (`real_hardware() == true`) with 8 CO knobs,
+//! boost, PPT, TDC, EDC and temperature limits matching the real Ryzen specs,
+//! plus a [`RealBench`] whose speed follows PPT and which can inject crashes,
+//! mismatches, kernel errors or cuts on chosen runs.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use aituner_ai::{BoxFuture, MetricSummary, WindowSummary};
+use aituner_brain::{
+    BenchError, BenchRun, CancelToken, Interrupt, ManualClock, Observation, TestBench,
+};
+use aituner_hw_api::{HwError, HwModule};
+use aituner_hwd::config::HwdConfig;
+use aituner_hwd::core::Hwd;
+use aituner_hwd::server::{Shared, bind, run_watchdog, serve};
+use aituner_platform::{KernelError, NoKernelLog, PlatformError};
+use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
+use tokio::task::JoinHandle;
+
+use super::RELEASE_WAIT;
+
+pub const REAL_CO_CORES: u8 = 8;
+pub const REAL_BOOST: &str = "cpu.boost_limit_mhz";
+pub const REAL_PPT: &str = "cpu.ppt_w";
+pub const REAL_TDC: &str = "cpu.tdc_a";
+pub const REAL_EDC: &str = "cpu.edc_a";
+pub const REAL_TEMP: &str = "cpu.temp_limit_c";
+
+pub const REAL_BOOST_FACTORY: i32 = 5550;
+pub const REAL_PPT_FACTORY: i32 = 1000;
+pub const REAL_TDC_FACTORY: i32 = 1000;
+pub const REAL_EDC_FACTORY: i32 = 1000;
+pub const REAL_TEMP_FACTORY: i32 = 95;
+
+fn kid(s: &str) -> KnobId {
+    s.parse().expect("valid test knob id")
+}
+
+fn mid(s: &str) -> MetricId {
+    s.parse().expect("valid test metric id")
+}
+
+pub fn real_co_id(core: u8) -> KnobId {
+    kid(&format!("cpu.co.core{core}"))
+}
+
+fn real_specs() -> Vec<(KnobSpec, i32)> {
+    let mut out = Vec::new();
+    for c in 0..REAL_CO_CORES {
+        out.push((
+            KnobSpec {
+                id: real_co_id(c),
+                unit: Unit::Step,
+                step: 1,
+                hw_min: -50,
+                hw_max: 30,
+                safe_min: -40,
+                safe_max: 10,
+                max_delta_per_change: 5,
+                stable_direction: Direction::Increase,
+                min_margin_steps: 3,
+                above_factory_requires_push_limits: false,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: Some(format!("core {c} (CCD 0, slot {c})")),
+                readback: true,
+            },
+            0,
+        ));
+    }
+    out.push((
+        KnobSpec {
+            id: kid(REAL_BOOST),
+            unit: Unit::Mhz,
+            step: 25,
+            hw_min: 2000,
+            hw_max: 6500,
+            safe_min: 3000,
+            safe_max: 6500,
+            max_delta_per_change: 25,
+            stable_direction: Direction::Decrease,
+            min_margin_steps: 2,
+            above_factory_requires_push_limits: true,
+            never_above_factory: false,
+            factory_on_overheat: false,
+            label: None,
+            readback: true,
+        },
+        REAL_BOOST_FACTORY,
+    ));
+    let pm = [
+        (REAL_PPT, Unit::Watt, 10, 45, 25, 5, REAL_PPT_FACTORY),
+        (REAL_TDC, Unit::Ampere, 10, 30, 15, 5, REAL_TDC_FACTORY),
+        (REAL_EDC, Unit::Ampere, 10, 45, 20, 5, REAL_EDC_FACTORY),
+        (REAL_TEMP, Unit::Celsius, 40, 60, 5, 2, REAL_TEMP_FACTORY),
+    ];
+    for (name, unit, hw_min, safe_min, max_delta, margin, factory) in pm {
+        out.push((
+            KnobSpec {
+                id: kid(name),
+                unit,
+                step: 1,
+                hw_min,
+                hw_max: factory,
+                safe_min,
+                safe_max: factory,
+                max_delta_per_change: max_delta,
+                stable_direction: Direction::Decrease,
+                min_margin_steps: margin,
+                above_factory_requires_push_limits: false,
+                never_above_factory: true,
+                factory_on_overheat: false,
+                label: None,
+                readback: true,
+            },
+            factory,
+        ));
+    }
+    out
+}
+
+struct RealCpuState {
+    knobs: BTreeMap<KnobId, i32>,
+    factory: BTreeMap<KnobId, i32>,
+    metrics: BTreeMap<MetricId, f64>,
+    specs: Vec<KnobSpec>,
+    hardware_id: String,
+    hide_co: bool,
+    hide_boost: bool,
+    fail_writes: bool,
+}
+
+fn lock_state<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Shared handle to a [`RealCpu`] module.
+#[derive(Clone)]
+pub struct RealCpuHandle(Arc<Mutex<RealCpuState>>);
+
+impl RealCpuHandle {
+    pub fn value(&self, knob: &KnobId) -> i32 {
+        let st = lock_state(&self.0);
+        *st.knobs
+            .get(knob)
+            .unwrap_or_else(|| panic!("real test cpu has no knob {knob}"))
+    }
+
+    pub fn value_of(&self, knob: &str) -> i32 {
+        self.value(&kid(knob))
+    }
+
+    pub fn set_value(&self, knob: &str, value: i32) {
+        let id = kid(knob);
+        let mut st = lock_state(&self.0);
+        assert!(st.knobs.contains_key(&id), "unknown knob {id}");
+        st.knobs.insert(id, value);
+    }
+
+    pub fn set_metric(&self, metric: &str, value: f64) {
+        let id = mid(metric);
+        lock_state(&self.0).metrics.insert(id, value);
+    }
+
+    pub fn reset_to_factory(&self) {
+        let mut st = lock_state(&self.0);
+        st.knobs = st.factory.clone();
+    }
+
+    pub fn hide_co(&self, hidden: bool) {
+        lock_state(&self.0).hide_co = hidden;
+    }
+
+    pub fn hide_boost(&self, hidden: bool) {
+        lock_state(&self.0).hide_boost = hidden;
+    }
+
+    pub fn set_fail_writes(&self, fail: bool) {
+        lock_state(&self.0).fail_writes = fail;
+    }
+}
+
+/// Hardware module claiming `real_hardware() == true` with 8 CO knobs, boost,
+/// PPT, TDC, EDC and temperature limits.
+#[derive(Clone)]
+pub struct RealCpu(Arc<Mutex<RealCpuState>>);
+
+impl RealCpu {
+    pub fn new(hardware_id: impl Into<String>) -> (Self, RealCpuHandle) {
+        let defs = real_specs();
+        let specs: Vec<KnobSpec> = defs.iter().map(|(s, _)| s.clone()).collect();
+        let factory: BTreeMap<KnobId, i32> = defs.into_iter().map(|(s, f)| (s.id, f)).collect();
+        let mut metrics = BTreeMap::new();
+        metrics.insert(mid("cpu.temp_c"), 55.0);
+        metrics.insert(mid("cpu.package_w"), 60.0);
+        for c in 0..REAL_CO_CORES {
+            metrics.insert(mid(&format!("cpu.core{c}.freq_mhz")), 5200.0);
+        }
+        let inner = Arc::new(Mutex::new(RealCpuState {
+            knobs: factory.clone(),
+            factory,
+            metrics,
+            specs,
+            hardware_id: hardware_id.into(),
+            hide_co: false,
+            hide_boost: false,
+            fail_writes: false,
+        }));
+        (Self(Arc::clone(&inner)), RealCpuHandle(inner))
+    }
+
+    pub fn handle(&self) -> RealCpuHandle {
+        RealCpuHandle(Arc::clone(&self.0))
+    }
+}
+
+impl HwModule for RealCpu {
+    fn name(&self) -> &str {
+        "test-real-cpu"
+    }
+
+    fn hardware_id(&self) -> String {
+        lock_state(&self.0).hardware_id.clone()
+    }
+
+    fn real_hardware(&self) -> bool {
+        true
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn knobs(&self) -> Vec<KnobSpec> {
+        let st = lock_state(&self.0);
+        st.specs
+            .iter()
+            .filter(|s| {
+                !(st.hide_co && s.id.as_str().starts_with("cpu.co."))
+                    && !(st.hide_boost && s.id.as_str() == REAL_BOOST)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn read_knob(&mut self, id: &KnobId) -> Result<i32, HwError> {
+        let st = lock_state(&self.0);
+        st.knobs
+            .get(id)
+            .copied()
+            .ok_or_else(|| HwError::UnknownKnob(id.clone()))
+    }
+
+    fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
+        let mut st = lock_state(&self.0);
+        if st.fail_writes {
+            return Err(HwError::Device("test write failure".into()));
+        }
+        let spec = st
+            .specs
+            .iter()
+            .find(|s| &s.id == id)
+            .ok_or_else(|| HwError::UnknownKnob(id.clone()))?;
+        if value < spec.hw_min || value > spec.hw_max {
+            return Err(HwError::Device(format!(
+                "{value} outside hardware range {}..={} of {id}",
+                spec.hw_min, spec.hw_max
+            )));
+        }
+        st.knobs.insert(id.clone(), value);
+        Ok(())
+    }
+
+    fn telemetry(&mut self) -> Result<Vec<Sample>, HwError> {
+        let st = lock_state(&self.0);
+        Ok(st
+            .metrics
+            .iter()
+            .map(|(metric, &value)| Sample {
+                metric: metric.clone(),
+                value,
+            })
+            .collect())
+    }
+
+    fn thermal_limits(&self) -> Vec<ThermalLimit> {
+        vec![ThermalLimit {
+            metric: mid("cpu.temp_c"),
+            max_c: 95.0,
+        }]
+    }
+}
+
+pub struct RealHwdOptions {
+    pub hardware_id: String,
+    pub heartbeat_timeout_s: u64,
+    pub thermal_poll_s: u64,
+    pub boot_loop_window_s: u64,
+    pub hide_co: bool,
+    pub hide_boost: bool,
+}
+
+impl Default for RealHwdOptions {
+    fn default() -> Self {
+        Self {
+            hardware_id: "test-real-cpu".into(),
+            heartbeat_timeout_s: 90,
+            thermal_poll_s: 1,
+            boot_loop_window_s: 0,
+            hide_co: false,
+            hide_boost: false,
+        }
+    }
+}
+
+/// An in-process `hwd` backed by [`RealCpu`].
+pub struct RealHwd {
+    pub socket: PathBuf,
+    pub cpu: RealCpuHandle,
+    pub hwd: Shared,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
+    let cfg = HwdConfig {
+        socket_path: dir.join("hwd.sock"),
+        state_dir: dir.join("state"),
+        heartbeat_timeout_s: opts.heartbeat_timeout_s,
+        thermal_poll_s: opts.thermal_poll_s,
+        boot_loop_window_s: opts.boot_loop_window_s,
+        ..HwdConfig::default()
+    };
+    let (module, cpu) = RealCpu::new(opts.hardware_id);
+    cpu.hide_co(opts.hide_co);
+    cpu.hide_boost(opts.hide_boost);
+    let modules: Vec<Box<dyn HwModule>> = vec![Box::new(module)];
+    let hwd = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).expect("real hwd starts");
+    let hwd: Shared = Arc::new(tokio::sync::Mutex::new(hwd));
+    let listener = bind(&cfg.socket_path, cfg.socket_mode).expect("socket binds");
+
+    let server = serve(listener, hwd.clone(), None, cfg.max_line_bytes);
+    let watchdog = run_watchdog(hwd.clone(), Duration::from_secs(cfg.thermal_poll_s));
+    let tasks = vec![
+        tokio::spawn(async move {
+            server.await.expect("the server runs");
+        }),
+        tokio::spawn(watchdog),
+    ];
+    RealHwd {
+        socket: cfg.socket_path,
+        cpu,
+        hwd,
+        tasks,
+    }
+}
+
+/// Stops `old` abruptly and starts a new daemon on the same state directory,
+/// as after a crash reboot.
+pub async fn restart_real_hwd(old: RealHwd, dir: &Path, opts: RealHwdOptions) -> RealHwd {
+    for task in &old.tasks {
+        task.abort();
+    }
+    for task in old.tasks {
+        let ended = task.await;
+        assert!(
+            ended.is_err_and(|e| e.is_cancelled()),
+            "a daemon task ended by itself"
+        );
+    }
+    let released = async {
+        while Arc::strong_count(&old.hwd) > 1 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(RELEASE_WAIT, released)
+        .await
+        .expect("the old core is released");
+    drop(old.hwd);
+    start_real_hwd(dir, opts).await
+}
+
+/// Speed percentage as a function of PPT (watts):
+/// 1000 → 100 %, 90 → 79 %, 65 → 64 %, 45 → 50 %, linearly interpolated
+/// between anchor points and clamped outside `[45, 1000]`.
+pub fn ppt_speed_pct(ppt_w: i32) -> f64 {
+    const ANCHORS: [(f64, f64); 4] = [(45.0, 50.0), (65.0, 64.0), (90.0, 79.0), (1000.0, 100.0)];
+    let x = f64::from(ppt_w);
+    if x <= ANCHORS[0].0 {
+        return ANCHORS[0].1;
+    }
+    for pair in ANCHORS.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        if x <= x1 {
+            let t = (x - x0) / (x1 - x0);
+            return y0 + t * (y1 - y0);
+        }
+    }
+    ANCHORS[ANCHORS.len() - 1].1
+}
+
+/// Fault that [`RealBench`] can inject on a chosen run.
+#[derive(Debug, Clone)]
+pub enum RunFault {
+    Crash,
+    Mismatch { count: u64, cpus: Vec<u32> },
+    Kernel(KernelError),
+    Cut(Interrupt),
+    Error(String),
+}
+
+type FaultHook = Box<dyn FnMut(usize, &BenchRun, &RealCpuHandle) -> Option<RunFault> + Send>;
+type RunHook = Box<dyn FnMut(usize, &BenchRun) + Send>;
+
+struct RealBenchState {
+    cpu: RealCpuHandle,
+    clock: Option<Arc<ManualClock>>,
+    runs: Vec<BenchRun>,
+    log: Vec<KernelError>,
+    faults_at: BTreeMap<usize, VecDeque<RunFault>>,
+    fault_hook: Option<FaultHook>,
+    run_hook: Option<RunHook>,
+    boot: Option<String>,
+    clock_mhz: Option<f64>,
+}
+
+/// Test bench whose speed follows PPT and which can crash, mismatch, emit
+/// kernel errors or be cut at a chosen run.
+#[derive(Clone)]
+pub struct RealBench(Arc<Mutex<RealBenchState>>);
+
+impl RealBench {
+    pub fn new(cpu: RealCpuHandle, clock: Option<Arc<ManualClock>>) -> Self {
+        Self(Arc::new(Mutex::new(RealBenchState {
+            cpu,
+            clock,
+            runs: Vec::new(),
+            log: Vec::new(),
+            faults_at: BTreeMap::new(),
+            fault_hook: None,
+            run_hook: None,
+            boot: Some("boot-0".into()),
+            clock_mhz: None,
+        })))
+    }
+
+    pub fn set_cpu(&self, cpu: RealCpuHandle) {
+        lock_state(&self.0).cpu = cpu;
+    }
+
+    pub fn set_boot(&self, id: &str) {
+        lock_state(&self.0).boot = Some(id.into());
+    }
+
+    pub fn set_clock_mhz(&self, mhz: Option<f64>) {
+        lock_state(&self.0).clock_mhz = mhz;
+    }
+
+    /// Injects `fault` on the 0-based `run_index`.
+    pub fn fault_at(&self, run_index: usize, fault: RunFault) {
+        lock_state(&self.0)
+            .faults_at
+            .entry(run_index)
+            .or_default()
+            .push_back(fault);
+    }
+
+    /// Dynamic fault predicate called with `(0-based run index, run, cpu)`.
+    pub fn on_fault(&self, hook: FaultHook) {
+        lock_state(&self.0).fault_hook = Some(hook);
+    }
+
+    pub fn on_run(&self, hook: RunHook) {
+        lock_state(&self.0).run_hook = Some(hook);
+    }
+
+    pub fn push_error(&self, error: KernelError) {
+        lock_state(&self.0).log.push(error);
+    }
+
+    pub fn clear_log(&self) {
+        lock_state(&self.0).log.clear();
+    }
+
+    pub fn runs(&self) -> Vec<BenchRun> {
+        lock_state(&self.0).runs.clone()
+    }
+}
+
+impl TestBench for RealBench {
+    fn run<'a>(
+        &'a mut self,
+        run: &'a BenchRun,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Observation, BenchError>> {
+        Box::pin(async move {
+            let (speed, clock, fault, clock_mhz) = {
+                let mut st = lock_state(&self.0);
+                let index = st.runs.len();
+                st.runs.push(run.clone());
+                if let Some(hook) = &mut st.run_hook {
+                    hook(index, run);
+                }
+                let cpu = st.cpu.clone();
+                let ppt = cpu.value_of(REAL_PPT);
+                let speed = if run.load { ppt_speed_pct(ppt) } else { 0.0 };
+                let fault = st
+                    .faults_at
+                    .get_mut(&index)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| {
+                        st.fault_hook
+                            .as_mut()
+                            .and_then(|hook| hook(index, run, &cpu))
+                    });
+                (speed, st.clock.clone(), fault, st.clock_mhz)
+            };
+            tokio::task::yield_now().await;
+            if let Some(clock) = clock {
+                clock.advance(run.duration);
+            }
+            let metrics = match (run.cpu, clock_mhz) {
+                (Some(cpu), Some(p95)) => vec![MetricSummary {
+                    metric: mid(&format!("cpu.core{cpu}.freq_mhz")),
+                    min: p95,
+                    avg: p95,
+                    max: p95,
+                    p95,
+                }],
+                _ => Vec::new(),
+            };
+            let mut obs = Observation {
+                window: WindowSummary {
+                    phase_id: run.phase_id.clone(),
+                    pattern: run.kind,
+                    cpu: run.cpu,
+                    minutes: u32::try_from(run.duration.as_secs() / 60).unwrap_or(u32::MAX),
+                    load: run.load,
+                    busy_minutes: None,
+                    core_busy_minutes: Vec::new(),
+                    metrics,
+                    iterations_per_s: speed,
+                    mismatches: 0,
+                    kernel_errors: Vec::new(),
+                },
+                kernel_errors: Vec::new(),
+                mismatches: 0,
+                mismatch_cpus: Vec::new(),
+                interrupted: cancel.reason(),
+            };
+            match fault {
+                None => Ok(obs),
+                Some(RunFault::Crash) => {
+                    obs.interrupted = Some(Interrupt::Crashed);
+                    Ok(obs)
+                }
+                Some(RunFault::Mismatch { count, cpus }) => {
+                    obs.mismatches = count;
+                    obs.mismatch_cpus = cpus;
+                    obs.window.mismatches = count;
+                    Ok(obs)
+                }
+                Some(RunFault::Kernel(err)) => {
+                    lock_state(&self.0).log.push(err.clone());
+                    obs.kernel_errors.push(err);
+                    Ok(obs)
+                }
+                Some(RunFault::Cut(reason)) => {
+                    obs.interrupted = Some(reason);
+                    Ok(obs)
+                }
+                Some(RunFault::Error(msg)) => Err(BenchError::KernelLog(PlatformError::Io(msg))),
+            }
+        })
+    }
+
+    fn errors_since<'a>(
+        &'a mut self,
+        since_unix_ms: u64,
+    ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
+        Box::pin(async move {
+            let mut found = lock_state(&self.0).log.clone();
+            found.retain(|e| e.at_unix_ms >= since_unix_ms);
+            Ok(found)
+        })
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        lock_state(&self.0).boot.clone()
+    }
+}

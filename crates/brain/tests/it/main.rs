@@ -9,6 +9,7 @@ mod e2e;
 mod executor;
 mod hwd_client;
 mod idle_gate;
+mod limit_blame;
 mod monitor;
 mod nothing_tried;
 mod pace;

@@ -22,10 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    BoxFuture, ConsultReason, Lang, Provider, TrialOutcome, TrialRecord, WindowSummary,
+    BoxFuture, ConsultReason, Lang, Provider, RejectReason, TrialOutcome, TrialRecord,
+    WindowSummary, is_boost_knob, raises_boost,
 };
 use aituner_platform::{CpuUsage, KernelError, PhysicalCore};
-use aituner_schema::{BrainStatus, Goal, KnobChange, KnobId, Stage, TestMode, WaitReason};
+use aituner_schema::limits::moved_away;
+use aituner_schema::{
+    BrainStatus, Goal, KnobChange, KnobId, KnobState, Stage, TestMode, WaitReason,
+};
 use tokio::sync::{mpsc, watch};
 
 use crate::bench::TestBench;
@@ -35,7 +39,7 @@ use crate::hwd_client::HwdClient;
 use crate::idle_gate::IdleGate;
 use crate::pace::PaceSetting;
 use crate::provider_registry::account;
-use crate::store::{HistoryStore, MonthCost, Session};
+use crate::store::{HistoryStore, MonthCost, PendingTrial, Session, StepBackTarget};
 use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
@@ -244,6 +248,10 @@ impl Executor {
             .as_ref()
             .and_then(Session::owned_candidate_id)
             .map(str::to_owned);
+        let last_explain = session
+            .as_ref()
+            .filter(|s| s.limit_trials_stopped)
+            .map(|_| factory_crash_message(cfg.lang).to_owned());
         let mut executor = Executor {
             hwd,
             providers,
@@ -270,7 +278,7 @@ impl Executor {
             test_now: false,
             lock_given_up: false,
             cut_sweeps: 0,
-            last_explain: None,
+            last_explain,
             unsaved_pass: None,
         };
         let (stage, waiting) = match &executor.session {
@@ -499,6 +507,7 @@ impl Executor {
             idle_test_possible: self.gate.is_some(),
             idle_test_for_trial: self.status_idle_test_for_trial(),
             idle_test_after_return: self.status_idle_test_after_return(),
+            limit_trials_stopped: session.is_some_and(|s| s.limit_trials_stopped),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;
@@ -563,6 +572,173 @@ impl Executor {
             session.last_judged_candidate_id = Some(id.to_owned());
         }
     }
+
+    /// Blames an unattributed failure (crash, MCE or wrong computation) of a
+    /// limit trial on kept curve-optimizer and raised boost values, using the
+    /// values stored before apply.
+    pub(super) fn blame_limit_failure(&mut self, trial: &PendingTrial, outcome: TrialOutcome) {
+        let trial_knobs: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
+        let direct: Vec<KnobChange> = trial
+            .changes
+            .iter()
+            .filter(|c| is_ceiling(&c.knob) || c.knob.as_str().starts_with("cpu.co."))
+            .cloned()
+            .collect();
+        self.record_trials(&direct, outcome);
+        let trial_co_off_factory = trial.changes.iter().any(|c| {
+            c.knob.as_str().starts_with("cpu.co.")
+                && trial
+                    .limit_factory
+                    .get(&c.knob)
+                    .is_none_or(|&f| c.value != f)
+        });
+        if trial.limit_kept.is_empty() && !trial_co_off_factory {
+            if let Some(session) = &mut self.session {
+                session.limit_trials_stopped = true;
+            }
+            self.last_explain = Some(factory_crash_message(self.cfg.lang).to_owned());
+            return;
+        }
+        let target = {
+            let Some(session) = &mut self.session else {
+                return;
+            };
+            let target = if session.limit_crash_streak == 0 {
+                StepBackTarget::Margin
+            } else {
+                StepBackTarget::Factory
+            };
+            session.limit_crash_streak = session.limit_crash_streak.saturating_add(1);
+            target
+        };
+        for change in &trial.limit_kept {
+            if trial_knobs.contains(&change.knob) {
+                // The trial's own CO value was recorded above; only push the
+                // kept value to factory on the second crash.
+                if target == StepBackTarget::Factory {
+                    self.queue_owed_step_back(&change.knob, change.value, target);
+                }
+            } else {
+                self.owe_step_back_with(&change.knob, change.value, outcome, target);
+            }
+        }
+    }
+
+    /// Counts a failed return of `gpu.power_limit_w` to factory (crash, MCE,
+    /// wrong computation or GPU error) for the brake.
+    pub(super) fn note_gpu_power_failure(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        outcome: TrialOutcome,
+    ) {
+        if !matches!(
+            outcome,
+            TrialOutcome::Crashed
+                | TrialOutcome::Mce
+                | TrialOutcome::ComputeMismatch
+                | TrialOutcome::NvidiaXid
+        ) {
+            return;
+        }
+        let returned_to_factory = trial.changes.iter().any(|c| {
+            if c.knob.as_str() != GPU_POWER_LIMIT {
+                return false;
+            }
+            let factory = trial.limit_factory.get(&c.knob).copied().or_else(|| {
+                knobs
+                    .iter()
+                    .find(|k| k.spec.id == c.knob)
+                    .map(|k| k.factory)
+            });
+            let base = trial
+                .base
+                .get(&c.knob)
+                .copied()
+                .or_else(|| knobs.iter().find(|k| k.spec.id == c.knob).map(|k| k.lkg));
+            matches!((factory, base), (Some(f), Some(b)) if c.value == f && c.value > b)
+        });
+        if returned_to_factory && let Some(session) = &mut self.session {
+            session.gpu_power_return_failures = session.gpu_power_return_failures.saturating_add(1);
+        }
+    }
+}
+
+pub(super) const GPU_POWER_LIMIT: &str = "gpu.power_limit_w";
+
+pub(super) fn factory_crash_message(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Tr => {
+            "sınır denemeleri durduruldu: bilgisayar fabrika gerilim ayarlarında çöktü; yeniden başlatana kadar izin verilmez"
+        }
+        Lang::En => {
+            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them"
+        }
+    }
+}
+
+/// Whether `changes` is a limit trial: changes a CPU limit knob and is not a
+/// boost raise above both factory and the kept value.
+pub(super) fn is_limit_trial(changes: &[KnobChange], knobs: &[KnobState]) -> bool {
+    let has_limit = changes.iter().any(|c| is_ceiling(&c.knob));
+    let has_boost_raise = changes.iter().any(|c| {
+        is_boost_knob(&c.knob)
+            && knobs
+                .iter()
+                .find(|k| k.spec.id == c.knob)
+                .is_some_and(|k| raises_boost(k.factory, k.lkg, c.value))
+    });
+    has_limit && !has_boost_raise
+}
+
+/// Kept CO values off factory and boost values kept above factory.
+pub(super) fn blameable_kept(knobs: &[KnobState]) -> Vec<KnobChange> {
+    knobs
+        .iter()
+        .filter(|k| {
+            (k.spec.id.as_str().starts_with("cpu.co.") && moved_away(&k.spec, k.factory, k.lkg))
+                || (is_boost_knob(&k.spec.id) && k.lkg > k.factory)
+        })
+        .map(|k| KnobChange {
+            knob: k.spec.id.clone(),
+            value: k.lkg,
+        })
+        .collect()
+}
+
+/// Shared decision-time and apply-time brake checks for stopped limit trials
+/// (real hardware only) and `gpu.power_limit_w` raises (all hardware, including
+/// the simulator).
+pub(super) fn brake_refusal(
+    session: &Session,
+    real_hardware: bool,
+    changes: &[KnobChange],
+    knobs: &[KnobState],
+) -> Vec<(KnobChange, RejectReason)> {
+    let limit_stopped =
+        real_hardware && session.limit_trials_stopped && is_limit_trial(changes, knobs);
+    let mut out = Vec::new();
+    for change in changes {
+        if limit_stopped && is_ceiling(&change.knob) {
+            out.push((change.clone(), RejectReason::LimitTrialsStopped));
+        } else if session.gpu_power_return_failures >= 2
+            && change.knob.as_str() == GPU_POWER_LIMIT
+            && knobs
+                .iter()
+                .find(|k| k.spec.id == change.knob)
+                .is_some_and(|k| change.value > k.lkg)
+        {
+            out.push((change.clone(), RejectReason::GpuPowerLimitRaiseStopped));
+        }
+    }
+    out
+}
+
+pub(super) fn is_brake_reason(reason: &RejectReason) -> bool {
+    matches!(
+        reason,
+        RejectReason::LimitTrialsStopped | RejectReason::GpuPowerLimitRaiseStopped
+    )
 }
 
 /// Whether `id` is a power, boost or temperature ceiling of the CPU: any of

@@ -272,6 +272,7 @@ impl Rig {
             idle_test_possible: false,
             idle_test_for_trial: false,
             idle_test_after_return: false,
+            limit_trials_stopped: false,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));
@@ -393,6 +394,9 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             lacking_cores: None,
             lacking_whole: None,
             idle_test: false,
+            limit_trial: false,
+            limit_kept: Vec::new(),
+            limit_factory: std::collections::BTreeMap::new(),
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }

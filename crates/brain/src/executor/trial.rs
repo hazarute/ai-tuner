@@ -20,7 +20,10 @@ use super::consult::count_rejected;
 use super::model::{Blocked, Hold};
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
-use super::{Executor, MachineCrashed, add_reason};
+use super::{
+    Executor, GPU_POWER_LIMIT, MachineCrashed, add_reason, blameable_kept, brake_refusal,
+    is_brake_reason, is_limit_trial,
+};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
@@ -648,6 +651,7 @@ impl Executor {
         let relevant = trial.changes.iter().any(|change| {
             is_cpu_limit(&change.knob)
                 || (!idle_only && change.knob.as_str().starts_with("cpu.co.core"))
+                || change.knob.as_str() == GPU_POWER_LIMIT
         });
         if relevant {
             let status = match self.hwd.status().await {
@@ -658,49 +662,54 @@ impl Executor {
                     return Ok(());
                 }
             };
+            self.real_hardware = status.real_hardware;
+            knobs = match self.hwd.knobs().await {
+                Ok(knobs) => knobs,
+                Err(e) => {
+                    drop(hold);
+                    self.wait(self.hwd_blocked(&e)).await;
+                    return Ok(());
+                }
+            };
+            let mut refused = Vec::new();
             if status.real_hardware {
-                knobs = match self.hwd.knobs().await {
-                    Ok(knobs) => knobs,
-                    Err(e) => {
-                        drop(hold);
-                        self.wait(self.hwd_blocked(&e)).await;
-                        return Ok(());
-                    }
-                };
                 let single_light = runs
                     .iter()
                     .any(|r| r.kind == PatternKind::CpuSingleCoreLight && r.cpu.is_some());
-                let refused: Vec<_> = trial
-                    .changes
-                    .iter()
-                    .filter_map(|change| {
-                        let boost = is_boost_knob(&change.knob);
-                        let co = change.knob.as_str().starts_with("cpu.co.core");
-                        if !is_cpu_limit(&change.knob) && (idle_only || !co) {
-                            return None;
-                        }
-                        let Some(state) = knobs.iter().find(|state| state.spec.id == change.knob)
-                        else {
-                            return Some(refusal(change, RejectReason::UnknownKnob));
-                        };
-                        let reason = if lowered_since_decided(&trial, state, change.value) {
-                            RejectReason::LoweredSinceDecided
-                        } else if boost {
-                            let session = self.session.as_ref()?;
-                            real_boost_refusal(session, state, change.value, single_light)?
-                        } else if co && moved_away(&state.spec, state.current, change.value) {
-                            RejectReason::CoNeedsTestLoad
-                        } else {
-                            return None;
-                        };
-                        Some(refusal(change, reason))
-                    })
-                    .collect();
-                if !refused.is_empty() {
-                    drop(hold);
-                    self.refuse_trial(refused);
-                    return Ok(());
+                refused.extend(trial.changes.iter().filter_map(|change| {
+                    let boost = is_boost_knob(&change.knob);
+                    let co = change.knob.as_str().starts_with("cpu.co.core");
+                    if !is_cpu_limit(&change.knob) && (idle_only || !co) {
+                        return None;
+                    }
+                    let Some(state) = knobs.iter().find(|state| state.spec.id == change.knob)
+                    else {
+                        return Some(refusal(change, RejectReason::UnknownKnob));
+                    };
+                    let reason = if lowered_since_decided(&trial, state, change.value) {
+                        RejectReason::LoweredSinceDecided
+                    } else if boost {
+                        let session = self.session.as_ref()?;
+                        real_boost_refusal(session, state, change.value, single_light)?
+                    } else if co && moved_away(&state.spec, state.current, change.value) {
+                        RejectReason::CoNeedsTestLoad
+                    } else {
+                        return None;
+                    };
+                    Some(refusal(change, reason))
+                }));
+            }
+            if let Some(session) = self.session.as_ref() {
+                for (change, reason) in
+                    brake_refusal(session, status.real_hardware, &trial.changes, &knobs)
+                {
+                    refused.push(refusal(&change, reason));
                 }
+            }
+            if !refused.is_empty() {
+                drop(hold);
+                self.refuse_trial(refused);
+                return Ok(());
             }
             // A step above factory starts from a kept value that counts as
             // stable, which the daemon asks for too.
@@ -751,9 +760,37 @@ impl Executor {
         if !self.clear_to_apply().await {
             return Ok(());
         }
+        let limit_trial = is_limit_trial(&trial.changes, &knobs);
+        let limit_kept = if limit_trial {
+            blameable_kept(&knobs)
+        } else {
+            Vec::new()
+        };
+        let limit_factory = if limit_trial
+            || trial
+                .changes
+                .iter()
+                .any(|c| c.knob.as_str() == GPU_POWER_LIMIT)
+        {
+            trial
+                .changes
+                .iter()
+                .filter_map(|c| {
+                    knobs
+                        .iter()
+                        .find(|k| k.spec.id == c.knob)
+                        .map(|k| (c.knob.clone(), k.factory))
+                })
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut trial = PendingTrial {
             applied_ms: Some(applied_ms),
             applied_boot: self.bench.boot_id(),
+            limit_trial,
+            limit_kept,
+            limit_factory,
             ..trial
         };
         if let Err(not_applied) = self.apply(&mut trial, &knobs).await {
@@ -1110,10 +1147,20 @@ impl Executor {
 
     /// Drops the trial and tells the model why at the next consultation.
     fn refuse_trial(&mut self, refused: Vec<Rejected>) {
+        let only_braked = !refused.is_empty()
+            && refused.iter().all(|r| {
+                matches!(
+                    r,
+                    Rejected::Action { reason, .. } | Rejected::MarkDone { reason, .. }
+                        if is_brake_reason(reason)
+                )
+            });
         if let Some(session) = &mut self.session {
             session.take_trial();
             session.pending_rejections.extend(refused);
-            count_rejected(session);
+            if !only_braked {
+                count_rejected(session);
+            }
         }
     }
 
@@ -1245,6 +1292,9 @@ mod tests {
             lacking_cores: None,
             lacking_whole: None,
             idle_test: false,
+            limit_trial: false,
+            limit_kept: Vec::new(),
+            limit_factory: std::collections::BTreeMap::new(),
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();

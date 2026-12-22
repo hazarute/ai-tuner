@@ -832,6 +832,9 @@ fn waiting_for_idle(session: &mut Session) {
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
 }
 
@@ -907,6 +910,9 @@ async fn an_error_blamed_on_a_candidate_is_not_blamed_on_what_is_kept() {
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -997,6 +1003,9 @@ async fn unjudged_from_boot_a(now: &str) -> (Watched, ExecHarness) {
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
     w.rig.clock.advance(Duration::from_secs(60));
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1050,6 +1059,9 @@ async fn the_boot_is_saved_with_the_apply_time() {
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
     let saved = saved_at(&w, "apply_candidate");
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1133,6 +1145,9 @@ async fn an_error_logged_during_a_read_is_not_skipped() {
             lacking_cores: None,
             lacking_whole: None,
             idle_test: false,
+            limit_trial: false,
+            limit_kept: Vec::new(),
+            limit_factory: std::collections::BTreeMap::new(),
         });
         let mut bench = ScriptedBench::new(Vec::new());
         let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -1270,6 +1285,9 @@ async fn an_error_naming_a_kept_core_outside_the_trial_owes_that_core_a_step_bac
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -1321,6 +1339,9 @@ async fn an_error_naming_the_core_under_test_owes_no_step_back_to_its_kept_value
         lacking_cores: None,
         lacking_whole: None,
         idle_test: false,
+        limit_trial: false,
+        limit_kept: Vec::new(),
+        limit_factory: std::collections::BTreeMap::new(),
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());

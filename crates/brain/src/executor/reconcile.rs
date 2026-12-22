@@ -213,7 +213,7 @@ impl Executor {
             Ok(errors) => {
                 let knobs = self.hwd.knobs().await;
                 let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
-                self.fail_trial(&trial, &knobs, 0, &errors, began);
+                self.fail_trial(&trial, &knobs, 0, &[], &errors, began);
             }
             Err(e) => eprintln!("brain: cannot look for hardware errors: {e}"),
         }
@@ -244,8 +244,14 @@ impl Executor {
     /// candidate has to be blamed on values, and a kept boost value is a raise
     /// only above factory.
     async fn knobs_for_events(&mut self, events: &[Event]) -> Vec<KnobState> {
+        let recheck_needs_knobs = self.real_hardware
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.co_recheck && s.co_recheck_kept.is_empty());
         let needed = events.iter().any(|e| match &e.kind {
             EventKind::CandidateCrashed { .. } => true,
+            EventKind::UncleanBootAtLkg { .. } => recheck_needs_knobs,
             EventKind::CandidatePromoted { values } => values.keys().any(is_boost_knob),
             _ => false,
         });
@@ -294,35 +300,53 @@ impl Executor {
                 Some(ConsultReason::Crash)
             }
             EventKind::CandidateCrashed { values } => {
-                // The only record of the trial that crashed.
-                let changes: Vec<_> = values
-                    .iter()
-                    .map(|(knob, &value)| KnobChange {
-                        knob: knob.clone(),
-                        value,
-                    })
-                    .collect();
-                let (blamed, others): (Vec<_>, Vec<_>) = changes.into_iter().partition(|c| {
-                    let Some(state) = knobs.iter().find(|k| k.spec.id == c.knob) else {
-                        return true;
-                    };
-                    let base = trial
-                        .filter(|t| {
-                            event.candidate_id.is_none() || t.candidate_id == event.candidate_id
-                        })
-                        .and_then(|t| t.base.get(&c.knob))
-                        .unwrap_or(&state.lkg);
-                    moved_away(&state.spec, *base, c.value)
+                let matching_trial = trial.filter(|t| {
+                    event.candidate_id.is_none() || t.candidate_id == event.candidate_id
                 });
-                self.record_trials(&blamed, TrialOutcome::Crashed);
-                self.record_trials(&others, TrialOutcome::Interrupted);
+                if let Some(t) = matching_trial
+                    && t.limit_trial
+                    && self.real_hardware
+                {
+                    // Outcome and blame of a limit trial come from the stored
+                    // trial, not the daemon event (which is empty when the
+                    // candidate equals the kept values).
+                    self.blame_limit_failure(t, TrialOutcome::Crashed);
+                    self.note_gpu_power_failure(t, knobs, TrialOutcome::Crashed);
+                } else {
+                    // The only record of the trial that crashed.
+                    let changes: Vec<_> = values
+                        .iter()
+                        .map(|(knob, &value)| KnobChange {
+                            knob: knob.clone(),
+                            value,
+                        })
+                        .collect();
+                    let (blamed, others): (Vec<_>, Vec<_>) = changes.into_iter().partition(|c| {
+                        let Some(state) = knobs.iter().find(|k| k.spec.id == c.knob) else {
+                            return true;
+                        };
+                        let base = matching_trial
+                            .and_then(|t| t.base.get(&c.knob))
+                            .unwrap_or(&state.lkg);
+                        moved_away(&state.spec, *base, c.value)
+                    });
+                    self.record_trials(&blamed, TrialOutcome::Crashed);
+                    self.record_trials(&others, TrialOutcome::Interrupted);
+                    if let Some(t) = matching_trial {
+                        self.note_gpu_power_failure(t, knobs, TrialOutcome::Crashed);
+                    }
+                }
                 self.note_verdict(event.candidate_id.as_deref());
                 self.forget_trial();
                 Some(ConsultReason::Crash)
             }
             EventKind::UncleanBootAtLkg { .. } => {
-                if blame_recheck && self.session.as_ref().is_some_and(|s| s.co_recheck_running) {
-                    self.blame_recheck_crash();
+                if blame_recheck
+                    && self.session.as_ref().is_some_and(|s| {
+                        s.co_recheck_running || (self.real_hardware && s.co_recheck)
+                    })
+                {
+                    self.blame_recheck_crash(knobs);
                 }
                 self.forget_trial();
                 Some(ConsultReason::Crash)
@@ -424,12 +448,13 @@ impl Executor {
     /// is not repeated. The values are those stored when the re-test began,
     /// so the daemon is not asked: what it offers after the crash may lack
     /// the knobs.
-    fn blame_recheck_crash(&mut self) {
+    fn blame_recheck_crash(&mut self, knobs: &[KnobState]) {
         let kept = self
             .session
             .as_ref()
             .map(|s| s.co_recheck_kept.clone())
-            .unwrap_or_default();
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| super::recheck::tuned_changes(knobs));
         for change in &kept {
             self.owe_step_back(&change.knob, change.value, TrialOutcome::Crashed);
         }

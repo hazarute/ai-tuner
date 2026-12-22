@@ -325,6 +325,14 @@ fn why(reason: &RejectReason) -> String {
             "the limit was lowered after this value was decided; decide again from the present value"
                 .to_string()
         }
+        RejectReason::LimitTrialsStopped => {
+            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them"
+                .to_string()
+        }
+        RejectReason::GpuPowerLimitRaiseStopped => {
+            "returning gpu.power_limit_w to factory failed twice; further raises are stopped until you start again"
+                .to_string()
+        }
         RejectReason::Limit { rejection } => match rejection {
             Rejection::OutOfSafeRange { min, max } => {
                 format!("outside the safe range {min} to {max}")

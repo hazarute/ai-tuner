@@ -136,6 +136,11 @@ pub struct BrainStatus {
     /// been back at the computer and leaves it.
     #[serde(default)]
     pub idle_test_after_return: bool,
+    /// Limit trials are stopped until the user starts again because the
+    /// computer crashed while everything else was at factory voltage
+    /// settings.
+    #[serde(default)]
+    pub limit_trials_stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +213,7 @@ mod tests {
             idle_test_possible: false,
             idle_test_for_trial: false,
             idle_test_after_return: false,
+            limit_trials_stopped: false,
         }
     }
 
@@ -474,5 +480,18 @@ mod tests {
             serde_json::to_string(&WaitReason::KeyringUnavailable).unwrap(),
             r#""keyring_unavailable""#
         );
+    }
+
+    #[test]
+    fn old_status_without_limit_trials_stopped_reads_false() {
+        let mut value = serde_json::to_value(BrainStatus {
+            limit_trials_stopped: true,
+            ..status()
+        })
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert!(obj.remove("limit_trials_stopped").is_some());
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(!older.limit_trials_stopped);
     }
 }

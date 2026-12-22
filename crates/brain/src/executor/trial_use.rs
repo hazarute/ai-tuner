@@ -798,6 +798,9 @@ mod tests {
             lacking_cores,
             lacking_whole,
             idle_test: false,
+            limit_trial: false,
+            limit_kept: Vec::new(),
+            limit_factory: std::collections::BTreeMap::new(),
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

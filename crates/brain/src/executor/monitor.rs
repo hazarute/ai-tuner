@@ -12,7 +12,7 @@ use aituner_schema::{
 };
 
 use crate::hwd_client::HwdError;
-use crate::store::{CandidateCleanup, OwedStepBack, Session};
+use crate::store::{CandidateCleanup, OwedStepBack, Session, StepBackTarget};
 
 use super::model::{Blocked, Hold};
 use super::{Executor, add_reason};
@@ -238,7 +238,7 @@ impl Executor {
     /// the knob `cpu.co.core{n}`. The daemon takes that number from the CPU
     /// layout the brain reads too: the cores sorted by package and core id,
     /// numbered by position.
-    fn cores_named(&self, errors: &[KernelError]) -> BTreeSet<usize> {
+    pub(super) fn cores_named(&self, errors: &[KernelError]) -> BTreeSet<usize> {
         errors
             .iter()
             .filter(|e| matches!(e.kind, KernelErrorKind::Mce))
@@ -248,6 +248,13 @@ impl Executor {
                     .iter()
                     .position(|c| c.logical_cpus.contains(&cpu))
             })
+            .collect()
+    }
+
+    /// Maps logical CPUs (e.g. `mismatch_cpus`) to physical core indices.
+    pub(super) fn cpus_to_cores(&self, cpus: &[u32]) -> BTreeSet<usize> {
+        cpus.iter()
+            .filter_map(|cpu| self.cores.iter().position(|c| c.logical_cpus.contains(cpu)))
             .collect()
     }
 
@@ -284,15 +291,31 @@ impl Executor {
     /// for every later failure of it, or the list would grow for as long as
     /// it waits.
     pub(super) fn owe_step_back(&mut self, knob: &KnobId, kept: i32, outcome: TrialOutcome) {
-        let owed = OwedStepBack {
-            knob: knob.clone(),
-            kept,
+        self.owe_step_back_with(knob, kept, outcome, StepBackTarget::OneStep);
+    }
+
+    /// Like [`Executor::owe_step_back`], with a chosen [`StepBackTarget`].
+    /// If an owed step back for the same `(knob, kept)` already exists, its
+    /// target is upgraded when `target` is stronger without recording a
+    /// duplicate outcome.
+    pub(super) fn owe_step_back_with(
+        &mut self,
+        knob: &KnobId,
+        kept: i32,
+        outcome: TrialOutcome,
+        target: StepBackTarget,
+    ) {
+        let Some(session) = &mut self.session else {
+            return;
         };
-        if self
-            .session
-            .as_ref()
-            .is_none_or(|s| s.owed_step_backs.contains(&owed))
+        if let Some(existing) = session
+            .owed_step_backs
+            .iter_mut()
+            .find(|o| &o.knob == knob && o.kept == kept)
         {
+            if target_rank(target) > target_rank(existing.target) {
+                existing.target = target;
+            }
             return;
         }
         self.record_trials(
@@ -303,8 +326,40 @@ impl Executor {
             outcome,
         );
         if let Some(session) = &mut self.session {
-            session.owed_step_backs.push(owed);
+            session.owed_step_backs.push(OwedStepBack {
+                knob: knob.clone(),
+                kept,
+                target,
+            });
         }
+    }
+
+    /// Queues or upgrades an owed step back without recording a failure at
+    /// `kept` (used when the knob was already recorded at its trial value).
+    pub(super) fn queue_owed_step_back(
+        &mut self,
+        knob: &KnobId,
+        kept: i32,
+        target: StepBackTarget,
+    ) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if let Some(existing) = session
+            .owed_step_backs
+            .iter_mut()
+            .find(|o| &o.knob == knob && o.kept == kept)
+        {
+            if target_rank(target) > target_rank(existing.target) {
+                existing.target = target;
+            }
+            return;
+        }
+        session.owed_step_backs.push(OwedStepBack {
+            knob: knob.clone(),
+            kept,
+            target,
+        });
     }
 
     /// Takes the owed step backs as far as they can go now; what stays owed
@@ -357,7 +412,23 @@ impl Executor {
         };
         // A value kept since that is nearer factory than the failed one ends
         // it, and is not written over.
-        if !still_beyond(knob, knob.lkg, owed.kept) {
+        let failures = self
+            .store
+            .failure_points()
+            .ok()
+            .and_then(|mut map| map.remove(&owed.knob))
+            .unwrap_or_default();
+        let target_value = desired_target(knob, owed.kept, owed.target, &failures);
+        let needed = match owed.target {
+            StepBackTarget::OneStep => still_beyond(knob, knob.lkg, owed.kept),
+            StepBackTarget::Margin => {
+                still_beyond(knob, knob.lkg, owed.kept)
+                    || (moved_away(&knob.spec, target_value, knob.lkg)
+                        && !moved_away(&knob.spec, knob.lkg, owed.kept))
+            }
+            StepBackTarget::Factory => moved_away(&knob.spec, target_value, knob.lkg),
+        };
+        if !needed {
             return Settled::Done;
         }
         // Stored before anything is written to the hardware.
@@ -377,7 +448,10 @@ impl Executor {
         if status.candidate_active && (own.is_none() || status.candidate_id.as_deref() != own) {
             return Settled::Foreign;
         }
-        match self.step_one_back(knob, owed.kept, &knobs).await {
+        match self
+            .step_one_back(knob, owed.target, target_value, &knobs)
+            .await
+        {
             Ok(()) => Settled::Done,
             Err(e) => {
                 eprintln!("brain: cannot step back: {e}");
@@ -386,19 +460,15 @@ impl Executor {
         }
     }
 
-    /// Keeps the value a step nearer factory than `failed`, which what is
-    /// kept for `knob` is at or beyond.
+    /// Keeps `target_value`, stepping further past factory if the daemon
+    /// rejects it with `MarginTooSmall` for a `Margin` or `Factory` step back.
     async fn step_one_back(
         &mut self,
         knob: &KnobState,
-        failed: i32,
+        target: StepBackTarget,
+        mut value: i32,
         expected: &[KnobState],
     ) -> Result<(), HwdError> {
-        let spec = &knob.spec;
-        let mut value = match spec.stable_direction {
-            Direction::Increase => failed.saturating_add(spec.step).min(knob.factory),
-            Direction::Decrease => failed.saturating_sub(spec.step).max(knob.factory),
-        };
         let mut stepped = self.apply_and_keep(change(knob, value), expected).await;
         // The daemon keeps its own distance from values that failed on it.
         // A step inside that distance is refused; the nearest value outside
@@ -411,7 +481,12 @@ impl Executor {
                 },
             ..
         })) = &stepped
-            && let Some(edge) = margin_edge(knob, *failed_at, *min_margin_steps)
+            && let Some(edge) = margin_edge_for(
+                knob,
+                *failed_at,
+                *min_margin_steps,
+                target != StepBackTarget::OneStep,
+            )
             && edge != value
         {
             value = edge;
@@ -493,19 +568,111 @@ fn still_beyond(knob: &KnobState, value: i32, failed: i32) -> bool {
     moved_away(&knob.spec, knob.factory, value) && !moved_away(&knob.spec, value, failed)
 }
 
+fn target_rank(target: StepBackTarget) -> u8 {
+    match target {
+        StepBackTarget::OneStep => 0,
+        StepBackTarget::Margin => 1,
+        StepBackTarget::Factory => 2,
+    }
+}
+
+/// Computes the target value for an owed step back. For `Margin` and
+/// `Factory`, if `factory` itself is barred by a known failure point, returns
+/// the nearest allowed safer value within safe bounds.
+fn desired_target(knob: &KnobState, failed: i32, target: StepBackTarget, failures: &[i32]) -> i32 {
+    let spec = &knob.spec;
+    let step = i64::from(spec.step);
+    let base = match target {
+        StepBackTarget::OneStep => match spec.stable_direction {
+            Direction::Increase => failed.saturating_add(spec.step).min(knob.factory),
+            Direction::Decrease => failed.saturating_sub(spec.step).max(knob.factory),
+        },
+        StepBackTarget::Margin => {
+            let gap = i64::from(spec.min_margin_steps).saturating_mul(step);
+            let raw = match spec.stable_direction {
+                Direction::Increase => {
+                    (i64::from(failed).saturating_add(gap)).min(i64::from(knob.factory))
+                }
+                Direction::Decrease => {
+                    (i64::from(failed).saturating_sub(gap)).max(i64::from(knob.factory))
+                }
+            };
+            i32::try_from(raw).unwrap_or(knob.factory)
+        }
+        StepBackTarget::Factory => knob.factory,
+    };
+    if target == StepBackTarget::OneStep {
+        return base;
+    }
+    nearest_safe_allowed(knob, base, failures)
+}
+
+fn nearest_safe_allowed(knob: &KnobState, base: i32, failures: &[i32]) -> i32 {
+    let spec = &knob.spec;
+    if aituner_schema::limits::is_cpu_limit(&spec.id) && base <= knob.factory {
+        return base;
+    }
+    let step = i64::from(spec.step).max(1);
+    let gap = i64::from(spec.min_margin_steps).saturating_mul(step);
+    match spec.stable_direction {
+        Direction::Increase => {
+            let Some(&worst) = failures.iter().max() else {
+                return base;
+            };
+            let min_allowed = i64::from(worst).saturating_add(gap);
+            let aligned = if min_allowed > i64::from(knob.factory) {
+                let off = min_allowed - i64::from(knob.factory);
+                let steps = (off + step - 1) / step;
+                i64::from(knob.factory) + steps * step
+            } else {
+                min_allowed
+            };
+            let target = i64::from(base).max(aligned).min(i64::from(spec.safe_max));
+            i32::try_from(target).unwrap_or(spec.safe_max)
+        }
+        Direction::Decrease => {
+            let Some(&worst) = failures.iter().min() else {
+                return base;
+            };
+            let max_allowed = i64::from(worst).saturating_sub(gap);
+            let aligned = if max_allowed < i64::from(knob.factory) {
+                let off = i64::from(knob.factory) - max_allowed;
+                let steps = (off + step - 1) / step;
+                i64::from(knob.factory) - steps * step
+            } else {
+                max_allowed
+            };
+            let target = i64::from(base).min(aligned).max(i64::from(spec.safe_min));
+            i32::try_from(target).unwrap_or(spec.safe_min)
+        }
+    }
+}
+
 /// The value nearest the kept one that stays `min_margin_steps` clear of a
-/// failure at `failed_at` on the stable side, if it is no further than factory
-/// and one change may reach it from the kept value.
+/// failure at `failed_at` on the stable side, if one change may reach it from
+/// the kept value.
+#[cfg(test)]
 fn margin_edge(knob: &KnobState, failed_at: i32, min_margin_steps: u32) -> Option<i32> {
+    margin_edge_for(knob, failed_at, min_margin_steps, false)
+}
+
+fn margin_edge_for(
+    knob: &KnobState,
+    failed_at: i32,
+    min_margin_steps: u32,
+    allow_past_factory: bool,
+) -> Option<i32> {
     let spec = &knob.spec;
     let gap = i64::from(min_margin_steps) * i64::from(spec.step);
     let edge = match spec.stable_direction {
         Direction::Increase => i64::from(failed_at) + gap,
         Direction::Decrease => i64::from(failed_at) - gap,
     };
-    let edge = match spec.stable_direction {
-        Direction::Increase => edge.min(i64::from(knob.factory)),
-        Direction::Decrease => edge.max(i64::from(knob.factory)),
+    let edge = match (spec.stable_direction, allow_past_factory) {
+        (Direction::Increase, false) => edge.min(i64::from(knob.factory)),
+        (Direction::Decrease, false) => edge.max(i64::from(knob.factory)),
+        (Direction::Increase, true) => edge.min(i64::from(spec.safe_max)),
+        (Direction::Decrease, true) => edge.max(i64::from(spec.safe_min)),
     };
     let edge = i32::try_from(edge).ok()?;
     let reach = i64::from(spec.max_delta_per_change);

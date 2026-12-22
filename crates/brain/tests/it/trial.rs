@@ -127,6 +127,9 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             lacking_cores: None,
             lacking_whole: None,
             idle_test: false,
+            limit_trial: false,
+            limit_kept: Vec::new(),
+            limit_factory: std::collections::BTreeMap::new(),
         }),
         ..planned(seq, &knobs)
     }

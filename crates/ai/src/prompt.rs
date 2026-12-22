@@ -29,7 +29,7 @@ fn instructions(
     deferred_idle_test: Option<DeferredIdleTest>,
 ) -> String {
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value."
     } else {
         ""
     };
@@ -985,5 +985,26 @@ mod tests {
         assert!(!none_deferred.contains(s_will), "{none_deferred}");
         assert!(!none_deferred.contains(s_none), "{none_deferred}");
         assert!(!none_deferred.contains(s_not_eligible), "{none_deferred}");
+    }
+
+    #[test]
+    fn prompt_explains_lowered_since_decided_on_real_hardware_only() {
+        for real_hardware in [false, true] {
+            let mut plan = plan_context();
+            plan.real_hardware = real_hardware;
+            let mut consult = consult_context();
+            consult.real_hardware = real_hardware;
+            for messages in [
+                plan_messages(Lang::En, &plan),
+                consult_messages(Lang::Tr, &consult),
+            ] {
+                assert_eq!(
+                    messages[0].content.contains("`lowered_since_decided`"),
+                    real_hardware,
+                    "real_hardware={real_hardware}: {}",
+                    messages[0].content
+                );
+            }
+        }
     }
 }

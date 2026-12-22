@@ -68,6 +68,7 @@ impl Executor {
         self.lock_given_up = false;
         self.use_meter.forget();
         let previous = self.session.take();
+        let was_limit_stopped = previous.as_ref().is_some_and(|s| s.limit_trials_stopped);
         // A first start changes nothing, there being nothing before it.
         let goal_changed = previous.as_ref().is_some_and(|s| s.goal != goal);
         let start_over = previous
@@ -79,7 +80,13 @@ impl Executor {
         session.rejected_only_consults = 0;
         session.revision_only_consults = 0;
         session.idle_consults = 0;
+        session.limit_crash_streak = 0;
+        session.limit_trials_stopped = false;
+        session.gpu_power_return_failures = 0;
         session.waiting = None;
+        if was_limit_stopped {
+            self.last_explain = None;
+        }
         // A model that failed its exam gets one more, because the user asked.
         session.retry_exam = match self
             .store

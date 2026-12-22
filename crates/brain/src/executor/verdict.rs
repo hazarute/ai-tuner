@@ -3,11 +3,13 @@
 use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
+use aituner_schema::{
+    ApiError, Event, EventKind, KnobChange, KnobId, KnobState, Rejection, RevertReason,
+};
 
 use super::consult::finish;
 use super::trial::Attempt;
-use super::{Executor, add_reason, is_ceiling};
+use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
 use crate::bench::{Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::store::{PendingTrial, Session};
@@ -35,6 +37,7 @@ impl Executor {
             trial,
             knobs,
             seen.mismatches,
+            &seen.mismatch_cpus,
             &seen.kernel_errors,
             run_began_ms,
         );
@@ -57,7 +60,7 @@ impl Executor {
         }
         match read {
             Ok(errors) => {
-                self.fail_trial(on.trial, on.knobs, 0, &errors, began);
+                self.fail_trial(on.trial, on.knobs, 0, &[], &errors, began);
             }
             // As little a verdict as a run that could not be made.
             Err(e) => {
@@ -150,7 +153,14 @@ impl Executor {
         if demanding {
             let began = self.clock.now_unix_ms();
             if self.clear_of_errors(on).await {
-                self.fail_trial(trial, on.knobs, seen.mismatches, &seen.kernel_errors, began);
+                self.fail_trial(
+                    trial,
+                    on.knobs,
+                    seen.mismatches,
+                    &seen.mismatch_cpus,
+                    &seen.kernel_errors,
+                    began,
+                );
             }
             false
         } else if self.inbox.is_pending() {
@@ -200,6 +210,7 @@ impl Executor {
         trial: &PendingTrial,
         knobs: &[KnobState],
         mismatches: u64,
+        mismatch_cpus: &[u32],
         errors: &[KernelError],
         look_began_ms: u64,
     ) {
@@ -213,21 +224,68 @@ impl Executor {
         } else {
             (TrialOutcome::Interrupted, "hardware daemon event")
         };
-        let (blamed, others): (Vec<_>, Vec<_>) =
-            trial.changes.iter().cloned().partition(|change| {
-                let Some(state) = knobs.iter().find(|k| k.spec.id == change.knob) else {
-                    return false;
-                };
-                let from = trial.base.get(&change.knob).unwrap_or(&state.lkg);
-                moved_away(&state.spec, *from, change.value)
-            });
-        self.record_trials(&others, TrialOutcome::Interrupted);
-        self.record_trials(&blamed, outcome);
-        // A machine check that names a kept core outside the trial was not
-        // raised by the trial: that kept value is recorded and owed a step
-        // back, and the trial's own values are blamed as above.
-        let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
-        self.owe_named_cores(errors, knobs, &under_test);
+        if self.real_hardware
+            && trial.limit_trial
+            && matches!(outcome, TrialOutcome::Mce | TrialOutcome::ComputeMismatch)
+        {
+            let mut named = self.cores_named(errors);
+            if mismatches > 0 {
+                named.extend(self.cpus_to_cores(mismatch_cpus));
+            }
+            if !named.is_empty() {
+                let direct: Vec<KnobChange> = trial
+                    .changes
+                    .iter()
+                    .filter(|c| is_ceiling(&c.knob) || c.knob.as_str().starts_with("cpu.co."))
+                    .cloned()
+                    .collect();
+                self.record_trials(&direct, outcome);
+                let under_test: Vec<KnobId> =
+                    trial.changes.iter().map(|c| c.knob.clone()).collect();
+                for n in named {
+                    let name = format!("cpu.co.core{n}");
+                    if under_test.iter().any(|id| id.as_str() == name) {
+                        continue;
+                    }
+                    let kept = trial
+                        .limit_kept
+                        .iter()
+                        .find(|c| c.knob.as_str() == name)
+                        .map(|c| (c.knob.clone(), c.value))
+                        .or_else(|| {
+                            knobs
+                                .iter()
+                                .find(|k| {
+                                    k.spec.id.as_str() == name
+                                        && moved_away(&k.spec, k.factory, k.lkg)
+                                })
+                                .map(|k| (k.spec.id.clone(), k.lkg))
+                        });
+                    if let Some((knob, value)) = kept {
+                        self.owe_step_back(&knob, value, outcome);
+                    }
+                }
+            } else {
+                self.blame_limit_failure(trial, outcome);
+            }
+        } else {
+            let (blamed, others): (Vec<_>, Vec<_>) =
+                trial.changes.iter().cloned().partition(|change| {
+                    let Some(state) = knobs.iter().find(|k| k.spec.id == change.knob) else {
+                        return false;
+                    };
+                    let from = trial.base.get(&change.knob).unwrap_or(&state.lkg);
+                    moved_away(&state.spec, *from, change.value)
+                });
+            self.record_trials(&others, TrialOutcome::Interrupted);
+            self.record_trials(&blamed, outcome);
+            // A machine check that names a kept core outside the trial was not
+            // raised by the trial: that kept value is recorded and owed a step
+            // back, and the trial's own values are blamed as above.
+            let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
+            self.owe_named_cores(errors, knobs, &under_test);
+        }
+        self.note_gpu_power_failure(trial, knobs, outcome);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         self.learnt_from_trial();
@@ -311,6 +369,16 @@ impl Executor {
             });
             if moved {
                 session.co_recheck = true;
+            }
+            if self.real_hardware && trial.limit_trial {
+                session.limit_crash_streak = 0;
+            }
+            if trial
+                .changes
+                .iter()
+                .any(|c| c.knob.as_str() == GPU_POWER_LIMIT)
+            {
+                session.gpu_power_return_failures = 0;
             }
             for knob in &trial.done_after {
                 finish(session, knob.clone());

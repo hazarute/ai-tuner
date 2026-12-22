@@ -563,7 +563,7 @@ fn tuned_cores(knobs: &[KnobState]) -> Vec<u32> {
 }
 
 /// The kept values beyond factory, as a test of them loads them.
-fn tuned_changes(knobs: &[KnobState]) -> Vec<KnobChange> {
+pub(super) fn tuned_changes(knobs: &[KnobState]) -> Vec<KnobChange> {
     tuned_knobs(knobs)
         .map(|(_, k)| KnobChange {
             knob: k.spec.id.clone(),

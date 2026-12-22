@@ -207,6 +207,18 @@ pub struct Session {
     /// during it is blamed on these, whatever the daemon offers afterwards.
     #[serde(default)]
     pub co_recheck_kept: Vec<KnobChange>,
+    /// Unattributed limit-trial failures (crash, MCE, wrong computation) in a
+    /// row without a passed limit trial in between.
+    #[serde(default)]
+    pub limit_crash_streak: u32,
+    /// Limit trials are stopped until the user starts again because the
+    /// computer crashed with everything else at factory voltage settings.
+    #[serde(default)]
+    pub limit_trials_stopped: bool,
+    /// Failed returns of `gpu.power_limit_w` to factory (crash, MCE, wrong
+    /// computation, GPU error) in a row without a passed trial of that knob.
+    #[serde(default)]
+    pub gpu_power_return_failures: u32,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     /// Consultations in a row that led to nothing but another phase, reached
@@ -266,6 +278,9 @@ impl Session {
             co_recheck_running: false,
             co_recheck_boot: None,
             co_recheck_kept: Vec::new(),
+            limit_crash_streak: 0,
+            limit_trials_stopped: false,
+            gpu_power_return_failures: 0,
             invalid_answers: 0,
             rejected_only_consults: 0,
             revision_only_consults: 0,
@@ -346,6 +361,22 @@ impl Session {
     }
 }
 
+/// How far an owed step back moves a kept value toward stability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepBackTarget {
+    /// One step toward stability (default for older saved sessions and core
+    /// re-tests).
+    #[default]
+    OneStep,
+    /// `min_margin_steps` steps toward stability (first unattributed limit
+    /// trial failure).
+    Margin,
+    /// All the way to factory, or the nearest allowed safer value if factory
+    /// is barred by a failure point (second unattributed limit trial failure).
+    Factory,
+}
+
 /// A kept value that failed: it raised a machine check or computed wrongly,
 /// or the computer crashed while it was under test. It is on record as failed
 /// from the save that first holds this.
@@ -353,6 +384,8 @@ impl Session {
 pub struct OwedStepBack {
     pub knob: KnobId,
     pub kept: i32,
+    #[serde(default)]
+    pub target: StepBackTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +431,18 @@ pub struct PendingTrial {
     /// lacking cores while the user is away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle_test: bool,
+    /// Whether this trial changes a CPU limit knob without being a boost raise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_trial: bool,
+    /// Kept CO values off factory and boost values kept above factory, stored
+    /// before applying a limit trial so blame does not depend on what the
+    /// daemon offers afterwards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_kept: Vec<KnobChange>,
+    /// Factory values of the knobs in `changes`, stored before applying a
+    /// limit trial.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limit_factory: BTreeMap<KnobId, i32>,
 }
 
 /// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
@@ -1062,6 +1107,9 @@ mod tests {
                 lacking_cores: None,
                 lacking_whole: None,
                 idle_test: false,
+                limit_trial: false,
+                limit_kept: Vec::new(),
+                limit_factory: BTreeMap::new(),
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1078,10 +1126,14 @@ mod tests {
                 lacking_cores: None,
                 lacking_whole: None,
                 idle_test: false,
+                limit_trial: false,
+                limit_kept: Vec::new(),
+                limit_factory: BTreeMap::new(),
             }),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),
                 kept: -10,
+                target: StepBackTarget::OneStep,
             }],
             candidate_cleanup: None,
             last_judged_candidate_id: None,
@@ -1095,6 +1147,9 @@ mod tests {
                 knob: knob(0),
                 value: -10,
             }],
+            limit_crash_streak: 0,
+            limit_trials_stopped: false,
+            gpu_power_return_failures: 0,
             invalid_answers: 2,
             rejected_only_consults: 1,
             revision_only_consults: 2,
@@ -1831,5 +1886,36 @@ mod tests {
             .unwrap();
         assert_eq!(purpose, "qualification");
         assert_eq!(store.calls_on_day(NOW).unwrap(), 1);
+    }
+
+    #[test]
+    fn old_session_without_limit_blame_or_gpu_brake_fields_loads() {
+        let full = session();
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for name in [
+            "limit_crash_streak",
+            "limit_trials_stopped",
+            "gpu_power_return_failures",
+        ] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        if let Some(owed) = fields["owed_step_backs"][0].as_object_mut() {
+            owed.remove("target");
+        }
+        if let Some(trial) = fields["trial"].as_object_mut() {
+            trial.remove("limit_trial");
+            trial.remove("limit_kept");
+            trial.remove("limit_factory");
+        }
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(old.limit_crash_streak, 0);
+        assert!(!old.limit_trials_stopped);
+        assert_eq!(old.gpu_power_return_failures, 0);
+        assert_eq!(old.owed_step_backs[0].target, StepBackTarget::OneStep);
+        let t = old.trial.unwrap();
+        assert!(!t.limit_trial);
+        assert!(t.limit_kept.is_empty());
+        assert!(t.limit_factory.is_empty());
     }
 }

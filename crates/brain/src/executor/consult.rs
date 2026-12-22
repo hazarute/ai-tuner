@@ -11,7 +11,7 @@ use aituner_schema::{ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase
 
 use super::plan::HISTORY_LIMIT;
 use super::trial::untestable;
-use super::{Executor, add_reason};
+use super::{Executor, add_reason, brake_refusal, is_brake_reason};
 use crate::store::{PendingTrial, Session};
 
 /// Most measurement windows sent with one consultation.
@@ -168,7 +168,13 @@ impl Executor {
         if let Err(e) = self.store.save_decision(decision, &review, now) {
             eprintln!("brain: cannot save the decision: {e}");
         }
-        self.last_explain = Some(decision.explain.clone());
+        let had_limit_stop = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.limit_trials_stopped);
+        if !had_limit_stop {
+            self.last_explain = Some(decision.explain.clone());
+        }
 
         let mut rejected = review.rejected;
         let revision = decision.plan_revision.as_ref().and_then(|plan| {
@@ -290,6 +296,32 @@ impl Executor {
                 changes.push(change);
             }
         }
+        // Apply the same brake rules used before apply so stopped limit trials
+        // and stopped `gpu.power_limit_w` raises are refused immediately.
+        let braked: Vec<KnobChange> =
+            brake_refusal(session, context.real_hardware, &changes, &context.knobs)
+                .into_iter()
+                .map(|(change, reason)| {
+                    let is_done = done_after.contains(&change.knob);
+                    let told = if is_done {
+                        Rejected::MarkDone {
+                            knob: change.knob.clone(),
+                            value: change.value,
+                            reason,
+                        }
+                    } else {
+                        Rejected::Action {
+                            knob: change.knob.clone(),
+                            value: change.value,
+                            reason,
+                        }
+                    };
+                    rejected.push(told);
+                    change
+                })
+                .collect();
+        changes.retain(|c| !braked.contains(c));
+        done_after.retain(|k| !braked.iter().any(|c| &c.knob == k));
         // A trial that was put off stays until the model decides otherwise:
         // by proposing a trial (also by finishing a knob at a value that is
         // not kept yet), finishing its knob or revising the plan. A session
@@ -327,6 +359,9 @@ impl Executor {
                 lacking_cores: None,
                 lacking_whole: None,
                 idle_test: false,
+                limit_trial: false,
+                limit_kept: Vec::new(),
+                limit_factory: BTreeMap::new(),
             });
         }
 
@@ -367,12 +402,20 @@ impl Executor {
         } else {
             0
         };
+        let only_braked = refused
+            && rejected.iter().all(|r| {
+                matches!(
+                    r,
+                    Rejected::Action { reason, .. } | Rejected::MarkDone { reason, .. }
+                        if is_brake_reason(reason)
+                )
+            });
         session.pending_rejections = rejected;
         // With a trial it is the daemon's answer to it that counts.
         if session.trial.is_none() {
             if !refused {
                 session.rejected_only_consults = 0;
-            } else if !moved {
+            } else if !moved && !only_braked {
                 count_rejected(session);
             }
         }

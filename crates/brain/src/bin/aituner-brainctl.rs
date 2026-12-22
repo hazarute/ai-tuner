@@ -222,6 +222,11 @@ fn render_status(status: &BrainStatus) -> String {
             "the computer was not kept awake for the test; it may sleep during the loads".into(),
         );
     }
+    if status.limit_trials_stopped {
+        lines.push(
+            "limit trials stopped: the computer crashed at factory voltage settings; start again to allow them".into(),
+        );
+    }
     if let Some(goal) = status.goal {
         lines.push(format!("goal: {}", argument(wire_name(&goal))));
     }
@@ -558,6 +563,7 @@ mod tests {
             idle_test_possible: false,
             idle_test_for_trial: false,
             idle_test_after_return: false,
+            limit_trials_stopped: false,
         }
     }
 
@@ -586,6 +592,7 @@ mod tests {
             idle_test_possible: false,
             idle_test_for_trial: false,
             idle_test_after_return: false,
+            limit_trials_stopped: false,
         });
         for line in [
             "stage: waiting",
@@ -1023,5 +1030,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("set-key"), "{error}");
+    }
+
+    #[test]
+    fn status_shows_when_limit_trials_stopped_at_factory_voltage() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Monitoring,
+            limit_trials_stopped: true,
+            ..status()
+        });
+        assert!(shown.contains("factory voltage settings"), "{shown}");
     }
 }
