@@ -10,8 +10,8 @@ use aituner_ai::{
     TrialOutcome,
 };
 use aituner_brain::{
-    Clock, Command, Executor, ExecutorParts, IdleGate, Interrupt, PaceSetting, PendingTrial,
-    Session, SocketHwdClient,
+    Clock, Command, Executor, ExecutorParts, IdleGate, Interrupt, OwedStepBack, PaceSetting,
+    PendingTrial, Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{EventKind, Goal, KnobChange, KnobId, PatternKind, TestMode, WaitReason};
@@ -1354,4 +1354,94 @@ async fn a_model_that_failed_the_exam_drops_the_waiting_trial() {
     pass_time(&h, HOUR).await;
     h.close().await;
     assert_eq!(scene.applies(), 0);
+}
+
+// An error the model has not heard of.
+
+/// A model that answers its exam and nothing after it, with the trial waiting
+/// and `reason` still to be told.
+async fn unreachable_model(reason: ConsultReason) -> Scene {
+    let env = RealEnv::new(EN, |req: &CompletionRequest| {
+        if req.purpose == Purpose::Decision {
+            return Err(AiError::Unreachable("down".into()));
+        }
+        good_model(req)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.pending_reasons = vec![reason];
+    scene.save(&session);
+    scene.away();
+    scene
+}
+
+#[tokio::test]
+async fn a_model_that_cannot_be_asked_does_not_hold_the_waiting_trial() {
+    let scene = unreachable_model(ConsultReason::Scheduled).await;
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_untold_error_holds_the_waiting_trial_while_the_model_cannot_be_asked() {
+    let scene = unreachable_model(ConsultReason::ErrorEvent).await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 0);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+}
+
+#[tokio::test]
+async fn a_phase_held_by_a_missing_knob_does_not_hold_the_waiting_trial() {
+    let co0 = co(0);
+    let knobs = [REAL_PPT, co0.as_str()];
+    let scene = Scene::new(TestMode::NormalUse, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    scene.client.hide_knob(&co0);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.applies() == 1).await;
+    h.close().await;
+}
+
+// A look at the log while the trial is pending but not yet applied.
+
+#[tokio::test]
+async fn an_error_found_by_a_look_sends_the_pending_trial_back_to_wait() {
+    let knobs = [REAL_PPT, &co(0)];
+    let scene = Scene::new(TestMode::NormalUse, &knobs, Vec::new()).await;
+    // A kept value that is owed a step back.
+    keep_real_step(&scene.hwd, &[(&co(0), -5)]).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.phase_index = 1;
+    session.trial = Some(waiting_ppt_trial());
+    session.owed_step_backs = vec![OwedStepBack {
+        knob: id(&co(0)),
+        kept: -5,
+        target: Default::default(),
+    }];
+    scene.save(&session);
+    // Another's candidate keeps the step back from being made, and the brain
+    // waits in rounds of monitoring.
+    scene
+        .hwd
+        .hwd
+        .lock()
+        .await
+        .apply_candidate(&[change(REAL_PPT, 950)], std::time::Instant::now())
+        .unwrap();
+    scene.bench.push_error(foreign_error(START_MS + 1));
+    // The user is away, so nothing but the look takes the trial back.
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.env.session().trial.is_none()).await;
+    h.close().await;
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
 }

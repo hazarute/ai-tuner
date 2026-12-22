@@ -108,8 +108,12 @@ impl Executor {
     /// after a monitoring interval, and what it finds is taken up as usual
     /// (a kept value that raised an error is stepped back, and the model is
     /// told when it can be asked). A retry that is due is not put off by the
-    /// looks. Without a plan there is nothing to watch over yet.
+    /// looks. Without a plan there is nothing to watch over yet. A limit
+    /// trial that may start needs no model and goes instead of the wait.
     pub(super) async fn hold_for_model(&mut self, blocked: Blocked) {
+        if self.start_limit_trial(true).await {
+            return;
+        }
         let watching = self.session.as_ref().is_some_and(|s| s.plan.is_some());
         if self.is_monitoring() || !watching {
             return self.hold_back(blocked).await;
