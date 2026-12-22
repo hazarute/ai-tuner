@@ -50,9 +50,10 @@ impl Executor {
         let asked = u64::from(self.asked_minutes()?.clamp(min, max)) * 60_000;
         let looked = session.last_consult_ms.max(session.last_look_ms);
         let next_look = looked.saturating_add(asked);
-        // A consultation that is due but waits for the computer to be used
-        // is no reason to look at once; the looks stay on the asked interval.
-        if self.held_for_use() {
+        // A consultation that is due but waits for the computer to be used,
+        // or that is not made while a limit trial waits, is no reason to look
+        // at once; the looks stay on the asked interval.
+        if self.held_for_use() || self.quiet_while_waiting() {
             return Some(next_look);
         }
         Some(self.consult_at()?.min(next_look))

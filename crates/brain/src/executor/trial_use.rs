@@ -3,13 +3,15 @@
 //! value. A trial that did not get enough use goes on with its candidate on
 //! the hardware for a while, and is then put off, not failed.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
-use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
+use aituner_schema::{KnobChange, KnobId, KnobState, PatternKind, Stage, TestMode, WaitReason};
 
 use super::plan::IdleWait;
+use super::slot::Start;
 use super::trial::lowered_since_decided;
 use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
@@ -342,8 +344,9 @@ impl Executor {
     /// Notes that the user asked to test now, if a trial waits to be tested.
     pub(super) fn note_test_now(&mut self) {
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
-        if !stopped && self.deferred_waits() {
+        if !stopped && (self.deferred_waits() || self.limit_trial_waits()) {
             self.test_now = true;
+            self.slot_held = false;
         }
     }
 
@@ -410,9 +413,21 @@ impl Executor {
         self.deferred_restart_allowed() && self.deferred_ready()
     }
 
-    /// The idle gate that may wake a wait for a deferred idle test, when
-    /// restarting a deferred trial is currently allowed.
+    /// The idle gate that may end a wait: for a limit trial that waits for
+    /// the computer to be idle, or for a deferred idle test.
     pub(super) fn idle_wake_gate(&self) -> Option<Arc<IdleGate>> {
+        self.limit_wake_gate().or_else(|| self.deferred_wake_gate())
+    }
+
+    pub(super) fn limit_wake_gate(&self) -> Option<Arc<IdleGate>> {
+        (self.waiting_start() == Some(Start::WaitsForIdle))
+            .then(|| self.gate.clone())
+            .flatten()
+    }
+
+    /// The idle gate of a deferred idle test, when restarting a deferred
+    /// trial is currently allowed.
+    fn deferred_wake_gate(&self) -> Option<Arc<IdleGate>> {
         (self.deferred_restart_allowed() && self.deferred_idle_candidate())
             .then(|| self.gate.clone())
             .flatten()
@@ -431,7 +446,7 @@ impl Executor {
     /// `deferred_restart_allowed() && idle_test_eligible` while a trial is
     /// still extended on the hardware.
     pub(super) fn status_idle_test_for_trial(&self) -> bool {
-        if self.idle_wake_gate().is_some() {
+        if self.deferred_wake_gate().is_some() {
             return true;
         }
         self.extending
@@ -571,24 +586,7 @@ impl Executor {
             self.publish(Stage::Testing, None);
             return Ok(());
         }
-        // On real hardware a limit that was lowered meanwhile keeps its old
-        // base, by which the check before the apply sees the lowering.
-        trial.base = trial
-            .changes
-            .iter()
-            .filter_map(|c| {
-                let state = knobs.iter().find(|k| k.spec.id == c.knob)?;
-                let base = match trial.base.get(&c.knob) {
-                    Some(&old)
-                        if self.real_hardware && lowered_since_decided(&trial, state, c.value) =>
-                    {
-                        old
-                    }
-                    _ => state.lkg,
-                };
-                Some((c.knob.clone(), base))
-            })
-            .collect();
+        trial.base = base_of(&trial, &knobs, self.real_hardware);
         trial.idle_test = idle_test;
         session.trial = Some(trial);
         // It no longer waits as a deferred trial.
@@ -700,6 +698,28 @@ impl Executor {
         // Tell at once that it waits, so that a request to test it is taken.
         self.publish(Stage::Waiting, Some(WaitReason::TrialNeedsUse));
     }
+}
+
+/// The kept values that a trial taken up again starts from. On real hardware
+/// a limit that was lowered meanwhile keeps its old base, by which the check
+/// before the apply sees the lowering.
+pub(super) fn base_of(
+    trial: &PendingTrial,
+    knobs: &[KnobState],
+    real_hardware: bool,
+) -> BTreeMap<KnobId, i32> {
+    trial
+        .changes
+        .iter()
+        .filter_map(|c| {
+            let state = knobs.iter().find(|k| k.spec.id == c.knob)?;
+            let base = match trial.base.get(&c.knob) {
+                Some(&old) if real_hardware && lowered_since_decided(trial, state, c.value) => old,
+                _ => state.lkg,
+            };
+            Some((c.knob.clone(), base))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -817,6 +837,8 @@ mod tests {
             limit_trial: false,
             limit_kept: Vec::new(),
             limit_factory: std::collections::BTreeMap::new(),
+            max_slowdown_pct: None,
+            retests_co: false,
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

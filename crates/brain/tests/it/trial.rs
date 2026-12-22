@@ -130,6 +130,8 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             limit_trial: false,
             limit_kept: Vec::new(),
             limit_factory: std::collections::BTreeMap::new(),
+            max_slowdown_pct: None,
+            retests_co: false,
         }),
         ..planned(seq, &knobs)
     }
@@ -304,8 +306,12 @@ async fn safety_real_ryzen_boost_at_lkg_but_above_current_is_refused() {
             }
         }),
     );
+    // A value that is no raise of the kept one is a limit trial: it starts
+    // only while the user is away.
+    let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
     let mut h = rig.spawn(Parts {
         hwd: client.clone(),
+        gate: Some(IdleGate::new(user, Arc::new(FakeAwake::default()))),
         ..rig.parts(&hwd)
     });
     until_planned(&mut h).await;

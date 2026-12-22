@@ -173,6 +173,10 @@ pub enum Rejected {
     PlanRevision {
         issues: Vec<String>,
     },
+    /// The waiting limit trial was given up for what was decided now.
+    WaitingTrialDropped {
+        knobs: Vec<KnobId>,
+    },
 }
 
 /// Why a single knob entry was refused.
@@ -214,6 +218,9 @@ pub enum RejectReason {
     /// optimizer of a core that the brain's layout of the processor does not
     /// have, so that no load can be put on it.
     CannotLoadCore,
+    /// A limit trial waits to be run and stands in the way. The phases of
+    /// the plan may be reordered so that work on other knobs goes on.
+    TrialWaits,
     Limit {
         rejection: Rejection,
     },

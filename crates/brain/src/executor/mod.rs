@@ -13,6 +13,7 @@ mod plan;
 mod recheck;
 mod reconcile;
 mod schedule;
+mod slot;
 mod trial;
 mod trial_use;
 mod usage;
@@ -219,6 +220,16 @@ pub struct Executor {
     /// A limit changed since the running test of the kept values began. Not
     /// saved: a restart finds the test due for every core.
     recheck_reopened: bool,
+    /// Knobs of the limit trial in the slot that are not offered.
+    slot_missing: Vec<KnobId>,
+    /// Knobs of the pending trial that are not offered: it is kept, and the
+    /// other work goes on meanwhile.
+    trial_missing: Vec<KnobId>,
+    /// Attempts of the limit trial could not be carried out again and again:
+    /// none is made until the user has been seen or asks for the test.
+    slot_held: bool,
+    /// An attempt of the limit trial was just broken off: the next waits.
+    slot_backoff: bool,
 }
 
 impl Executor {
@@ -291,6 +302,10 @@ impl Executor {
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
             recheck_reopened: false,
+            slot_missing: Vec::new(),
+            trial_missing: Vec::new(),
+            slot_held: false,
+            slot_backoff: false,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),
@@ -363,7 +378,14 @@ impl Executor {
                 return Ok(());
             }
         };
-        let read = self.note_deferred_knobs().await;
+        let read = self.note_waiting_knobs().await;
+        if self.real_hardware {
+            if let Some(knobs) = &read {
+                self.adopt_limit_trials(knobs);
+            }
+            self.drop_unwanted_limit_trial();
+        }
+        self.settle_set_aside(read.as_deref());
         let Some(session) = &self.session else {
             return Ok(());
         };
@@ -372,15 +394,16 @@ impl Executor {
         let reasons = !session.pending_reasons.is_empty();
         let monitoring = session.is_monitoring();
         // A request to test now is spent with the trial it was for.
-        if !trial && session.deferred_trial.is_none() {
+        if !trial && session.deferred_trial.is_none() && session.load_trial.is_none() {
             self.test_now = false;
             self.lock_given_up = false;
         }
         if !trial {
             self.idle_proven.clear();
         }
-        if self.idle_rearm && self.gate.as_ref().is_some_and(|g| !g.is_idle()) {
+        if self.gate.as_ref().is_some_and(|g| !g.is_idle()) {
             self.idle_rearm = false;
+            self.slot_held = false;
         }
         if self.is_idle_test()
             && self
@@ -403,6 +426,10 @@ impl Executor {
             return Ok(());
         }
         if self.inbox.is_pending() {
+            return Ok(());
+        }
+        // A limit trial that may start now goes before any other work.
+        if !planless && self.start_limit_trial(false).await {
             return Ok(());
         }
         if !planless && trial {
@@ -465,7 +492,11 @@ impl Executor {
                 if monitoring && self.recheck_wanted(candidate_active, true) {
                     return self.recheck_or_monitor(candidate_active).await;
                 }
-                // Nor does a test the user asked for.
+                // Nor does a test the user asked for, or a limit trial that
+                // may start.
+                if self.start_limit_trial(true).await {
+                    return Ok(());
+                }
                 if self.test_now_goes_on() {
                     return self.restart_deferred().await;
                 }
@@ -476,6 +507,9 @@ impl Executor {
                 Ok(Some(provider)) => provider,
                 Ok(None) => return Ok(()),
                 Err(blocked) => {
+                    if self.start_limit_trial(true).await {
+                        return Ok(());
+                    }
                     if self.test_now_goes_on() {
                         return self.restart_deferred().await;
                     }
@@ -532,21 +566,43 @@ impl Executor {
         misses
     }
 
-    /// Notes which knobs a deferred trial waits for, and returns the knobs
-    /// read for that. Knobs that cannot be read now leave what was known.
-    async fn note_deferred_knobs(&mut self) -> Option<Vec<KnobState>> {
-        let changes = self
-            .session
-            .as_ref()
-            .filter(|_| self.real_hardware && self.deferred_waits())
-            .and_then(|s| s.deferred_trial.as_ref())
-            .map(|t| t.changes.clone());
-        let Some(changes) = changes else {
+    /// Notes which knobs the trials that wait are missing, and returns the
+    /// knobs read for that. `None` where no trial needs them or they cannot
+    /// be read, which leaves what was known.
+    async fn note_waiting_knobs(&mut self) -> Option<Vec<KnobState>> {
+        let changes_of = |trial: Option<&PendingTrial>| trial.map(|t| t.changes.clone());
+        let session = self.session.as_ref().filter(|_| self.real_hardware);
+        let pending = session.and_then(|s| s.trial.as_ref());
+        let parked = session.is_some_and(|s| !s.held_trials.is_empty());
+        let deferred = session
+            .filter(|_| self.deferred_waits())
+            .and_then(|s| s.deferred_trial.as_ref());
+        let deferred = changes_of(deferred);
+        let slot = changes_of(session.and_then(|s| s.load_trial.as_ref()));
+        // A trial of a session that has no slot yet is looked at once.
+        let unsorted = session.is_some_and(|s| {
+            s.load_trial.is_none()
+                && s.deferred_trial
+                    .iter()
+                    .chain(pending)
+                    .any(|t| !t.limit_trial)
+        });
+        if deferred.is_none() {
             self.deferred_missing.clear();
+        }
+        if slot.is_none() {
+            self.slot_missing.clear();
+        }
+        if deferred.is_none() && slot.is_none() && !parked && !unsorted {
             return None;
-        };
+        }
         let knobs = self.hwd.knobs().await.ok()?;
-        self.deferred_missing = self.missing_of(&changes, &knobs);
+        if let Some(changes) = deferred {
+            self.deferred_missing = self.missing_of(&changes, &knobs);
+        }
+        if let Some(changes) = slot {
+            self.slot_missing = self.missing_of(&changes, &knobs);
+        }
         Some(knobs)
     }
 
@@ -617,7 +673,7 @@ impl Executor {
             calls_today: self.store.calls_on_day(now).unwrap_or(0),
             waiting,
             consult_pace: self.pace.current(),
-            trial_waits: self.extending || self.deferred_waits(),
+            trial_waits: self.extending || self.deferred_waits() || self.limit_trial_waits(),
             awake_lock_missing: self.lock_given_up,
             idle_test_possible: self.gate.is_some(),
             idle_test_for_trial: self.status_idle_test_for_trial(),

@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
-    AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
-    WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages, core_count,
-    cores_of, parse_decision,
+    AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, PlanIssue, Provider,
+    Purpose, Rejected, WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages,
+    core_count, cores_of, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
@@ -14,9 +14,11 @@ use aituner_schema::{
 
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
+use super::slot::{Proposal, judge_waiting, plan_keeps_waiting, trial_waits};
 use super::trial::untestable;
 use super::{
-    Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, missing_phase_knobs,
+    Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
+    missing_phase_knobs,
 };
 use crate::store::{PendingTrial, Session};
 
@@ -198,7 +200,10 @@ impl Executor {
             self.last_explain = Some(decision.explain.clone());
         }
 
+        let proposed = proposed_values(&review, context);
         let mut rejected = review.rejected;
+        // Refusals that are told and are no reason to ask again at once.
+        let mut told = Vec::new();
         let layout_cores = self.layout_cores();
         let revision =
             decision.plan_revision.as_ref().and_then(|plan| {
@@ -218,6 +223,11 @@ impl Executor {
                     }
                 }
             });
+        let revision = revision.filter(|plan| {
+            self.session.as_mut().is_none_or(|session| {
+                plan_keeps_waiting(session, plan, &proposed, &context.knobs, &mut told)
+            })
+        });
         if let Some(plan) = &revision
             && let Err(e) = self.store.save_plan(plan, now)
         {
@@ -276,7 +286,15 @@ impl Executor {
                 value: mark.final_value,
             };
             if lkg_of(&change) == Some(change.value) {
-                finish(session, change.knob);
+                let waits = session
+                    .load_trial
+                    .as_ref()
+                    .is_some_and(|t| t.changes.iter().any(|c| c.knob == change.knob));
+                if waits {
+                    told.push(trial_waits(change.knob, change.value, true));
+                } else {
+                    finish(session, change.knob);
+                }
             } else {
                 finals.push(change);
             }
@@ -355,10 +373,21 @@ impl Executor {
         // What is kept already has nothing to try: a trial of it would pass
         // and have the model asked again at once, for ever.
         // Naming them is still a decision about a trial that was put off.
-        let mut stayed: Vec<KnobId> = Vec::new();
+        let mut stayed_values = Vec::new();
         if changes.iter().all(|c| lkg_of(c) == Some(c.value)) {
-            stayed = changes.drain(..).map(|c| c.knob).collect();
+            stayed_values = std::mem::take(&mut changes);
         }
+        told.extend(judge_waiting(
+            session,
+            Proposal {
+                changes: &mut changes,
+                done_after: &mut done_after,
+                kept: &stayed_values,
+                knobs: &context.knobs,
+                max_slowdown_pct: decision.max_slowdown_pct,
+            },
+        ));
+        let stayed: Vec<KnobId> = stayed_values.into_iter().map(|c| c.knob).collect();
         // A trial that was put off stays until the model decides otherwise:
         // by proposing a trial (also by finishing a knob at a value that is
         // not kept yet), finishing its knob or revising the plan. A session
@@ -379,12 +408,14 @@ impl Executor {
         } else {
             self.use_meter.forget();
         }
-        if !changes.is_empty() {
+        let made_trial = !changes.is_empty();
+        if made_trial {
             let base = changes
                 .iter()
                 .filter_map(|c| Some((c.knob.clone(), lkg_of(c)?)))
                 .collect();
-            session.trial = Some(PendingTrial {
+            let limit_trial = context.real_hardware && is_limit_trial(&changes, &context.knobs);
+            let trial = PendingTrial {
                 changes,
                 done_after,
                 base,
@@ -396,10 +427,18 @@ impl Executor {
                 lacking_cores: None,
                 lacking_whole: None,
                 idle_test: false,
-                limit_trial: false,
+                limit_trial,
                 limit_kept: Vec::new(),
                 limit_factory: BTreeMap::new(),
-            });
+                max_slowdown_pct: decision.max_slowdown_pct,
+                retests_co: false,
+            };
+            // A limit trial on real hardware waits for the program's loads.
+            if limit_trial {
+                session.load_trial = Some(trial);
+            } else {
+                session.trial = Some(trial);
+            }
         }
 
         advance_phase(session);
@@ -414,7 +453,7 @@ impl Executor {
         let moved = phase_work(session) != work_before;
         // Nothing but another phase, reached by a revision: a model that does
         // only that is not asked again at once for ever.
-        let only_revised = revised_the_plan && moved && session.trial.is_none() && !finished_a_knob;
+        let only_revised = revised_the_plan && moved && !made_trial && !finished_a_knob;
         session.revision_only_consults = if only_revised {
             session.revision_only_consults.saturating_add(1)
         } else {
@@ -453,8 +492,9 @@ impl Executor {
                 )
             });
         session.pending_rejections = rejected;
+        session.pending_rejections.extend(told);
         // With a trial it is the daemon's answer to it that counts.
-        if session.trial.is_none() {
+        if !made_trial {
             if !refused {
                 session.rejected_only_consults = 0;
             } else if !moved && !only_braked {
@@ -462,6 +502,23 @@ impl Executor {
             }
         }
     }
+}
+
+/// The values the decision asks to have tried, as far as its checks passed
+/// them: what it proposes, and what it finishes at a value that is not kept.
+fn proposed_values(review: &DecisionReview, context: &ConsultContext) -> Vec<KnobChange> {
+    let kept = |c: &KnobChange| {
+        context
+            .knobs
+            .iter()
+            .any(|k| k.spec.id == c.knob && k.lkg == c.value)
+    };
+    let finals = review.done.iter().map(|m| KnobChange {
+        knob: m.knob.clone(),
+        value: m.final_value,
+    });
+    let finals = finals.filter(|c| !kept(c));
+    review.accepted.iter().cloned().chain(finals).collect()
 }
 
 /// Counts a round that ended in a refusal and asks again at once, unless

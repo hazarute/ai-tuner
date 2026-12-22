@@ -294,6 +294,8 @@ pub(crate) fn make_trial_session(
         limit_trial: false,
         limit_kept: Vec::new(),
         limit_factory: BTreeMap::new(),
+        max_slowdown_pct: None,
+        retests_co: false,
     });
     session
 }
@@ -1764,6 +1766,8 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         limit_trial: false,
         limit_kept: Vec::new(),
         limit_factory: BTreeMap::new(),
+        max_slowdown_pct: None,
+        retests_co: false,
     });
     store.save_session(&s).unwrap();
 
@@ -1833,6 +1837,8 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
         limit_trial: false,
         limit_kept: Vec::new(),
         limit_factory: BTreeMap::new(),
+        max_slowdown_pct: None,
+        retests_co: false,
     });
     env.store().save_session(&s).unwrap();
 

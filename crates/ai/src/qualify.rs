@@ -300,6 +300,14 @@ fn refusal(rejected: &Rejected) -> String {
         Rejected::PlanRevision { issues } => {
             format!("The plan revision was refused: {}", issues.join(" "))
         }
+        Rejected::WaitingTrialDropped { knobs } => format!(
+            "The waiting limit trial of {} was dropped.",
+            knobs
+                .iter()
+                .map(KnobId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -324,6 +332,10 @@ fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::CannotLoadCore => "the brain cannot place a load on this core".to_string(),
+        RejectReason::TrialWaits => {
+            "a limit trial waits to be run; the phases may be reordered so that work on other knobs goes on"
+                .to_string()
+        }
         RejectReason::AnotherPhase => {
             "while monitoring a trial runs the tests of one phase, and this knob is not in it; propose it on its own"
                 .to_string()

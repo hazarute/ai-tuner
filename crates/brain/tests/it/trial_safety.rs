@@ -270,6 +270,12 @@ fn spawn_without_gate(env: &RealEnv, client: Arc<CountingHwd>, bench: RealBench)
     crate::support::spawn_executor(exec, env.clock.clone())
 }
 
+/// Without an idle gate a limit trial is run only when the user asks.
+async fn test_the_waiting_trial_now(env: &RealEnv, h: &ExecHarness) {
+    wait_for(|| env.session().load_trial.is_some()).await;
+    h.send(Command::TestNow).await;
+}
+
 /// A kept `-10` on core 0 and a monitoring session with a re-test due.
 async fn recheck_scene(co_recheck: bool) -> (RealEnv, RealHwd, Session) {
     let env = RealEnv::new(EN, good_model);
@@ -388,6 +394,7 @@ async fn passed_limit_trial_stores_the_kept_values() {
     s.trial = Some(pending(&[(REAL_PPT, 90)], &[(REAL_PPT, 1000)]));
     env.store().save_session(&s).unwrap();
     let h = spawn_without_gate(&env, client(&hwd), bench(&hwd, &env));
+    test_the_waiting_trial_now(&env, &h).await;
     wait_for(|| env.session().co_recheck).await;
     h.close().await;
     assert_eq!(env.session().co_recheck_kept, vec![change(&co(0), -10)]);
@@ -1956,6 +1963,7 @@ async fn a_passed_limit_trial_makes_every_core_due_again() {
     // knobs than the daemon has), and without an idle gate the test of the
     // kept values waits, so what became due can be read.
     let h = spawn_without_gate(&env, client(&hwd), bench);
+    test_the_waiting_trial_now(&env, &h).await;
     wait_for(|| {
         env.trials()
             .iter()

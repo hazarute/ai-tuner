@@ -391,9 +391,17 @@ impl Executor {
     /// Waits for `delay` or until a command comes, counting the use of the
     /// computer meanwhile.
     pub(super) async fn sleep(&mut self, delay: Duration) {
+        // A limit trial that waits for the computer to be idle ends the wait.
+        let gate = self.limit_wake_gate();
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
         self.inbox
-            .unless_command(meter.sleep(clock.as_ref(), delay))
+            .unless_command(async {
+                tokio::select! {
+                    biased;
+                    () = idle_or_never(gate) => (),
+                    () = meter.sleep(clock.as_ref(), delay) => (),
+                }
+            })
             .await;
     }
 
@@ -519,13 +527,13 @@ impl Executor {
     /// Whether the consultation the time asks for is to be made now: it is
     /// due, and there is use to tell it about.
     pub(super) fn consult_wanted(&self) -> bool {
-        self.consult_due() && self.use_allows_a_consultation()
+        self.consult_due() && !self.quiet_while_waiting() && self.use_allows_a_consultation()
     }
 
     /// Whether the consultation the time asks for is due but waits for the
     /// computer to be used.
     pub(super) fn held_for_use(&self) -> bool {
-        self.consult_due() && !self.use_allows_a_consultation()
+        self.consult_due() && !self.quiet_while_waiting() && !self.use_allows_a_consultation()
     }
 }
 

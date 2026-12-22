@@ -176,6 +176,19 @@ pub struct Session {
     /// computer has been used enough, unless the model decides otherwise.
     #[serde(default)]
     pub deferred_trial: Option<PendingTrial>,
+    /// A limit trial that waits for the computer to be idle or for the user
+    /// to ask for the test. It runs as `trial` and comes back here when its
+    /// run is cut by something that says nothing about its values.
+    #[serde(default)]
+    pub load_trial: Option<PendingTrial>,
+    /// Trials that were pending, not on the hardware, when `trial` was needed
+    /// for another one. Each is taken up again when `trial` is free.
+    #[serde(default)]
+    pub held_trials: Vec<PendingTrial>,
+    /// Values of the passed trials that tested the kept curve-optimizer values
+    /// on their way: the daemon's report of such a promote asks for no test.
+    #[serde(default)]
+    pub rechecked_promotes: Vec<BTreeMap<KnobId, i32>>,
     /// Kept values that failed (a machine check, a wrong computation or a
     /// crash of the computer) and are still to be stepped back, oldest first.
     #[serde(default)]
@@ -288,6 +301,9 @@ impl Session {
             pending_rejections: Vec::new(),
             trial: None,
             deferred_trial: None,
+            load_trial: None,
+            held_trials: Vec::new(),
+            rechecked_promotes: Vec::new(),
             owed_step_backs: Vec::new(),
             candidate_cleanup: None,
             last_judged_candidate_id: None,
@@ -378,6 +394,8 @@ impl Session {
         self.take_trial();
         // It was a trial of the plan that is gone.
         self.deferred_trial = None;
+        self.load_trial = None;
+        self.held_trials.clear();
         self.next_consult_minutes = None;
         self.idle_consults = 0;
         self.factory_reset_seen = false;
@@ -504,6 +522,13 @@ pub struct PendingTrial {
     /// limit trial.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limit_factory: BTreeMap<KnobId, i32>,
+    /// The performance loss in percent that the decision said it accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slowdown_pct: Option<u32>,
+    /// The runs of this attempt include the test of every kept
+    /// curve-optimizer value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retests_co: bool,
 }
 
 /// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
@@ -1243,6 +1268,8 @@ mod tests {
                 limit_trial: false,
                 limit_kept: Vec::new(),
                 limit_factory: BTreeMap::new(),
+                max_slowdown_pct: None,
+                retests_co: false,
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1262,7 +1289,12 @@ mod tests {
                 limit_trial: false,
                 limit_kept: Vec::new(),
                 limit_factory: BTreeMap::new(),
+                max_slowdown_pct: None,
+                retests_co: false,
             }),
+            load_trial: None,
+            held_trials: Vec::new(),
+            rechecked_promotes: Vec::new(),
             owed_step_backs: vec![OwedStepBack {
                 knob: knob(1),
                 kept: -10,

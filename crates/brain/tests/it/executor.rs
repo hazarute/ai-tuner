@@ -398,6 +398,8 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             limit_trial: false,
             limit_kept: Vec::new(),
             limit_factory: std::collections::BTreeMap::new(),
+            max_slowdown_pct: None,
+            retests_co: false,
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }

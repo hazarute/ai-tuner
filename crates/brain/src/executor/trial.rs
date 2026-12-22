@@ -20,6 +20,7 @@ use super::consult::count_rejected;
 use super::model::{Blocked, Hold};
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
+use super::slot::Start;
 use super::{
     Executor, GPU_POWER_LIMIT, MachineCrashed, add_reason, blameable_kept, brake_refusal,
     is_brake_reason, is_limit_trial,
@@ -394,6 +395,10 @@ impl Executor {
         let Some(phase) = self.phase_for(changes) else {
             return Vec::new();
         };
+        let slot = self.running_limit_trial();
+        // A test that only loads can carry out: one the user asked for in
+        // normal use, and every limit trial of the slot.
+        let asked_for = self.test_now && session.test_mode != TestMode::IdleOnly;
         let mut runs = expand(
             &phase.test,
             &phase.id,
@@ -402,9 +407,9 @@ impl Executor {
             &self.cores,
             // A synthetic load only while the user is away, or when the user
             // asks for the test.
-            session.test_mode == TestMode::IdleOnly || self.test_now,
+            slot || session.test_mode == TestMode::IdleOnly || self.test_now,
         );
-        if self.test_now && session.test_mode != TestMode::IdleOnly {
+        if slot || asked_for {
             // A load that does no work shows nothing: only the patterns that
             // work are run, and a phase that has none is tested with the
             // heaviest load for the minutes it asks for.
@@ -423,7 +428,7 @@ impl Executor {
                 });
             }
         }
-        if self.test_now && session.test_mode != TestMode::IdleOnly {
+        if asked_for || slot && session.test_mode != TestMode::IdleOnly {
             // Every tuned core gets a working load: a light one on a core that
             // the phase leaves out.
             for core in changes.iter().filter_map(|c| co_core_of(&c.knob)) {
@@ -475,9 +480,20 @@ impl Executor {
         };
         let idle_only = session.test_mode == TestMode::IdleOnly;
         let idle_test = trial.idle_test;
-        let gated = idle_only || idle_test;
+        // A limit trial of the slot runs under the program's loads: while the
+        // user is away, or at once when the user asked for it.
+        let slot = self.is_slot_trial(&trial);
+        if slot && self.may_start() != Start::Now {
+            self.return_to_slot();
+            return Ok(());
+        }
+        let gated = if slot {
+            !self.test_now
+        } else {
+            idle_only || idle_test
+        };
         let monitoring = self.is_monitoring();
-        if idle_only && self.gate.is_none() {
+        if idle_only && !slot && self.gate.is_none() {
             self.hold_back(Blocked::until_command(WaitReason::IdleUnsupported))
                 .await;
             return Ok(());
@@ -588,7 +604,7 @@ impl Executor {
         let hold = if gated {
             // In an idle test we never wait for the user to leave; while
             // monitoring in idle-only mode a long wait must not block checks.
-            let wait = if idle_test {
+            let wait = if idle_test || slot {
                 self.hold_for_idle_test("testing a candidate").await
             } else {
                 let limit = monitoring.then_some(self.cfg.monitor_interval);
@@ -597,6 +613,15 @@ impl Executor {
             let hold = match wait {
                 IdleWait::Held(hold) => hold,
                 IdleWait::Nothing => return Ok(()),
+                IdleWait::TooLong if slot => {
+                    self.return_to_slot();
+                    return Ok(());
+                }
+                IdleWait::Failed if slot => {
+                    self.return_to_slot();
+                    self.wait(self.bench_blocked()).await;
+                    return Ok(());
+                }
                 IdleWait::TooLong | IdleWait::Failed if idle_test => {
                     self.back_to_deferred();
                     return Ok(());
@@ -622,10 +647,22 @@ impl Executor {
             if self.session.as_ref().and_then(|s| s.trial.as_ref()) != Some(&trial) {
                 return Ok(());
             }
+            // The one rule, asked again at the apply.
+            if slot && self.may_start() != Start::Now {
+                drop(hold);
+                self.return_to_slot();
+                return Ok(());
+            }
+            // Of two trials that could start now the limit trial goes first.
+            if !slot && self.limit_trial_ready() {
+                return Ok(());
+            }
             if hold.cancel_token().reason().is_some() {
                 drop(hold);
                 if idle_test {
                     self.back_to_deferred();
+                } else if slot {
+                    self.return_to_slot();
                 }
                 // Also keeps a broken activity source from spinning.
                 self.sleep(self.cfg.hwd_retry).await;
@@ -1348,6 +1385,8 @@ mod tests {
             limit_trial: false,
             limit_kept: Vec::new(),
             limit_factory: std::collections::BTreeMap::new(),
+            max_slowdown_pct: None,
+            retests_co: false,
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();
