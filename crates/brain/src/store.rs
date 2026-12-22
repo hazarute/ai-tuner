@@ -212,8 +212,8 @@ pub struct Session {
     /// The boot in which `co_recheck_running` was set, where it can be told.
     #[serde(default)]
     pub co_recheck_boot: Option<String>,
-    /// The kept values that test is loading, stored with the mark. A crash
-    /// during it is blamed on these, whatever the daemon offers afterwards.
+    /// The kept values that test is loading, or is due to load. A crash during
+    /// it, or before it, is blamed on these whatever the daemon offers then.
     #[serde(default)]
     pub co_recheck_kept: Vec<KnobChange>,
     /// Unattributed limit-trial failures (crash, MCE, wrong computation) in a

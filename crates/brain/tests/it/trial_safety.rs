@@ -1214,3 +1214,31 @@ async fn knob_that_goes_away_during_the_idle_wait_keeps_the_trial() {
         Some(vec![change(&co(0), -3)])
     );
 }
+
+/// A fan raised part of the way back to factory is off factory but not barred:
+/// lifting the stop for it would let the same crash come again and again.
+#[tokio::test]
+async fn crash_with_a_fan_value_raised_part_of_the_way_stops_limit_trials() {
+    let cooling = Cooling::default();
+    let (env, hwd) = fan_scene(&cooling).await;
+    keep_real_step(&hwd, &[(REAL_PPT, 90), (FAN, 100)]).await;
+    fan_trial(&env, &hwd, 100, 120).await;
+    let bench = bench(&hwd, &env);
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(client(&hwd), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+    let opts = RealHwdOptions {
+        cooling: Some(cooling),
+        ..RealHwdOptions::default()
+    };
+    let hwd = restart_real_hwd(hwd, env.dir.path(), opts).await;
+    let mut h = env.spawn(client(&hwd), self::bench(&hwd, &env));
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+    assert!(
+        recorded(&env, FAN, 120, TrialOutcome::Interrupted),
+        "{:?}",
+        env.trials()
+    );
+    assert!(env.session().limit_trials_stopped);
+}

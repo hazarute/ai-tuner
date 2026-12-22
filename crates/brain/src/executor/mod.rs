@@ -689,7 +689,7 @@ impl Executor {
         if !kept_still_active && !trial_off_factory {
             // With a fan or GPU value off factory under test the failure is
             // not one at factory settings.
-            if other_value_off_factory(trial, knobs) {
+            if other_value_off_factory(trial, knobs, outcome) {
                 return;
             }
             if let Some(session) = &mut self.session {
@@ -737,16 +737,7 @@ impl Executor {
             .iter()
             .filter(|c| !c.knob.as_str().starts_with("cpu."))
             .cloned()
-            .partition(|c| {
-                knobs.iter().find(|k| k.spec.id == c.knob).map_or(
-                    // As for any trial: a crash blames what cannot be judged.
-                    outcome == TrialOutcome::Crashed,
-                    |k| {
-                        let from = trial.base.get(&c.knob).unwrap_or(&k.lkg);
-                        moved_away(&k.spec, *from, c.value)
-                    },
-                )
-            });
+            .partition(|c| failed_other_value(trial, c, knobs, outcome));
         self.record_trials(&failed, outcome);
         self.record_trials(&others, TrialOutcome::Interrupted);
     }
@@ -812,20 +803,43 @@ fn is_boost_raise(change: &KnobChange, knobs: &[KnobState]) -> bool {
             .is_some_and(|k| raises_boost(k.factory, k.lkg, change.value))
 }
 
-/// Whether the trial holds a value of another module than the CPU that moved
-/// away from factory. A value of a knob that cannot be judged counts. Only a
-/// held value counts: it is recorded as failed and barred, while a kept one
-/// stays on, and crashes would go on for ever without the stop.
-fn other_value_off_factory(trial: &PendingTrial, knobs: &[KnobState]) -> bool {
+/// Whether a failed limit trial records this value of another module than the
+/// CPU as failed: it moved away from stability. As for any trial, a crash
+/// blames what cannot be judged.
+fn failed_other_value(
+    trial: &PendingTrial,
+    change: &KnobChange,
+    knobs: &[KnobState],
+    outcome: TrialOutcome,
+) -> bool {
+    knobs
+        .iter()
+        .find(|k| k.spec.id == change.knob)
+        .map_or(outcome == TrialOutcome::Crashed, |k| {
+            let from = trial.base.get(&change.knob).unwrap_or(&k.lkg);
+            moved_away(&k.spec, *from, change.value)
+        })
+}
+
+/// Whether the trial holds a value of another module than the CPU that is off
+/// factory and is recorded as failed. Only such a value counts: it is barred,
+/// while a kept one, or one on its way back to factory, can come again, and
+/// crashes would go on for ever without the stop.
+fn other_value_off_factory(
+    trial: &PendingTrial,
+    knobs: &[KnobState],
+    outcome: TrialOutcome,
+) -> bool {
     trial
         .changes
         .iter()
         .filter(|c| !c.knob.as_str().starts_with("cpu."))
         .any(|c| {
-            knobs
-                .iter()
-                .find(|k| k.spec.id == c.knob)
-                .is_none_or(|k| moved_away(&k.spec, k.factory, c.value))
+            failed_other_value(trial, c, knobs, outcome)
+                && knobs
+                    .iter()
+                    .find(|k| k.spec.id == c.knob)
+                    .is_none_or(|k| moved_away(&k.spec, k.factory, c.value))
         })
 }
 
