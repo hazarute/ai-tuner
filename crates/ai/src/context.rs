@@ -132,7 +132,7 @@ pub enum TrialOutcome {
     /// enough while the value was on, so there is no evidence for or against
     /// it. It is no failure; the value may be proposed again.
     Untested,
-    /// Stable, but slower than accepted. It is no failure.
+    /// Slower than accepted; stability not fully tested. It is no failure.
     TooSlow,
 }
 

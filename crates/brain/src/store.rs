@@ -5,6 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::once;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -820,31 +821,27 @@ impl HistoryStore {
         Ok(trials)
     }
 
-    /// One trial for each knob value, newest first, at most `limit`: the
-    /// newest one, except that a failure is shown until a later one, and
-    /// that a failed or measured result is not hidden by a row that tells
-    /// nothing. A limit that crashed and passed since is shown as passed.
+    /// The trials to show of each knob value, newest first, at most `limit`
+    /// rows. Which of a value's rows are shown, one or two, is said at
+    /// [`rows_to_show`].
     pub fn history_for_prompt(&self, limit: usize) -> Result<Vec<TrialRecord>, StoreError> {
+        let trials = self.trials()?;
         // The position in `trials` orders the rows in time.
-        // The flag marks a result that has outlived a crash.
-        let mut chosen: BTreeMap<(KnobId, i32), (usize, TrialRecord, bool)> = BTreeMap::new();
-        for (position, trial) in self.trials()?.into_iter().enumerate() {
-            let key = (trial.knob.clone(), trial.value);
-            let mut outlived_crash = false;
-            if let Some((_, kept, kept_outlived)) = chosen.get(&key) {
-                if !replaces(&trial, kept) || (*kept_outlived && is_without_evidence(trial.outcome))
-                {
-                    continue;
-                }
-                outlived_crash = !is_failure(trial.outcome)
-                    && (kept.outcome == TrialOutcome::Crashed || *kept_outlived);
-            }
-            chosen.insert(key, (position, trial, outlived_crash));
+        let mut values: BTreeMap<(&KnobId, i32), Vec<usize>> = BTreeMap::new();
+        for (position, trial) in trials.iter().enumerate() {
+            values
+                .entry((&trial.knob, trial.value))
+                .or_default()
+                .push(position);
         }
-        let mut history: Vec<_> = chosen.into_values().collect();
-        history.sort_by_key(|(position, ..)| Reverse(*position));
-        history.truncate(limit);
-        Ok(history.into_iter().map(|(_, trial, _)| trial).collect())
+        let mut shown = Vec::new();
+        for positions in values.into_values() {
+            let rows: Vec<_> = positions.iter().map(|&at| &trials[at]).collect();
+            shown.extend(rows_to_show(&rows).into_iter().map(|at| positions[at]));
+        }
+        shown.sort_by_key(|&position| Reverse(position));
+        shown.truncate(limit);
+        Ok(shown.into_iter().map(|at| trials[at].clone()).collect())
     }
 
     /// The values at which each knob failed, in ascending order.
@@ -993,27 +990,51 @@ fn is_failure(outcome: TrialOutcome) -> bool {
     )
 }
 
-/// Whether `new` takes the place of the older `kept` result of the same knob
-/// value in the history shown to the model.
-fn replaces(new: &TrialRecord, kept: &TrialRecord) -> bool {
+/// Which of `rows`, all of one knob value and oldest first, the model is
+/// shown, as positions in `rows`.
+///
+/// A failure is shown by the newest one, and with it the newest measured
+/// result (a row with a measurement, or `too_slow`) if there is one. Of a
+/// limit knob, a crash that a later pass outlived is no failure here.
+/// Without a failure the measured result is shown, with a `thermal` or
+/// `stepped_back` row beside it if one is newer. With neither, the newest
+/// row is shown, but rows without evidence do not hide a `thermal` or
+/// `stepped_back` row, or a pass that outlived a crash.
+fn rows_to_show(rows: &[&TrialRecord]) -> Vec<usize> {
     use TrialOutcome::*;
-    if is_failure(new.outcome) {
-        return true;
+    let Some(newest) = rows.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let limit = is_ceiling(&rows[newest].knob);
+    let last_pass = rows.iter().rposition(|row| row.outcome == Passed);
+    let outlived =
+        |at: usize| limit && rows[at].outcome == Crashed && last_pass.is_some_and(|pass| pass > at);
+    let newest_where = |wanted: &dyn Fn(usize, &TrialRecord) -> bool| {
+        (0..rows.len()).rev().find(|&at| wanted(at, rows[at]))
+    };
+    let failure = newest_where(&|at, row| is_failure(row.outcome) && !outlived(at));
+    let measured = newest_where(&|_, row| {
+        !is_failure(row.outcome) && (row.measured.is_some() || row.outcome == TooSlow)
+    });
+    match (failure, measured) {
+        (Some(failure), measured) => once(failure).chain(measured).collect(),
+        (None, Some(measured)) => {
+            let hot = newest_where(&|at, row| {
+                at > measured && matches!(row.outcome, Thermal | SteppedBack)
+            });
+            once(measured).chain(hot).collect()
+        }
+        (None, None) => {
+            let evidence =
+                newest_where(&|_, row| !matches!(row.outcome, Untested | Interrupted | Rejected));
+            let lasting = evidence.filter(|&at| match rows[at].outcome {
+                Thermal | SteppedBack => true,
+                Passed => limit && rows[..at].iter().any(|row| row.outcome == Crashed),
+                _ => false,
+            });
+            vec![lasting.unwrap_or(newest)]
+        }
     }
-    if is_failure(kept.outcome) {
-        // A crash of a limit is outlived by a later pass.
-        return kept.outcome == Crashed && new.outcome == Passed && is_ceiling(&new.knob);
-    }
-    let tells_nothing =
-        is_without_evidence(new.outcome) || (new.outcome == Passed && new.measured.is_none());
-    let measured = kept.measured.is_some() || kept.outcome == TooSlow;
-    !(measured && tells_nothing)
-}
-
-/// Whether the outcome says nothing for or against the value.
-fn is_without_evidence(outcome: TrialOutcome) -> bool {
-    use TrialOutcome::*;
-    matches!(outcome, Untested | Interrupted | Rejected)
 }
 
 /// What version 3 added to the tables of version 2.
@@ -1540,26 +1561,32 @@ mod tests {
         }
     }
 
-    /// Records `rows` of one value of `knob` in order and returns the row the
-    /// history shows for it, as its position in `rows`.
-    fn shown(knob: &KnobId, rows: &[(TrialOutcome, Option<i32>)]) -> usize {
+    /// Records `rows` of one value of `knob` in order and returns the rows the
+    /// history shows for it, as their positions in `rows`, newest first.
+    fn shown_all(knob: &KnobId, rows: &[(TrialOutcome, Option<i32>)]) -> Vec<usize> {
         let store = store();
-        let records: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .map(|(at, &(outcome, slowdown))| TrialRecord {
-                knob: knob.clone(),
-                measured: slowdown.map(measurement),
-                ..trial(0, 90, outcome, at as u64)
-            })
-            .collect();
-        for record in &records {
-            store.record_trial(record).unwrap();
+        for (at, &(outcome, slowdown)) in rows.iter().enumerate() {
+            store
+                .record_trial(&TrialRecord {
+                    knob: knob.clone(),
+                    measured: slowdown.map(measurement),
+                    ..trial(0, 90, outcome, at as u64)
+                })
+                .unwrap();
         }
-        let history = store.history_for_prompt(10).unwrap();
-        assert_eq!(history.len(), 1, "{history:?}");
         // Each row was written at its position.
-        usize::try_from(history[0].at_unix_ms).unwrap()
+        let history = store.history_for_prompt(10).unwrap();
+        history
+            .iter()
+            .map(|row| usize::try_from(row.at_unix_ms).unwrap())
+            .collect()
+    }
+
+    /// [`shown_all`] where one row is expected.
+    fn shown(knob: &KnobId, rows: &[(TrialOutcome, Option<i32>)]) -> usize {
+        let all = shown_all(knob, rows);
+        assert_eq!(all.len(), 1, "{rows:?}: {all:?}");
+        all[0]
     }
 
     #[test]
@@ -1598,10 +1625,18 @@ mod tests {
             ((Passed, Some(2)), (TooSlow, Some(12))),
             ((TooSlow, Some(12)), (Passed, Some(2))),
             ((Passed, Some(2)), (Passed, Some(4))),
+        ] {
+            assert_eq!(shown(&ppt(), &[first, second]), 1, "{first:?} {second:?}");
+        }
+        for (first, second) in [
             ((Passed, Some(2)), (Crashed, None)),
             ((TooSlow, Some(12)), (Mce, None)),
         ] {
-            assert_eq!(shown(&ppt(), &[first, second]), 1, "{first:?} {second:?}");
+            assert_eq!(
+                shown_all(&ppt(), &[first, second]),
+                [1, 0],
+                "{first:?} {second:?}"
+            );
         }
     }
 
@@ -1656,12 +1691,110 @@ mod tests {
             for failure in [Mce, NvidiaXid, ComputeMismatch, Overheated] {
                 assert_eq!(shown(&limit, &[(failure, None), (Passed, None)]), 0);
             }
-            assert_eq!(shown(&limit, &[(Crashed, None), (TooSlow, Some(12))]), 0);
+            assert_eq!(
+                shown_all(&limit, &[(Crashed, None), (TooSlow, Some(12))]),
+                [1, 0]
+            );
         }
         let gpu = KnobId::try_from("gpu.power_limit_w").unwrap();
         for other in [knob(0), gpu] {
-            assert_eq!(shown(&other, &[(Crashed, None), (Passed, Some(2))]), 0);
+            assert_eq!(
+                shown_all(&other, &[(Crashed, None), (Passed, Some(2))]),
+                [1, 0]
+            );
         }
+    }
+
+    /// Rows, then what is shown of a limit knob and of another one.
+    type Case = (
+        Vec<(TrialOutcome, Option<i32>)>,
+        &'static [usize],
+        &'static [usize],
+    );
+
+    #[test]
+    fn the_history_of_a_value_is_chosen_from_all_its_rows() {
+        use TrialOutcome::*;
+        let crash = (Crashed, None);
+        let pass = (Passed, None);
+        let fast = (Passed, Some(2));
+        let slow = (TooSlow, Some(12));
+        let slow_unrecorded = (TooSlow, None);
+        let thermal = (Thermal, None);
+        let back = (SteppedBack, None);
+        let untested = (Untested, None);
+        let cut = (Interrupted, None);
+        let refused = (Rejected, None);
+
+        let mut table: Vec<Case> = vec![
+            // A failure and a measured result are both shown.
+            (vec![crash, slow], &[1, 0], &[1, 0]),
+            (vec![fast, crash, slow], &[2, 1], &[2, 1]),
+            (vec![(Mce, None), fast, thermal], &[1, 0], &[1, 0]),
+            (vec![slow, crash, pass], &[0], &[1, 0]),
+            (vec![fast, crash, pass, untested], &[0], &[1, 0]),
+            // A failing row is no measured result of its own.
+            (vec![(Crashed, Some(2)), pass], &[1], &[0]),
+            // A newer thermal or stepped-back row stands beside the figures.
+            (vec![slow, thermal, pass], &[1, 0], &[1, 0]),
+            (vec![slow_unrecorded, back, pass], &[1, 0], &[1, 0]),
+            (vec![fast, thermal, back, untested], &[2, 0], &[2, 0]),
+            (vec![fast, back, thermal, cut], &[2, 0], &[2, 0]),
+            (vec![thermal, fast], &[1], &[1]),
+            // With neither, a thermal or stepped-back row outlasts silence.
+            (vec![thermal, untested], &[0], &[0]),
+            (vec![back, refused, cut], &[0], &[0]),
+            (vec![pass, thermal, untested, refused], &[1], &[1]),
+            (vec![thermal, pass, untested], &[2], &[2]),
+            (vec![pass, untested], &[1], &[1]),
+            (vec![untested, cut], &[1], &[1]),
+            // Passes and crashes in turn.
+            (vec![crash, pass, thermal, untested], &[2], &[0]),
+            (vec![crash, pass, crash, pass], &[3], &[2]),
+            (vec![crash, (Mce, None), pass, crash], &[3], &[3]),
+            (vec![(Mce, None), pass, crash, pass], &[0], &[2]),
+        ];
+        // Only a crash is outlived: any other failure stays behind it.
+        for failure in [Mce, NvidiaXid, ComputeMismatch, Overheated] {
+            let failure = (failure, None);
+            table.push((vec![failure, crash, pass], &[0], &[1]));
+            table.push((vec![failure, crash, pass, untested], &[0], &[1]));
+        }
+        // Silence after a measured result and a thermal or stepped-back row.
+        for figures in [fast, slow] {
+            for hot in [thermal, back] {
+                for silent in [untested, cut, refused] {
+                    table.push((vec![figures, hot, silent], &[1, 0], &[1, 0]));
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for (rows, limit, other) in table {
+            for (knob, expected) in [(ppt(), limit), (knob(0), other)] {
+                let got = shown_all(&knob, &rows);
+                if got != expected {
+                    let knob = knob.as_str();
+                    wrong.push(format!("{knob} {rows:?}: {got:?}, not {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_history_counts_both_rows_of_a_value_against_the_limit() {
+        let store = store();
+        let rows = [
+            trial(0, -20, TrialOutcome::Mce, 0),
+            trial(0, -10, TrialOutcome::Passed, 1),
+            trial(0, -20, TrialOutcome::TooSlow, 2),
+        ];
+        for row in &rows {
+            store.record_trial(row).unwrap();
+        }
+        let newest_first: Vec<_> = rows.into_iter().rev().collect();
+        assert_eq!(store.history_for_prompt(10).unwrap(), newest_first);
+        assert_eq!(store.history_for_prompt(2).unwrap(), newest_first[..2]);
     }
 
     #[test]
