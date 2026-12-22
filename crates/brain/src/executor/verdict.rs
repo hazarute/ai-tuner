@@ -1,6 +1,6 @@
 //! What a finished test run says about the candidate.
 
-use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob};
+use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
@@ -242,15 +242,21 @@ impl Executor {
         }
     }
 
-    /// Makes the candidate that passed the last-known-good setting. `reached`
-    /// is the highest clock a single core got to in its test.
-    pub(super) async fn keep(&mut self, trial: PendingTrial, reached: Option<i32>) {
+    /// Makes the candidate that passed the last-known-good setting. `knobs`
+    /// are those it was applied over and `reached` is the highest clock a
+    /// single core got to in its test.
+    pub(super) async fn keep(
+        &mut self,
+        trial: PendingTrial,
+        knobs: &[KnobState],
+        reached: Option<i32>,
+    ) {
         let Some(id) = trial.candidate_id.clone() else {
             self.break_trial(ConsultReason::Interrupted);
             return;
         };
         let error = match self.hwd.promote_owned(id).await {
-            Ok(()) => return self.pass(&trial, reached),
+            Ok(()) => return self.pass(&trial, knobs, reached),
             Err(error) => error,
         };
         eprintln!("brain: cannot keep the candidate: {error}");
@@ -270,7 +276,7 @@ impl Executor {
         }
     }
 
-    fn pass(&mut self, trial: &PendingTrial, reached: Option<i32>) {
+    fn pass(&mut self, trial: &PendingTrial, knobs: &[KnobState], reached: Option<i32>) {
         self.record_trials(&trial.changes, TrialOutcome::Passed);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
@@ -286,10 +292,16 @@ impl Executor {
             );
             let surplus = session.judged_promotes.len().saturating_sub(8);
             session.judged_promotes.drain(..surplus);
-            let raised = trial.changes.iter().filter(|c| {
-                is_boost_knob(&c.knob) && trial.base.get(&c.knob).is_some_and(|&b| c.value > b)
+            let raised = trial.changes.iter().any(|c| {
+                is_boost_knob(&c.knob)
+                    && trial.base.get(&c.knob).is_some_and(|&base| {
+                        knobs
+                            .iter()
+                            .find(|k| k.spec.id == c.knob)
+                            .is_none_or(|k| raises_boost(k.factory, base, c.value))
+                    })
             });
-            if raised.count() > 0 {
+            if raised {
                 note_boost_step(session, reached);
             }
             // A changed ceiling puts the kept curve-optimizer values, which

@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use aituner_ai::{
     ConsultReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count, is_boost_knob,
+    raises_boost,
 };
 use aituner_platform::PhysicalCore;
-use aituner_schema::limits::{check_margin, moved_away};
+use aituner_schema::limits::{check_margin, is_cpu_limit, moved_away};
 use aituner_schema::{
     ApiError, CoreSelector, Goal, KnobChange, KnobId, KnobState, MetricId, PatternKind, Phase,
     PhaseTest, Plan, Rejection, Sampling, Stage, TestMode, WaitReason,
@@ -249,7 +250,7 @@ fn real_boost_refusal(
     value: i32,
     single_light: bool,
 ) -> Option<RejectReason> {
-    if value <= state.factory || (value <= state.current && value <= state.lkg) {
+    if !raises_boost(state.factory, state.current.min(state.lkg), value) {
         return None;
     }
     // Where the hardware does not hold the kept value, as after it was
@@ -265,6 +266,15 @@ fn real_boost_refusal(
     } else {
         None
     }
+}
+
+/// Whether somebody lowered the CPU limit in `state` since `trial` was decided
+/// and `value` would raise it again.
+pub(super) fn lowered_since_decided(trial: &PendingTrial, state: &KnobState, value: i32) -> bool {
+    let id = &state.spec.id;
+    is_cpu_limit(id)
+        && trial.base.get(id).is_some_and(|&base| state.lkg < base)
+        && value > state.lkg
 }
 
 /// A candidate on the hardware.
@@ -636,7 +646,7 @@ impl Executor {
         // Recheck the hardware classification and current values immediately
         // before applying, including trials restored from a saved session.
         let relevant = trial.changes.iter().any(|change| {
-            is_boost_knob(&change.knob)
+            is_cpu_limit(&change.knob)
                 || (!idle_only && change.knob.as_str().starts_with("cpu.co.core"))
         });
         if relevant {
@@ -666,17 +676,19 @@ impl Executor {
                     .filter_map(|change| {
                         let boost = is_boost_knob(&change.knob);
                         let co = change.knob.as_str().starts_with("cpu.co.core");
-                        if !boost && (idle_only || !co) {
+                        if !is_cpu_limit(&change.knob) && (idle_only || !co) {
                             return None;
                         }
                         let Some(state) = knobs.iter().find(|state| state.spec.id == change.knob)
                         else {
                             return Some(refusal(change, RejectReason::UnknownKnob));
                         };
-                        let reason = if boost {
+                        let reason = if lowered_since_decided(&trial, state, change.value) {
+                            RejectReason::LoweredSinceDecided
+                        } else if boost {
                             let session = self.session.as_ref()?;
                             real_boost_refusal(session, state, change.value, single_light)?
-                        } else if moved_away(&state.spec, state.current, change.value) {
+                        } else if co && moved_away(&state.spec, state.current, change.value) {
                             RejectReason::CoNeedsTestLoad
                         } else {
                             return None;
@@ -833,7 +845,7 @@ impl Executor {
         {
             return Ok(());
         }
-        self.keep(trial, reached).await;
+        self.keep(trial, &knobs, reached).await;
         Ok(())
     }
 
@@ -1216,6 +1228,54 @@ mod tests {
             lkg: 4000,
             effective_min: 4000,
             effective_max: 5550,
+        }
+    }
+
+    #[test]
+    fn a_limit_lowered_after_the_decision_is_not_raised_again() {
+        let decided_at = |id: &str, base: i32| PendingTrial {
+            changes: Vec::new(),
+            done_after: Vec::new(),
+            base: [(id.parse().unwrap(), base)].into(),
+            interruptions: 0,
+            applied_ms: None,
+            applied_boot: None,
+            candidate_id: None,
+            apply_unconfirmed: false,
+            lacking_cores: None,
+            lacking_whole: None,
+            idle_test: false,
+        };
+        let kept = |id: &str, lkg: i32| {
+            let mut state = lowered();
+            state.spec.id = id.parse().unwrap();
+            state.lkg = lkg;
+            state.current = lkg;
+            state
+        };
+        for id in [
+            "cpu.ppt_w",
+            "cpu.tdc_a",
+            "cpu.edc_a",
+            "cpu.temp_limit_c",
+            "cpu.boost_limit_mhz",
+        ] {
+            let trial = decided_at(id, 120);
+            let state = kept(id, 90);
+            assert!(lowered_since_decided(&trial, &state, 100), "{id}");
+            assert!(lowered_since_decided(&trial, &state, 120), "{id}");
+            // Lowering further, or holding what the user set, goes on.
+            assert!(!lowered_since_decided(&trial, &state, 90), "{id}");
+            assert!(!lowered_since_decided(&trial, &state, 70), "{id}");
+            // Nothing was lowered.
+            assert!(!lowered_since_decided(&trial, &kept(id, 120), 140), "{id}");
+            assert!(!lowered_since_decided(&trial, &kept(id, 130), 140), "{id}");
+        }
+        for id in ["cpu.co.core0", "gpu.power_limit_w"] {
+            assert!(
+                !lowered_since_decided(&decided_at(id, 120), &kept(id, 90), 100),
+                "{id}"
+            );
         }
     }
 

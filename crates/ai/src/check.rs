@@ -178,6 +178,9 @@ pub enum RejectReason {
     /// A boost raise on real hardware that is no proven step under
     /// `push_limits`.
     RealHardwareAutomaticBoostIncrease,
+    /// On real hardware: a CPU limit was lowered after the value was decided,
+    /// and the value would put it back above what is kept now.
+    LoweredSinceDecided,
     /// An idle-only test of the curve optimizer of a core that no pattern of
     /// the phase puts a working load on.
     NoLoadOnCore,
@@ -366,12 +369,17 @@ pub fn is_boost_knob(id: &KnobId) -> bool {
     BOOST_KNOBS.contains(&id.as_str())
 }
 
+/// Whether taking a boost knob that holds `from` to `value` raises boost: only
+/// what ends above factory does, so coming back to factory does not.
+pub fn raises_boost(factory: i32, from: i32, value: i32) -> bool {
+    value > from.max(factory)
+}
+
 impl BoostGate {
     /// Whether the knob in `state` may be moved to `value`.
     fn check(self, state: &KnobState, value: i32) -> Result<(), RejectReason> {
         let untested = self.test_mode == TestMode::NormalUse;
-        // Coming back to factory is no raise.
-        if is_boost_knob(&state.spec.id) && value > state.lkg.max(state.factory) {
+        if is_boost_knob(&state.spec.id) && raises_boost(state.factory, state.lkg, value) {
             if untested {
                 return Err(RejectReason::BoostNeedsTestLoad);
             }

@@ -1,6 +1,6 @@
 //! Bringing the session in line with what the daemon says before any work.
 
-use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob};
+use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
     ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, WaitReason,
@@ -234,25 +234,28 @@ impl Executor {
     /// `co_recheck_running` is set blames the values stored for that test.
     pub(super) async fn take_events(&mut self, events: &[Event], blame_recheck: bool) {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
-        let knobs = self.knobs_for_crash(events).await;
+        let knobs = self.knobs_for_events(events).await;
         for event in events {
             self.take_event(event, &knobs, trial.as_ref(), blame_recheck);
         }
     }
 
-    /// The knobs, when `events` hold a crash of a candidate that has to be
-    /// blamed on values.
-    pub(super) async fn knobs_for_crash(&mut self, events: &[Event]) -> Vec<KnobState> {
-        let candidate_crash = events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::CandidateCrashed { .. }));
-        if !candidate_crash {
+    /// The knobs, when `events` cannot be taken up without them: a crash of a
+    /// candidate has to be blamed on values, and a kept boost value is a raise
+    /// only above factory.
+    async fn knobs_for_events(&mut self, events: &[Event]) -> Vec<KnobState> {
+        let needed = events.iter().any(|e| match &e.kind {
+            EventKind::CandidateCrashed { .. } => true,
+            EventKind::CandidatePromoted { values } => values.keys().any(is_boost_knob),
+            _ => false,
+        });
+        if !needed {
             return Vec::new();
         }
         match self.hwd.knobs().await {
             Ok(knobs) => knobs,
             Err(e) => {
-                eprintln!("brain: cannot tell what a crash is to blame on: {e}");
+                eprintln!("brain: cannot look up the knobs of an event: {e}");
                 Vec::new()
             }
         }
@@ -359,7 +362,15 @@ impl Executor {
                     if let Some(at) = judged {
                         session.judged_promotes.remove(at);
                     }
-                    if judged.is_none() && values.keys().any(is_boost_knob) {
+                    // A knob that cannot be looked up counts as raised.
+                    let raised = values.iter().any(|(id, &value)| {
+                        is_boost_knob(id)
+                            && knobs
+                                .iter()
+                                .find(|k| &k.spec.id == id)
+                                .is_none_or(|k| raises_boost(k.factory, k.factory, value))
+                    });
+                    if judged.is_none() && raised {
                         session.boost_plateau = true;
                     }
                 }

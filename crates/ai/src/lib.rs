@@ -16,7 +16,7 @@ pub mod testing;
 pub use ask::{AskFailure, AskOutcome, CallFailure, CallRecord, MAX_CALLS_PER_ASK, ask};
 pub use check::{
     BOOST_KNOBS, BoostGate, CONSULT_MINUTES, DecisionReview, PlanIssue, RejectReason, Rejected,
-    check_decision, check_plan, core_count, is_boost_knob,
+    check_decision, check_plan, core_count, is_boost_knob, raises_boost,
 };
 pub use context::{
     ConsultContext, ConsultReason, CoreBusy, DeferredIdleTest, EventBrief, KernelErrorBrief,

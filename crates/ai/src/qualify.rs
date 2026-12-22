@@ -321,6 +321,10 @@ fn why(reason: &RejectReason) -> String {
             "on real hardware boost is only raised one proven step above the kept value under `push_limits`"
                 .to_string()
         }
+        RejectReason::LoweredSinceDecided => {
+            "the limit was lowered after this value was decided; decide again from the present value"
+                .to_string()
+        }
         RejectReason::Limit { rejection } => match rejection {
             Rejection::OutOfSafeRange { min, max } => {
                 format!("outside the safe range {min} to {max}")
@@ -793,6 +797,10 @@ mod tests {
             (
                 RejectReason::RealHardwareAutomaticBoostIncrease,
                 "on real hardware boost is only raised one proven step above the kept value under `push_limits`",
+            ),
+            (
+                RejectReason::LoweredSinceDecided,
+                "the limit was lowered after this value was decided; decide again from the present value",
             ),
         ] {
             assert_eq!(why(&reason), sentence);

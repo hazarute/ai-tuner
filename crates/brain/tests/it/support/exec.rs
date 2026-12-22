@@ -98,7 +98,9 @@ pub struct CountingHwd {
     refusing: Mutex<BTreeMap<&'static str, ApiError>>,
     hooks: Mutex<BTreeMap<&'static str, Hook>>,
     real_hardware: Mutex<Option<bool>>,
-    ryzen_boost: Mutex<bool>,
+    /// The name the simulator's boost knob goes by, where not its own.
+    renamed_boost: Mutex<Option<&'static str>>,
+    boost_factory: Mutex<Option<i32>>,
     co_hidden: Mutex<bool>,
     lkg_stable_in: Mutex<Option<u64>>,
     injected_events: Mutex<Vec<EventKind>>,
@@ -114,10 +116,23 @@ impl CountingHwd {
             refusing: Mutex::default(),
             hooks: Mutex::default(),
             real_hardware: Mutex::default(),
-            ryzen_boost: Mutex::default(),
+            renamed_boost: Mutex::default(),
+            boost_factory: Mutex::default(),
             co_hidden: Mutex::default(),
             lkg_stable_in: Mutex::default(),
             injected_events: Mutex::default(),
+        }
+    }
+
+    /// Puts the daemon's own factory back into the state it is told to
+    /// expect.
+    fn restore_boost_factory(&self, expected: &mut [KnobState]) {
+        if self.boost_factory.lock().unwrap().is_some() {
+            for state in expected {
+                if state.spec.id.as_str() == "cpu.boost_override_mhz" {
+                    state.factory = 0;
+                }
+            }
         }
     }
 
@@ -146,7 +161,20 @@ impl CountingHwd {
     }
 
     pub fn pretend_ryzen_boost(&self) {
-        *self.ryzen_boost.lock().unwrap() = true;
+        *self.renamed_boost.lock().unwrap() = Some("cpu.boost_limit_mhz");
+    }
+
+    /// Presents the simulator's boost knob as the package power limit, which
+    /// the simulator does not have.
+    pub fn pretend_boost_is_ppt(&self) {
+        *self.renamed_boost.lock().unwrap() = Some("cpu.ppt_w");
+    }
+
+    /// Says the boost knob's factory value is `factory`, so that the kept
+    /// value can lie below it, which the simulator's own factory of 0 does
+    /// not allow.
+    pub fn pretend_boost_factory(&self, factory: i32) {
+        *self.boost_factory.lock().unwrap() = Some(factory);
     }
 
     /// Makes the status say the kept value counts as stable only in `secs`,
@@ -230,10 +258,17 @@ impl HwdClient for CountingHwd {
     fn knobs(&self) -> BoxFuture<'_, Result<Vec<KnobState>, HwdError>> {
         Box::pin(async move {
             let mut knobs = self.call("knobs", self.inner.knobs()).await?;
-            if *self.ryzen_boost.lock().unwrap() {
+            if let Some(factory) = *self.boost_factory.lock().unwrap() {
                 for knob in &mut knobs {
                     if knob.spec.id.as_str() == "cpu.boost_override_mhz" {
-                        knob.spec.id = "cpu.boost_limit_mhz".parse().unwrap();
+                        knob.factory = factory;
+                    }
+                }
+            }
+            if let Some(name) = *self.renamed_boost.lock().unwrap() {
+                for knob in &mut knobs {
+                    if knob.spec.id.as_str() == "cpu.boost_override_mhz" {
+                        knob.spec.id = name.parse().unwrap();
                     }
                 }
             }
@@ -265,9 +300,9 @@ impl HwdClient for CountingHwd {
     }
     fn apply_candidate(&self, changes: Vec<KnobChange>) -> BoxFuture<'_, Result<(), HwdError>> {
         let mut changes = changes;
-        if *self.ryzen_boost.lock().unwrap() {
+        if let Some(name) = *self.renamed_boost.lock().unwrap() {
             for change in &mut changes {
-                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                if change.knob.as_str() == name {
                     change.knob = "cpu.boost_override_mhz".parse().unwrap();
                 }
             }
@@ -279,14 +314,14 @@ impl HwdClient for CountingHwd {
         mut changes: Vec<KnobChange>,
         mut expected: Vec<KnobState>,
     ) -> BoxFuture<'_, Result<(), HwdError>> {
-        if *self.ryzen_boost.lock().unwrap() {
+        if let Some(name) = *self.renamed_boost.lock().unwrap() {
             for change in &mut changes {
-                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                if change.knob.as_str() == name {
                     change.knob = "cpu.boost_override_mhz".parse().unwrap();
                 }
             }
             for state in &mut expected {
-                if state.spec.id.as_str() == "cpu.boost_limit_mhz" {
+                if state.spec.id.as_str() == name {
                     state.spec.id = "cpu.boost_override_mhz".parse().unwrap();
                 }
             }
@@ -305,18 +340,19 @@ impl HwdClient for CountingHwd {
         mut changes: Vec<KnobChange>,
         mut expected: Vec<KnobState>,
     ) -> BoxFuture<'_, Result<(), HwdError>> {
-        if *self.ryzen_boost.lock().unwrap() {
+        if let Some(name) = *self.renamed_boost.lock().unwrap() {
             for change in &mut changes {
-                if change.knob.as_str() == "cpu.boost_limit_mhz" {
+                if change.knob.as_str() == name {
                     change.knob = "cpu.boost_override_mhz".parse().unwrap();
                 }
             }
             for state in &mut expected {
-                if state.spec.id.as_str() == "cpu.boost_limit_mhz" {
+                if state.spec.id.as_str() == name {
                     state.spec.id = "cpu.boost_override_mhz".parse().unwrap();
                 }
             }
         }
+        self.restore_boost_factory(&mut expected);
         self.call(
             "apply_candidate",
             self.inner.apply_reserved_candidate(id, changes, expected),

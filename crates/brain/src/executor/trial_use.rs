@@ -10,6 +10,7 @@ use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, PatternKind, Stage, TestMode, WaitReason};
 
 use super::plan::IdleWait;
+use super::trial::lowered_since_decided;
 use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
 use super::{Executor, MachineCrashed};
@@ -554,10 +555,23 @@ impl Executor {
             self.publish(Stage::Testing, None);
             return Ok(());
         }
+        // On real hardware a limit that was lowered meanwhile keeps its old
+        // base, by which the check before the apply sees the lowering.
         trial.base = trial
             .changes
             .iter()
-            .filter_map(|c| Some((c.knob.clone(), kept(&c.knob)?)))
+            .filter_map(|c| {
+                let state = knobs.iter().find(|k| k.spec.id == c.knob)?;
+                let base = match trial.base.get(&c.knob) {
+                    Some(&old)
+                        if self.real_hardware && lowered_since_decided(&trial, state, c.value) =>
+                    {
+                        old
+                    }
+                    _ => state.lkg,
+                };
+                Some((c.knob.clone(), base))
+            })
             .collect();
         trial.idle_test = idle_test;
         session.trial = Some(trial);

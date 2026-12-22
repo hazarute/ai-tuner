@@ -451,6 +451,126 @@ async fn boost_does_not_ratchet_past_the_plateau() {
     assert_eq!(told(&rig).len(), 5);
 }
 
+/// A lowered boost that goes back to factory is no step of the climb.
+#[tokio::test]
+async fn boost_back_to_factory_is_not_a_step_of_the_climb() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(75)])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_trial(seq, SIM, 50);
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    let client = settled(&hwd);
+    client.pretend_boost_factory(50);
+    // No higher clock at factory, then a gain with the step above it.
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_400.0, 5_600.0]));
+    until_planned(&mut h).await;
+
+    assert_eq!(told(&rig), []);
+    assert_eq!(client.count("apply_candidate"), 2);
+    assert_eq!(hwd.sim.value(&id(SIM)), 75);
+    let session = rig.session();
+    assert!(!session.boost_plateau);
+    assert_eq!(session.boost_best_mhz, Some(5_600));
+}
+
+/// Nor is one that somebody else kept, seen in the daemon's log.
+#[tokio::test]
+async fn boost_kept_at_factory_by_hand_does_not_stop_the_climb() {
+    let (rig, hwd) = Rig::new(consulting(vec![raise(75)])).await;
+    let seq = push_goal(&hwd).await;
+    let mut session = boost_question(seq);
+    session.boost_best_mhz = Some(5_505);
+    rig.store().save_session(&session).unwrap();
+    keep_boost(&hwd, 50).await;
+    let client = settled(&hwd);
+    client.pretend_boost_factory(50);
+    let mut h = spawn_away(&rig, &hwd, client.clone(), clocked(&[5_600.0]));
+    until_planned(&mut h).await;
+
+    assert_eq!(told(&rig), []);
+    assert_eq!(client.count("apply_candidate"), 1);
+    assert_eq!(hwd.sim.value(&id(SIM)), 75);
+    assert!(!rig.session().boost_plateau);
+}
+
+/// A step decided at 25 toward `value`, after which boost was lowered to
+/// `by_hand` and kept, on real hardware with factory 50.
+async fn lowered_by_hand_and_kept(value: i32, by_hand: i32) -> Real {
+    let (rig, hwd) = Rig::new(consulting(vec![])).await;
+    push_goal(&hwd).await;
+    keep_boost(&hwd, 25).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut session = boost_trial(seq, REAL, value);
+    session.trial.as_mut().unwrap().base = [(id(REAL), 25)].into();
+    rig.store().save_session(&session).unwrap();
+    keep_boost(&hwd, by_hand).await;
+    let client = settled(&hwd);
+    client.pretend_real_hardware();
+    client.pretend_ryzen_boost();
+    client.pretend_boost_factory(50);
+    Real { rig, hwd, client }
+}
+
+#[tokio::test]
+async fn real_boost_lowered_and_kept_by_hand_is_not_overwritten() {
+    let real = lowered_by_hand_and_kept(50, 0).await;
+    real.assert_refused(50, RejectReason::LoweredSinceDecided)
+        .await;
+    assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
+    // Asked about it at once; `assert_refused` saw the reason told once.
+    assert_eq!(real.rig.consults()[0].reasons, [ConsultReason::Rejected]);
+}
+
+#[tokio::test]
+async fn real_power_limit_lowered_and_kept_by_hand_is_not_overwritten() {
+    const PPT: &str = "cpu.ppt_w";
+    let real = lowered_by_hand_and_kept(50, 0).await;
+    let mut session = real.rig.session();
+    let trial = session.trial.as_mut().unwrap();
+    trial.changes[0].knob = id(PPT);
+    trial.base = [(id(PPT), 25)].into();
+    session.plan.as_mut().unwrap().phases[0].knobs = vec![id(PPT)];
+    real.rig.store().save_session(&session).unwrap();
+    real.client.pretend_boost_is_ppt();
+    real.run().await;
+
+    assert_eq!(real.client.count("apply_candidate"), 0);
+    assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
+    assert_eq!(
+        told(&real.rig),
+        [refused(PPT, 50, RejectReason::LoweredSinceDecided)]
+    );
+}
+
+/// A trial put off for want of use starts again from what is kept then, and
+/// still does not undo what the user did meanwhile.
+#[tokio::test]
+async fn real_boost_lowered_by_hand_is_not_overwritten_by_a_deferred_trial() {
+    let real = lowered_by_hand_and_kept(50, 0).await;
+    let mut session = real.rig.session();
+    session.test_mode = TestMode::NormalUse;
+    session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::NormalUse;
+    session.deferred_trial = session.trial.take();
+    real.rig.store().save_session(&session).unwrap();
+    real.assert_refused(50, RejectReason::LoweredSinceDecided)
+        .await;
+    assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
+}
+
+#[tokio::test]
+async fn real_boost_below_the_hand_lowered_one_is_still_tried() {
+    let real = lowered_by_hand_and_kept(0, 0).await;
+    real.run().await;
+    assert_eq!(real.client.count("apply_candidate"), 1);
+    assert!(!told(&real.rig).iter().any(|r| matches!(
+        r,
+        Rejected::Action {
+            reason: RejectReason::LoweredSinceDecided,
+            ..
+        }
+    )));
+}
+
 #[tokio::test]
 async fn boost_raise_in_normal_use_is_refused_at_the_decision() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
