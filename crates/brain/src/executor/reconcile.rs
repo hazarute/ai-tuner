@@ -65,7 +65,9 @@ impl Executor {
         {
             return Reconciled::Blocked(blocked);
         }
-        self.take_events(&events, true).await;
+        if let Err(blocked) = self.take_events(&events, true).await {
+            return Reconciled::Blocked(blocked);
+        }
         if events.is_empty()
             && let Some(session) = &mut self.session
         {
@@ -232,37 +234,53 @@ impl Executor {
     /// the events may end, is what a crash is blamed against. When
     /// `blame_recheck` is true (reconciliation), an `UncleanBootAtLkg` while
     /// `co_recheck_running` is set blames the values stored for that test.
-    pub(super) async fn take_events(&mut self, events: &[Event], blame_recheck: bool) {
+    pub(super) async fn take_events(
+        &mut self,
+        events: &[Event],
+        blame_recheck: bool,
+    ) -> Result<(), Blocked> {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
-        let knobs = self.knobs_for_events(events).await;
+        let knobs = self.knobs_for_events(events, blame_recheck).await?;
         for event in events {
             self.take_event(event, &knobs, trial.as_ref(), blame_recheck);
         }
+        Ok(())
     }
 
     /// The knobs, when `events` cannot be taken up without them: a crash of a
-    /// candidate has to be blamed on values, and a kept boost value is a raise
-    /// only above factory.
-    async fn knobs_for_events(&mut self, events: &[Event]) -> Vec<KnobState> {
-        let recheck_needs_knobs = self.real_hardware
+    /// candidate has to be blamed on values, an unclean boot on real hardware
+    /// may blame kept values (including when an earlier event in the same
+    /// batch triggers `co_recheck`), and a kept boost value is a raise only
+    /// above factory.
+    async fn knobs_for_events(
+        &mut self,
+        events: &[Event],
+        blame_recheck: bool,
+    ) -> Result<Vec<KnobState>, Blocked> {
+        let unclean_needs_knobs = blame_recheck
+            && self.real_hardware
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.co_recheck && s.co_recheck_kept.is_empty());
-        let needed = events.iter().any(|e| match &e.kind {
-            EventKind::CandidateCrashed { .. } => true,
-            EventKind::UncleanBootAtLkg { .. } => recheck_needs_knobs,
-            EventKind::CandidatePromoted { values } => values.keys().any(is_boost_knob),
-            _ => false,
-        });
+                .is_some_and(|s| s.co_recheck_kept.is_empty())
+            && events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
+        let needed = unclean_needs_knobs
+            || events.iter().any(|e| match &e.kind {
+                EventKind::CandidateCrashed { .. } => true,
+                EventKind::CandidatePromoted { values } => values.keys().any(is_boost_knob),
+                _ => false,
+            });
         if !needed {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match self.hwd.knobs().await {
-            Ok(knobs) => knobs,
+            Ok(knobs) => Ok(knobs),
+            Err(e) if unclean_needs_knobs => Err(self.hwd_blocked(&e)),
             Err(e) => {
                 eprintln!("brain: cannot look up the knobs of an event: {e}");
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }

@@ -524,7 +524,7 @@ impl Executor {
                 return false;
             }
         };
-        self.take_events(&events, false).await;
+        let _ = self.take_events(&events, false).await;
         self.session
             .as_ref()
             .is_some_and(|s| s.pending_reasons.iter().any(|r| !told.contains(r)))

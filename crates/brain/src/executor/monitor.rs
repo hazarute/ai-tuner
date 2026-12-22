@@ -142,7 +142,7 @@ impl Executor {
         if let Some(seq) = session.last_event_seq {
             match self.hwd.events_since(seq).await {
                 Ok(events) => {
-                    self.take_events(&events, false).await;
+                    let _ = self.take_events(&events, false).await;
                     // Trials recorded for them must not be recorded again.
                     self.save();
                 }
@@ -421,12 +421,9 @@ impl Executor {
         let target_value = desired_target(knob, owed.kept, owed.target, &failures);
         let needed = match owed.target {
             StepBackTarget::OneStep => still_beyond(knob, knob.lkg, owed.kept),
-            StepBackTarget::Margin => {
-                still_beyond(knob, knob.lkg, owed.kept)
-                    || (moved_away(&knob.spec, target_value, knob.lkg)
-                        && !moved_away(&knob.spec, knob.lkg, owed.kept))
+            StepBackTarget::Margin | StepBackTarget::Factory => {
+                moved_away(&knob.spec, target_value, knob.lkg)
             }
-            StepBackTarget::Factory => moved_away(&knob.spec, target_value, knob.lkg),
         };
         if !needed {
             return Settled::Done;

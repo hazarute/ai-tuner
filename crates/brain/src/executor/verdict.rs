@@ -3,9 +3,7 @@
 use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
-use aituner_schema::{
-    ApiError, Event, EventKind, KnobChange, KnobId, KnobState, Rejection, RevertReason,
-};
+use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
 
 use super::consult::finish;
 use super::trial::Attempt;
@@ -232,36 +230,64 @@ impl Executor {
             if mismatches > 0 {
                 named.extend(self.cpus_to_cores(mismatch_cpus));
             }
-            if !named.is_empty() {
-                let direct: Vec<KnobChange> = trial
-                    .changes
-                    .iter()
-                    .filter(|c| is_ceiling(&c.knob) || c.knob.as_str().starts_with("cpu.co."))
-                    .cloned()
-                    .collect();
-                self.record_trials(&direct, outcome);
-                let under_test: Vec<KnobId> =
-                    trial.changes.iter().map(|c| c.knob.clone()).collect();
-                for n in named {
-                    let name = format!("cpu.co.core{n}");
-                    if under_test.iter().any(|id| id.as_str() == name) {
-                        continue;
+            let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
+            let mut blameable_trial_named = false;
+            let mut blameable_kept_named: Vec<(KnobId, i32)> = Vec::new();
+            for n in &named {
+                let name = format!("cpu.co.core{n}");
+                if let Some(change) = trial.changes.iter().find(|c| c.knob.as_str() == name) {
+                    let factory = trial.limit_factory.get(&change.knob).copied().or_else(|| {
+                        knobs
+                            .iter()
+                            .find(|k| k.spec.id == change.knob)
+                            .map(|k| k.factory)
+                    });
+                    if factory.is_none_or(|f| change.value < f) {
+                        blameable_trial_named = true;
                     }
-                    let kept = trial
-                        .limit_kept
-                        .iter()
-                        .find(|c| c.knob.as_str() == name)
-                        .map(|c| (c.knob.clone(), c.value))
-                        .or_else(|| {
+                    continue;
+                }
+                let kept = trial
+                    .limit_kept
+                    .iter()
+                    .find(|c| c.knob.as_str() == name)
+                    .map(|c| (c.knob.clone(), c.value))
+                    .or_else(|| {
+                        knobs
+                            .iter()
+                            .find(|k| {
+                                k.spec.id.as_str() == name && moved_away(&k.spec, k.factory, k.lkg)
+                            })
+                            .map(|k| (k.spec.id.clone(), k.lkg))
+                    });
+                if let Some(entry) = kept {
+                    blameable_kept_named.push(entry);
+                }
+            }
+            if blameable_trial_named || !blameable_kept_named.is_empty() {
+                let mut direct_failed = Vec::new();
+                let mut direct_interrupted = Vec::new();
+                for c in &trial.changes {
+                    if is_ceiling(&c.knob) {
+                        direct_failed.push(c.clone());
+                    } else if c.knob.as_str().starts_with("cpu.co.") {
+                        let factory = trial.limit_factory.get(&c.knob).copied().or_else(|| {
                             knobs
                                 .iter()
-                                .find(|k| {
-                                    k.spec.id.as_str() == name
-                                        && moved_away(&k.spec, k.factory, k.lkg)
-                                })
-                                .map(|k| (k.spec.id.clone(), k.lkg))
+                                .find(|k| k.spec.id == c.knob)
+                                .map(|k| k.factory)
                         });
-                    if let Some((knob, value)) = kept {
+                        if factory.is_none_or(|f| c.value < f) {
+                            direct_failed.push(c.clone());
+                        } else {
+                            direct_interrupted.push(c.clone());
+                        }
+                    }
+                }
+                self.record_trials(&direct_failed, outcome);
+                self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
+                for (knob, value) in blameable_kept_named {
+                    if !under_test.contains(&knob) {
                         self.owe_step_back(&knob, value, outcome);
                     }
                 }
@@ -281,9 +307,18 @@ impl Executor {
             self.record_trials(&blamed, outcome);
             // A machine check that names a kept core outside the trial was not
             // raised by the trial: that kept value is recorded and owed a step
-            // back, and the trial's own values are blamed as above.
-            let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
-            self.owe_named_cores(errors, knobs, &under_test);
+            // back, and the trial's own values are blamed as above. Do not
+            // blame CPU cores for GPU-only trials.
+            let gpu_only = !trial.changes.is_empty()
+                && trial
+                    .changes
+                    .iter()
+                    .all(|c| c.knob.as_str().starts_with("gpu."));
+            if !gpu_only {
+                let under_test: Vec<KnobId> =
+                    trial.changes.iter().map(|c| c.knob.clone()).collect();
+                self.owe_named_cores(errors, knobs, &under_test);
+            }
         }
         self.note_gpu_power_failure(trial, knobs, outcome);
         self.note_verdict(trial.candidate_id.as_deref());
@@ -377,6 +412,7 @@ impl Executor {
                 .changes
                 .iter()
                 .any(|c| c.knob.as_str() == GPU_POWER_LIMIT)
+                && session.gpu_power_return_failures < 2
             {
                 session.gpu_power_return_failures = 0;
             }

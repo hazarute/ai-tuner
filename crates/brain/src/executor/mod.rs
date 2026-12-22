@@ -577,22 +577,37 @@ impl Executor {
     /// limit trial on kept curve-optimizer and raised boost values, using the
     /// values stored before apply.
     pub(super) fn blame_limit_failure(&mut self, trial: &PendingTrial, outcome: TrialOutcome) {
-        let trial_knobs: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
-        let direct: Vec<KnobChange> = trial
-            .changes
-            .iter()
-            .filter(|c| is_ceiling(&c.knob) || c.knob.as_str().starts_with("cpu.co."))
-            .cloned()
-            .collect();
-        self.record_trials(&direct, outcome);
-        let trial_co_off_factory = trial.changes.iter().any(|c| {
-            c.knob.as_str().starts_with("cpu.co.")
-                && trial
+        let mut direct_failed = Vec::new();
+        let mut direct_interrupted = Vec::new();
+        let mut trial_co_off_factory = false;
+        for c in &trial.changes {
+            if is_ceiling(&c.knob) {
+                direct_failed.push(c.clone());
+            } else if c.knob.as_str().starts_with("cpu.co.") {
+                let off_factory = trial
                     .limit_factory
                     .get(&c.knob)
-                    .is_none_or(|&f| c.value != f)
+                    .is_none_or(|&f| c.value < f);
+                if off_factory {
+                    trial_co_off_factory = true;
+                    direct_failed.push(c.clone());
+                } else {
+                    direct_interrupted.push(c.clone());
+                }
+            }
+        }
+        self.record_trials(&direct_failed, outcome);
+        self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
+        let kept_still_active = trial.limit_kept.iter().any(|k| {
+            match trial.changes.iter().find(|c| c.knob == k.knob) {
+                Some(tc) => trial
+                    .limit_factory
+                    .get(&tc.knob)
+                    .is_none_or(|&f| tc.value < f),
+                None => true,
+            }
         });
-        if trial.limit_kept.is_empty() && !trial_co_off_factory {
+        if !kept_still_active && !trial_co_off_factory {
             if let Some(session) = &mut self.session {
                 session.limit_trials_stopped = true;
             }
@@ -612,11 +627,16 @@ impl Executor {
             target
         };
         for change in &trial.limit_kept {
-            if trial_knobs.contains(&change.knob) {
-                // The trial's own CO value was recorded above; only push the
-                // kept value to factory on the second crash.
-                if target == StepBackTarget::Factory {
-                    self.queue_owed_step_back(&change.knob, change.value, target);
+            if let Some(tc) = trial.changes.iter().find(|c| c.knob == change.knob) {
+                // The trial's own CO value was already recorded above; queue
+                // its margin/factory debt only when the trial value was off
+                // factory.
+                let off_factory = trial
+                    .limit_factory
+                    .get(&tc.knob)
+                    .is_none_or(|&f| tc.value < f);
+                if off_factory {
+                    self.queue_owed_step_back(&tc.knob, tc.value, target);
                 }
             } else {
                 self.owe_step_back_with(&change.knob, change.value, outcome, target);

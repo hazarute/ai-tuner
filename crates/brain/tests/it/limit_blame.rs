@@ -1831,3 +1831,569 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
     assert_eq!(restarted.base.get(&id(REAL_PPT)), Some(&90));
     h.close().await;
 }
+
+/// Review fix (Critical 1a): mismatch naming a core at factory still blames
+/// other off-factory kept values (e.g. boost kept above factory).
+#[tokio::test]
+async fn limit_trial_mismatch_naming_core_at_factory_steps_back_boost() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT],
+            &[(REAL_PPT, 1000)],
+            &[(REAL_PPT, 90)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(
+        0,
+        RunFault::Mismatch {
+            count: 1,
+            cpus: vec![3], // core3 is at factory 0
+        },
+    );
+    let mut h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert_eq!(real_lkg(&hwd, REAL_BOOST).await, 5550);
+    assert_eq!(env.session().limit_crash_streak, 1);
+}
+
+/// Review fix (Critical 1b): mismatch naming a core at factory when everything
+/// else is at factory trips `limit_trials_stopped`.
+#[tokio::test]
+async fn limit_trial_mismatch_naming_core_at_factory_stops_when_all_at_factory() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT],
+            &[(REAL_PPT, 1000)],
+            &[(REAL_PPT, 90)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(
+        0,
+        RunFault::Mismatch {
+            count: 1,
+            cpus: vec![3], // core3 and everything else are at factory
+        },
+    );
+    let mut h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    let st = until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert!(st.limit_trials_stopped);
+    assert!(env.session().limit_trials_stopped);
+}
+
+/// Review fix (Important 1): once the `gpu.power_limit_w` brake has tripped
+/// (`>= 2`), a passed lowering does not clear it; only `Command::Start` does.
+#[tokio::test]
+async fn passed_gpu_power_lowering_does_not_clear_tripped_brake() {
+    const GPU_PWR: &str = "gpu.power_limit_w";
+    let dir = tempfile::tempdir().unwrap();
+    let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+    {
+        let mut core = hwd.hwd.lock().await;
+        core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
+            .unwrap();
+        core.set_goal(Goal::PushLimits).unwrap();
+        core.apply_candidate(
+            &[KnobChange {
+                knob: id(GPU_PWR),
+                value: 200,
+            }],
+            Instant::now(),
+        )
+        .unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    let db = dir.path().join("history.db");
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store.save_baseline(true, &[], START_MS).unwrap();
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut s = make_trial_session(
+        Goal::PushLimits,
+        TestMode::IdleOnly,
+        seq,
+        &[GPU_PWR],
+        &[(GPU_PWR, 180)],
+        &[(GPU_PWR, 200)],
+    );
+    s.gpu_power_return_failures = 2;
+    store.save_session(&s).unwrap();
+
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(FakeProvider::responder(|req| {
+        if req.purpose == Purpose::Decision {
+            return Ok(decision_json(&[(GPU_PWR, 285)], &[], "try raise"));
+        }
+        good_model(req)
+    }));
+    let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    let (tx, _) = watch::channel(empty_status());
+    let gate = IdleGate::new(
+        Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
+        Arc::new(FakeAwake::default()),
+    );
+    let exec = Executor::new(ExecutorParts {
+        hwd: client.clone(),
+        providers: provider_source(provider),
+        bench: Box::new(ScriptedBench::new(vec![])),
+        store: HistoryStore::open(&db).unwrap(),
+        clock: clock.clone(),
+        gate: Some(gate),
+        cfg: cfg_for(aituner_ai::Lang::En),
+        status: tx,
+        cores: cores(),
+        pace: Arc::new(PaceSetting::open(dir.path())),
+        cpu_use: None,
+    });
+    let mut h = spawn_executor(exec, clock);
+    run_until(
+        &mut h,
+        |_| {
+            HistoryStore::open(&db)
+                .unwrap()
+                .load_session()
+                .unwrap()
+                .is_some_and(|s| {
+                    s.pending_rejections.iter().any(|r| {
+                        matches!(
+                            r,
+                            Rejected::Action {
+                                reason: RejectReason::GpuPowerLimitRaiseStopped,
+                                ..
+                            }
+                        )
+                    })
+                })
+        },
+        Duration::from_secs(600),
+    )
+    .await;
+    assert_eq!(hwd.sim.value(&id(GPU_PWR)), 180);
+    assert_eq!(
+        store
+            .load_session()
+            .unwrap()
+            .unwrap()
+            .gpu_power_return_failures,
+        2
+    );
+    h.close().await;
+}
+
+/// Review fix (Important 2): a GPU-only `gpu.power_limit_w` trial failing with
+/// a CPU-numbered MCE does not blame or step back any CPU core.
+#[tokio::test]
+async fn gpu_power_limit_trial_mce_with_cpu_number_does_not_blame_cpu_core() {
+    const GPU_PWR: &str = "gpu.power_limit_w";
+    let dir = tempfile::tempdir().unwrap();
+    let hwd = start_sim_hwd(dir.path(), SimHwdOptions::default()).await;
+    {
+        let mut core = hwd.hwd.lock().await;
+        core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
+            .unwrap();
+        core.set_goal(Goal::PushLimits).unwrap();
+        core.apply_candidate(
+            &[
+                KnobChange {
+                    knob: id(GPU_PWR),
+                    value: 200,
+                },
+                KnobChange {
+                    knob: real_co_id(0),
+                    value: -5,
+                },
+            ],
+            Instant::now(),
+        )
+        .unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    let db = dir.path().join("history.db");
+    let store = HistoryStore::open(&db).unwrap();
+    store
+        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .unwrap();
+    store.save_baseline(true, &[], START_MS).unwrap();
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    store
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[GPU_PWR],
+            &[(GPU_PWR, 285)],
+            &[(GPU_PWR, 200)],
+        ))
+        .unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(FakeProvider::responder(|req| {
+        if req.purpose == Purpose::Decision {
+            return Ok(decision_json(&[], &[], "wait"));
+        }
+        good_model(req)
+    }));
+    let obs = aituner_brain::Observation {
+        kernel_errors: vec![KernelError {
+            kind: KernelErrorKind::Mce,
+            at_unix_ms: START_MS + 1000,
+            line: "mce on cpu 0".into(),
+            cpu: Some(0),
+        }],
+        ..clean_observation(&BenchRun {
+            phase_id: "p1".into(),
+            kind: PatternKind::CpuAllCoreHeavy,
+            cpu: None,
+            period_ms: None,
+            duration: Duration::from_secs(60),
+            sampling: Duration::from_secs(1),
+            metrics: Vec::new(),
+            load: true,
+        })
+    };
+    let (tx, _) = watch::channel(empty_status());
+    let gate = IdleGate::new(
+        Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 })),
+        Arc::new(FakeAwake::default()),
+    );
+    let exec = Executor::new(ExecutorParts {
+        hwd: Arc::new(SocketHwdClient::new(&hwd.socket)),
+        providers: provider_source(provider),
+        bench: Box::new(ScriptedBench::new(vec![Ok(obs)])),
+        store: HistoryStore::open(&db).unwrap(),
+        clock: clock.clone(),
+        gate: Some(gate),
+        cfg: cfg_for(aituner_ai::Lang::En),
+        status: tx,
+        cores: cores(),
+        pace: Arc::new(PaceSetting::open(dir.path())),
+        cpu_use: None,
+    });
+    let mut h = spawn_executor(exec, clock);
+    let check_store = HistoryStore::open(&db).unwrap();
+    until(&mut h, |_| {
+        check_store
+            .load_session()
+            .unwrap()
+            .is_some_and(|s| s.trial.is_none())
+    })
+    .await;
+    h.close().await;
+
+    assert_eq!(hwd.sim.value(&real_co_id(0)), -5);
+    let s = store.load_session().unwrap().unwrap();
+    assert!(s.owed_step_backs.is_empty(), "{:?}", s.owed_step_backs);
+    assert_eq!(s.gpu_power_return_failures, 1);
+}
+
+/// Review fix (Important 3a): a same-batch `co_recheck` trigger followed by
+/// `UncleanBootAtLkg` still fetches knobs and blames the kept CO values.
+#[tokio::test]
+async fn unclean_boot_at_lkg_with_same_batch_co_recheck_trigger_blames_kept_values() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    s.plan = Some(plan_with(
+        Goal::PushLimits,
+        TestMode::IdleOnly,
+        &[REAL_PPT],
+        r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
+    ));
+    s.phase_index = 1;
+    s.last_event_seq = Some(seq);
+    s.last_check_ms = START_MS;
+    s.co_recheck = false;
+    s.co_recheck_running = false;
+    env.store().save_session(&s).unwrap();
+
+    let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    client.inject_event(EventKind::LkgOutOfRange {
+        knob: id(REAL_PPT),
+        lkg: 50,
+    });
+    client.inject_event(EventKind::UncleanBootAtLkg {
+        lkg_is_factory: false,
+    });
+    let mut h = env.spawn(
+        client,
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    until(&mut h, |s| {
+        s.stage == Stage::Monitoring && !env.session().co_recheck
+    })
+    .await;
+    h.close().await;
+
+    assert!(real_lkg(&hwd, &co(0)).await > -10);
+    assert!(
+        env.trials().iter().any(|t| t.knob == real_co_id(0)
+            && t.value == -10
+            && t.outcome == TrialOutcome::Crashed)
+    );
+}
+
+/// Review fix (Important 3b): if `hwd.knobs()` fails while reconciling an
+/// `UncleanBootAtLkg` that needs knobs, `reconcile` blocks without advancing
+/// `last_event_seq` or clearing `co_recheck`, then blames once knobs return.
+#[tokio::test]
+async fn unclean_boot_at_lkg_blocks_when_knobs_read_fails_without_losing_event() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    s.plan = Some(plan_with(
+        Goal::PushLimits,
+        TestMode::IdleOnly,
+        &[REAL_PPT],
+        r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
+    ));
+    s.phase_index = 1;
+    s.last_event_seq = Some(seq);
+    s.last_check_ms = START_MS;
+    s.co_recheck = true;
+    s.co_recheck_running = false;
+    env.store().save_session(&s).unwrap();
+
+    let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
+        &hwd.socket,
+    ))));
+    client.inject_event(EventKind::UncleanBootAtLkg {
+        lkg_is_factory: false,
+    });
+    client.set_failing("knobs", true);
+    let mut h = env.spawn(
+        client.clone(),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    until(&mut h, |st| {
+        st.stage == Stage::Waiting && st.waiting == Some(aituner_schema::WaitReason::HwdUnavailable)
+    })
+    .await;
+    let mid = env.session();
+    assert_eq!(mid.last_event_seq, Some(seq));
+    assert!(mid.co_recheck);
+
+    // Re-inject the event (simulating event log still holding it) and recover.
+    client.inject_event(EventKind::UncleanBootAtLkg {
+        lkg_is_factory: false,
+    });
+    client.set_failing("knobs", false);
+    until(&mut h, |st| {
+        st.stage == Stage::Monitoring && !env.session().co_recheck
+    })
+    .await;
+    h.close().await;
+
+    assert!(real_lkg(&hwd, &co(0)).await > -10);
+    assert!(
+        env.trials().iter().any(|t| t.knob == real_co_id(0)
+            && t.value == -10
+            && t.outcome == TrialOutcome::Crashed)
+    );
+}
+
+/// Review fix (Important 4a): mixed limit + CO trial where CO is at factory
+/// (and nothing else is off factory) records CO as `Interrupted` and stops
+/// limit trials.
+#[tokio::test]
+async fn mixed_limit_and_co_at_factory_stops_when_all_else_at_factory() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT, &co(0)],
+            &[(REAL_PPT, 1000), (&co(0), 0)],
+            &[(REAL_PPT, 90), (&co(0), 0)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    let st = until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert!(st.limit_trials_stopped);
+    assert!(env.session().limit_trials_stopped);
+    let trials = env.trials();
+    assert!(
+        trials.iter().any(|t| t.knob == real_co_id(0)
+            && t.value == 0
+            && t.outcome == TrialOutcome::Interrupted),
+        "{trials:?}"
+    );
+    assert!(
+        !trials
+            .iter()
+            .any(|t| t.knob == real_co_id(0) && t.value == 0 && t.outcome == TrialOutcome::Crashed),
+        "{trials:?}"
+    );
+}
+
+/// Review fix (Important 4b): mixed limit + CO trial where the only off-factory
+/// CO knob is being restored to factory (`0`) records it as `Interrupted` and
+/// stops limit trials.
+#[tokio::test]
+async fn mixed_limit_and_co_restoring_only_off_factory_core_stops_at_factory() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT, &co(0)],
+            &[(REAL_PPT, 1000), (&co(0), 0)],
+            &[(REAL_PPT, 90), (&co(0), -10)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    let st = until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert!(st.limit_trials_stopped);
+    assert!(env.session().limit_trials_stopped);
+    let trials = env.trials();
+    assert!(
+        trials.iter().any(|t| t.knob == real_co_id(0)
+            && t.value == 0
+            && t.outcome == TrialOutcome::Interrupted),
+        "{trials:?}"
+    );
+}
+
+/// Review fix (Important 4c): on crash 1 of a mixed limit + CO trial where
+/// `core0` is kept at `-10` and the trial tests `-11`, `core0` is blamed at
+/// `-11` and stepped back from `-10` to `-8` (target `-11 + 3`).
+#[tokio::test]
+async fn mixed_limit_and_co_crash_one_queues_margin_debt_when_trial_deeper() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10), (&co(1), -10), (REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT, &co(0)],
+            &[(REAL_PPT, 1000), (&co(0), -11)],
+            &[(REAL_PPT, 90), (&co(0), -10)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert_eq!(real_lkg(&hwd, &co(0)).await, -8);
+    assert_eq!(real_lkg(&hwd, &co(1)).await, -7);
+    assert!(
+        env.trials().iter().any(|t| t.knob == real_co_id(0)
+            && t.value == -11
+            && t.outcome == TrialOutcome::Crashed)
+    );
+}
+
+/// Review fix (Important 4d): on crash 1 of a mixed limit + CO trial where
+/// `core0` is kept at `-10` and the trial tests `-15`, target `-12` is not
+/// safer than `-10`, so `core0` stays at `-10` (and is blamed at `-15`).
+#[tokio::test]
+async fn mixed_limit_and_co_crash_one_leaves_kept_when_trial_much_deeper() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_PPT, &co(0)],
+            &[(REAL_PPT, 1000), (&co(0), -15)],
+            &[(REAL_PPT, 90), (&co(0), -10)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert_eq!(real_lkg(&hwd, &co(0)).await, -10);
+    assert!(
+        env.trials().iter().any(|t| t.knob == real_co_id(0)
+            && t.value == -15
+            && t.outcome == TrialOutcome::Crashed)
+    );
+}
