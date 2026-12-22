@@ -2221,3 +2221,21 @@ async fn a_step_back_that_can_be_taken_after_the_idle_wait_goes_before_the_retes
     assert!(!kept.is_empty());
     assert!(kept.iter().all(|&value| value == -4), "{kept:?}");
 }
+
+#[tokio::test]
+async fn a_step_back_that_fails_is_waited_for_and_holds_the_retest() {
+    let (env, hwd) = absent_core_scene().await;
+    let mut s = env.session();
+    s.owed_step_backs = vec![owed(1, -5)];
+    env.store().save_session(&s).unwrap();
+    let daemon = client(&hwd);
+    daemon.set_failing("apply_candidate", true);
+    let bench = bench(&hwd, &env);
+    let h = env.spawn(daemon, bench.clone());
+    // Time passes only when the brain waits between its tries.
+    pass_time(&h, Duration::from_secs(600)).await;
+    h.close().await;
+    assert!(bench.runs().is_empty());
+    assert_eq!(env.session().owed_step_backs.len(), 1);
+    assert!(env.session().co_recheck);
+}
