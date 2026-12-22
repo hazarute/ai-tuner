@@ -1967,3 +1967,180 @@ async fn a_passed_limit_trial_makes_every_core_due_again() {
     assert!(env.session().co_recheck);
     assert!(env.session().co_recheck_done.is_empty());
 }
+
+// A step back owed for a core that is not offered.
+
+#[tokio::test]
+async fn a_step_back_of_an_absent_core_does_not_hold_up_the_retest() {
+    let (env, hwd) = absent_core_scene().await;
+    let first = bench(&hwd, &env);
+    let h = env.spawn(without_core_0(&hwd), first.clone());
+    wait_for(|| first.runs().len() == 2 && !env.session().co_recheck_running).await;
+    h.close().await;
+
+    let owed_core_0 = || {
+        let owed = env.session().owed_step_backs;
+        owed.iter().map(|o| o.knob.clone()).collect::<Vec<_>>() == [id(&co(0))]
+    };
+    // An unclean boot blames the stored value of the absent core.
+    let second = without_core_0(&hwd);
+    second.inject_event(unclean());
+    let h = env.spawn(second, bench(&hwd, &env));
+    wait_for(owed_core_0).await;
+    h.close().await;
+
+    // The limit changes again: core 1 is tested under it.
+    let again = without_core_0(&hwd);
+    again.inject_event(EventKind::LimitsSnappedToFactory {
+        knobs: vec![id(REAL_PPT)],
+    });
+    let third = bench(&hwd, &env);
+    let h = env.spawn(again, third.clone());
+    wait_for(|| third.runs().len() == 2 && !env.session().co_recheck_running).await;
+    pass_time(&h, Duration::from_secs(3600)).await;
+    h.close().await;
+    assert_eq!(tested_cpus(&third), [1]);
+    assert_eq!(third.runs().len(), 2, "nothing runs again while it is away");
+    assert!(owed_core_0());
+
+    let h = env.spawn(client(&hwd), bench(&hwd, &env));
+    wait_for(|| env.session().owed_step_backs.is_empty() && !env.session().co_recheck).await;
+    h.close().await;
+    assert_eq!(real_lkg(&hwd, &co(0)).await, -4);
+}
+
+// A limit that changes while the kept values are tested.
+
+#[derive(Clone, Copy)]
+enum Change {
+    ByTheDaemon,
+    ByHand,
+}
+
+/// Changes a limit in the middle of the run `at` of `bench`.
+fn limit_changes_in_run(
+    bench: &RealBench,
+    at: usize,
+    how: Change,
+    hwd: &RealHwd,
+    client: &Arc<CountingHwd>,
+) {
+    let shared = hwd.hwd.clone();
+    let client = client.clone();
+    bench.on_run(Box::new(move |index, _| {
+        if index != at {
+            return;
+        }
+        match how {
+            Change::ByTheDaemon => client.inject_event(EventKind::LimitsSnappedToFactory {
+                knobs: vec![id(REAL_PPT)],
+            }),
+            Change::ByHand => {
+                let mut core = shared.try_lock().expect("free during a run");
+                let now = Instant::now();
+                // PPT is at factory, 1000, in these scenes.
+                core.apply_candidate(&[change(REAL_PPT, 90)], now).unwrap();
+                core.promote_candidate(now).unwrap();
+                core.tick(now + Duration::from_secs(1));
+            }
+        }
+    }));
+}
+
+/// Runs the due test with a limit changing in its run `at`, until nothing is
+/// due, and returns the cores tested.
+async fn tested_with_a_change(follow_up: bool, at: usize, how: Change) -> Vec<u32> {
+    let (env, hwd) = if follow_up {
+        let (env, hwd, s) = only_core_0_due().await;
+        env.store().save_session(&s).unwrap();
+        (env, hwd)
+    } else {
+        absent_core_scene().await
+    };
+    let daemon = client(&hwd);
+    let bench = bench(&hwd, &env);
+    limit_changes_in_run(&bench, at, how, &hwd, &daemon);
+    let h = env.spawn(daemon, bench.clone());
+    wait_for(|| !env.session().co_recheck).await;
+    pass_time(&h, Duration::from_secs(3600)).await;
+    h.close().await;
+    assert!(!env.session().co_recheck);
+    tested_cpus(&bench)
+}
+
+#[tokio::test]
+async fn a_limit_changed_by_the_daemon_during_a_retest_is_not_lost() {
+    for at in [0, 2] {
+        let tested = tested_with_a_change(false, at, Change::ByTheDaemon).await;
+        assert_eq!(tested, [0, 1, 0, 1], "run {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_changed_by_hand_during_a_retest_is_not_lost() {
+    for at in [0, 2] {
+        let tested = tested_with_a_change(false, at, Change::ByHand).await;
+        assert_eq!(tested, [0, 1, 0, 1], "run {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_changed_by_the_daemon_during_the_follow_up_test_is_not_lost() {
+    for at in [0, 1] {
+        let tested = tested_with_a_change(true, at, Change::ByTheDaemon).await;
+        assert_eq!(tested, [0, 0, 1], "run {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_changed_by_hand_during_the_follow_up_test_is_not_lost() {
+    for at in [0, 1] {
+        let tested = tested_with_a_change(true, at, Change::ByHand).await;
+        assert_eq!(tested, [0, 0, 1], "run {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_brain_restart_after_a_limit_change_during_a_test_does_not_lose_it() {
+    let (env, hwd, s) = only_core_0_due().await;
+    env.store().save_session(&s).unwrap();
+    let client_1 = client(&hwd);
+    let first = bench(&hwd, &env);
+    first.set_boot("boot-1");
+    limit_changes_in_run(&first, 0, Change::ByHand, &hwd, &client_1);
+    // The brain ends in the second run; the machine does not.
+    first.fault_at(1, RunFault::Crash);
+    let h = env.spawn(client_1, first);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let second = bench(&hwd, &env);
+    second.set_boot("boot-1");
+    let h = env.spawn(client(&hwd), second.clone());
+    wait_for(|| !env.session().co_recheck).await;
+    h.close().await;
+    assert_eq!(tested_cpus(&second), [0, 1]);
+}
+
+#[tokio::test]
+async fn a_crash_in_the_follow_up_test_is_blamed_on_the_core_under_test() {
+    let (env, hwd, s) = only_core_0_due().await;
+    env.store().save_session(&s).unwrap();
+    let first = bench(&hwd, &env);
+    first.fault_at(0, RunFault::Crash);
+    let h = env.spawn(client(&hwd), first);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let second = bench(&hwd, &env);
+    // Another boot than the one the test began in.
+    second.set_boot("boot-1");
+    let h = env.spawn(client(&hwd), second);
+    wait_for(|| !env.session().co_recheck_running).await;
+    h.close().await;
+    let crashed: Vec<_> = env
+        .trials()
+        .into_iter()
+        .filter(|t| t.outcome == TrialOutcome::Crashed)
+        .map(|t| t.knob)
+        .collect();
+    assert_eq!(crashed, [id(&co(0))]);
+}

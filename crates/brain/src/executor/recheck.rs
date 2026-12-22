@@ -77,7 +77,6 @@ impl Executor {
                     && s.is_monitoring()
                     && s.trial.is_none()
                     && (s.pending_reasons.is_empty() || model_blocked)
-                    && s.owed_step_backs.is_empty()
             })
     }
 
@@ -99,7 +98,7 @@ impl Executor {
                 return Ok(());
             }
         };
-        if self.cores_due(&knobs).is_empty() {
+        if self.cores_due(&knobs).is_empty() || self.step_back_offered(&knobs) {
             self.monitor().await;
             return Ok(());
         }
@@ -152,7 +151,7 @@ impl Executor {
             }
         };
         let tuned = self.cores_due(&knobs);
-        if tuned.is_empty() {
+        if tuned.is_empty() || self.step_back_offered(&knobs) {
             return Ok(());
         }
         self.recheck_co(hold, &knobs, &tuned).await
@@ -184,6 +183,7 @@ impl Executor {
         // that a crash during the test is told from one at any other time and
         // blamed on them. Without it no load starts.
         self.mark_recheck_running(knobs);
+        self.recheck_reopened = false;
         if !self.save() {
             self.clear_recheck_mark();
             drop(hold);
@@ -225,7 +225,8 @@ impl Executor {
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
         if let Some(session) = &mut self.session {
-            if clear {
+            // A limit that changed meanwhile made every core due again.
+            if clear && !self.recheck_reopened {
                 session.finish_recheck();
             } else {
                 session.clear_recheck_mark();
@@ -251,6 +252,16 @@ impl Executor {
     async fn hold_back_noting(&mut self, blocked: Blocked) {
         self.hold_back(blocked).await;
         self.note_scheduled();
+    }
+
+    /// Whether a step back is owed that can be taken now: it goes before the
+    /// test. One of a knob that is not offered holds nothing up.
+    fn step_back_offered(&self, knobs: &[KnobState]) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.owed_step_backs
+                .iter()
+                .any(|owed| knobs.iter().any(|k| k.spec.id == owed.knob))
+        })
     }
 
     /// The tuned cores of `knobs` that the due test is not through with.

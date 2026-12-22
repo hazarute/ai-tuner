@@ -216,6 +216,9 @@ pub struct Executor {
     /// Knobs of the deferred trial that are not offered; it is not ready for
     /// as long as there is one.
     deferred_missing: Vec<KnobId>,
+    /// A limit changed since the running test of the kept values began. Not
+    /// saved: a restart finds the test due for every core.
+    recheck_reopened: bool,
 }
 
 impl Executor {
@@ -287,6 +290,7 @@ impl Executor {
             unsaved_pass: None,
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
+            recheck_reopened: false,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),

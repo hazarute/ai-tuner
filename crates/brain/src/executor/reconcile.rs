@@ -516,6 +516,7 @@ impl Executor {
     /// crash before the test is blamed on it whatever the daemon offers then.
     /// While a test runs, the values it loaded stay.
     fn mark_co_recheck_due(&mut self, knobs: &[KnobState]) {
+        self.recheck_reopened = true;
         if let Some(session) = &mut self.session {
             session.make_recheck_due();
             if !session.co_recheck_running {
