@@ -216,6 +216,13 @@ pub struct Session {
     /// it, or before it, is blamed on these whatever the daemon offers then.
     #[serde(default)]
     pub co_recheck_kept: Vec<KnobChange>,
+    /// Knobs the due test is through with: it stays due only for a core that
+    /// was not offered while the others were tested.
+    #[serde(default)]
+    pub co_recheck_done: Vec<KnobId>,
+    /// While a test runs, the due values of the cores it cannot load.
+    #[serde(default)]
+    pub co_recheck_absent: Vec<KnobChange>,
     /// Unattributed limit-trial failures (crash, MCE, wrong computation) in a
     /// row without a passed limit trial in between.
     #[serde(default)]
@@ -291,6 +298,8 @@ impl Session {
             co_recheck_running: false,
             co_recheck_boot: None,
             co_recheck_kept: Vec::new(),
+            co_recheck_done: Vec::new(),
+            co_recheck_absent: Vec::new(),
             limit_crash_streak: 0,
             limit_trials_stopped: false,
             limit_failures: 0,
@@ -307,12 +316,40 @@ impl Session {
         }
     }
 
+    /// Makes a test of every kept value due.
+    pub(crate) fn make_recheck_due(&mut self) {
+        self.co_recheck = true;
+        self.co_recheck_done.clear();
+    }
+
     /// Sets the mark of a test of the kept values that is under way, with
-    /// the values it loads.
-    pub(crate) fn mark_recheck_running(&mut self, boot: Option<String>, kept: Vec<KnobChange>) {
+    /// the values it loads and the due ones it cannot load.
+    pub(crate) fn mark_recheck_running(
+        &mut self,
+        boot: Option<String>,
+        kept: Vec<KnobChange>,
+        absent: Vec<KnobChange>,
+    ) {
         self.co_recheck_running = true;
         self.co_recheck_boot = boot;
         self.co_recheck_kept = kept;
+        self.co_recheck_absent = absent;
+    }
+
+    /// The test is over for the values it loaded. It stays due for those it
+    /// could not load.
+    pub(crate) fn finish_recheck(&mut self) {
+        if self.co_recheck_absent.is_empty() {
+            self.co_recheck = false;
+        } else {
+            self.co_recheck = true;
+            for change in self.co_recheck_kept.drain(..) {
+                if !self.co_recheck_done.contains(&change.knob) {
+                    self.co_recheck_done.push(change.knob);
+                }
+            }
+        }
+        self.clear_recheck_mark();
     }
 
     /// Clears the mark of the test, with what belongs to it.
@@ -321,8 +358,14 @@ impl Session {
         self.co_recheck_boot = None;
         // While the test is still due, the values are what a crash is
         // blamed on.
-        if !self.co_recheck {
+        let absent = std::mem::take(&mut self.co_recheck_absent);
+        if self.co_recheck {
+            self.co_recheck_kept
+                .retain(|c| !absent.iter().any(|a| a.knob == c.knob));
+            self.co_recheck_kept.extend(absent);
+        } else {
             self.co_recheck_kept.clear();
+            self.co_recheck_done.clear();
         }
     }
 
@@ -1236,6 +1279,11 @@ mod tests {
             co_recheck_kept: vec![KnobChange {
                 knob: knob(0),
                 value: -10,
+            }],
+            co_recheck_done: vec![knob(1)],
+            co_recheck_absent: vec![KnobChange {
+                knob: knob(2),
+                value: -5,
             }],
             limit_crash_streak: 0,
             limit_trials_stopped: false,
@@ -2285,6 +2333,14 @@ mod tests {
     }
 
     #[test]
+    fn a_test_made_due_again_is_of_every_core() {
+        let mut s = session();
+        assert!(!s.co_recheck_done.is_empty());
+        s.make_recheck_due();
+        assert!(s.co_recheck && s.co_recheck_done.is_empty());
+    }
+
+    #[test]
     fn a_session_saved_before_step_backs_were_owed_is_read_with_none() {
         let mut json = serde_json::to_value(session()).unwrap();
         json.as_object_mut().unwrap().remove("owed_step_backs");
@@ -2300,17 +2356,25 @@ mod tests {
         let fields = json.as_object_mut().unwrap();
         // A missing list is an error unless the field has a default, which a
         // missing optional value would not show.
-        for name in ["co_recheck_boot", "co_recheck_kept"] {
+        for name in [
+            "co_recheck_boot",
+            "co_recheck_kept",
+            "co_recheck_done",
+            "co_recheck_absent",
+        ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.co_recheck_boot, None);
         assert!(old.co_recheck_kept.is_empty());
+        assert!(old.co_recheck_done.is_empty() && old.co_recheck_absent.is_empty());
         assert_eq!(
             old,
             Session {
                 co_recheck_boot: None,
                 co_recheck_kept: Vec::new(),
+                co_recheck_done: Vec::new(),
+                co_recheck_absent: Vec::new(),
                 ..full
             }
         );

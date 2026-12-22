@@ -439,7 +439,7 @@ impl Executor {
                 is_ceiling(&c.knob) && trial.base.get(&c.knob).is_none_or(|&b| c.value != b)
             });
             if moved {
-                session.co_recheck = true;
+                session.make_recheck_due();
             }
             if session.co_recheck && !session.co_recheck_running {
                 // Kept are now the values of the trial.

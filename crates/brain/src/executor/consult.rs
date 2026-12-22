@@ -354,8 +354,10 @@ impl Executor {
         done_after.retain(|k| !braked.iter().any(|c| &c.knob == k));
         // What is kept already has nothing to try: a trial of it would pass
         // and have the model asked again at once, for ever.
+        // Naming them is still a decision about a trial that was put off.
+        let mut stayed: Vec<KnobId> = Vec::new();
         if changes.iter().all(|c| lkg_of(c) == Some(c.value)) {
-            changes.clear();
+            stayed = changes.drain(..).map(|c| c.knob).collect();
         }
         // A trial that was put off stays until the model decides otherwise:
         // by proposing a trial (also by finishing a knob at a value that is
@@ -363,7 +365,7 @@ impl Executor {
         // never holds a pending and a deferred trial at once.
         let deferred_decided = session.deferred_trial.as_ref().is_some_and(|deferred| {
             let named = |knob: &KnobId| deferred.changes.iter().any(|c| &c.knob == knob);
-            !changes.is_empty() || marked.iter().any(named) || revised_the_plan
+            !changes.is_empty() || marked.iter().chain(&stayed).any(named) || revised_the_plan
         });
         if deferred_decided {
             session.deferred_trial = None;

@@ -99,7 +99,7 @@ impl Executor {
                 return Ok(());
             }
         };
-        if tuned_cores(&knobs).is_empty() {
+        if self.cores_due(&knobs).is_empty() {
             self.monitor().await;
             return Ok(());
         }
@@ -151,7 +151,7 @@ impl Executor {
                 return Ok(());
             }
         };
-        let tuned = tuned_cores(&knobs);
+        let tuned = self.cores_due(&knobs);
         if tuned.is_empty() {
             return Ok(());
         }
@@ -183,7 +183,7 @@ impl Executor {
         // Stored before the first load, with the values that are loaded, so
         // that a crash during the test is told from one at any other time and
         // blamed on them. Without it no load starts.
-        self.mark_recheck_running(tuned_changes(knobs));
+        self.mark_recheck_running(knobs);
         if !self.save() {
             self.clear_recheck_mark();
             drop(hold);
@@ -226,9 +226,10 @@ impl Executor {
         };
         if let Some(session) = &mut self.session {
             if clear {
-                session.co_recheck = false;
+                session.finish_recheck();
+            } else {
+                session.clear_recheck_mark();
             }
-            session.clear_recheck_mark();
             if let Some(reason) = reason {
                 add_reason(&mut session.pending_reasons, reason);
             }
@@ -252,10 +253,31 @@ impl Executor {
         self.note_scheduled();
     }
 
-    fn mark_recheck_running(&mut self, kept: Vec<KnobChange>) {
+    /// The tuned cores of `knobs` that the due test is not through with.
+    fn cores_due(&self, knobs: &[KnobState]) -> Vec<u32> {
+        let mut cores = tuned_cores(knobs);
+        if let Some(session) = &self.session {
+            cores.retain(|&core| {
+                !session
+                    .co_recheck_done
+                    .iter()
+                    .any(|id| co_core(id) == Some(core))
+            });
+        }
+        cores
+    }
+
+    fn mark_recheck_running(&mut self, knobs: &[KnobState]) {
         let boot = self.bench.boot_id();
         if let Some(session) = &mut self.session {
-            session.mark_recheck_running(boot, kept);
+            let mut loaded = tuned_changes(knobs);
+            loaded.retain(|c| !session.co_recheck_done.contains(&c.knob));
+            let mut absent = session.co_recheck_kept.clone();
+            absent.retain(|c| {
+                !session.co_recheck_done.contains(&c.knob)
+                    && !knobs.iter().any(|k| k.spec.id == c.knob)
+            });
+            session.mark_recheck_running(boot, loaded, absent);
         }
     }
 

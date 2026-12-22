@@ -359,7 +359,7 @@ impl Executor {
                 return Ok(());
             }
         };
-        self.note_deferred_knobs().await;
+        let read = self.note_deferred_knobs().await;
         let Some(session) = &self.session else {
             return Ok(());
         };
@@ -425,12 +425,18 @@ impl Executor {
             self.missing_knobs.clear();
         } else if !trial {
             if self.real_hardware {
-                let offered = match self.hwd.knobs().await {
-                    Ok(knobs) => knobs,
-                    Err(e) => {
-                        self.wait(self.hwd_blocked(&e)).await;
-                        return Ok(());
-                    }
+                // One read for the step: a knob that returns between two
+                // would be missing for the trial that was put off and there
+                // for a consultation, which would overtake it.
+                let offered = match read {
+                    Some(knobs) => knobs,
+                    None => match self.hwd.knobs().await {
+                        Ok(knobs) => knobs,
+                        Err(e) => {
+                            self.wait(self.hwd_blocked(&e)).await;
+                            return Ok(());
+                        }
+                    },
                 };
                 let (missing, urgent) = match self.session.as_ref() {
                     Some(session) => (
@@ -522,9 +528,9 @@ impl Executor {
         misses
     }
 
-    /// Notes which knobs a deferred trial waits for. Knobs that cannot be
-    /// read now leave what was known.
-    async fn note_deferred_knobs(&mut self) {
+    /// Notes which knobs a deferred trial waits for, and returns the knobs
+    /// read for that. Knobs that cannot be read now leave what was known.
+    async fn note_deferred_knobs(&mut self) -> Option<Vec<KnobState>> {
         let changes = self
             .session
             .as_ref()
@@ -533,11 +539,11 @@ impl Executor {
             .map(|t| t.changes.clone());
         let Some(changes) = changes else {
             self.deferred_missing.clear();
-            return;
+            return None;
         };
-        if let Ok(knobs) = self.hwd.knobs().await {
-            self.deferred_missing = self.missing_of(&changes, &knobs);
-        }
+        let knobs = self.hwd.knobs().await.ok()?;
+        self.deferred_missing = self.missing_of(&changes, &knobs);
+        Some(knobs)
     }
 
     async fn wait(&mut self, blocked: Blocked) {

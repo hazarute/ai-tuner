@@ -490,6 +490,7 @@ impl Executor {
         let mut kept = session.co_recheck_kept.clone();
         if !session.co_recheck_running {
             note_kept_co(&mut kept, knobs);
+            kept.retain(|c| !session.co_recheck_done.contains(&c.knob));
         } else if kept.is_empty() {
             kept = tuned_changes(knobs);
         }
@@ -504,9 +505,10 @@ impl Executor {
                 .any(|k| k.spec.id.as_str().starts_with("cpu.co."));
         if let Some(session) = &mut self.session {
             if known {
-                session.co_recheck = false;
+                session.finish_recheck();
+            } else {
+                session.clear_recheck_mark();
             }
-            session.clear_recheck_mark();
         }
     }
 
@@ -515,7 +517,7 @@ impl Executor {
     /// While a test runs, the values it loaded stay.
     fn mark_co_recheck_due(&mut self, knobs: &[KnobState]) {
         if let Some(session) = &mut self.session {
-            session.co_recheck = true;
+            session.make_recheck_due();
             if !session.co_recheck_running {
                 note_kept_co(&mut session.co_recheck_kept, knobs);
             }

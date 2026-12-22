@@ -12,11 +12,11 @@ use aituner_ai::{
 };
 use aituner_brain::{
     BenchError, BenchRun, CancelToken, Clock, Command, ExecOutcome, Executor, ExecutorParts,
-    HistoryStore, IdleGate, ManualClock, Observation, PaceSetting, PendingTrial, Session,
-    SocketHwdClient, TestBench,
+    HistoryStore, IdleGate, Interrupt, ManualClock, Observation, PaceSetting, PendingTrial,
+    Session, SocketHwdClient, TestBench,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{EventKind, Goal, KnobChange, Stage, TestMode, WaitReason};
+use aituner_schema::{EventKind, Goal, KnobChange, Rejection, Stage, TestMode, WaitReason};
 use tokio::sync::watch;
 
 use crate::executor::{START_MS, cores, good_model, until};
@@ -119,9 +119,7 @@ struct Waiting {
 
 /// A CO trial, pending or deferred, whose knob the daemon does not offer.
 async fn missing_co_scene(deferred: bool, phase_index: usize) -> Waiting {
-    // A consultation that is due when the knob returns comes before the trial
-    // that was put off; this model leaves that trial alone.
-    let env = RealEnv::new(EN, waiting_model);
+    let env = RealEnv::new(EN, good_model);
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     let co0 = co(0);
     // Only in normal use is a trial put off, and there a value may only move
@@ -1677,4 +1675,247 @@ async fn test_now_does_not_start_a_deferred_trial_that_misses_its_knob() {
     );
     assert!(env.session().deferred_trial.is_some());
     assert_eq!(applies(&client), 0);
+}
+
+// A kept value named for a knob of the deferred trial.
+
+/// PPT kept at 90, a trial of 100 put off, and a consultation after an error
+/// that is answered with `actions`.
+async fn deferred_ppt_answered_with(actions: fn() -> Vec<(String, i32)>) -> (usize, Session) {
+    let env = RealEnv::new(EN, move |req| {
+        if req.purpose == Purpose::Decision {
+            let actions = actions();
+            let actions: Vec<(&str, i32)> = actions.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            return Ok(decision_json(&actions, &[], "stay"));
+        }
+        good_model(req)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    let co0 = co(0);
+    let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT, &co0], ALL_CORE).await;
+    s.pending_reasons = vec![ConsultReason::ErrorEvent];
+    s.deferred_trial = Some(pending(&[(REAL_PPT, 100)], &[(REAL_PPT, 90)]));
+    env.store().save_session(&s).unwrap();
+    let client = client(&hwd);
+    let h = env.spawn(client.clone(), bench(&hwd, &env));
+    wait_for(|| !env.consults().is_empty()).await;
+    pass_time(&h, Duration::from_secs(6 * 3600)).await;
+    h.close().await;
+    (applies(&client), env.session())
+}
+
+#[tokio::test]
+async fn naming_the_kept_value_takes_the_deferred_trial_back() {
+    let (applied, s) = deferred_ppt_answered_with(|| vec![(REAL_PPT.into(), 90)]).await;
+    assert_eq!(applied, 0);
+    assert_eq!(s.deferred_trial, None);
+}
+
+#[tokio::test]
+async fn a_kept_value_of_another_knob_leaves_the_deferred_trial() {
+    let (applied, _) = deferred_ppt_answered_with(|| vec![(co(0), 0)]).await;
+    assert!(applied > 0, "the trial that was put off is tried");
+}
+
+// A knob that returns, or goes, between two reads of one step.
+
+/// The deferred CO scene with a consultation long overdue; the knob is hidden
+/// for the knob reads `hidden` says, counted from 1.
+async fn flickering_knob(hidden: fn(usize) -> bool) -> (Waiting, ExecHarness) {
+    let w = missing_co_scene(true, 0).await;
+    let mut s = w.env.session();
+    s.last_consult_ms = 0;
+    s.last_look_ms = 0;
+    w.env.store().save_session(&s).unwrap();
+    w.client.hide_co_knobs(hidden(1));
+    let weak = Arc::downgrade(&w.client);
+    w.client.on_call(
+        "knobs",
+        Box::new(move || {
+            if let Some(client) = weak.upgrade() {
+                client.hide_co_knobs(hidden(client.count("knobs")));
+            }
+        }),
+    );
+    let h = w.env.spawn(w.client.clone(), w.bench.clone());
+    (w, h)
+}
+
+#[tokio::test]
+async fn a_knob_back_within_one_step_is_not_overtaken_by_a_consultation() {
+    let (w, h) = flickering_knob(|read| read == 1).await;
+    wait_for(|| {
+        !w.env.consults().is_empty()
+            || w.env
+                .trials()
+                .iter()
+                .any(|t| t.outcome == TrialOutcome::Passed)
+    })
+    .await;
+    h.close().await;
+    assert_eq!(real_lkg(&w.hwd, &co(0)).await, -3);
+}
+
+#[tokio::test]
+async fn a_knob_gone_within_one_step_keeps_the_deferred_trial() {
+    let (w, mut h) = flickering_knob(|read| read > 1).await;
+    until(&mut h, waits_for_co0).await;
+    h.close().await;
+    assert_eq!(applies(&w.client), 0);
+    assert_eq!(
+        waiting_trial(&w.env.session()),
+        Some(vec![change(&co(0), -3)])
+    );
+}
+
+// A core that fails at factory in a trial, close to factory.
+
+#[tokio::test]
+async fn a_core_that_failed_at_factory_near_factory_ends_at_an_allowed_value() {
+    let env = RealEnv::new(EN, |req| {
+        if req.purpose == Purpose::Decision {
+            return Ok(decision_json(&[(&co(0), 0)], &[], "factory"));
+        }
+        good_model(req)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let co0 = co(0);
+    keep_real_step(&hwd, &[(&co0, -2), (REAL_PPT, 90)]).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT, &co0], ALL_CORE).await;
+    s.trial = Some(pending(
+        &[(REAL_PPT, 1000), (&co0, 0)],
+        &[(REAL_PPT, 90), (&co0, -2)],
+    ));
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    bench.fault_at(0, RunFault::Kernel(mce(START_MS + 1000, Some(0))));
+    let h = env.spawn(client(&hwd), bench);
+    let refused = || {
+        env.consults()
+            .iter()
+            .flat_map(|c| c.rejections.clone())
+            .any(|r| {
+                matches!(
+                    r,
+                    Rejected::Action {
+                        value: 0,
+                        reason: RejectReason::Limit {
+                            rejection: Rejection::MarginTooSmall { .. }
+                        },
+                        ..
+                    }
+                )
+            })
+    };
+    wait_for(refused).await;
+    h.close().await;
+    assert_eq!(real_lkg(&hwd, &co0).await, 1);
+}
+
+// A kept core that is not offered while the kept values are tested.
+
+/// Cores 0 and 1 kept at -5 with their re-test due; core 0 is hidden.
+async fn absent_core_scene() -> (RealEnv, RealHwd) {
+    let env = RealEnv::new(EN, waiting_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
+    let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
+    s.phase_index = 1;
+    s.co_recheck = true;
+    s.co_recheck_kept = vec![change(&co(0), -5), change(&co(1), -5)];
+    env.store().save_session(&s).unwrap();
+    (env, hwd)
+}
+
+fn without_core_0(hwd: &RealHwd) -> Arc<CountingHwd> {
+    let client = client(hwd);
+    client.hide_knob(&co(0));
+    client
+}
+
+/// The logical CPUs the single-core runs of `bench` were on.
+fn tested_cpus(bench: &RealBench) -> Vec<u32> {
+    bench.runs().iter().filter_map(|run| run.cpu).collect()
+}
+
+#[tokio::test]
+async fn a_core_that_is_not_offered_stays_due_for_its_retest() {
+    let (env, hwd) = absent_core_scene().await;
+    let first = bench(&hwd, &env);
+    let h = env.spawn(without_core_0(&hwd), first.clone());
+    wait_for(|| first.runs().len() == 2).await;
+    pass_time(&h, Duration::from_secs(3600)).await;
+    h.close().await;
+    assert_eq!(tested_cpus(&first), [1]);
+    assert_eq!(first.runs().len(), 2, "nothing runs again while it is away");
+    assert!(env.session().co_recheck);
+    assert_eq!(env.session().co_recheck_kept, [change(&co(0), -5)]);
+    assert!(env.consults().len() <= 2, "{}", env.consults().len());
+
+    // A clean restart changes nothing of it.
+    let second = bench(&hwd, &env);
+    let h = env.spawn(without_core_0(&hwd), second.clone());
+    pass_time(&h, Duration::from_secs(3600)).await;
+    h.close().await;
+    assert!(second.runs().is_empty());
+
+    let third = bench(&hwd, &env);
+    let h = env.spawn(client(&hwd), third.clone());
+    wait_for(|| !env.session().co_recheck).await;
+    h.close().await;
+    assert_eq!(tested_cpus(&third), [0], "only what was not tested");
+    assert!(env.session().co_recheck_kept.is_empty());
+}
+
+#[tokio::test]
+async fn a_retest_that_is_cut_keeps_the_absent_core_and_the_others_due() {
+    let (env, hwd) = absent_core_scene().await;
+    let first = bench(&hwd, &env);
+    first.fault_at(0, RunFault::Cut(Interrupt::UserReturned));
+    let h = env.spawn(without_core_0(&hwd), first.clone());
+    wait_for(|| first.runs().len() == 3 && !env.session().co_recheck_running).await;
+    h.close().await;
+    // The cut run is made again, then the core that stayed away is due.
+    assert_eq!(tested_cpus(&first), [1, 1]);
+    assert_eq!(env.session().co_recheck_kept, [change(&co(0), -5)]);
+}
+
+#[tokio::test]
+async fn a_crash_during_a_retest_keeps_the_absent_core_due() {
+    let (env, hwd) = absent_core_scene().await;
+    let first = bench(&hwd, &env);
+    first.fault_at(0, RunFault::Crash);
+    let h = env.spawn(without_core_0(&hwd), first);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let second = bench(&hwd, &env);
+    second.set_boot("boot-1");
+    let h = env.spawn(without_core_0(&hwd), second);
+    wait_for(|| !env.session().co_recheck_running).await;
+    pass_time(&h, Duration::from_secs(600)).await;
+    h.close().await;
+    assert!(env.session().co_recheck);
+    assert_eq!(env.session().co_recheck_kept, [change(&co(0), -5)]);
+}
+
+#[tokio::test]
+async fn a_crash_while_only_the_absent_core_is_due_blames_it_alone() {
+    let (env, hwd) = absent_core_scene().await;
+    let mut s = env.session();
+    s.co_recheck_done = vec![id(&co(1))];
+    s.co_recheck_kept = vec![change(&co(0), -5)];
+    env.store().save_session(&s).unwrap();
+    let client = without_core_0(&hwd);
+    client.inject_event(unclean());
+    let h = env.spawn(client, bench(&hwd, &env));
+    wait_for(|| !env.session().co_recheck).await;
+    h.close().await;
+    let crashed: Vec<_> = env
+        .trials()
+        .into_iter()
+        .filter(|t| t.outcome == TrialOutcome::Crashed)
+        .map(|t| t.knob)
+        .collect();
+    assert_eq!(crashed, [id(&co(0))]);
 }
