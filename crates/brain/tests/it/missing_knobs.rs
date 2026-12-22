@@ -442,7 +442,9 @@ async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resu
     bench.push_error(KernelError {
         kind: KernelErrorKind::Mce,
         cpu: Some(0),
-        at_unix_ms: clock.now_unix_ms(),
+        // Ahead of the clock: the executor may just have looked at this
+        // millisecond and moved its mark past it.
+        at_unix_ms: clock.now_unix_ms() + 60_000,
         line: "mce test error".into(),
     });
     clock.advance(Duration::from_secs(360));
@@ -633,7 +635,8 @@ async fn missing_knobs_clears_live_on_monitoring_transition() {
     bench.push_error(KernelError {
         kind: KernelErrorKind::Mce,
         cpu: Some(0),
-        at_unix_ms: clock.now_unix_ms(),
+        // Ahead of the clock, as above.
+        at_unix_ms: clock.now_unix_ms() + 60_000,
         line: "mce error".into(),
     });
     clock.advance(Duration::from_secs(360));
@@ -721,7 +724,9 @@ async fn missing_knobs_refreshes_live_on_entering_testing() {
     bench.push_error(KernelError {
         kind: KernelErrorKind::Mce,
         cpu: Some(0),
-        at_unix_ms: clock.now_unix_ms(),
+        // Ahead of the clock: the executor may just have looked at this
+        // millisecond and moved its mark past it.
+        at_unix_ms: clock.now_unix_ms() + 60_000,
         line: "mce error".into(),
     });
     clock.advance(Duration::from_secs(360));

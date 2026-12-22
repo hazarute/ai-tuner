@@ -22,7 +22,7 @@ use aituner_platform::{KernelError, NoKernelLog, PlatformError};
 use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
 use tokio::task::JoinHandle;
 
-use super::RELEASE_WAIT;
+use super::{Cooling, RELEASE_WAIT};
 
 pub const REAL_CO_CORES: u8 = 8;
 pub const REAL_BOOST: &str = "cpu.boost_limit_mhz";
@@ -303,6 +303,8 @@ pub struct RealHwdOptions {
     pub boot_loop_window_s: u64,
     pub hide_co: bool,
     pub hide_boost: bool,
+    /// A fan curve point next to the CPU.
+    pub cooling: Option<Cooling>,
 }
 
 impl Default for RealHwdOptions {
@@ -314,6 +316,7 @@ impl Default for RealHwdOptions {
             boot_loop_window_s: 0,
             hide_co: false,
             hide_boost: false,
+            cooling: None,
         }
     }
 }
@@ -330,6 +333,7 @@ pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
     let cfg = HwdConfig {
         socket_path: dir.join("hwd.sock"),
         state_dir: dir.join("state"),
+        runtime_dir: dir.join("run"),
         heartbeat_timeout_s: opts.heartbeat_timeout_s,
         thermal_poll_s: opts.thermal_poll_s,
         boot_loop_window_s: opts.boot_loop_window_s,
@@ -338,7 +342,10 @@ pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
     let (module, cpu) = RealCpu::new(opts.hardware_id);
     cpu.hide_co(opts.hide_co);
     cpu.hide_boost(opts.hide_boost);
-    let modules: Vec<Box<dyn HwModule>> = vec![Box::new(module)];
+    let mut modules: Vec<Box<dyn HwModule>> = vec![Box::new(module)];
+    if let Some(cooling) = opts.cooling {
+        modules.push(Box::new(cooling));
+    }
     let hwd = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).expect("real hwd starts");
     let hwd: Shared = Arc::new(tokio::sync::Mutex::new(hwd));
     let listener = bind(&cfg.socket_path, cfg.socket_mode).expect("socket binds");

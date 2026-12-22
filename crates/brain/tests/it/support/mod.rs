@@ -70,6 +70,7 @@ pub async fn start_sim_hwd(dir: &Path, opts: SimHwdOptions) -> SimHwd {
     let cfg = HwdConfig {
         socket_path: dir.join("hwd.sock"),
         state_dir: dir.join("state"),
+        runtime_dir: dir.join("run"),
         heartbeat_timeout_s: opts.heartbeat_timeout_s,
         thermal_poll_s: opts.thermal_poll_s,
         ..HwdConfig::default()
