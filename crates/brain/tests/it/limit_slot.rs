@@ -543,6 +543,8 @@ async fn a_plan_that_leaves_out_a_waiting_knob_is_refused() {
         issues[0].contains("trial_waits") && issues[0].contains("reordered"),
         "{issues:?}"
     );
+    // Told when the time comes, not asked again at once.
+    assert_eq!(scene.env.consults()[2].reasons, [ConsultReason::Scheduled]);
 }
 
 #[tokio::test]
@@ -1444,4 +1446,36 @@ async fn an_error_found_by_a_look_sends_the_pending_trial_back_to_wait() {
     wait_for(|| scene.env.session().trial.is_none()).await;
     h.close().await;
     assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+}
+
+// A trial that shares a value that is no limit.
+
+#[tokio::test]
+async fn a_value_that_shares_only_a_fan_knob_with_the_waiting_trial_is_refused() {
+    for (answer, value) in [
+        (propose(&[(FAN, 200)]), 200),
+        (decision_json(&[], &[(FAN, 150)], "done"), 150),
+    ] {
+        // TDC stays open, so the next consultation is made.
+        let knobs = [REAL_PPT, REAL_TDC, FAN];
+        let first = propose(&[(REAL_PPT, 900), (FAN, 170)]);
+        let scene = Scene::with_fan(TestMode::NormalUse, &knobs, vec![first, answer]).await;
+        let h = scene.spawn();
+        wait_for(|| scene.env.consults().len() > 2).await;
+        h.close().await;
+        assert_eq!(
+            scene.waiting_changes(),
+            Some(vec![change(REAL_PPT, 900), change(FAN, 170)])
+        );
+        assert!(scene.env.session().trial.is_none(), "{value}");
+        assert!(scene.env.session().done_knobs.is_empty(), "{value}");
+        let told = &scene.env.consults()[2];
+        assert_eq!(
+            refused_as(told, FAN, value),
+            Some(RejectReason::TrialWaits),
+            "{:?}",
+            told.rejections
+        );
+        assert_eq!(told.reasons, [ConsultReason::Scheduled], "{value}");
+    }
 }
