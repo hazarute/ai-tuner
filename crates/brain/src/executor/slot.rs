@@ -181,6 +181,53 @@ impl Executor {
         }
     }
 
+    /// Notes the knobs the pending trial is missing. While one is, the trial
+    /// is kept where it is and the other work goes on.
+    pub(super) fn note_parked_trial(&mut self, knobs: Option<&[KnobState]>) {
+        let changes = self
+            .session
+            .as_ref()
+            .filter(|_| self.real_hardware)
+            .and_then(|s| s.trial.as_ref())
+            .filter(|t| t.applied_ms.is_none() && !self.is_slot_trial(t))
+            .map(|t| t.changes.clone());
+        match (changes, knobs) {
+            (None, _) => self.trial_missing.clear(),
+            (Some(changes), Some(knobs)) => {
+                self.trial_missing = self.missing_of(&changes, knobs);
+            }
+            // Knobs that cannot be read leave what was known.
+            (Some(_), None) => {}
+        }
+    }
+
+    /// Whether the phase is held by its missing knobs `missing`: not where
+    /// each of them is one a kept trial waits for and another knob of the
+    /// phase can be worked on meanwhile.
+    pub(super) fn missing_holds_phase(&self, missing: &[KnobId], offered: &[KnobState]) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let waits = |knob: &KnobId| {
+            let pending = session.trial.iter().chain(&session.load_trial);
+            pending
+                .chain(&session.held_trials)
+                .any(|t| value_of(t, knob).is_some())
+        };
+        let others = session
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.phases.get(session.phase_index))
+            .is_some_and(|phase| {
+                phase.knobs.iter().any(|knob| {
+                    !session.done_knobs.contains(knob)
+                        && !waits(knob)
+                        && offered.iter().any(|k| &k.spec.id == knob)
+                })
+            });
+        !missing.is_empty() && !(others && missing.iter().all(waits))
+    }
+
     /// What was set aside for another trial: an error that the model has yet
     /// to hear of ends it, as it ends any trial that is not on the hardware;
     /// otherwise it is taken up again once the pending trial is free.

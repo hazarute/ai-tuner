@@ -387,12 +387,14 @@ impl Executor {
             }
             self.drop_unwanted_limit_trial();
         }
+        self.note_parked_trial(read.as_deref());
         self.settle_set_aside(read.as_deref());
         let Some(session) = &self.session else {
             return Ok(());
         };
         let planless = session.plan.is_none();
-        let trial = session.trial.is_some();
+        // One that waits for a knob stands aside.
+        let trial = session.trial.is_some() && self.trial_missing.is_empty();
         let reasons = !session.pending_reasons.is_empty();
         let monitoring = session.is_monitoring();
         // A request to test now is spent with the trial it was for.
@@ -478,8 +480,9 @@ impl Executor {
                     ),
                     None => (Vec::new(), false),
                 };
+                let held = self.missing_holds_phase(&missing, &offered);
                 self.missing_knobs = missing;
-                if !self.missing_knobs.is_empty() && !urgent {
+                if held && !urgent {
                     let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
                     self.hold_for_model(blocked).await;
                     return Ok(());
@@ -575,7 +578,7 @@ impl Executor {
         let changes_of = |trial: Option<&PendingTrial>| trial.map(|t| t.changes.clone());
         let session = self.session.as_ref().filter(|_| self.real_hardware);
         let pending = session.and_then(|s| s.trial.as_ref());
-        let parked = session.is_some_and(|s| !s.held_trials.is_empty());
+        let set_aside = session.is_some_and(|s| !s.held_trials.is_empty());
         let deferred = session
             .filter(|_| self.deferred_waits())
             .and_then(|s| s.deferred_trial.as_ref());
@@ -595,7 +598,7 @@ impl Executor {
         if slot.is_none() {
             self.slot_missing.clear();
         }
-        if deferred.is_none() && slot.is_none() && !parked && !unsorted {
+        if deferred.is_none() && slot.is_none() && !set_aside && !unsorted && pending.is_none() {
             return None;
         }
         let knobs = self.hwd.knobs().await.ok()?;
@@ -658,7 +661,8 @@ impl Executor {
                 self.missing_knobs.clone()
             };
         if stage != Stage::Stopped {
-            for knob in &self.deferred_missing {
+            let waited_for = self.deferred_missing.iter().chain(&self.slot_missing);
+            for knob in waited_for.chain(&self.trial_missing) {
                 if !missing_knobs.contains(knob) {
                     missing_knobs.push(knob.clone());
                 }

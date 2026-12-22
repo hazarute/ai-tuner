@@ -1956,7 +1956,8 @@ async fn a_passed_limit_trial_makes_every_core_due_again() {
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     s.last_event_seq = Some(hwd.hwd.lock().await.status().last_event_seq);
     s.test_mode = TestMode::NormalUse;
-    s.trial = Some(pending(&[(REAL_PPT, 100)], &[(REAL_PPT, 90)]));
+    // A lowering: a raise would test every core on its way.
+    s.trial = Some(pending(&[(REAL_PPT, 80)], &[(REAL_PPT, 90)]));
     env.store().save_session(&s).unwrap();
     let bench = bench(&hwd, &env);
     // Every core is offered (an apply is refused while the brain sees fewer

@@ -473,7 +473,19 @@ impl Executor {
             let moved = trial.changes.iter().any(|c| {
                 is_ceiling(&c.knob) && trial.base.get(&c.knob).is_none_or(|&b| c.value != b)
             });
-            if moved {
+            if moved && trial.retests_co {
+                // The runs of this trial were that test, and the daemon's
+                // report of the promote is to ask for none either.
+                session.rechecked_promotes.push(
+                    trial
+                        .changes
+                        .iter()
+                        .map(|c| (c.knob.clone(), c.value))
+                        .collect(),
+                );
+                let surplus = session.rechecked_promotes.len().saturating_sub(8);
+                session.rechecked_promotes.drain(..surplus);
+            } else if moved {
                 session.make_recheck_due();
             }
             if session.co_recheck && !session.co_recheck_running {

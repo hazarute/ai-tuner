@@ -15,7 +15,7 @@ use aituner_schema::{
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::slot::{Proposal, judge_waiting, plan_keeps_waiting, trial_waits};
-use super::trial::untestable;
+use super::trial::{trial_phase, untestable};
 use super::{
     Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
     missing_phase_knobs,
@@ -45,8 +45,9 @@ impl Executor {
         {
             let missing = missing_phase_knobs(session, &knobs);
             let urgent = has_urgent_reason(&session.pending_reasons);
+            let held = self.missing_holds_phase(&missing, &knobs);
             self.missing_knobs = missing;
-            if !self.missing_knobs.is_empty() && !urgent {
+            if held && !urgent {
                 let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
                 self.hold_for_model(blocked).await;
                 return;
@@ -302,19 +303,20 @@ impl Executor {
         // What the trial of these values could not test is refused now, with
         // its reason, by the same check the run makes before the apply.
         let all: Vec<KnobChange> = changes.iter().chain(&finals).cloned().collect();
+        let slot = context.real_hardware && is_limit_trial(&all, &context.knobs);
         let untried: Vec<KnobChange> = session
             .plan
             .as_ref()
-            .map(|plan| {
-                untestable(
-                    plan,
-                    session.phase_index,
+            .and_then(|plan| {
+                Some(untestable(
+                    trial_phase(plan, session.phase_index, &all, slot)?,
+                    plan.phases.get(session.phase_index).is_none(),
                     session.test_mode,
                     &all,
                     &context.knobs,
                     &self.cores,
                     self.use_meter.has_source(),
-                )
+                ))
             })
             .unwrap_or_default()
             .into_iter()
@@ -436,8 +438,16 @@ impl Executor {
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {
                 session.load_trial = Some(trial);
-            } else {
-                session.trial = Some(trial);
+            } else if let Some(parked) = session.trial.replace(trial)
+                // A trial that waits for a knob is kept, unless the new one
+                // is of a knob of it.
+                && !session.trial.as_ref().is_some_and(|new| {
+                    new.changes
+                        .iter()
+                        .any(|c| parked.changes.iter().any(|p| p.knob == c.knob))
+                })
+            {
+                session.held_trials.push(parked);
             }
         }
 

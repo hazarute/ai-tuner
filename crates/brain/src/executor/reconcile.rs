@@ -326,7 +326,16 @@ impl Executor {
         }
         // A ceiling changed or was set aside: what is kept was tested under
         // the old one.
-        if changes_ceiling(&event.kind) {
+        let tested = match (&event.kind, &mut self.session) {
+            (EventKind::CandidatePromoted { values }, Some(session)) => session
+                .rechecked_promotes
+                .iter()
+                .position(|promoted| promoted == values)
+                .map(|at| session.rechecked_promotes.remove(at))
+                .is_some(),
+            _ => false,
+        };
+        if changes_ceiling(&event.kind) && !tested {
             self.mark_co_recheck_due(knobs);
         }
         // The daemon put a knob back to factory because its saved value was

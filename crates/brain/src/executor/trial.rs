@@ -23,7 +23,7 @@ use super::reconcile::Reconciled;
 use super::slot::Start;
 use super::{
     Executor, GPU_POWER_LIMIT, MachineCrashed, add_reason, blameable_kept, brake_refusal,
-    is_brake_reason, is_limit_trial,
+    is_brake_reason, is_ceiling, is_limit_trial,
 };
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::{HwdClient, HwdError};
@@ -158,14 +158,28 @@ pub(super) fn loads_every_tuned_core(
 
 /// The phase whose tests a trial of `changes` runs: the current one, or
 /// while monitoring the last phase that has one of their knobs (the last
-/// phase if none has). The decision and the run both choose by this, so they
-/// look at the same phase.
+/// phase if none has). A limit trial of the slot (`slot`) runs where its limit
+/// knobs are, wherever the session stands. The decision and the run both
+/// choose by this, so they look at the same phase.
 pub(super) fn trial_phase<'a>(
     plan: &'a Plan,
     phase_index: usize,
     changes: &[KnobChange],
+    slot: bool,
 ) -> Option<&'a Phase> {
-    plan.phases.get(phase_index).or_else(|| {
+    let has_limit = |phase: &Phase| {
+        changes
+            .iter()
+            .any(|c| is_ceiling(&c.knob) && phase.knobs.contains(&c.knob))
+    };
+    let current = plan.phases.get(phase_index);
+    if slot
+        && !current.is_some_and(has_limit)
+        && let Some(found) = plan.phases.iter().rev().find(|p| has_limit(p))
+    {
+        return Some(found);
+    }
+    current.or_else(|| {
         let touches = |of: &[KnobId]| changes.iter().any(|c| of.contains(&c.knob));
         let found = plan.phases.iter().rev().find(|p| touches(&p.knobs));
         found.or(plan.phases.last())
@@ -183,18 +197,14 @@ pub(super) fn trial_phase<'a>(
 ///   lacks is refused; in idle-only mode, one that none of that phase's loads
 ///   puts work on is refused as well.
 pub(super) fn untestable(
-    plan: &Plan,
-    phase_index: usize,
+    phase: &Phase,
+    monitoring: bool,
     test_mode: TestMode,
     changes: &[KnobChange],
     knobs: &[KnobState],
     cores: &[PhysicalCore],
     per_core_use: bool,
 ) -> Vec<(KnobChange, RejectReason)> {
-    let Some(phase) = trial_phase(plan, phase_index, changes) else {
-        return Vec::new();
-    };
-    let monitoring = plan.phases.get(phase_index).is_none();
     let loads = expand(
         &phase.test,
         &phase.id,
@@ -308,7 +318,8 @@ impl Executor {
     /// `changes`' knobs.
     fn phase_for(&self, changes: &[KnobChange]) -> Option<&Phase> {
         let session = self.session.as_ref()?;
-        trial_phase(session.plan.as_ref()?, session.phase_index, changes)
+        let slot = self.running_limit_trial();
+        trial_phase(session.plan.as_ref()?, session.phase_index, changes, slot)
     }
 
     /// The changes that this attempt must put a test on: in an idle test,
@@ -507,7 +518,7 @@ impl Executor {
         };
         self.refresh_missing_knobs(&knobs);
         if self.misses_knob(&trial.changes, &knobs) {
-            self.wait_with_trial().await;
+            self.leave_for_knob().await;
             return Ok(());
         }
         // Also for a trial resumed after more failures became known.
@@ -547,9 +558,10 @@ impl Executor {
             .session
             .as_ref()
             .and_then(|session| {
+                let plan = session.plan.as_ref()?;
                 Some(untestable(
-                    session.plan.as_ref()?,
-                    session.phase_index,
+                    trial_phase(plan, session.phase_index, &trial.changes, slot)?,
+                    plan.phases.get(session.phase_index).is_none(),
                     session.test_mode,
                     &trial.changes,
                     &knobs,
@@ -567,7 +579,7 @@ impl Executor {
             return Ok(());
         }
         let tested_changes = self.changes_to_test(&trial);
-        let runs = self.phase_runs(&tested_changes, &knobs);
+        let mut runs = self.phase_runs(&tested_changes, &knobs);
         let untested = self
             .phase_for(&trial.changes)
             .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &tested_changes));
@@ -679,7 +691,7 @@ impl Executor {
             };
             if self.misses_knob(&trial.changes, &knobs) {
                 drop(hold);
-                self.wait_with_trial().await;
+                self.leave_for_knob().await;
                 return Ok(());
             }
             Some(hold)
@@ -732,7 +744,7 @@ impl Executor {
             self.refresh_missing_knobs(&knobs);
             if self.misses_knob(&trial.changes, &knobs) {
                 drop(hold);
-                self.wait_with_trial().await;
+                self.leave_for_knob().await;
                 return Ok(());
             }
             let mut refused = Vec::new();
@@ -844,12 +856,21 @@ impl Executor {
         } else {
             std::collections::BTreeMap::new()
         };
+        // A raise next to a curve-optimizer value off factory tests that
+        // value on its way.
+        let (retest, retests_co) = if slot {
+            self.raise_retest(&trial, &knobs)
+        } else {
+            (Vec::new(), false)
+        };
+        runs.extend(retest);
         let mut trial = PendingTrial {
             applied_ms: Some(applied_ms),
             applied_boot: self.bench.boot_id(),
             limit_trial,
             limit_kept,
             limit_factory,
+            retests_co,
             ..trial
         };
         if let Err(not_applied) = self.apply(&mut trial, &knobs).await {
@@ -980,29 +1001,12 @@ impl Executor {
         }
     }
 
-    /// Waits for a knob of the pending trial, which is kept. A hardware
-    /// error logged meanwhile ends it, as one found before the apply does.
-    async fn wait_with_trial(&mut self) {
-        let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
-            return;
-        };
-        let began = self.clock.now_unix_ms();
-        let read = self.bench.errors_since(since);
-        match self.inbox.unless_command(read).await {
-            None => return,
-            Some(Ok(errors)) if !errors.is_empty() => {
-                self.end_before_apply(began, &errors).await;
-                return;
-            }
-            Some(Ok(_)) => {}
-            // A log that cannot be read for a moment does not end the wait.
-            Some(Err(e)) => eprintln!("brain: cannot look for hardware errors: {e}"),
-        }
-        self.wait(Blocked::after(
-            WaitReason::KnobNotOffered,
-            self.cfg.hwd_retry,
-        ))
-        .await;
+    /// A knob of the pending trial went away since the step looked: the trial
+    /// is kept, and the next step goes on without it.
+    async fn leave_for_knob(&mut self) {
+        self.return_to_slot();
+        // A knob that comes and goes must not keep the loop busy.
+        self.sleep(self.cfg.hwd_retry).await;
     }
 
     /// A command comes first: the candidate goes and the trial is begun again

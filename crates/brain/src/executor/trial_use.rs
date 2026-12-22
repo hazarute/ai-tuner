@@ -588,7 +588,10 @@ impl Executor {
         }
         trial.base = base_of(&trial, &knobs, self.real_hardware);
         trial.idle_test = idle_test;
-        session.trial = Some(trial);
+        // One that waits for a knob is taken up again after this one.
+        if let Some(parked) = session.trial.replace(trial) {
+            session.held_trials.push(parked);
+        }
         // It no longer waits as a deferred trial.
         self.publish(Stage::Testing, None);
         Ok(())

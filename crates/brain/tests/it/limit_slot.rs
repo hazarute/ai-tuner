@@ -14,7 +14,7 @@ use aituner_brain::{
     Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{EventKind, Goal, KnobChange, KnobId, TestMode};
+use aituner_schema::{EventKind, Goal, KnobChange, KnobId, PatternKind, TestMode};
 use tokio::sync::watch;
 
 use crate::executor::{START_MS, cores, good_model};
@@ -811,4 +811,365 @@ async fn a_daemon_that_takes_the_candidate_back_leaves_the_trial_waiting() {
         scene.outcomes(REAL_PPT, 900),
         [TrialOutcome::Interrupted, TrialOutcome::Passed]
     );
+}
+
+// A raise while a curve-optimizer value is off factory.
+
+/// A scene with a kept `-10` on core 0 and a kept PPT of 900, and `value`
+/// proposed for it.
+async fn ppt_next_to_a_tuned_core(value: i32) -> Scene {
+    let co0 = co(0);
+    let scene = Scene::new(
+        TestMode::NormalUse,
+        &[REAL_PPT],
+        vec![propose(&[(REAL_PPT, value)])],
+    )
+    .await;
+    keep_real_step(&scene.hwd, &[(&co0, -5)]).await;
+    keep_real_step(&scene.hwd, &[(&co0, -10)]).await;
+    keep_real_step(&scene.hwd, &[(REAL_PPT, 900)]).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    scene.away();
+    scene
+}
+
+fn retest_runs(scene: &Scene) -> Vec<(PatternKind, Option<u32>)> {
+    scene
+        .bench
+        .runs()
+        .iter()
+        .filter(|r| r.phase_id == "co_recheck")
+        .map(|r| (r.kind, r.cpu))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_raise_tests_the_kept_co_values_on_its_way_and_leaves_no_retest_due() {
+    let scene = ppt_next_to_a_tuned_core(950).await;
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 950)).await;
+    pass_time(&h, 2 * HOUR).await;
+    h.close().await;
+    assert_eq!(
+        retest_runs(&scene),
+        [
+            (PatternKind::CpuSingleCoreLight, Some(0)),
+            (PatternKind::CpuAllCoreHeavy, None)
+        ]
+    );
+    assert!(!scene.env.session().co_recheck);
+}
+
+#[tokio::test]
+async fn a_wrong_result_in_the_retest_of_a_raise_fails_it() {
+    let scene = ppt_next_to_a_tuned_core(950).await;
+    scene.bench.on_fault(Box::new(|_, run, _| {
+        (run.phase_id == "co_recheck").then(|| RunFault::Mismatch {
+            count: 1,
+            cpus: vec![0],
+        })
+    }));
+    let h = scene.spawn();
+    wait_for(|| !scene.env.trials().is_empty()).await;
+    h.close().await;
+    assert!(!scene.passed(REAL_PPT, 950));
+    assert_eq!(scene.lkg(REAL_PPT).await, 900);
+}
+
+#[tokio::test]
+async fn a_lowering_leaves_the_retest_of_the_kept_co_values_due() {
+    let scene = ppt_next_to_a_tuned_core(850).await;
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 850)).await;
+    // The re-test follows once every phase is done.
+    pass_time(&h, 2 * HOUR).await;
+    h.close().await;
+    let session = scene.env.session();
+    assert!(session.co_recheck, "{session:?}");
+    assert!(retest_runs(&scene).is_empty());
+}
+
+// A monitoring session with a re-test of the kept values due.
+
+/// A kept `-10` on core 0, every phase over `knobs` done and the re-test due,
+/// with `edit` applied.
+async fn monitoring_scene(knobs: &[&str], edit: impl FnOnce(&mut Session)) -> Scene {
+    let co0 = co(0);
+    let scene = Scene::new(TestMode::IdleOnly, knobs, Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(&co0, -5)]).await;
+    keep_real_step(&scene.hwd, &[(&co0, -10)]).await;
+    let mut session = scene.session(knobs, ALL_CORE).await;
+    session.phase_index = 1;
+    session.co_recheck = true;
+    edit(&mut session);
+    scene.save(&session);
+    scene
+}
+
+fn waiting_ppt_trial() -> PendingTrial {
+    PendingTrial {
+        limit_trial: true,
+        ..saved_limit_trial()
+    }
+}
+
+#[tokio::test]
+async fn the_retest_waits_behind_a_waiting_limit_trial() {
+    let scene = monitoring_scene(&[REAL_PPT], |s| {
+        s.load_trial = Some(waiting_ppt_trial());
+    })
+    .await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    let loaded: Vec<String> = scene
+        .bench
+        .runs()
+        .iter()
+        .filter(|r| r.load)
+        .map(|r| r.phase_id.clone())
+        .collect();
+    assert_eq!(loaded.first().map(String::as_str), Some("p1"), "{loaded:?}");
+}
+
+#[tokio::test]
+async fn the_retest_waits_while_a_limit_trial_waits_for_the_user_to_be_seen() {
+    let scene = monitoring_scene(&[REAL_PPT], |s| {
+        s.load_trial = Some(waiting_ppt_trial());
+    })
+    .await;
+    scene.bench.on_fault(Box::new(|_, run, _| {
+        (run.load && run.phase_id == "p1").then(|| RunFault::Error("no bench".into()))
+    }));
+    scene.away();
+    let h = scene.spawn();
+    pass_time(&h, 8 * HOUR).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 3);
+    assert!(retest_runs(&scene).is_empty());
+}
+
+#[tokio::test]
+async fn a_limit_trial_that_waits_for_a_knob_does_not_hold_the_retest() {
+    let scene = monitoring_scene(&[REAL_PPT], |s| {
+        s.load_trial = Some(waiting_ppt_trial());
+    })
+    .await;
+    scene.client.hide_knob(REAL_PPT);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !retest_runs(&scene).is_empty()).await;
+    wait_for(|| h.status.borrow().missing_knobs == [id(REAL_PPT)]).await;
+    h.close().await;
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    assert_eq!(scene.applies(), 0);
+}
+
+#[tokio::test]
+async fn a_co_trial_that_waits_for_a_knob_does_not_hold_the_retest() {
+    let co1 = co(1);
+    let scene = monitoring_scene(&[&co(0), &co1], |s| {
+        s.trial = Some(
+            make_trial_session(
+                Goal::PushLimits,
+                TestMode::IdleOnly,
+                0,
+                &[],
+                &[(&co(1), -5)],
+                &[(&co(1), 0)],
+            )
+            .trial
+            .unwrap(),
+        );
+    })
+    .await;
+    scene.client.hide_knob(&co1);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !retest_runs(&scene).is_empty()).await;
+    wait_for(|| h.status.borrow().missing_knobs == [id(&co1)]).await;
+    h.close().await;
+    let kept = scene.env.session().trial.map(|t| t.changes);
+    assert_eq!(kept, Some(vec![change(&co1, -5)]));
+    assert_eq!(scene.applies(), 0);
+}
+
+#[tokio::test]
+async fn a_trial_that_waits_for_a_knob_does_not_hold_the_rest_of_the_phase() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [co0.as_str(), co1.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, vec![propose(&[(&co0, -5)])]).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    session.trial = Some(
+        make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            0,
+            &[],
+            &[(&co1, -5)],
+            &[(&co1, 0)],
+        )
+        .trial
+        .unwrap(),
+    );
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    scene.away();
+    let h = scene.spawn();
+    // The model is asked about the other core, and its trial is tried. (This
+    // daemon stand-in refuses the apply while it lists a knob fewer than the
+    // daemon has.)
+    wait_for(|| scene.applies() > 0).await;
+    assert_eq!(scene.env.consults().len(), 1);
+    assert_eq!(scene.env.consults()[0].allowed_knobs, [id(&co0)]);
+    // Kept, and tried once its knob is back.
+    scene.client.show_hidden_knob();
+    wait_for(|| scene.passed(&co0, -5) && scene.passed(&co1, -5)).await;
+    h.close().await;
+}
+
+// Limit trials stopped until the next start.
+
+#[tokio::test]
+async fn stopped_limit_trials_drop_the_waiting_one_and_leave_no_dead_end() {
+    let finish = decision_json(&[], &[(REAL_PPT, 1000)], "done");
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], vec![finish]).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.limit_trials_stopped = true;
+    scene.save(&session);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.env.session().done_knobs == [id(REAL_PPT)]).await;
+    h.close().await;
+    assert_eq!(scene.waiting(), None);
+    assert_eq!(scene.applies(), 0);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Untested]);
+    let told: Vec<_> = scene
+        .env
+        .consults()
+        .iter()
+        .filter_map(|c| refused_as(c, REAL_PPT, 900))
+        .collect();
+    assert_eq!(told, [RejectReason::LimitTrialsStopped]);
+}
+
+// The runs of the slot's trial.
+
+/// A two-phase plan: the CPU cores first, under `first`, then PPT under
+/// `second`.
+fn two_phases(mode: TestMode, first: &str, second: &str) -> aituner_schema::Plan {
+    let mut plan = plan_with(Goal::PushLimits, mode, &[&co(0)], first);
+    let mut limits = plan_with(Goal::PushLimits, mode, &[REAL_PPT], second)
+        .phases
+        .remove(0);
+    limits.id = "limits".to_owned();
+    plan.phases.push(limits);
+    plan
+}
+
+fn loaded(scene: &Scene) -> Vec<(String, PatternKind, Duration)> {
+    scene
+        .bench
+        .runs()
+        .into_iter()
+        .filter(|r| r.load)
+        .map(|r| (r.phase_id, r.kind, r.duration))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_slot_uses_the_phase_of_its_limit_knobs_wherever_the_session_stands() {
+    let light = r#"{"kind":"cpu_single_core_light","minutes":1}"#;
+    for mode in BOTH_MODES {
+        for phase_index in [0, 2] {
+            let scene = Scene::new(mode, &[REAL_PPT], Vec::new()).await;
+            let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+            session.plan = Some(two_phases(mode, light, ALL_CORE));
+            session.phase_index = phase_index;
+            session.load_trial = Some(waiting_ppt_trial());
+            scene.save(&session);
+            scene.away();
+            let h = scene.spawn();
+            wait_for(|| scene.passed(REAL_PPT, 900)).await;
+            h.close().await;
+            assert_eq!(
+                loaded(&scene)[0],
+                (
+                    "limits".to_owned(),
+                    PatternKind::CpuAllCoreHeavy,
+                    Duration::from_secs(60)
+                ),
+                "{mode:?} {phase_index}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_phase_without_a_working_pattern_gets_an_all_core_load_for_its_minutes() {
+    let idle = r#"{"kind":"idle","minutes":7}"#;
+    for mode in BOTH_MODES {
+        let scene = Scene::new(mode, &[REAL_PPT], Vec::new()).await;
+        let mut session = scene.session(&[REAL_PPT], idle).await;
+        session.load_trial = Some(waiting_ppt_trial());
+        scene.save(&session);
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        assert_eq!(
+            loaded(&scene),
+            [(
+                "p1".to_owned(),
+                PatternKind::CpuAllCoreHeavy,
+                Duration::from_secs(7 * 60)
+            )],
+            "{mode:?}"
+        );
+    }
+}
+
+// Two trials that could both start.
+
+#[tokio::test]
+async fn the_limit_trial_goes_before_another_that_waits_for_the_user_to_leave() {
+    let co0 = co(0);
+    let knobs = [REAL_PPT, co0.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.trial = Some(
+        make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            0,
+            &[],
+            &[(&co0, -5)],
+            &[(&co0, 0)],
+        )
+        .trial
+        .unwrap(),
+    );
+    scene.save(&session);
+    let h = scene.spawn();
+    // The brain waits for the user to leave; no simulated time passes.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(scene.applies(), 0);
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900) && scene.passed(&co0, -5)).await;
+    h.close().await;
+    assert_eq!(
+        scene.outcomes(&co0, -5),
+        [TrialOutcome::Passed],
+        "the other trial is kept and runs after"
+    );
+    let trials = scene.env.trials();
+    let first = trials.first().map(|t| t.knob.clone());
+    assert_eq!(first, Some(id(REAL_PPT)), "{trials:?}");
 }

@@ -19,11 +19,13 @@ use super::model::Blocked;
 use super::monitor::Look;
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
+use super::slot::Start;
 use super::trial::first_cpu;
-use super::{Executor, MachineCrashed, add_reason};
+use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
+use crate::store::PendingTrial;
 
 /// The phase the runs of this test are recorded under.
 const PHASE_ID: &str = "co_recheck";
@@ -72,10 +74,15 @@ impl Executor {
     pub(super) fn recheck_wanted(&self, candidate_active: bool, model_blocked: bool) -> bool {
         !candidate_active
             && self.gate.is_some()
+            // A limit trial that waits for the user to be away goes first.
+            && !matches!(
+                self.waiting_start(),
+                Some(Start::WaitsForIdle | Start::HeldAfterBreak)
+            )
             && self.session.as_ref().is_some_and(|s| {
                 s.co_recheck
                     && s.is_monitoring()
-                    && s.trial.is_none()
+                    && (s.trial.is_none() || !self.trial_missing.is_empty())
                     && (s.pending_reasons.is_empty() || model_blocked)
             })
     }
@@ -296,6 +303,39 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.clear_recheck_mark();
         }
+    }
+
+    /// The runs that test every kept curve-optimizer value on the candidate
+    /// of a `trial` that raises a limit above what is kept, and whether they
+    /// test each of them. None where the trial raises no limit or no value
+    /// is off factory.
+    pub(super) fn raise_retest(
+        &self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+    ) -> (Vec<BenchRun>, bool) {
+        let mut tried = knobs.to_vec();
+        let mut raises = false;
+        for state in &mut tried {
+            if let Some(change) = trial.changes.iter().find(|c| c.knob == state.spec.id) {
+                raises |= is_ceiling(&change.knob) && change.value > state.lkg;
+                state.lkg = change.value;
+            }
+        }
+        let tuned = tuned_cores(&tried);
+        if !raises || tuned.is_empty() {
+            return (Vec::new(), false);
+        }
+        let (steps, untestable) = self.recheck_steps(&tuned);
+        // A value that is stored for a knob that is not offered, or that the
+        // hardware does not hold, is not among what these runs test.
+        let hidden = self.session.as_ref().is_some_and(|s| {
+            s.co_recheck_kept
+                .iter()
+                .any(|c| !knobs.iter().any(|k| k.spec.id == c.knob))
+        });
+        let whole = !untestable && !hidden && on_hardware(knobs);
+        (steps.into_iter().map(|step| step.run).collect(), whole)
     }
 
     /// The runs of a sweep over `tuned`, and whether a core had to be left
