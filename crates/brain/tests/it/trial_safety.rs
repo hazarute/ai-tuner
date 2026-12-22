@@ -119,7 +119,9 @@ struct Waiting {
 
 /// A CO trial, pending or deferred, whose knob the daemon does not offer.
 async fn missing_co_scene(deferred: bool, phase_index: usize) -> Waiting {
-    let env = RealEnv::new(EN, good_model);
+    // A consultation that is due when the knob returns comes before the trial
+    // that was put off; this model leaves that trial alone.
+    let env = RealEnv::new(EN, waiting_model);
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     let co0 = co(0);
     // Only in normal use is a trial put off, and there a value may only move
