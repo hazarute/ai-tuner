@@ -142,7 +142,8 @@ pub struct BrainStatus {
     /// settings.
     #[serde(default)]
     pub limit_trials_stopped: bool,
-    /// Knobs of the current phase that are not currently offered by the daemon.
+    /// Knobs of the current phase, or of a trial that waits, that are not
+    /// currently offered by the daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_knobs: Vec<KnobId>,
 }

@@ -1645,3 +1645,36 @@ async fn a_start_sets_the_count_of_failures_back() {
     h.close().await;
     assert!(!env.session().limit_trials_stopped);
 }
+
+/// Asked to test now while the model cannot be asked, a trial that misses a
+/// knob still waits, and not in a loop without a wait.
+#[tokio::test]
+async fn test_now_does_not_start_a_deferred_trial_that_misses_its_knob() {
+    let env = RealEnv::new(EN, |req| {
+        if req.purpose == Purpose::Decision {
+            return Err(AiError::Auth);
+        }
+        good_model(req)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT], ALL_CORE).await;
+    s.pending_reasons = vec![ConsultReason::PhaseStart];
+    s.deferred_trial = Some(pending(&[(FAN, 100)], &[(FAN, 150)]));
+    env.store().save_session(&s).unwrap();
+    let client = client(&hwd);
+    let h = env.spawn(client.clone(), bench(&hwd, &env));
+    wait_for(|| env.consults().len() == 1).await;
+    h.send(Command::TestNow).await;
+    let calls = client.count("knobs");
+    let since = env.clock.now_unix_ms();
+    pass_time(&h, Duration::from_secs(3600)).await;
+    let looked = client.count("knobs") - calls;
+    let waits = (env.clock.now_unix_ms() - since) / 10_000;
+    h.close().await;
+    assert!(
+        u64::try_from(looked).unwrap() <= 3 * waits + 10,
+        "{looked} looks over {waits} waits"
+    );
+    assert!(env.session().deferred_trial.is_some());
+    assert_eq!(applies(&client), 0);
+}
