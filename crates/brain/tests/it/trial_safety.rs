@@ -11,7 +11,7 @@ use aituner_ai::{
 };
 use aituner_brain::{
     BenchRun, Clock, Command, ExecOutcome, Executor, ExecutorParts, HistoryStore, IdleGate,
-    Interrupt, ManualClock, PaceSetting, PendingTrial, Session, SocketHwdClient,
+    ManualClock, PaceSetting, PendingTrial, Session, SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{EventKind, Goal, KnobChange, Stage, TestMode, WaitReason};
