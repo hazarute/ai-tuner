@@ -600,10 +600,7 @@ impl Executor {
         self.record_trials(&direct_interrupted, TrialOutcome::Interrupted);
         let kept_still_active = trial.limit_kept.iter().any(|k| {
             match trial.changes.iter().find(|c| c.knob == k.knob) {
-                Some(tc) => trial
-                    .limit_factory
-                    .get(&tc.knob)
-                    .is_none_or(|&f| tc.value < f),
+                Some(tc) => is_off_factory(trial, tc),
                 None => true,
             }
         });
@@ -628,14 +625,9 @@ impl Executor {
         };
         for change in &trial.limit_kept {
             if let Some(tc) = trial.changes.iter().find(|c| c.knob == change.knob) {
-                // The trial's own CO value was already recorded above; queue
-                // its margin/factory debt only when the trial value was off
-                // factory.
-                let off_factory = trial
-                    .limit_factory
-                    .get(&tc.knob)
-                    .is_none_or(|&f| tc.value < f);
-                if off_factory {
+                // The trial's own value was already recorded above; queue its
+                // margin/factory debt only when the trial value was off factory.
+                if is_off_factory(trial, tc) {
                     self.queue_owed_step_back(&tc.knob, tc.value, target);
                 }
             } else {
@@ -724,6 +716,18 @@ pub(super) fn blameable_kept(knobs: &[KnobState]) -> Vec<KnobChange> {
             value: k.lkg,
         })
         .collect()
+}
+
+/// Whether `change` is on the unsafe side of its factory value: above factory
+/// for boost knobs, below factory for curve-optimizer knobs.
+fn is_off_factory(trial: &PendingTrial, change: &KnobChange) -> bool {
+    trial.limit_factory.get(&change.knob).is_none_or(|&f| {
+        if is_boost_knob(&change.knob) {
+            change.value > f
+        } else {
+            change.value < f
+        }
+    })
 }
 
 /// Shared decision-time and apply-time brake checks for stopped limit trials

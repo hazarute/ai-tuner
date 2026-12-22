@@ -2397,3 +2397,154 @@ async fn mixed_limit_and_co_crash_one_leaves_kept_when_trial_much_deeper() {
             && t.outcome == TrialOutcome::Crashed)
     );
 }
+
+/// Review fix (R2-1): downward boost trial kept at 5600 lowered to 5575 (still
+/// above factory 5550) with all CO at 0 steps boost back without tripping
+/// `limit_trials_stopped`.
+#[tokio::test]
+async fn downward_boost_trial_to_5575_steps_boost_back_without_stopping() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5600)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_BOOST],
+            &[(REAL_BOOST, 5575)],
+            &[(REAL_BOOST, 5600)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    let st = until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert!(!st.limit_trials_stopped);
+    assert!(!env.session().limit_trials_stopped);
+    assert_eq!(env.session().limit_crash_streak, 1);
+    assert_eq!(real_lkg(&hwd, REAL_BOOST).await, 5550);
+}
+
+/// Review fix (R2-2): with CO off-factory, a downward boost trial from 5650 to
+/// 5625 queues boost's margin step back on Crash 1 (5650 -> 5575) and factory
+/// step back on Crash 2 (5575 -> 5550).
+#[tokio::test]
+async fn downward_boost_trial_with_co_off_factory_steps_boost_back_on_both_crashes() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
+    keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600)]).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5625)]).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5650)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_BOOST],
+            &[(REAL_BOOST, 5625)],
+            &[(REAL_BOOST, 5650)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert_eq!(real_lkg(&hwd, REAL_BOOST).await, 5575);
+    assert_eq!(real_lkg(&hwd, &co(0)).await, -7);
+    assert_eq!(env.session().limit_crash_streak, 1);
+
+    // Crash 2 (without a passed limit trial in between) puts both straight to
+    // factory even when the trial lowers boost from 5650 to 5625.
+    let env2 = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd2 = setup_real_hwd(env2.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd2, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
+    keep_real_step(&hwd2, &[(&co(0), -10), (REAL_BOOST, 5600)]).await;
+    keep_real_step(&hwd2, &[(REAL_BOOST, 5625)]).await;
+    keep_real_step(&hwd2, &[(REAL_BOOST, 5650)]).await;
+    let seq = hwd2.hwd.lock().await.status().last_event_seq;
+    let mut s = make_trial_session(
+        Goal::PushLimits,
+        TestMode::IdleOnly,
+        seq,
+        &[REAL_BOOST],
+        &[(REAL_BOOST, 5625)],
+        &[(REAL_BOOST, 5650)],
+    );
+    s.limit_crash_streak = 1;
+    env2.store().save_session(&s).unwrap();
+    let bench = RealBench::new(hwd2.cpu.clone(), Some(env2.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env2.spawn(Arc::new(SocketHwdClient::new(&hwd2.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd2 = restart_real_hwd(hwd2, env2.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env2.spawn(
+        Arc::new(SocketHwdClient::new(&hwd2.socket)),
+        RealBench::new(hwd2.cpu.clone(), Some(env2.clock.clone())),
+    );
+    until(&mut h, |s| s.stage == Stage::Monitoring).await;
+    h.close().await;
+
+    assert_eq!(real_lkg(&hwd2, REAL_BOOST).await, 5550);
+    assert_eq!(real_lkg(&hwd2, &co(0)).await, 0);
+}
+
+/// Review fix (R2-3): downward boost trial kept at 5600 lowered below factory
+/// to 5400 with all CO at 0 treats 5400 as safer than factory and trips
+/// `limit_trials_stopped`.
+#[tokio::test]
+async fn downward_boost_trial_below_factory_with_co_at_zero_stops_limit_trials() {
+    let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
+    keep_real_step(&hwd, &[(REAL_BOOST, 5600)]).await;
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    env.store()
+        .save_session(&make_trial_session(
+            Goal::PushLimits,
+            TestMode::IdleOnly,
+            seq,
+            &[REAL_BOOST],
+            &[(REAL_BOOST, 5400)],
+            &[(REAL_BOOST, 5600)],
+        ))
+        .unwrap();
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.fault_at(0, RunFault::Crash);
+    let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
+
+    let hwd = restart_real_hwd(hwd, env.dir.path(), RealHwdOptions::default()).await;
+    let mut h = env.spawn(
+        Arc::new(SocketHwdClient::new(&hwd.socket)),
+        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
+    );
+    let st = until(&mut h, |s| s.limit_trials_stopped).await;
+    h.close().await;
+
+    assert!(st.limit_trials_stopped);
+    assert!(env.session().limit_trials_stopped);
+}
