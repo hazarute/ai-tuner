@@ -302,10 +302,13 @@ impl Executor {
             // The daemon put a ceiling back to factory because its saved
             // value was out of range, as it does for a raised one under
             // another goal: what was kept was tested under the old ceiling.
-            if let EventKind::LkgOutOfRange { knob, .. } = &event.kind
-                && is_ceiling(knob)
-            {
-                session.co_recheck = true;
+            if let EventKind::LkgOutOfRange { knob, .. } = &event.kind {
+                if is_ceiling(knob) {
+                    session.co_recheck = true;
+                }
+                if is_boost_knob(knob) {
+                    session.forget_boost_gain();
+                }
             }
         }
         let reason = match &event.kind {
@@ -380,6 +383,17 @@ impl Executor {
             }
             // What was kept may have been tested under a ceiling that is gone.
             EventKind::LimitsSnappedToFactory { knobs } => {
+                if knobs.iter().any(is_ceiling)
+                    && let Some(session) = &mut self.session
+                {
+                    session.co_recheck = true;
+                }
+                None
+            }
+            // A limit knob whose saved value was set aside because the knob is
+            // not offered may leave kept curve-optimizer values untested under
+            // the ceiling now in force.
+            EventKind::SavedValuesNotOffered { knobs } => {
                 if knobs.iter().any(is_ceiling)
                     && let Some(session) = &mut self.session
                 {

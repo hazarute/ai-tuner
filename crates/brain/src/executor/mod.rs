@@ -211,6 +211,8 @@ pub struct Executor {
     last_explain: Option<String>,
     /// A passed exam whose verdict could not be written yet.
     unsaved_pass: Option<(String, Option<i64>)>,
+    /// Knobs of the current phase that are not currently offered by `hwd`.
+    missing_knobs: Vec<KnobId>,
 }
 
 impl Executor {
@@ -280,6 +282,7 @@ impl Executor {
             cut_sweeps: 0,
             last_explain,
             unsaved_pass: None,
+            missing_knobs: Vec::new(),
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),
@@ -412,6 +415,32 @@ impl Executor {
         if self.deferred_will_restart() {
             return self.restart_deferred().await;
         }
+        if !planless && !monitoring && !trial {
+            if self.real_hardware {
+                let offered = match self.hwd.knobs().await {
+                    Ok(knobs) => knobs,
+                    Err(e) => {
+                        self.wait(self.hwd_blocked(&e)).await;
+                        return Ok(());
+                    }
+                };
+                let (missing, urgent) = match self.session.as_ref() {
+                    Some(session) => (
+                        missing_phase_knobs(session, &offered),
+                        has_urgent_reason(&session.pending_reasons),
+                    ),
+                    None => (Vec::new(), false),
+                };
+                self.missing_knobs = missing;
+                if !self.missing_knobs.is_empty() && !urgent {
+                    let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
+                    self.hold_for_model(blocked).await;
+                    return Ok(());
+                }
+            } else {
+                self.missing_knobs.clear();
+            }
+        }
         if planless || reasons {
             if !planless && let Some(blocked) = self.model_still_blocked() {
                 // The test of the kept values needs no model.
@@ -508,12 +537,18 @@ impl Executor {
             idle_test_for_trial: self.status_idle_test_for_trial(),
             idle_test_after_return: self.status_idle_test_after_return(),
             limit_trials_stopped: session.is_some_and(|s| s.limit_trials_stopped),
+            missing_knobs: self.missing_knobs.clone(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;
             *current = status;
             changed
         });
+    }
+
+    /// Number of cores reported by the processor layout, if known.
+    pub(super) fn layout_cores(&self) -> Option<u32> {
+        (!self.cores.is_empty()).then(|| u32::try_from(self.cores.len()).unwrap_or(u32::MAX))
     }
 
     /// Whether the pending trial is an idle test.
@@ -769,6 +804,45 @@ pub(super) fn is_brake_reason(reason: &RejectReason) -> bool {
 /// its knobs but a curve-optimizer one.
 fn is_ceiling(id: &KnobId) -> bool {
     aituner_schema::limits::is_cpu_limit(id)
+}
+
+/// Knobs of the current phase that are not currently offered by `offered`.
+pub(super) fn missing_phase_knobs(session: &Session, offered: &[KnobState]) -> Vec<KnobId> {
+    let Some(phase) = session
+        .plan
+        .as_ref()
+        .and_then(|p| p.phases.get(session.phase_index))
+    else {
+        return Vec::new();
+    };
+    phase
+        .knobs
+        .iter()
+        .filter(|id| !offered.iter().any(|k| &k.spec.id == *id))
+        .cloned()
+        .collect()
+}
+
+/// Knobs named by any phase of `plan` that are not currently offered.
+pub(super) fn missing_plan_knobs(
+    plan: &aituner_schema::Plan,
+    offered: &[KnobState],
+) -> Vec<KnobId> {
+    let mut missing = Vec::new();
+    for knob in plan.phases.iter().flat_map(|p| &p.knobs) {
+        if !offered.iter().any(|k| &k.spec.id == knob) && !missing.contains(knob) {
+            missing.push(knob.clone());
+        }
+    }
+    missing
+}
+
+/// Whether `reasons` contains anything that must not be delayed while a knob
+/// of the current phase is missing.
+pub(super) fn has_urgent_reason(reasons: &[ConsultReason]) -> bool {
+    reasons
+        .iter()
+        .any(|r| !matches!(r, ConsultReason::Scheduled | ConsultReason::PhaseStart))
 }
 
 fn add_reason(reasons: &mut Vec<ConsultReason>, reason: ConsultReason) {

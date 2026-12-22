@@ -143,6 +143,7 @@ async fn run(args: Args) -> Result<(), String> {
         idle_test_for_trial: false,
         idle_test_after_return: false,
         limit_trials_stopped: false,
+        missing_knobs: Vec::new(),
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {

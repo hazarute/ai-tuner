@@ -4,7 +4,7 @@ use aituner_ai::ConsultReason;
 use aituner_schema::{ApiError, Goal, Stage, TestMode};
 
 use super::model::Blocked;
-use super::{Command, Executor, add_reason};
+use super::{Command, Executor, add_reason, missing_plan_knobs};
 use crate::hwd_client::HwdError;
 use crate::store::Session;
 
@@ -52,12 +52,11 @@ impl Executor {
     /// Takes up the user's choice. The event position stays where it was, so
     /// that what happened while stopped is still seen.
     async fn start(&mut self, goal: Goal, test_mode: TestMode) {
-        let reset_id = self
-            .hwd
-            .status()
-            .await
-            .ok()
-            .map(|status| status.factory_reset_id);
+        let status = self.hwd.status().await.ok();
+        if let Some(st) = &status {
+            self.real_hardware = st.real_hardware;
+        }
+        let reset_id = status.map(|status| status.factory_reset_id);
         // The key or the model may have changed.
         self.provider = None;
         self.model_wait = None;
@@ -66,8 +65,16 @@ impl Executor {
         self.idle_rearm = false;
         self.idle_proven.clear();
         self.lock_given_up = false;
+        self.missing_knobs.clear();
         self.use_meter.forget();
         let previous = self.session.take();
+        let missing_plan_knob = match previous.as_ref().and_then(|s| s.plan.as_ref()) {
+            Some(plan) if self.real_hardware => match self.hwd.knobs().await {
+                Ok(knobs) => !missing_plan_knobs(plan, &knobs).is_empty(),
+                Err(_) => false,
+            },
+            _ => false,
+        };
         let was_limit_stopped = previous.as_ref().is_some_and(|s| s.limit_trials_stopped);
         // A first start changes nothing, there being nothing before it.
         let goal_changed = previous.as_ref().is_some_and(|s| s.goal != goal);
@@ -100,7 +107,7 @@ impl Executor {
         if goal_changed || session.factory_reset_seen {
             session.forget_boost_gain();
         }
-        if start_over {
+        if start_over || missing_plan_knob {
             session.drop_plan();
         }
         session.goal = goal;

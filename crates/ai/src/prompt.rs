@@ -29,7 +29,7 @@ fn instructions(
     deferred_idle_test: Option<DeferredIdleTest>,
 ) -> String {
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (not a boost raise) fails with a crash, machine check or wrong computation without naming an off-factory core, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between); a crash with everything else at factory stops limit trials until the user starts again and rejects them with `limit_trials_stopped`."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (not a boost raise) fails with a crash, machine check or wrong computation without naming an off-factory core, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between); a crash with everything else at factory stops limit trials until the user starts again and rejects them with `limit_trials_stopped`.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase; errors are still reported at once."
     } else {
         ""
     };
@@ -90,7 +90,7 @@ A value for a core that the program cannot place a load on, because its layout o
     - `mode`: the test mode from the context.
     - `patterns`: list of load patterns. Each has:
       - `kind`: `cpu_single_core_light`, `cpu_single_core_heavy`, `cpu_all_core_heavy`, `cpu_transitions` or `idle`.
-      - `core`: `all` (default), `each`, or a core number as a JSON number. Cores are numbered from 0 and the number must be below the count of `cpu.co.coreN` knobs.
+      - `core`: `all` (default), `each`, or a core number as a JSON number. Cores are numbered from 0 and the number must be below `cpu_cores` (or the count of `cpu.co.coreN` knobs if unknown).
       - `minutes`
       - `period_ms`: required for `cpu_transitions`.
   - `sampling`: `interval_s` and `metrics` (metric ids; an empty list means all telemetry).
@@ -114,7 +114,7 @@ A plan with a value outside these is refused as a whole.
 - `consult.after_minutes`: {consult_min} to {consult_max}
 - `sampling.interval_s`: {interval_min} to {interval_max}
 - `period_ms`: {period_min} to {period_max}
-- Test time of one phase: at most {MAX_TRIAL_MINUTES} minutes. It is the sum of the pattern minutes, where `cpu_single_core_light`, `cpu_single_core_heavy` and `cpu_transitions` with `core` `all` or `each` count their minutes once per `cpu.co.coreN` knob. A single core number, `cpu_all_core_heavy` and `idle` count once.
+- Test time of one phase: at most {MAX_TRIAL_MINUTES} minutes. It is the sum of the pattern minutes, where `cpu_single_core_light`, `cpu_single_core_heavy` and `cpu_transitions` with `core` `all` or `each` count their minutes once per core (`cpu_cores`, or the count of `cpu.co.coreN` knobs if unknown). A single core number, `cpu_all_core_heavy` and `idle` count once.
 
 # Decision rules
 A value that breaks a rule is rejected, never clamped. The reason comes back to you in `rejections` at the next consultation. The reason `slows_curve_below_floor` means that between two points of a fan curve, at `temp_c`, the fan would run at `pwm` although it needs `min_pwm` there: a slow point next to the one you changed pulls the speed down between them. Propose a higher value for the rejected knob; `min_pwm` is the speed needed at `temp_c`, not a value for the point. If a value close to the current one is refused too, finish the knob with `mark_done`.

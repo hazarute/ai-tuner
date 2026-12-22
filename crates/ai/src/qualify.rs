@@ -10,7 +10,10 @@ use aituner_schema::{
 };
 
 use crate::ask::{AskFailure, AskOutcome, CallRecord, MAX_CALLS_PER_ASK, ask};
-use crate::check::{BoostGate, PlanIssue, RejectReason, Rejected, check_decision, check_plan};
+use crate::check::{
+    BoostGate, PlanIssue, RejectReason, Rejected, check_decision, check_plan_with_cores,
+    core_count, cores_of,
+};
 use crate::context::{ConsultContext, ConsultReason, PlanContext, TrialOutcome, TrialRecord};
 use crate::parse::{AnswerError, parse_decision, parse_plan};
 use crate::prompt::{Lang, consult_messages, plan_messages};
@@ -130,12 +133,13 @@ async fn plan_for_cool_performance(
     lang: Lang,
     log: &mut Log,
 ) -> Result<(), String> {
+    let knobs = knobs(Goal::CoolPerformance);
     let context = PlanContext {
         goal: Goal::CoolPerformance,
         test_mode: TestMode::IdleOnly,
-        cpu_cores: CORES,
+        cpu_cores: cores_of(Some(CORES), core_count(&knobs)),
         has_gpu: false,
-        knobs: knobs(Goal::CoolPerformance),
+        knobs,
         baseline: Vec::new(),
         baseline_at_factory: true,
         history: Vec::new(),
@@ -146,7 +150,14 @@ async fn plan_for_cool_performance(
     // As in real use, a plan that breaks a rule is asked for once more.
     let parse = |answer: &str| {
         let plan = parse_plan(answer)?;
-        check_plan(&plan, &context.knobs, context.goal, context.test_mode).map_err(|issues| {
+        check_plan_with_cores(
+            &plan,
+            &context.knobs,
+            Some(CORES),
+            context.goal,
+            context.test_mode,
+        )
+        .map_err(|issues| {
             let sentences: Vec<_> = issues
                 .iter()
                 .map(|issue| match issue {

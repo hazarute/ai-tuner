@@ -29,7 +29,7 @@ pub(super) struct Blocked {
 }
 
 impl Blocked {
-    fn after(reason: WaitReason, delay: Duration) -> Self {
+    pub(super) fn after(reason: WaitReason, delay: Duration) -> Self {
         Self {
             reason,
             hold: Hold::For(delay),

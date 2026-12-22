@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    ConsultReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count, is_boost_knob,
-    raises_boost,
+    ConsultReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count, cores_of,
+    is_boost_knob, raises_boost,
 };
 use aituner_platform::PhysicalCore;
 use aituner_schema::limits::{check_margin, is_cpu_limit, moved_away};
@@ -76,12 +76,14 @@ pub fn expand(
         }
         cpu
     };
+    let layout_cores = (!cores.is_empty()).then(|| u32::try_from(cores.len()).unwrap_or(u32::MAX));
+    let core_total = cores_of(layout_cores, knob_cores);
     let mut runs = Vec::new();
     for pattern in &test.patterns {
         let cpus: Vec<Option<u32>> = match (pattern.kind, pattern.core) {
             (PatternKind::CpuAllCoreHeavy | PatternKind::Idle, _) => vec![None],
             (_, CoreSelector::All | CoreSelector::Each) => {
-                (0..knob_cores).filter_map(cpu_of).map(Some).collect()
+                (0..core_total).filter_map(cpu_of).map(Some).collect()
             }
             (_, CoreSelector::One(n)) => cpu_of(n).map(Some).into_iter().collect(),
         };

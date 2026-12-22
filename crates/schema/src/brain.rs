@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::goal::{Goal, TestMode};
+use crate::ids::KnobId;
 
 /// Version of the brain IPC protocol.
 pub const BRAIN_IPC_VERSION: u32 = 4;
@@ -141,6 +142,9 @@ pub struct BrainStatus {
     /// settings.
     #[serde(default)]
     pub limit_trials_stopped: bool,
+    /// Knobs of the current phase that are not currently offered by the daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_knobs: Vec<KnobId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +194,9 @@ pub enum WaitReason {
     /// tried again, for the computer to be used: a trial in normal use
     /// passes only with enough use.
     TrialNeedsUse,
+    /// A knob of the current phase is not currently offered by the hardware
+    /// daemon.
+    KnobNotOffered,
 }
 
 #[cfg(test)]
@@ -214,6 +221,7 @@ mod tests {
             idle_test_for_trial: false,
             idle_test_after_return: false,
             limit_trials_stopped: false,
+            missing_knobs: Vec::new(),
         }
     }
 
@@ -493,5 +501,18 @@ mod tests {
         assert!(obj.remove("limit_trials_stopped").is_some());
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.limit_trials_stopped);
+    }
+
+    #[test]
+    fn old_status_without_missing_knobs_reads_empty() {
+        let mut value = serde_json::to_value(BrainStatus {
+            missing_knobs: vec![KnobId::try_from("cpu.co.core0").unwrap()],
+            ..status()
+        })
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert!(obj.remove("missing_knobs").is_some());
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert!(older.missing_knobs.is_empty());
     }
 }

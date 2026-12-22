@@ -187,6 +187,20 @@ fn render_status(status: &BrainStatus) -> String {
                 "tuning needs the computer to be used; `idle-only` mode tests by itself".into(),
             );
         }
+        if why == WaitReason::KnobNotOffered {
+            if status.missing_knobs.is_empty() {
+                lines.push(
+                    "a knob of the current phase is not offered by the hardware daemon".into(),
+                );
+            } else {
+                let names: Vec<_> = status
+                    .missing_knobs
+                    .iter()
+                    .map(|k| printable(k.as_str()))
+                    .collect();
+                lines.push(format!("missing knobs: {}", names.join(", ")));
+            }
+        }
         if why == WaitReason::TrialNeedsUse {
             let line = match (
                 status.idle_test_possible,
@@ -564,7 +578,20 @@ mod tests {
             idle_test_for_trial: false,
             idle_test_after_return: false,
             limit_trials_stopped: false,
+            missing_knobs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn missing_knobs_status_names_them() {
+        let shown = render_status(&BrainStatus {
+            stage: Stage::Waiting,
+            waiting: Some(WaitReason::KnobNotOffered),
+            missing_knobs: vec![aituner_schema::KnobId::try_from("cpu.co.core0").unwrap()],
+            ..status()
+        });
+        assert!(shown.contains("knob_not_offered"), "{shown}");
+        assert!(shown.contains("cpu.co.core0"), "{shown}");
     }
 
     #[test]
@@ -593,6 +620,7 @@ mod tests {
             idle_test_for_trial: false,
             idle_test_after_return: false,
             limit_trials_stopped: false,
+            missing_knobs: Vec::new(),
         });
         for line in [
             "stage: waiting",

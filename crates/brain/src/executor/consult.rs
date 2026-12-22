@@ -5,13 +5,18 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, PlanIssue, Provider, Purpose, Rejected,
-    WindowBrief, ask, check_decision, check_plan, consult_messages, parse_decision,
+    WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages, parse_decision,
 };
-use aituner_schema::{ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage};
+use aituner_schema::{
+    ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
+};
 
+use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::trial::untestable;
-use super::{Executor, add_reason, brake_refusal, is_brake_reason};
+use super::{
+    Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, missing_phase_knobs,
+};
 use crate::store::{PendingTrial, Session};
 
 /// Most measurement windows sent with one consultation.
@@ -32,6 +37,20 @@ impl Executor {
                 return;
             }
         };
+        if self.real_hardware
+            && let Some(session) = &self.session
+        {
+            let missing = missing_phase_knobs(session, &knobs);
+            let urgent = has_urgent_reason(&session.pending_reasons);
+            self.missing_knobs = missing;
+            if !self.missing_knobs.is_empty() && !urgent {
+                let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
+                self.hold_for_model(blocked).await;
+                return;
+            }
+        } else {
+            self.missing_knobs.clear();
+        }
         // Needed to judge the answer, so read before paying for one.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,
@@ -177,17 +196,25 @@ impl Executor {
         }
 
         let mut rejected = review.rejected;
-        let revision = decision.plan_revision.as_ref().and_then(|plan| {
-            match check_plan(plan, &context.knobs, context.goal, context.test_mode) {
-                Ok(()) => Some(plan.clone()),
-                Err(issues) => {
-                    rejected.push(Rejected::PlanRevision {
-                        issues: issues.iter().map(PlanIssue::describe).collect(),
-                    });
-                    None
+        let layout_cores = self.layout_cores();
+        let revision =
+            decision.plan_revision.as_ref().and_then(|plan| {
+                match check_plan_with_cores(
+                    plan,
+                    &context.knobs,
+                    layout_cores,
+                    context.goal,
+                    context.test_mode,
+                ) {
+                    Ok(()) => Some(plan.clone()),
+                    Err(issues) => {
+                        rejected.push(Rejected::PlanRevision {
+                            issues: issues.iter().map(PlanIssue::describe).collect(),
+                        });
+                        None
+                    }
                 }
-            }
-        });
+            });
         if let Some(plan) = &revision
             && let Err(e) = self.store.save_plan(plan, now)
         {

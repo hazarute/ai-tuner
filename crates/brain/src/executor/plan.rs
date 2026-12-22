@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use aituner_ai::{
     AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose, WindowBrief,
-    WindowSummary, ask, check_plan, parse_plan, plan_messages,
+    WindowSummary, ask, check_plan_with_cores, core_count, cores_of, parse_plan, plan_messages,
 };
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
 
@@ -216,10 +216,11 @@ impl Executor {
             return;
         };
         let (goal, test_mode) = (session.goal, session.test_mode);
+        let layout_cores = self.layout_cores();
         let context = PlanContext {
             goal,
             test_mode,
-            cpu_cores: u32::try_from(self.cores.len()).unwrap_or(u32::MAX),
+            cpu_cores: cores_of(layout_cores, core_count(&knobs)),
             has_gpu: knobs.iter().any(|k| k.spec.id.as_str().starts_with("gpu.")),
             knobs: knobs.clone(),
             baseline: baseline.iter().map(WindowBrief::from).collect(),
@@ -236,7 +237,7 @@ impl Executor {
         self.publish(Stage::Planning, None);
 
         let messages = plan_messages(self.cfg.lang, &context);
-        let parse = |answer: &str| checked_plan(answer, &knobs, goal, test_mode);
+        let parse = |answer: &str| checked_plan(answer, &knobs, layout_cores, goal, test_mode);
         // Not abandoned for a command: the call is paid for and recorded.
         let outcome = ask(provider.as_ref(), Purpose::Plan, messages, &parse).await;
         self.record_calls(provider.name(), &outcome.calls);
@@ -286,16 +287,19 @@ impl Executor {
 fn checked_plan(
     answer: &str,
     knobs: &[KnobState],
+    layout_cores: Option<u32>,
     goal: Goal,
     mode: TestMode,
 ) -> Result<Plan, AnswerError> {
     let plan = parse_plan(answer)?;
-    check_plan(&plan, knobs, goal, mode).map_err(|issues| AnswerError::Invalid {
-        message: issues
-            .iter()
-            .map(PlanIssue::describe)
-            .collect::<Vec<_>>()
-            .join(" "),
+    check_plan_with_cores(&plan, knobs, layout_cores, goal, mode).map_err(|issues| {
+        AnswerError::Invalid {
+            message: issues
+                .iter()
+                .map(PlanIssue::describe)
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
     })?;
     Ok(plan)
 }

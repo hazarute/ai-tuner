@@ -273,6 +273,7 @@ impl Rig {
             idle_test_for_trial: false,
             idle_test_after_return: false,
             limit_trials_stopped: false,
+            missing_knobs: Vec::new(),
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));

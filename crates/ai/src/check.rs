@@ -211,6 +211,19 @@ pub fn check_plan(
     goal: Goal,
     mode: TestMode,
 ) -> Result<(), Vec<PlanIssue>> {
+    check_plan_with_cores(plan, knobs, None, goal, mode)
+}
+
+/// Checks a plan like [`check_plan`], using `layout_cores` (when known) to
+/// decide the number of processor cores before falling back to the count of
+/// `cpu.co.coreN` knobs.
+pub fn check_plan_with_cores(
+    plan: &Plan,
+    knobs: &[KnobState],
+    layout_cores: Option<u32>,
+    goal: Goal,
+    mode: TestMode,
+) -> Result<(), Vec<PlanIssue>> {
     let mut issues = Vec::new();
     if plan.goal != goal {
         issues.push(PlanIssue::GoalMismatch);
@@ -221,7 +234,7 @@ pub fn check_plan(
         count(plan.phases.len()),
         PHASES,
     );
-    let cores = core_count(knobs);
+    let cores = cores_of(layout_cores, core_count(knobs));
     let mut ids = BTreeSet::new();
     for (index, phase) in plan.phases.iter().enumerate() {
         if !ids.insert(phase.id.as_str()) {
@@ -432,6 +445,12 @@ fn is_single_core(kind: PatternKind) -> bool {
         | PatternKind::CpuTransitions => true,
         PatternKind::CpuAllCoreHeavy | PatternKind::Idle => false,
     }
+}
+
+/// Number of CPU cores: the processor layout count when known, else the
+/// count of `cpu.co.coreN` knobs.
+pub fn cores_of(layout_cores: Option<u32>, knob_cores: u32) -> u32 {
+    layout_cores.filter(|&n| n > 0).unwrap_or(knob_cores)
 }
 
 /// Number of CPU cores, taken from the `cpu.co.coreN` knobs.
@@ -1534,6 +1553,73 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<RejectReason>(old).unwrap(),
                 RejectReason::CoNeedsTestLoad
+            );
+        }
+
+        #[test]
+        fn layout_cores_decide_without_co_knobs() {
+            assert_eq!(cores_of(Some(8), 0), 8);
+            assert_eq!(cores_of(Some(6), 8), 6);
+            assert_eq!(cores_of(None, 8), 8);
+            assert_eq!(cores_of(Some(0), 4), 4);
+
+            let boost_only: Vec<KnobState> = knobs()
+                .into_iter()
+                .filter(|k| k.spec.id.as_str() == BOOST)
+                .collect();
+            let mut p = plan_over_boost();
+            p.phases[0].test.patterns = vec![pattern(
+                PatternKind::CpuSingleCoreLight,
+                CoreSelector::One(7),
+                1,
+            )];
+            assert!(
+                check_plan_with_cores(
+                    &p,
+                    &boost_only,
+                    Some(8),
+                    Goal::CoolPerformance,
+                    TestMode::IdleOnly
+                )
+                .is_ok()
+            );
+            p.phases[0].test.patterns = vec![pattern(
+                PatternKind::CpuSingleCoreLight,
+                CoreSelector::One(8),
+                1,
+            )];
+            assert_eq!(
+                check_plan_with_cores(
+                    &p,
+                    &boost_only,
+                    Some(8),
+                    Goal::CoolPerformance,
+                    TestMode::IdleOnly
+                ),
+                Err(vec![PlanIssue::CoreOutOfRange {
+                    phase: "p1".into(),
+                    core: 8,
+                    cores: 8,
+                }])
+            );
+            p.phases[0].test.patterns = vec![pattern(
+                PatternKind::CpuSingleCoreLight,
+                CoreSelector::Each,
+                61,
+            )];
+            assert_eq!(
+                check_plan_with_cores(
+                    &p,
+                    &boost_only,
+                    Some(8),
+                    Goal::CoolPerformance,
+                    TestMode::IdleOnly
+                ),
+                Err(vec![PlanIssue::TrialTooLong {
+                    phase: "p1".into(),
+                    minutes: 488,
+                    max: MAX_TRIAL_MINUTES,
+                }])
             );
         }
     }
