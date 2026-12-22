@@ -20,8 +20,8 @@ use tokio::sync::watch;
 use crate::executor::{START_MS, cores, good_model};
 use crate::limit_blame::*;
 use crate::support::{
-    CountingHwd, ExecHarness, FakeActivity, FakeAwake, REAL_PPT, REAL_TDC, RealBench, RealHwd,
-    RunFault,
+    Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, REAL_PPT, REAL_TDC, RealBench,
+    RealHwd, RealHwdOptions, RunFault, start_real_hwd,
 };
 
 pub(crate) const EN: aituner_ai::Lang = aituner_ai::Lang::En;
@@ -71,6 +71,27 @@ impl Scene {
     pub(crate) async fn new(mode: TestMode, knobs: &[&str], answers: Vec<String>) -> Self {
         let env = RealEnv::new(EN, scripted(answers));
         let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        Self::on(env, hwd, mode, knobs).await
+    }
+
+    /// [`Scene::new`] on a computer that also has a fan curve point.
+    pub(crate) async fn with_fan(mode: TestMode, knobs: &[&str], answers: Vec<String>) -> Self {
+        let env = RealEnv::new(EN, scripted(answers));
+        let opts = RealHwdOptions {
+            cooling: Some(Cooling::default()),
+            ..RealHwdOptions::default()
+        };
+        let hwd = start_real_hwd(env.dir.path(), opts).await;
+        {
+            let mut core = hwd.hwd.lock().await;
+            core.accept_risk(aituner_schema::RISK_TEXT_VERSION, std::time::Instant::now())
+                .unwrap();
+            core.set_goal(Goal::PushLimits).unwrap();
+        }
+        Self::on(env, hwd, mode, knobs).await
+    }
+
+    async fn on(env: RealEnv, hwd: RealHwd, mode: TestMode, knobs: &[&str]) -> Self {
         let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
             &hwd.socket,
         ))));
@@ -1259,4 +1280,78 @@ async fn the_model_is_told_the_waiting_trial() {
     assert!(consults[0].waiting_trial.is_empty());
     assert_eq!(consults[1].waiting_trial, [change(REAL_PPT, 900)]);
     assert!(consults[1].history.is_empty(), "it has not failed");
+}
+
+// Values of other modules beside a waiting limit trial.
+
+#[tokio::test]
+async fn a_fan_proposal_leaves_the_waiting_trial() {
+    let knobs = [REAL_PPT, FAN];
+    let scene = Scene::with_fan(TestMode::IdleOnly, &knobs, vec![propose(&[(FAN, 170)])]).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    session.load_trial = Some(waiting_ppt_trial());
+    scene.save(&session);
+    let h = scene.spawn();
+    wait_for(|| scene.env.session().trial.is_some()).await;
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900) && scene.passed(FAN, 170)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_limit_trial_with_a_fan_value_waits_and_runs_as_a_whole() {
+    for mode in BOTH_MODES {
+        let knobs = [REAL_PPT, FAN];
+        let both = vec![propose(&[(REAL_PPT, 900), (FAN, 170)])];
+        let scene = Scene::with_fan(mode, &knobs, both).await;
+        let h = scene.spawn();
+        wait_for(|| scene.waiting().is_some()).await;
+        assert_eq!(
+            scene.waiting_changes(),
+            Some(vec![change(REAL_PPT, 900), change(FAN, 170)])
+        );
+        assert_eq!(scene.applies(), 0, "{mode:?}");
+        scene.away();
+        wait_for(|| scene.passed(REAL_PPT, 900) && scene.passed(FAN, 170)).await;
+        h.close().await;
+        assert_eq!(scene.applies(), 1, "{mode:?}");
+        assert!(!loaded(&scene).is_empty(), "{mode:?}");
+    }
+}
+
+// What drops the waiting trial.
+
+#[tokio::test]
+async fn another_goal_drops_the_waiting_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    wait_for(|| h.status.borrow().trial_waits).await;
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    wait_for(|| scene.env.session().goal == Goal::CoolPerformance).await;
+    assert_eq!(scene.waiting(), None);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_model_that_failed_the_exam_drops_the_waiting_trial() {
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], Vec::new()).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    scene.save(&session);
+    scene
+        .env
+        .store()
+        .record_qualification("openrouter", "model", false, "failed: x", START_MS + 1)
+        .unwrap();
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_none()).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 0);
 }
