@@ -1919,3 +1919,51 @@ async fn a_crash_while_only_the_absent_core_is_due_blames_it_alone() {
         .collect();
     assert_eq!(crashed, [id(&co(0))]);
 }
+
+/// The scene in which only the absent core 0 is still due.
+async fn only_core_0_due() -> (RealEnv, RealHwd, Session) {
+    let (env, hwd) = absent_core_scene().await;
+    let mut s = env.session();
+    s.co_recheck_done = vec![id(&co(1))];
+    s.co_recheck_kept = vec![change(&co(0), -5)];
+    (env, hwd, s)
+}
+
+#[tokio::test]
+async fn a_limit_changed_by_the_daemon_makes_every_core_due_again() {
+    let (env, hwd, s) = only_core_0_due().await;
+    env.store().save_session(&s).unwrap();
+    let client = without_core_0(&hwd);
+    client.inject_event(EventKind::LimitsSnappedToFactory {
+        knobs: vec![id(REAL_PPT)],
+    });
+    let bench = bench(&hwd, &env);
+    let h = env.spawn(client, bench.clone());
+    wait_for(|| tested_cpus(&bench) == [1]).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_passed_limit_trial_makes_every_core_due_again() {
+    let (env, hwd, mut s) = only_core_0_due().await;
+    keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    s.last_event_seq = Some(hwd.hwd.lock().await.status().last_event_seq);
+    s.test_mode = TestMode::NormalUse;
+    s.trial = Some(pending(&[(REAL_PPT, 100)], &[(REAL_PPT, 90)]));
+    env.store().save_session(&s).unwrap();
+    let bench = bench(&hwd, &env);
+    // Every core is offered (an apply is refused while the brain sees fewer
+    // knobs than the daemon has), and without an idle gate the test of the
+    // kept values waits, so what became due can be read.
+    let h = spawn_without_gate(&env, client(&hwd), bench);
+    wait_for(|| {
+        env.trials()
+            .iter()
+            .any(|t| t.outcome == TrialOutcome::Passed)
+            && env.session().trial.is_none()
+    })
+    .await;
+    h.close().await;
+    assert!(env.session().co_recheck);
+    assert!(env.session().co_recheck_done.is_empty());
+}
