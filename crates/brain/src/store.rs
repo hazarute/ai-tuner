@@ -826,20 +826,25 @@ impl HistoryStore {
     /// nothing. A limit that crashed and passed since is shown as passed.
     pub fn history_for_prompt(&self, limit: usize) -> Result<Vec<TrialRecord>, StoreError> {
         // The position in `trials` orders the rows in time.
-        let mut chosen: BTreeMap<(KnobId, i32), (usize, TrialRecord)> = BTreeMap::new();
+        // The flag marks a result that has outlived a crash.
+        let mut chosen: BTreeMap<(KnobId, i32), (usize, TrialRecord, bool)> = BTreeMap::new();
         for (position, trial) in self.trials()?.into_iter().enumerate() {
             let key = (trial.knob.clone(), trial.value);
-            let hides = chosen
-                .get(&key)
-                .is_some_and(|(_, kept)| !replaces(&trial, kept));
-            if !hides {
-                chosen.insert(key, (position, trial));
+            let mut outlived_crash = false;
+            if let Some((_, kept, kept_outlived)) = chosen.get(&key) {
+                if !replaces(&trial, kept) || (*kept_outlived && is_without_evidence(trial.outcome))
+                {
+                    continue;
+                }
+                outlived_crash = !is_failure(trial.outcome)
+                    && (kept.outcome == TrialOutcome::Crashed || *kept_outlived);
             }
+            chosen.insert(key, (position, trial, outlived_crash));
         }
         let mut history: Vec<_> = chosen.into_values().collect();
-        history.sort_by_key(|(position, _)| Reverse(*position));
+        history.sort_by_key(|(position, ..)| Reverse(*position));
         history.truncate(limit);
-        Ok(history.into_iter().map(|(_, trial)| trial).collect())
+        Ok(history.into_iter().map(|(_, trial, _)| trial).collect())
     }
 
     /// The values at which each knob failed, in ascending order.
@@ -999,10 +1004,16 @@ fn replaces(new: &TrialRecord, kept: &TrialRecord) -> bool {
         // A crash of a limit is outlived by a later pass.
         return kept.outcome == Crashed && new.outcome == Passed && is_ceiling(&new.knob);
     }
-    let tells_nothing = matches!(new.outcome, Untested | Interrupted | Rejected)
-        || (new.outcome == Passed && new.measured.is_none());
+    let tells_nothing =
+        is_without_evidence(new.outcome) || (new.outcome == Passed && new.measured.is_none());
     let measured = kept.measured.is_some() || kept.outcome == TooSlow;
     !(measured && tells_nothing)
+}
+
+/// Whether the outcome says nothing for or against the value.
+fn is_without_evidence(outcome: TrialOutcome) -> bool {
+    use TrialOutcome::*;
+    matches!(outcome, Untested | Interrupted | Rejected)
 }
 
 /// What version 3 added to the tables of version 2.
@@ -1603,8 +1614,35 @@ mod tests {
             assert_eq!(shown(&limit, &[(Crashed, None), (Passed, Some(2))]), 1);
             // What tells nothing does not bring back the crash, nor hide
             // that the value passed since.
+            for later in [Untested, Interrupted, Rejected] {
+                assert_eq!(
+                    shown(&limit, &[(Crashed, None), (Passed, None), (later, None)]),
+                    1,
+                    "{later:?}"
+                );
+            }
             assert_eq!(
-                shown(&limit, &[(Crashed, None), (Passed, None), (Untested, None)]),
+                shown(
+                    &limit,
+                    &[
+                        (Crashed, None),
+                        (Passed, None),
+                        (Passed, None),
+                        (Untested, None)
+                    ]
+                ),
+                2
+            );
+            assert_eq!(
+                shown(
+                    &limit,
+                    &[
+                        (Crashed, None),
+                        (Passed, None),
+                        (Crashed, None),
+                        (Untested, None)
+                    ]
+                ),
                 2
             );
             assert_eq!(
