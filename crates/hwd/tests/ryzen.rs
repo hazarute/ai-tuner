@@ -1181,6 +1181,85 @@ fn ryzen_restart_in_the_same_boot_keeps_a_raise_proven_over_the_lowered_limit() 
     assert_eq!(boost_of(&mut chip), 5575);
 }
 
+/// Boot 1 has factory 5750; Boot 2 sees BIOS 5550 and proves 5575 on top of it.
+fn prove_5575_under_lowered_5550(dir: &TempDir) {
+    keep_under_5750(dir, Goal::PushLimits, 25);
+    let cfg = plain_cfg(dir, 2);
+    let (fake, _) = bios_boost(5550);
+    let mut h = plain_start(&cfg, fake);
+    Store::open(&cfg.state_dir)
+        .unwrap()
+        .touch(store::LKG_STABLE)
+        .unwrap();
+    h.apply_candidate(&[ch(BOOST, 5575)], Instant::now())
+        .unwrap();
+    h.promote_candidate(Instant::now()).unwrap();
+    h.shutdown();
+    assert_eq!(saved_lkg(&cfg, BOOST), 5575);
+}
+
+#[test]
+fn ryzen_reboot_keeps_a_raise_proven_over_the_same_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    prove_5575_under_lowered_5550(&dir);
+    let cfg = plain_cfg(&dir, 3);
+    let (fake, _) = bios_boost(5550);
+    let mut chip = fake.clone();
+    let h = plain_start(&cfg, fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5550);
+    assert_eq!(state_of(&h, BOOST).lkg, 5575);
+    assert_eq!(saved_lkg(&cfg, BOOST), 5575);
+    assert_eq!(boost_of(&mut chip), 5575);
+}
+
+#[test]
+fn ryzen_reboot_drops_a_raise_when_bios_lowers_the_limit_again() {
+    let dir = tempfile::tempdir().unwrap();
+    prove_5575_under_lowered_5550(&dir);
+    let cfg = plain_cfg(&dir, 3);
+    let (fake, _) = bios_boost(5400);
+    let mut chip = fake.clone();
+    let h = plain_start(&cfg, fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5400);
+    assert_eq!(state_of(&h, BOOST).lkg, 5400);
+    assert_eq!(saved_lkg(&cfg, BOOST), 5400);
+    assert_eq!(boost_of(&mut chip), 5400);
+}
+
+#[test]
+fn ryzen_reboot_drops_a_raise_without_previous_boot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    prove_5575_under_lowered_5550(&dir);
+    let cfg = plain_cfg(&dir, 3);
+    Store::open(&cfg.state_dir)
+        .unwrap()
+        .remove(store::BOOT)
+        .unwrap();
+    let (fake, _) = bios_boost(5550);
+    let mut chip = fake.clone();
+    let h = plain_start(&cfg, fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5550);
+    assert_eq!(state_of(&h, BOOST).lkg, 5550);
+    assert_eq!(saved_lkg(&cfg, BOOST), 5550);
+    assert_eq!(boost_of(&mut chip), 5550);
+}
+
+#[test]
+fn ryzen_reboot_drops_a_raise_with_damaged_previous_boot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    prove_5575_under_lowered_5550(&dir);
+    let cfg = plain_cfg(&dir, 3);
+    let store = Store::open(&cfg.state_dir).unwrap();
+    std::fs::write(store.path(store::BOOT), b"{not valid json").unwrap();
+    let (fake, _) = bios_boost(5550);
+    let mut chip = fake.clone();
+    let h = plain_start(&cfg, fake);
+    assert_eq!(state_of(&h, BOOST).factory, 5550);
+    assert_eq!(state_of(&h, BOOST).lkg, 5550);
+    assert_eq!(saved_lkg(&cfg, BOOST), 5550);
+    assert_eq!(boost_of(&mut chip), 5550);
+}
+
 #[test]
 fn ryzen_restart_in_the_same_boot_keeps_a_proven_raise() {
     let dir = tempfile::tempdir().unwrap();

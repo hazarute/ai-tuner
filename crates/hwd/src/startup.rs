@@ -104,8 +104,9 @@ impl Hwd {
         let (first_start, saved_factory) = h.load_factory()?;
         let mut bios_lowered = Vec::new();
         if !h.factory_unknown() && h.monitor.is_none() {
+            let previous_boot = read_boot_file(&h.store.path(store::BOOT));
             let read_now = h.prepare_boot_values()?;
-            bios_lowered = h.apply_bios_lowered_limits(&read_now);
+            bios_lowered = h.apply_bios_lowered_limits(&read_now, previous_boot.as_ref());
         }
 
         let saved_lkg = h.load::<Values>(store::LKG).unwrap_or_default();
@@ -454,10 +455,15 @@ impl Hwd {
     /// boot_value)` for this run without modifying `factory.json`.
     ///
     /// Returns the capped `push_limits` knobs whose boot value is in
-    /// `read_now`: their saved values were proven under the old limit. A later
+    /// `read_now` and lower than the previous boot's saved value (or absent
+    /// from it): their saved values were proven under the old limit. A later
     /// start of the same boot takes the boot value from `boot.json`, so what
     /// was proven under the new limit since then is kept.
-    fn apply_bios_lowered_limits(&mut self, read_now: &BTreeSet<KnobId>) -> Vec<KnobId> {
+    fn apply_bios_lowered_limits(
+        &mut self,
+        read_now: &BTreeSet<KnobId>,
+        previous_boot: Option<&BootFile>,
+    ) -> Vec<KnobId> {
         let mut lowered = Vec::new();
         let mut unproven = Vec::new();
         for (id, (index, spec)) in &self.knobs {
@@ -475,7 +481,10 @@ impl Hwd {
                 lowered.push((id.clone(), stored_factory, boot_value));
                 // A knob that never exceeds factory is brought down by the
                 // range check of every start.
-                if !spec.never_above_factory && read_now.contains(id) {
+                let lower_than_previous = previous_boot
+                    .and_then(|file| file.values.get(id))
+                    .is_none_or(|&prev| boot_value < prev);
+                if !spec.never_above_factory && read_now.contains(id) && lower_than_previous {
                     unproven.push(id.clone());
                 }
             }
