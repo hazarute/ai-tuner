@@ -126,11 +126,11 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - For a knob whose `above_factory_requires_push_limits` is true, a value above `factory` is allowed only when the goal is `push_limits`.
 - A knob with `never_above_factory` never goes above `factory` in any goal.
 - The distance from `factory` is a multiple of `step`.
-- A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.
+- A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size. Exception: for a knob with `never_above_factory` or `above_factory_requires_push_limits`, a change that ends at or below `factory` may be of any size.
 - Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
-- Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises.{co_rule}
+- Raise `cpu.boost_limit_mhz` only with `push_limits` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises. A lowered boost limit may come back to `factory` under any goal and test mode.{co_rule}
 - When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated.
-- Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed.
+- Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed. For a knob with `never_above_factory` or `above_factory_requires_push_limits`, `factory` is always allowed; for a CPU power, current, temperature or boost limit, so is every value below it.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; only the margin rule applies. Any other `final` must pass all rules and is tested first.
 - `next_consult_minutes`: {consult_min} to {consult_max}; otherwise it is ignored.
 - When consultations lead to nothing, the program may wait longer than the `next_consult_minutes` you asked for; errors are still reported to you at once.
@@ -409,6 +409,18 @@ mod tests {
             "A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size.",
             "Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.",
             "A knob with `never_above_factory` never goes above `factory` in any goal.",
+        ] {
+            assert!(prompt.contains(sentence), "missing: {sentence}");
+        }
+    }
+
+    #[test]
+    fn prompt_states_the_way_back_to_factory() {
+        let prompt = system_prompt(Lang::En);
+        for sentence in [
+            "Exception: for a knob with `never_above_factory` or `above_factory_requires_push_limits`, a change that ends at or below `factory` may be of any size.",
+            "A lowered boost limit may come back to `factory` under any goal and test mode.",
+            "For a knob with `never_above_factory` or `above_factory_requires_push_limits`, `factory` is always allowed; for a CPU power, current, temperature or boost limit, so is every value below it.",
         ] {
             assert!(prompt.contains(sentence), "missing: {sentence}");
         }

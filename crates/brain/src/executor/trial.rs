@@ -242,14 +242,14 @@ fn reached_mhz(window: &WindowSummary, cores: &[PhysicalCore]) -> Option<i32> {
 
 /// Why real hardware does not take `value` for the boost knob in `state`.
 /// Nothing but one step up from the kept value, under `push_limits` and
-/// tested with a single core under a light load, raises it.
+/// tested with a single core under a light load, raises it above factory.
 fn real_boost_refusal(
     session: &Session,
     state: &KnobState,
     value: i32,
     single_light: bool,
 ) -> Option<RejectReason> {
-    if value <= state.current && value <= state.lkg {
+    if value <= state.factory || (value <= state.current && value <= state.lkg) {
         return None;
     }
     // Where the hardware does not hold the kept value, as after it was
@@ -1182,5 +1182,57 @@ fn refusal(change: &KnobChange, reason: RejectReason) -> Rejected {
         knob: change.knob.clone(),
         value: change.value,
         reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_schema::{Direction, KnobSpec, Unit};
+
+    use super::*;
+
+    /// A boost limit of factory 5550 that was lowered to 4000 and kept.
+    fn lowered() -> KnobState {
+        KnobState {
+            spec: KnobSpec {
+                id: "cpu.boost_limit_mhz".parse().unwrap(),
+                unit: Unit::Mhz,
+                step: 25,
+                hw_min: 4000,
+                hw_max: 6500,
+                safe_min: 4000,
+                safe_max: 6500,
+                max_delta_per_change: 25,
+                stable_direction: Direction::Decrease,
+                min_margin_steps: 1,
+                above_factory_requires_push_limits: true,
+                never_above_factory: false,
+                factory_on_overheat: false,
+                label: None,
+                readback: true,
+            },
+            factory: 5550,
+            current: 4000,
+            lkg: 4000,
+            effective_min: 4000,
+            effective_max: 5550,
+        }
+    }
+
+    #[test]
+    fn real_hardware_takes_a_lowered_boost_back_to_factory() {
+        for mode in [TestMode::NormalUse, TestMode::IdleOnly] {
+            let mut session = Session::new(Goal::CoolQuiet, mode);
+            session.boost_plateau = true;
+            for value in [5000, 5550] {
+                let refusal = real_boost_refusal(&session, &lowered(), value, false);
+                assert_eq!(refusal, None, "{mode:?} {value}");
+            }
+            assert_eq!(
+                real_boost_refusal(&session, &lowered(), 5575, false),
+                Some(RejectReason::RealHardwareAutomaticBoostIncrease),
+                "{mode:?}"
+            );
+        }
     }
 }

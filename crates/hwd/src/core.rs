@@ -2328,6 +2328,21 @@ mod tests {
         h.apply_candidate(&[ch(POWER, 270)], now).unwrap();
         h.mark_candidate_failed(String::new()).unwrap();
         assert_eq!(file_failures(&dir), BTreeMap::from([(k(POWER), vec![270])]));
+        // The record bars the values near it, never the way back to factory.
+        assert_eq!(
+            h.apply_candidate(&[ch(POWER, 275)], now),
+            Err(ApiError::KnobRejected {
+                knob: k(POWER),
+                rejection: Rejection::MarginTooSmall {
+                    failed_at: 270,
+                    min_margin_steps: 1,
+                },
+            })
+        );
+        h.apply_candidate(&[ch(POWER, 200)], now).unwrap();
+        h.promote_candidate(now).unwrap();
+        h.apply_candidate(&[ch(POWER, 285)], now).unwrap();
+        h.promote_candidate(now).unwrap();
     }
 
     #[test]

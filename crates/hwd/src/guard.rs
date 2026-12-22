@@ -130,10 +130,10 @@ mod tests {
             check_change(&power(), 285, 285, 285, Some(Goal::CoolQuiet), 250),
             Ok(())
         );
-        // Raising power back up is away from stability and respects max_delta.
+        // The way back to factory is one change, however far it is.
         assert_eq!(
             check_change(&power(), 285, 250, 250, Some(Goal::CoolQuiet), 285),
-            Err(Rejection::DeltaTooLarge { max: 30 })
+            Ok(())
         );
         assert_eq!(
             check_change(&power(), 285, 285, 285, Some(Goal::CoolQuiet), 260),

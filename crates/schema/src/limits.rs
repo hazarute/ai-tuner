@@ -6,7 +6,7 @@
 //! Differences and margins are computed in `i64`, so no `i32` input can
 //! overflow or panic.
 
-use crate::{Direction, Goal, KnobSpec, Rejection};
+use crate::{Direction, Goal, KnobId, KnobSpec, Rejection};
 
 /// Inclusive range a knob value may take under the current goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +34,26 @@ pub fn effective_bounds(spec: &KnobSpec, factory: i32, goal: Option<Goal>) -> Bo
     }
 }
 
+/// Whether `id` is a CPU power, current, temperature or boost limit: any
+/// `cpu.` knob but the curve optimizer.
+pub fn is_cpu_limit(id: &KnobId) -> bool {
+    let id = id.as_str();
+    id.starts_with("cpu.") && !id.starts_with("cpu.co.")
+}
+
+/// Whether factory is a ceiling of `spec`, at least outside `push_limits`.
+fn factory_is_ceiling(spec: &KnobSpec) -> bool {
+    spec.never_above_factory || spec.above_factory_requires_push_limits
+}
+
 /// Checks a requested change from `current` (with last kept `lkg`) to `value`.
 ///
 /// Rules, in order: safe range, upper bound (`never_above_factory` or goal),
 /// step multiple of the distance from factory, directional per-change delta,
 /// proven step above factory.
+///
+/// Where factory is a ceiling, a move that ends at or below it is not held to
+/// the per-change delta.
 pub fn check_change(
     spec: &KnobSpec,
     factory: i32,
@@ -67,6 +82,7 @@ pub fn check_change(
         return Err(Rejection::NotStepMultiple { step: spec.step });
     }
     if moved_away(spec, current, value)
+        && !(factory_is_ceiling(spec) && value <= factory)
         && (i64::from(value) - i64::from(current)).abs() > i64::from(spec.max_delta_per_change)
     {
         return Err(Rejection::DeltaTooLarge {
@@ -95,6 +111,9 @@ pub fn check_change(
 /// A cooling knob (`factory_on_overheat`) may always hold `factory`, or
 /// anything further toward stability: a failure close to factory never keeps
 /// it away from the stock curve.
+///
+/// Where factory is a ceiling, a failure never refuses `factory`, and for a
+/// CPU limit nothing below it either.
 pub fn check_margin(
     spec: &KnobSpec,
     factory: i32,
@@ -102,6 +121,11 @@ pub fn check_margin(
     failures: &[i32],
 ) -> Result<(), Rejection> {
     if spec.factory_on_overheat && !moved_away(spec, factory, value) {
+        return Ok(());
+    }
+    if factory_is_ceiling(spec)
+        && (value == factory || (is_cpu_limit(&spec.id) && value <= factory))
+    {
         return Ok(());
     }
     let worst = match spec.stable_direction {
@@ -247,7 +271,7 @@ mod tests {
         );
         assert_eq!(
             check_change(&ppt, 1000, 90, 90, Some(Goal::CoolPerformance), 120),
-            Err(Rejection::DeltaTooLarge { max: 25 })
+            Ok(())
         );
 
         let co = spec(Direction::Increase);
@@ -259,6 +283,64 @@ mod tests {
             check_change(&co, 0, 0, 0, Some(Goal::CoolQuiet), -6),
             Err(Rejection::DeltaTooLarge { max: 5 })
         );
+    }
+
+    const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+
+    #[test]
+    fn a_limit_returns_to_factory_in_one_step() {
+        let ppt = ppt_spec();
+        let boost = boost_spec();
+        let co = spec(Direction::Increase);
+        for goal in GOALS.map(Some) {
+            assert_eq!(check_change(&ppt, 1000, 45, 45, goal, 1000), Ok(()));
+            assert_eq!(check_change(&boost, 5550, 4000, 4000, goal, 5550), Ok(()));
+            assert_eq!(
+                check_change(&ppt, 1000, 45, 45, goal, 1001),
+                Err(Rejection::OutOfSafeRange { min: 45, max: 1000 })
+            );
+            // The curve optimizer keeps its steps, below factory too.
+            assert_eq!(
+                check_change(&co, 0, 0, 0, goal, -6),
+                Err(Rejection::DeltaTooLarge { max: 5 })
+            );
+        }
+        for goal in [Goal::CoolQuiet, Goal::CoolPerformance] {
+            assert_eq!(
+                check_change(&boost, 5550, 4000, 4000, Some(goal), 5575),
+                Err(Rejection::GoalForbidsAboveFactory { factory: 5550 })
+            );
+        }
+        assert_eq!(
+            check_change(&boost, 5550, 4000, 4000, Some(Goal::PushLimits), 5575),
+            Err(Rejection::DeltaTooLarge { max: 25 })
+        );
+    }
+
+    #[test]
+    fn a_failure_point_never_bars_factory() {
+        let too_close = |failed_at| {
+            Err(Rejection::MarginTooSmall {
+                failed_at,
+                min_margin_steps: 1,
+            })
+        };
+        let ppt = ppt_spec();
+        assert_eq!(check_margin(&ppt, 1000, 1000, &[70]), Ok(()));
+        assert_eq!(check_margin(&ppt, 1000, 90, &[70]), Ok(()));
+
+        let boost = boost_spec();
+        assert_eq!(check_margin(&boost, 5550, 5550, &[5000]), Ok(()));
+        assert_eq!(check_margin(&boost, 5550, 5000, &[5000]), Ok(()));
+        assert_eq!(check_margin(&boost, 5550, 5575, &[5000]), too_close(5000));
+
+        // No kept GPU clock offset is tested again, so only factory is free.
+        let gpu = KnobSpec {
+            id: KnobId::try_from("gpu.power_limit_w").unwrap(),
+            ..ppt_spec()
+        };
+        assert_eq!(check_margin(&gpu, 285, 285, &[270]), Ok(()));
+        assert_eq!(check_margin(&gpu, 285, 275, &[270]), too_close(270));
     }
 
     #[test]

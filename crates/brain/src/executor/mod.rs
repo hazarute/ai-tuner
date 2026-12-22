@@ -568,8 +568,7 @@ impl Executor {
 /// Whether `id` is a power, boost or temperature ceiling of the CPU: any of
 /// its knobs but a curve-optimizer one.
 fn is_ceiling(id: &KnobId) -> bool {
-    let id = id.as_str();
-    id.starts_with("cpu.") && !id.starts_with("cpu.co.")
+    aituner_schema::limits::is_cpu_limit(id)
 }
 
 fn add_reason(reasons: &mut Vec<ConsultReason>, reason: ConsultReason) {

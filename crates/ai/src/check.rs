@@ -370,7 +370,8 @@ impl BoostGate {
     /// Whether the knob in `state` may be moved to `value`.
     fn check(self, state: &KnobState, value: i32) -> Result<(), RejectReason> {
         let untested = self.test_mode == TestMode::NormalUse;
-        if is_boost_knob(&state.spec.id) && value > state.lkg {
+        // Coming back to factory is no raise.
+        if is_boost_knob(&state.spec.id) && value > state.lkg.max(state.factory) {
             if untested {
                 return Err(RejectReason::BoostNeedsTestLoad);
             }
@@ -1429,6 +1430,30 @@ mod tests {
                 let d = decision(&[(id(BOOST), value)], &[]);
                 let r = gated(&d, &knobs, gate(TestMode::NormalUse, true, true));
                 assert_eq!(r.accepted, d.actions, "{value}");
+            }
+        }
+
+        #[test]
+        fn lowered_boost_comes_back_to_factory() {
+            let mut knobs = knobs_with_boost_named(LIMIT);
+            let boost = &mut knobs[8];
+            boost.spec.safe_min = 4000;
+            boost.spec.safe_max = 6500;
+            boost.factory = 5550;
+            boost.current = 4000;
+            boost.lkg = 4000;
+            let d = decision(&[(id(LIMIT), 5550)], &[]);
+            for mode in [TestMode::NormalUse, TestMode::IdleOnly] {
+                let r = check_decision(
+                    &d,
+                    &knobs,
+                    Goal::CoolQuiet,
+                    &[id(LIMIT)],
+                    &[],
+                    &BTreeMap::new(),
+                    gate(mode, true, true),
+                );
+                assert_eq!(r.accepted, d.actions, "{mode:?} {:?}", r.rejected);
             }
         }
 
