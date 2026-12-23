@@ -97,17 +97,28 @@ impl Executor {
             }
         };
         // Asked first: taking up the events ends the attempt they speak of.
-        let unwritten = events.iter().find_map(|e| self.unwritten_knob(e));
-        if !self.note_events_of_trial(trial, on.knobs, &events) {
-            return false;
-        }
-
+        // A temperature trip among them says more than the write that failed.
+        let tripped = events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
+        let unwritten = events
+            .iter()
+            .find_map(|e| self.unwritten_knob(e))
+            .filter(|_| !tripped);
         if let Some(knob) = unwritten {
             if self.clear_of_errors(on).await {
                 self.note_verdict(trial.candidate_id.as_deref());
+                // Ended first: with that to be told, the event of the failed
+                // write asks for no consultation of its own.
                 self.end_unwritten(Some(&knob));
+                for event in &events {
+                    self.take_event(event, on.knobs, None, false);
+                }
                 self.revert_trial_candidate().await;
             }
+            return false;
+        }
+        if !self.note_events_of_trial(trial, on.knobs, &events) {
             return false;
         }
 

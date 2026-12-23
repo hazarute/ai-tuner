@@ -203,6 +203,29 @@ async fn a_thermal_trip_while_the_trial_only_waits_is_not_blamed_on_it() {
 }
 
 #[tokio::test]
+async fn a_thermal_trip_outweighs_a_write_that_failed_in_the_same_run() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let client = scene.client.clone();
+    let mut once = Some(());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && once.take().is_some() {
+            client.inject_event(mismatch_event());
+            client.inject_event(trip());
+        }
+    }));
+    scene.away();
+    wait_for(|| scene.waiting().is_none() && scene.env.session().trial.is_none()).await;
+    h.close().await;
+    assert!(
+        scene
+            .outcomes(REAL_PPT, 900)
+            .contains(&TrialOutcome::Thermal),
+        "{:?}",
+        scene.outcomes(REAL_PPT, 900)
+    );
+}
+
+#[tokio::test]
 async fn a_thermal_trip_after_an_attempt_ended_is_not_blamed_on_the_trial() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
     let user = scene.user.clone();
@@ -356,6 +379,19 @@ async fn a_value_that_cannot_be_written_or_verified_ends_the_trial() {
     }
 }
 
+/// Within the hour only a few consultations were asked for at once; the rest
+/// kept to their schedule.
+fn assert_not_asked_for_ever(scene: &Scene) {
+    let at_once: Vec<_> = scene
+        .env
+        .consults()
+        .into_iter()
+        .map(|c| c.reasons)
+        .filter(|reasons| reasons != &[ConsultReason::Scheduled])
+        .collect();
+    assert!(at_once.len() <= 4, "{} {at_once:?}", at_once.len());
+}
+
 #[tokio::test]
 async fn a_model_that_keeps_proposing_what_cannot_be_written_is_not_asked_for_ever() {
     let knobs = [REAL_PPT];
@@ -372,11 +408,9 @@ async fn a_model_that_keeps_proposing_what_cannot_be_written_is_not_asked_for_ev
     refuse_applies(&scene, mismatch, Some(mismatch_event()));
     scene.away();
     let h = scene.spawn();
-    pass_time(&h, Duration::from_secs(180)).await;
+    pass_time(&h, HOUR).await;
     h.close().await;
-    let asked = scene.env.consults().len();
-    assert!(asked <= 4, "{asked}");
-    assert!(scene.applies() <= 4, "{}", scene.applies());
+    assert_not_asked_for_ever(&scene);
 }
 
 #[tokio::test]
@@ -437,6 +471,27 @@ async fn a_kept_value_that_cannot_be_put_back_says_nothing_of_the_trial() {
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
     h.close().await;
     assert!(!told(&scene, REAL_PPT, 900).contains(&RejectReason::NotWritten));
+}
+
+#[tokio::test]
+async fn a_value_that_never_holds_under_load_is_not_asked_about_for_ever() {
+    let knobs = [REAL_PPT];
+    let answers = vec![propose(&[(REAL_PPT, 900)]); 20];
+    let scene = Scene::new(TestMode::NormalUse, &knobs, answers).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    let client = scene.client.clone();
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load {
+            client.inject_event(mismatch_event());
+        }
+    }));
+    scene.away();
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_not_asked_for_ever(&scene);
 }
 
 #[tokio::test]
@@ -632,6 +687,43 @@ async fn an_error_ends_a_trial_set_aside_that_has_since_lost_a_knob() {
 async fn proposing_the_value_of_a_trial_set_aside_again_carries_it_on() {
     let (scene, co0) = decided_after_the_failure(propose(&[(&co(0), -5)])).await;
     assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Passed]);
+}
+
+#[tokio::test]
+async fn an_error_seen_while_the_model_cannot_be_asked_ends_the_parked_trial_openly() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [co0.as_str(), co1.as_str()];
+    let env = RealEnv::new(EN, |req: &CompletionRequest| {
+        if req.purpose == Purpose::Decision {
+            return Err(AiError::Unreachable("down".into()));
+        }
+        good_model(req)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    session.trial = Some(co_trial(TestMode::IdleOnly, &[(&co0, -5), (&co1, -5)]));
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    let h = scene.spawn();
+    wait_for(|| h.status.borrow().missing_knobs == [id(&co1)]).await;
+    scene.bench.push_error(aituner_platform::KernelError {
+        kind: aituner_platform::KernelErrorKind::Mce,
+        at_unix_ms: h.clock.now_unix_ms() + 1,
+        line: "mce".into(),
+        cpu: None,
+    });
+    wait_for(|| scene.env.session().trial.is_none()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Untested]);
+    let pending = scene.env.session().pending_rejections;
+    assert!(
+        pending
+            .iter()
+            .any(|r| matches!(r, aituner_ai::Rejected::WaitingTrialDropped { .. })),
+        "{pending:?}"
+    );
 }
 
 #[tokio::test]

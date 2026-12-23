@@ -241,7 +241,7 @@ impl Executor {
         }
     }
 
-    /// Ends the running limit trial where its values are what is kept and on
+    /// Ends the running limit trial where its values are what is kept
     /// already: the promote of an earlier attempt went through unseen, or
     /// somebody kept them by hand. No run of ours judged them, so it has not
     /// passed, and a re-test that is due stays due. `true` if it was ended.
@@ -250,7 +250,7 @@ impl Executor {
             knobs
                 .iter()
                 .find(|k| k.spec.id == change.knob)
-                .is_some_and(|k| k.lkg == change.value && k.current == change.value)
+                .is_some_and(|k| k.lkg == change.value)
         };
         if !trial.changes.iter().all(kept) {
             return false;
