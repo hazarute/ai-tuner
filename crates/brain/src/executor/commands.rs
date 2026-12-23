@@ -107,6 +107,7 @@ impl Executor {
         session.user_stopped = false;
         for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
             trial.broken_attempts = 0;
+            trial.daemon_deaths = 0;
             trial.not_run = NotRun::default();
             trial.returns = Returns::default();
         }

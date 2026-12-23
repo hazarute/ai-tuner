@@ -145,6 +145,67 @@ async fn a_core_away_when_the_retest_becomes_due_is_tested_when_it_returns() {
     assert_eq!(scene.lkg(&co(0)).await, -5);
 }
 
+fn seen(scene: &Scene) -> Vec<(KnobId, i32)> {
+    let seen = scene.env.session().co_seen.into_iter();
+    seen.map(|core| (core.knob, core.value)).collect()
+}
+
+/// What somebody keeps by hand while the brain runs is known to it, like what
+/// it starts with: a first value, a deeper one, factory, and one after a
+/// factory reset.
+#[tokio::test]
+async fn a_core_value_kept_by_hand_is_known_while_the_core_is_away() {
+    let scene = monitoring(&[(1, -5)], |_| ()).await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    let core = co(0);
+    for value in [-5, -8, 0] {
+        keep_real_step(&scene.hwd, &[(&core, value)]).await;
+        pass_time(&h, HOUR).await;
+        let kept = (value != 0).then(|| (id(&core), value));
+        let known = seen(&scene)
+            .into_iter()
+            .find(|(knob, _)| *knob == id(&core));
+        assert_eq!(known, kept);
+    }
+    // The daemon does not answer as the value is kept.
+    scene.client.set_failing("knobs", true);
+    keep_real_step(&scene.hwd, &[(&core, -5)]).await;
+    pass_time(&h, HOUR).await;
+    scene.client.set_failing("knobs", false);
+    pass_time(&h, 24 * HOUR).await;
+    h.close().await;
+    assert!(seen(&scene).contains(&(id(&core), -5)));
+
+    let scene = boots_without(scene, true, "boot-1", Some(0)).await;
+    keep_limit(&scene.hwd, 900);
+    hours(&scene, 6).await;
+    assert!(scene.env.session().co_recheck);
+    let scene = boots(scene, true, "boot-2").await;
+    let before = scene.bench.runs().len();
+    hours(&scene, 6).await;
+    assert_eq!(tested(&scene, before), [0]);
+}
+
+/// Another goal keeps the values of the cores, and a factory reset does not.
+#[tokio::test]
+async fn a_new_goal_and_a_factory_reset_leave_what_is_known_of_the_cores_right() {
+    let scene = monitoring(&[(1, -5)], |_| ()).await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    pass_time(&h, HOUR).await;
+    assert_eq!(seen(&scene), [(id(&co(1)), -5)]);
+    scene.hwd.hwd.lock().await.factory_reset().unwrap();
+    wait_for(|| scene.env.session().factory_reset_seen).await;
+    assert_eq!(seen(&scene), []);
+    h.close().await;
+}
+
 #[tokio::test]
 async fn a_core_blamed_for_a_crash_while_it_is_away_is_still_tested_when_it_returns() {
     let scene = monitoring(&[(0, -5), (1, -5)], |s| s.co_recheck = true).await;

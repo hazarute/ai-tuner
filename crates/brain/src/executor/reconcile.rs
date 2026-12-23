@@ -9,7 +9,7 @@ use aituner_schema::{
     WaitReason,
 };
 
-use crate::store::PendingTrial;
+use crate::store::{PendingTrial, co_core_of};
 
 use super::model::{Blocked, Hold};
 use super::progress::casts_doubt;
@@ -580,6 +580,10 @@ impl Executor {
             // (above), and a boost raise nobody judged by the clock it
             // reached stops the climb, as one without a reading does.
             EventKind::CandidatePromoted { values } => {
+                // The next step looks at what is kept now.
+                if values.keys().any(|id| co_core_of(id).is_some()) {
+                    self.seen_noted = false;
+                }
                 if let Some(session) = &mut self.session {
                     let judged = session
                         .judged_promotes

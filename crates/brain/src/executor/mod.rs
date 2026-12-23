@@ -224,7 +224,8 @@ pub struct Executor {
     /// Knobs of the deferred trial that are not offered; it is not ready for
     /// as long as there is one.
     deferred_missing: Vec<KnobId>,
-    /// What is kept was seen since the brain started.
+    /// What is kept was seen since the brain started, and since a value of a
+    /// core was kept.
     seen_noted: bool,
     /// Knobs of the limit trial in the slot that are not offered.
     slot_missing: Vec<KnobId>,
@@ -415,8 +416,8 @@ impl Executor {
                 self.adopt_limit_trials(knobs);
             }
             self.drop_unwanted_limit_trial();
-            // What a boot is seen with, once: it tells what a crash of it can
-            // be blamed on.
+            // What a boot is seen with, once and after each kept value: it
+            // tells what a crash of it can be blamed on.
             match &read {
                 Some(knobs) => self.note_seen(knobs),
                 None if self.seen_noted => {}
