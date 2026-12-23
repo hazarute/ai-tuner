@@ -6,7 +6,7 @@ use aituner_ai::{RejectReason, Rejected, TrialOutcome, is_boost_knob};
 use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState, RevertReason};
 
 use super::consult::count_rejected;
-use super::trial::MAX_BROKEN_TRIALS;
+use super::trial::{MAX_BROKEN_TRIALS, limits_before};
 use super::{Executor, is_limit_trial};
 use crate::store::{PendingTrial, Session};
 
@@ -23,6 +23,20 @@ pub(super) fn is_unsorted_limit_trial(trial: &PendingTrial, knobs: &[KnobState])
 /// Whether `trial` changes `knob`.
 fn names(trial: &PendingTrial, knob: &KnobId) -> bool {
     trial.changes.iter().any(|c| &c.knob == knob)
+}
+
+/// Whether `event` of the daemon says that the attempt of `trial` is over.
+pub(super) fn ends_attempt(trial: &PendingTrial, event: &Event) -> bool {
+    let over = matches!(
+        event.kind,
+        EventKind::CandidateReverted { .. }
+            | EventKind::CandidatePromoted { .. }
+            | EventKind::CandidateCrashed { .. }
+    );
+    over && trial
+        .attempt
+        .as_ref()
+        .is_some_and(|a| a.may_have_logged(event))
 }
 
 impl Executor {
@@ -120,59 +134,69 @@ impl Executor {
             .collect()
     }
 
-    /// The limit trial that was last put on the hardware, where the log has
-    /// not shown that attempt to be over before event `seq`: the running one,
-    /// or the one gone back to the slot.
+    /// The limit trial whose attempt event `seq` came after, where the log has
+    /// not shown that attempt to be over: the running one, or the one gone back
+    /// to the slot.
     fn attempted_at(&self, seq: u64) -> Option<&PendingTrial> {
         let session = self.session.as_ref()?;
-        session.limit_attempt_after.filter(|&after| seq > after)?;
-        session
-            .trial
-            .as_ref()
-            .filter(|t| self.is_slot_trial(t))
-            .or(session.load_trial.as_ref())
+        let after = |t: &&PendingTrial| t.attempt.as_ref().is_some_and(|a| seq > a.after);
+        let running = session.trial.as_ref().filter(after);
+        running.or(session.load_trial.as_ref().filter(after))
     }
 
     /// Takes the limit trial of [`Executor::attempted_at`] out of the session.
-    fn take_attempted(&mut self) -> Option<PendingTrial> {
-        let running = self.running_limit_trial();
+    fn take_attempted(&mut self, seq: u64) -> Option<PendingTrial> {
+        let its = self.attempted_at(seq)?.attempt.clone();
         let session = self.session.as_mut()?;
-        session.limit_attempt_after = None;
-        if running {
-            session.take_trial()
-        } else {
-            session.load_trial.take()
+        match session.trial.as_ref().is_some_and(|t| t.attempt == its) {
+            true => session.take_trial(),
+            false => session.load_trial.take(),
         }
+    }
+
+    /// Takes the limit trial out of the session whose attempt `event` says the
+    /// computer crashed under, with what was kept then. It may have gone back
+    /// to the slot, with a verdict on the run that was cut: the daemon had not
+    /// taken its values off yet.
+    pub(super) fn take_crashed_attempt(
+        &mut self,
+        event: &Event,
+        knobs: &[KnobState],
+    ) -> Option<PendingTrial> {
+        let crash = matches!(event.kind, EventKind::CandidateCrashed { .. });
+        let attempt = self.attempted_at(event.seq)?.attempt.as_ref()?;
+        if !crash || !attempt.may_have_logged(event) {
+            return None;
+        }
+        let mut trial = self.take_attempted(event.seq)?;
+        let attempt = trial.attempt.take()?;
+        (trial.limit_kept, trial.limit_factory) = match attempt.factory.is_empty() {
+            // Of a session of an earlier version.
+            true => limits_before(&trial.changes, knobs),
+            false => (attempt.kept, attempt.factory),
+        };
+        Some(trial)
     }
 
     /// A temperature limit tripped at event `seq`. A limit trial that was on
     /// the hardware then is over, wherever it is by now. `true` if one was.
     pub(super) fn end_tripped_limit_trial(&mut self, seq: u64) -> bool {
-        if self.attempted_at(seq).is_none() {
+        let Some(trial) = self.take_attempted(seq) else {
             return false;
-        }
-        if let Some(trial) = self.take_attempted() {
-            self.record_trials(&trial.changes, TrialOutcome::Thermal);
-            self.note_limit_verdict(&trial);
-            self.note_verdict(trial.candidate_id.as_deref());
-        }
+        };
+        self.record_trials(&trial.changes, TrialOutcome::Thermal);
+        self.note_limit_verdict(&trial);
+        self.note_verdict(trial.candidate_id.as_deref());
         true
     }
 
-    /// Notes what an event of the daemon says of the attempt itself, for
-    /// event `event`.
+    /// Notes that `event` of the daemon ends an attempt.
     pub(super) fn note_attempt_over(&mut self, event: &Event) {
-        if matches!(
-            event.kind,
-            EventKind::CandidateReverted { .. }
-                | EventKind::CandidatePromoted { .. }
-                | EventKind::CandidateCrashed { .. }
-        ) && let Some(session) = &mut self.session
-            && session
-                .limit_attempt_after
-                .is_some_and(|after| event.seq > after)
-        {
-            session.limit_attempt_after = None;
+        if let Some(session) = &mut self.session {
+            let trials = session.attempted_trials();
+            trials
+                .filter(|t| ends_attempt(t, event))
+                .for_each(|t| t.attempt = None);
         }
     }
 
@@ -251,7 +275,6 @@ impl Executor {
         let Some(session) = &mut self.session else {
             return;
         };
-        session.limit_attempt_after = None;
         session
             .pending_rejections
             .extend(judged.into_iter().map(|c| Rejected::Action {

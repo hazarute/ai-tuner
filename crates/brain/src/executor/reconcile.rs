@@ -103,7 +103,7 @@ impl Executor {
         if !status.candidate_active
             && let Some(session) = &mut self.session
         {
-            session.limit_attempt_after = None;
+            session.end_attempts();
         }
         if events.is_empty()
             && let Some(session) = &mut self.session
@@ -373,6 +373,7 @@ impl Executor {
         if self.take_reference_event(event) {
             return;
         }
+        let attempted = self.take_crashed_attempt(event, knobs);
         self.note_attempt_over(event);
         // A ceiling changed or was set aside: what is kept was tested under
         // the old one.
@@ -398,7 +399,8 @@ impl Executor {
         }
         let reason = match &event.kind {
             EventKind::CandidateCrashed { .. }
-                if event.candidate_id.is_some()
+                if attempted.is_none()
+                    && event.candidate_id.is_some()
                     && self.session.as_ref().is_some_and(|session| {
                         session.last_judged_candidate_id == event.candidate_id
                     }) =>
@@ -406,9 +408,9 @@ impl Executor {
                 Some(ConsultReason::Crash)
             }
             EventKind::CandidateCrashed { values } => {
-                let matching_trial = trial.filter(|t| {
+                let matching_trial = attempted.as_ref().or(trial.filter(|t| {
                     event.candidate_id.is_none() || t.candidate_id == event.candidate_id
-                });
+                }));
                 if let Some(t) = matching_trial
                     && t.limit_trial
                     && self.real_hardware
@@ -446,7 +448,8 @@ impl Executor {
                 self.note_verdict(event.candidate_id.as_deref());
                 // A limit trial whose candidate crashed is over; a crash of
                 // another is none of its doing.
-                if matching_trial.is_some()
+                if attempted.is_none()
+                    && matching_trial.is_some()
                     && let Some(session) = &mut self.session
                 {
                     session.take_trial();

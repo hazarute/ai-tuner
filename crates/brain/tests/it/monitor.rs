@@ -841,6 +841,7 @@ fn waiting_for_idle(session: &mut Session) {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
 }
 
@@ -925,6 +926,7 @@ async fn an_error_blamed_on_a_candidate_is_not_blamed_on_what_is_kept() {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -1024,6 +1026,7 @@ async fn unjudged_from_boot_a(now: &str) -> (Watched, ExecHarness) {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     w.rig.clock.advance(Duration::from_secs(60));
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1086,6 +1089,7 @@ async fn the_boot_is_saved_with_the_apply_time() {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     let saved = saved_at(&w, "apply_candidate");
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1178,6 +1182,7 @@ async fn an_error_logged_during_a_read_is_not_skipped() {
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),
+            attempt: None,
         });
         let mut bench = ScriptedBench::new(Vec::new());
         let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -1324,6 +1329,7 @@ async fn an_error_naming_a_kept_core_outside_the_trial_owes_that_core_a_step_bac
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());
@@ -1384,6 +1390,7 @@ async fn an_error_naming_the_core_under_test_owes_no_step_back_to_its_kept_value
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     let mut bench = ScriptedBench::new(Vec::new());
     let (log, clock) = (bench.log(), w.rig.clock.clone());

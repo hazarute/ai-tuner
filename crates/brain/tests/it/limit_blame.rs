@@ -302,6 +302,7 @@ pub(crate) fn make_trial_session(
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     session
 }
@@ -1778,6 +1779,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     store.save_session(&s).unwrap();
 
@@ -1861,6 +1863,7 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
+        attempt: None,
     });
     env.store().save_session(&s).unwrap();
 

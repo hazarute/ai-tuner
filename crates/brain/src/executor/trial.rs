@@ -33,7 +33,7 @@ use crate::bench::{BenchError, BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
 use crate::pace::USE_TABLE;
-use crate::store::{PendingTrial, Session, co_core_of, co_cores_of, lacking_of};
+use crate::store::{LimitAttempt, PendingTrial, Session, co_core_of, co_cores_of, lacking_of};
 
 /// How often in a row a trial is begun again after the user came back. One in
 /// the slot goes on after it; the model or the user is told.
@@ -1237,13 +1237,18 @@ impl Executor {
             Err(error) => return Err(NotApplied::Blocked(self.hwd_blocked(&error))),
         };
         trial.candidate_id = Some(candidate_id.clone());
+        trial.attempt = logged.map(|after| LimitAttempt {
+            after,
+            candidate_id: Some(candidate_id.clone()),
+            kept: trial.limit_kept.clone(),
+            factory: trial.limit_factory.clone(),
+        });
         // The daemon may apply even if the reply never reaches us.
         if let Some(session) = &mut self.session {
             session.trial = Some(PendingTrial {
                 apply_unconfirmed: true,
                 ..trial.clone()
             });
-            session.limit_attempt_after = logged;
         }
         if !self.save() {
             // No apply was sent. Keep the proposed trial to try once storage
@@ -1293,7 +1298,7 @@ impl Executor {
         if matches!(error, HwdError::Api(_))
             && let Some(session) = &mut self.session
         {
-            session.limit_attempt_after = None;
+            session.end_attempts();
         }
         if let Some(blocked) = self.unusable_daemon(&error) {
             return Err(blocked);
@@ -1373,7 +1378,7 @@ impl Executor {
         }
         self.retire_attempt();
         if let Some(session) = &mut self.session {
-            session.limit_attempt_after = None;
+            session.end_attempts();
         }
     }
 
@@ -1508,6 +1513,10 @@ impl Executor {
         if !self.clear_of_errors(on).await {
             return;
         }
+        let tripped = self.tripped_meanwhile(on).await;
+        if tripped == Some(true) {
+            return;
+        }
         self.record_trials(&on.trial.changes, TrialOutcome::Interrupted);
         self.note_verdict(on.trial.candidate_id.as_deref());
         let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
@@ -1517,7 +1526,7 @@ impl Executor {
         let too_often = pending.interruptions >= MAX_INTERRUPTIONS;
         if self.return_to_slot() {
             self.note_return(on.needs);
-        } else if too_often {
+        } else if too_often && tripped.is_some() {
             self.end_trial(ConsultReason::Interrupted);
         } else {
             self.retire_attempt();
@@ -1591,6 +1600,7 @@ mod tests {
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),
+            attempt: None,
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();

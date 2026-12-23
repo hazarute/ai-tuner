@@ -10,6 +10,7 @@ use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, R
 use super::consult::finish;
 use super::progress::casts_doubt;
 use super::recheck::note_kept_co;
+use super::slot_ends::ends_attempt;
 use super::trial::Attempt;
 use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
 use crate::bench::{Interrupt, Observation};
@@ -222,6 +223,35 @@ impl Executor {
         }
     }
 
+    /// Whether a temperature limit tripped under the candidate whose run the
+    /// user's return cut short: that is what the attempt ends with then, and it
+    /// is ended here. `None` where the daemon does not say; a trial that is
+    /// still there is ended by the event itself.
+    pub(super) async fn tripped_meanwhile(&mut self, on: Attempt<'_>) -> Option<bool> {
+        if !self.real_hardware {
+            return Some(false);
+        }
+        let since = self.session.as_ref()?.last_event_seq?;
+        let events = match self.hwd.events_since(since).await {
+            Ok(events) => events,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                return None;
+            }
+        };
+        let trip = |e: &Event| matches!(e.kind, EventKind::ThermalTrip { .. });
+        if !events.iter().any(trip) {
+            return Some(false);
+        }
+        self.note_events_of_trial(on.trial, on.knobs, &events);
+        self.note_verdict(on.trial.candidate_id.as_deref());
+        self.record_trials(&on.trial.changes, TrialOutcome::Thermal);
+        self.note_limit_verdict(on.trial);
+        self.end_trial(ConsultReason::Thermal);
+        self.revert_trial_candidate().await;
+        Some(true)
+    }
+
     /// Notes what the daemon logged during the run. `false` means the trial
     /// is gone with it, as after a factory reset.
     fn note_events_of_trial(
@@ -248,6 +278,10 @@ impl Executor {
         };
         let planned = session.plan.is_some();
         let goes_on = !crashed && planned;
+        let mut trial = trial.clone();
+        if events.iter().any(|e| ends_attempt(&trial, e)) {
+            trial.attempt = None;
+        }
         session.trial = Some(trial.clone());
         if events.iter().any(|e| casts_doubt(&e.kind)) {
             self.void_progress();

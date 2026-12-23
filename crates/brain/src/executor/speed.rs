@@ -663,7 +663,7 @@ impl Executor {
             unread: false,
         };
         if let Some(session) = &mut self.session {
-            session.limit_attempt_after = None;
+            session.end_attempts();
             session.candidate_cleanup = Some(CandidateCleanup {
                 id: id.clone(),
                 failure_note: None,

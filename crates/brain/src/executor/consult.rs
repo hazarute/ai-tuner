@@ -512,6 +512,7 @@ impl Executor {
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
+                attempt: None,
             };
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {

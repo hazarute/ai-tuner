@@ -633,6 +633,12 @@ impl Executor {
     /// the trial back to deferred, keeping any cores whose loads finished.
     pub(super) async fn defer_after_return(&mut self, on: Attempt<'_>) {
         if self.clear_of_errors(on).await {
+            match self.tripped_meanwhile(on).await {
+                Some(false) => {}
+                Some(true) => return,
+                // The trial stays for the reconciliation to deal with.
+                None => return self.sleep(self.cfg.hwd_retry).await,
+            }
             let remaining = self.remaining_lacking(on.trial);
             let whole = on.trial.lacking_whole;
             // Keep the previous lacking cores rather than saving an empty list:
@@ -853,6 +859,7 @@ mod tests {
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),
+            attempt: None,
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

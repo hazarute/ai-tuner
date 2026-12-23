@@ -16,7 +16,7 @@ use aituner_ai::context::{
 };
 use aituner_ai::{CallFailure, CallRecord, NotRunReason};
 use aituner_schema::{
-    Decision, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
+    Decision, Event, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -189,10 +189,9 @@ pub struct Session {
     /// run is cut by something that says nothing about its values.
     #[serde(default)]
     pub load_trial: Option<PendingTrial>,
-    /// The daemon's event cursor before the last attempt of a limit trial was
-    /// applied, as long as the log has not shown that attempt to be over. A
-    /// temperature trip logged later is the trial's own.
-    #[serde(default)]
+    /// [`LimitAttempt::after`] as an earlier version stored it, beside the
+    /// trial. Taken over by the trial when the session is loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_attempt_after: Option<u64>,
     /// How often the model has been asked at once over an attempt of a limit
     /// trial that could not be carried out, whatever its values, since a
@@ -487,7 +486,6 @@ impl Session {
         // It was a trial of the plan that is gone.
         self.deferred_trial = None;
         self.load_trial = None;
-        self.limit_attempt_after = None;
         self.held_trials.clear();
         self.next_consult_minutes = None;
         self.idle_consults = 0;
@@ -518,6 +516,36 @@ impl Session {
     pub(crate) fn forget_boost_gain(&mut self) {
         self.boost_best_mhz = None;
         self.boost_plateau = false;
+    }
+
+    /// The limit trials that may have an attempt which is not known to be
+    /// over: the running one, or the one gone back to the slot.
+    pub(crate) fn attempted_trials(&mut self) -> impl Iterator<Item = &mut PendingTrial> {
+        let trials = self.trial.iter_mut().chain(&mut self.load_trial);
+        trials.filter(|t| t.attempt.is_some())
+    }
+
+    /// No candidate of a limit trial is on the hardware.
+    pub(crate) fn end_attempts(&mut self) {
+        self.attempted_trials().for_each(|t| t.attempt = None);
+    }
+
+    /// Gives the mark that an earlier version stored beside the trial to the
+    /// trial it was about.
+    fn adopt_attempt(&mut self) {
+        let Some(after) = self.limit_attempt_after.take() else {
+            return;
+        };
+        let candidate_id = self.owned_candidate_id().map(str::to_owned);
+        let running = self.trial.as_mut().filter(|t| t.limit_trial);
+        if let Some(trial) = running.or(self.load_trial.as_mut()) {
+            trial.attempt.get_or_insert_with(|| LimitAttempt {
+                after,
+                candidate_id,
+                kept: trial.limit_kept.clone(),
+                factory: trial.limit_factory.clone(),
+            });
+        }
     }
 
     /// Ends the trial independently of its hardware cleanup.
@@ -745,6 +773,37 @@ pub struct PendingTrial {
     /// The last returns of the user, if this limit trial waits in the slot.
     #[serde(default)]
     pub returns: Returns,
+    /// The last attempt of this limit trial, as long as the daemon's log has
+    /// not shown it to be over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<LimitAttempt>,
+}
+
+/// An attempt of a limit trial whose values may still be on the hardware: what
+/// goes wrong with them is its doing, also where the trial waits again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitAttempt {
+    /// The daemon's event cursor before the apply.
+    pub after: u64,
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    /// [`PendingTrial::limit_kept`] of the attempt.
+    #[serde(default)]
+    pub kept: Vec<KnobChange>,
+    /// [`PendingTrial::limit_factory`] of the attempt.
+    #[serde(default)]
+    pub factory: BTreeMap<KnobId, i32>,
+}
+
+impl LimitAttempt {
+    /// Whether `event` can be about this attempt: it is newer than the apply
+    /// and names no other candidate.
+    pub(crate) fn may_have_logged(&self, event: &Event) -> bool {
+        let other = event.candidate_id.is_some()
+            && self.candidate_id.is_some()
+            && event.candidate_id != self.candidate_id;
+        event.seq > self.after && !other
+    }
 }
 
 impl PendingTrial {
@@ -1541,7 +1600,11 @@ impl HistoryStore {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+        let session: Option<Session> = json.map(|json| serde_json::from_str(&json)).transpose()?;
+        Ok(session.map(|mut session| {
+            session.adopt_attempt();
+            session
+        }))
     }
 }
 
@@ -1788,6 +1851,7 @@ mod tests {
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
+                attempt: None,
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1813,6 +1877,7 @@ mod tests {
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
+                attempt: None,
             }),
             load_trial: None,
             limit_attempt_after: None,
@@ -3068,6 +3133,39 @@ mod tests {
                 ..full
             }
         );
+    }
+
+    #[test]
+    fn the_mark_of_an_attempt_that_was_stored_beside_the_trial_goes_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("history.sqlite3")).unwrap();
+        for running in [true, false] {
+            let mut session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+            let trial = PendingTrial {
+                limit_trial: true,
+                attempt: None,
+                ..serde_json::from_value(serde_json::json!({
+                    "changes": [], "done_after": [], "base": {}, "interruptions": 0,
+                }))
+                .unwrap()
+            };
+            match running {
+                true => session.trial = Some(trial),
+                false => session.load_trial = Some(trial),
+            }
+            session.candidate_cleanup = Some(CandidateCleanup {
+                id: "c7".into(),
+                failure_note: None,
+            });
+            session.limit_attempt_after = Some(7);
+            store.save_session(&session).unwrap();
+            let loaded = store.load_session().unwrap().unwrap();
+            assert_eq!(loaded.limit_attempt_after, None);
+            let trial = loaded.trial.or(loaded.load_trial).unwrap();
+            let attempt = trial.attempt.unwrap();
+            assert_eq!(attempt.after, 7);
+            assert_eq!(attempt.candidate_id.as_deref(), Some("c7"));
+        }
     }
 
     #[test]

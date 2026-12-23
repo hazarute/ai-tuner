@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{AiError, ConsultReason, TrialOutcome};
 use aituner_brain::{Command, ExecOutcome, Interrupt, PendingTrial, Session};
-use aituner_schema::{EventKind, Goal, KnobId, TestMode};
+use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
-use crate::limit_slot_ends::{not_yet, refuse_applies};
+use crate::limit_slot_ends::{not_yet, refuse_applies, trip};
 use crate::support::{REAL_PPT, REAL_TDC, RealHwd, RealHwdOptions, RunFault, restart_real_hwd};
+use crate::usage::{FakeUse, Reading};
 
 /// Every phase is done and the user is away; `kept` is what the cores hold.
 async fn monitoring(kept: &[(u8, i32)], edit: impl FnOnce(&mut Session)) -> Scene {
@@ -404,5 +405,211 @@ async fn each_request_to_test_now_is_tried_where_the_model_is_never_asked() {
         h.send(Command::TestNow).await;
         wait_for(|| scene.passed(REAL_PPT, 900)).await;
         h.close().await;
+    }
+}
+
+// The end of an attempt that the daemon has not heard of yet.
+
+/// `PPT 900` waits next to a tuned core.
+async fn waiting_beside_a_core(answers: Vec<String>) -> Scene {
+    let core = co(0);
+    let knobs = [REAL_PPT, core.as_str()];
+    let scene = Scene::new(TestMode::NormalUse, &knobs, answers).await;
+    keep_real_step(&scene.hwd, &[(&core, -5)]).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    scene.save(&session);
+    scene
+}
+
+/// The brain ends as it asks for the candidate to be taken back, which the
+/// daemon never hears of.
+async fn ends_before_the_revert(scene: &Scene) {
+    let h = scene.spawn();
+    let brain = h.task.abort_handle();
+    scene.client.set_failing("revert", true);
+    scene
+        .client
+        .on_call("revert", Box::new(move || brain.abort()));
+    scene.away();
+    wait_for(|| h.task.is_finished()).await;
+    assert_eq!(scene.client.count("revert"), 1);
+    scene.client.set_failing("revert", false);
+    scene.client.on_call("revert", Box::new(|| ()));
+    scene.bench.on_fault(Box::new(|_, _, _| None));
+}
+
+/// [`ends_before_the_revert`], and the computer crashes.
+async fn crashes_before_the_revert(scene: Scene) -> Scene {
+    ends_before_the_revert(&scene).await;
+    boots(scene, false, "boot-1").await
+}
+
+async fn assert_the_crash_is_the_trials(scene: Scene) {
+    scene.away();
+    hours(&scene, 12).await;
+    assert_eq!(scene.waiting(), None);
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert_eq!(outcomes.last(), Some(&TrialOutcome::Crashed));
+    // As after any crash of a limit trial.
+    assert_eq!(scene.lkg(&co(0)).await, -2);
+    assert_eq!(scene.env.session().limit_failures, 1);
+}
+
+#[tokio::test]
+async fn a_crash_before_the_revert_of_a_cut_limit_trial_is_blamed_on_it() {
+    let scene = waiting_beside_a_core(Vec::new()).await;
+    cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), || ());
+    let scene = crashes_before_the_revert(scene).await;
+    assert_the_crash_is_the_trials(scene).await;
+}
+
+#[tokio::test]
+async fn a_crash_after_an_apply_whose_answer_was_lost_is_blamed_on_the_trial() {
+    let scene = waiting_beside_a_core(Vec::new()).await;
+    scene.client.lose_next_reply("apply_candidate");
+    let scene = crashes_before_the_revert(scene).await;
+    assert_the_crash_is_the_trials(scene).await;
+}
+
+#[tokio::test]
+async fn a_core_away_after_the_crash_is_stepped_back_for_a_cut_limit_trial_too() {
+    let scene = waiting_beside_a_core(Vec::new()).await;
+    cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), || ());
+    let scene = crashes_before_the_revert(scene).await;
+    let scene = boots_without(scene, true, "boot-1", Some(0)).await;
+    scene.away();
+    hours(&scene, 1).await;
+    let scene = boots(scene, true, "boot-2").await;
+    assert_the_crash_is_the_trials(scene).await;
+}
+
+#[tokio::test]
+async fn a_trip_is_not_blamed_on_a_limit_trial_that_replaced_the_attempted_one() {
+    let scene = waiting_beside_a_core(vec![propose(&[(REAL_PPT, 950)])]).await;
+    cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), || ());
+    ends_before_the_revert(&scene).await;
+    // The model is asked in the very step that takes the candidate off, after
+    // that step has read the events.
+    let mut session = scene.env.session();
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    scene.save(&session);
+    scene.back();
+    let overheat = overheat(&scene);
+    let once = std::sync::Mutex::new(Some(()));
+    scene.client.on_call(
+        "revert",
+        Box::new(move || {
+            if once.lock().unwrap().take().is_some() {
+                overheat();
+            }
+        }),
+    );
+    let h = scene.spawn();
+    wait_for(|| scene.waiting_changes() == Some(vec![change(REAL_PPT, 950)])).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 950), []);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 950)]));
+}
+
+#[tokio::test]
+async fn a_trip_after_the_daemon_took_the_candidate_back_is_not_blamed_on_the_trial() {
+    let scene = waiting_beside_a_core(Vec::new()).await;
+    cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), || ());
+    ends_before_the_revert(&scene).await;
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        core.revert_to_lkg(RevertReason::HeartbeatLost).unwrap();
+    }
+    // Read together with the event of the revert, and after it.
+    scene.client.inject_event(trip());
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert!(
+        !scene
+            .outcomes(REAL_PPT, 900)
+            .contains(&TrialOutcome::Thermal)
+    );
+}
+
+/// The daemon sees a temperature over the limit once.
+fn overheat(scene: &Scene) -> impl Fn() + Send + Sync + use<> {
+    let (cpu, core) = (scene.hwd.cpu.clone(), scene.hwd.hwd.clone());
+    move || {
+        let mut core = core.try_lock().expect("the daemon is free");
+        cpu.set_metric("cpu.temp_c", 99.0);
+        core.tick(Instant::now());
+        cpu.set_metric("cpu.temp_c", 50.0);
+    }
+}
+
+/// The daemon takes the candidate back over the temperature in the first run
+/// under load, and the user comes back in the same moment. A `silent` daemon
+/// does not say what it logged from then on.
+fn trips_as_the_user_returns(scene: &Scene, silent: bool) {
+    let (user, client) = (scene.user.clone(), scene.client.clone());
+    let overheat = overheat(scene);
+    cut_first_load(scene, RunFault::Cut(Interrupt::UserReturned), move || {
+        overheat();
+        client.set_failing("events_since", silent);
+        user.set(aituner_platform::Activity::Active);
+    });
+}
+
+#[tokio::test]
+async fn a_trip_as_the_user_returns_is_what_the_history_says_of_the_values() {
+    let core = co(2);
+    let co_trial = |interruptions, lacking_cores: Option<Vec<u32>>| PendingTrial {
+        changes: vec![change(&core, -3)],
+        base: [(id(&core), -5)].into(),
+        limit_trial: false,
+        interruptions,
+        lacking_whole: lacking_cores.as_ref().map(|_| false),
+        lacking_cores,
+        ..waiting_ppt_trial()
+    };
+    for (case, silent) in [
+        ("slot", false),
+        ("slot", true),
+        ("first return", false),
+        ("third return", false),
+        ("third return", true),
+        ("idle test", false),
+        ("idle test", true),
+    ] {
+        let mode = match case {
+            "idle test" => TestMode::NormalUse,
+            _ => TestMode::IdleOnly,
+        };
+        let knobs = [REAL_PPT, core.as_str()];
+        let mut scene = Scene::new(mode, &knobs, Vec::new()).await;
+        scene.cpu_use = Some(FakeUse::new(&scene.env.clock, |_| Reading::Idle));
+        // On the way back, which may be tried in either mode.
+        keep_real_step(&scene.hwd, &[(&core, -5)]).await;
+        let mut session = scene.session(&knobs, ALL_CORE).await;
+        match case {
+            "slot" => session.load_trial = Some(waiting_ppt_trial()),
+            "first return" => session.trial = Some(co_trial(0, None)),
+            "third return" => session.trial = Some(co_trial(2, None)),
+            _ => session.deferred_trial = Some(co_trial(0, Some(vec![2]))),
+        }
+        scene.save(&session);
+        trips_as_the_user_returns(&scene, silent);
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.applies() == 1).await;
+        pass_time(&h, HOUR).await;
+        scene.client.set_failing("events_since", false);
+        pass_time(&h, HOUR).await;
+        h.close().await;
+        let outcomes: Vec<_> = scene.env.trials().iter().map(|t| t.outcome).collect();
+        assert_eq!(outcomes.last(), Some(&TrialOutcome::Thermal), "{case}");
+        // A daemon that does not answer leaves the trip for later.
+        assert!(silent || outcomes.len() == 1, "{case}: {outcomes:?}");
+        let session = scene.env.session();
+        let left = (&session.trial, &session.load_trial, &session.deferred_trial);
+        assert_eq!(left, (&None, &None, &None), "{case} silent={silent}");
     }
 }
