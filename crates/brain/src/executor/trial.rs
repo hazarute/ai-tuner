@@ -1360,7 +1360,7 @@ impl Executor {
     /// running may keep the next one too, so after a few in a row the model
     /// is no longer asked at once.
     /// A limit trial is kept, and counts its own attempts; `why` is what the
-    /// model is told of it once it is held.
+    /// model is told of it.
     pub(super) fn break_trial(&mut self, reason: ConsultReason, why: NotRunReason) {
         if self.running_limit_trial() {
             let mut for_good = false;
@@ -1374,7 +1374,7 @@ impl Executor {
                     session.limit_break_asks += 1;
                 }
             }
-            return self.break_limit_trial(reason, for_good.then_some(why));
+            return self.break_limit_trial(reason, why, for_good);
         }
         self.broken_trials = self.broken_trials.saturating_add(1);
         if self.broken_trials < MAX_BROKEN_TRIALS {

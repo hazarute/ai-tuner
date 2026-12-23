@@ -430,6 +430,7 @@ pub enum RunFault {
 
 type FaultHook = Box<dyn FnMut(usize, &BenchRun, &RealCpuHandle) -> Option<RunFault> + Send>;
 type RunHook = Box<dyn FnMut(usize, &BenchRun) + Send>;
+type LogHook = Box<dyn FnMut(&RealCpuHandle) -> bool + Send>;
 
 struct RealBenchState {
     cpu: RealCpuHandle,
@@ -439,6 +440,7 @@ struct RealBenchState {
     faults_at: BTreeMap<usize, VecDeque<RunFault>>,
     fault_hook: Option<FaultHook>,
     run_hook: Option<RunHook>,
+    log_hook: Option<LogHook>,
     boot: Option<String>,
     clock_mhz: Option<f64>,
 }
@@ -458,6 +460,7 @@ impl RealBench {
             faults_at: BTreeMap::new(),
             fault_hook: None,
             run_hook: None,
+            log_hook: None,
             boot: Some("boot-0".into()),
             clock_mhz: None,
         })))
@@ -491,6 +494,11 @@ impl RealBench {
 
     pub fn on_run(&self, hook: RunHook) {
         lock_state(&self.0).run_hook = Some(hook);
+    }
+
+    /// The log of hardware errors cannot be read where `hook` says so.
+    pub fn on_log(&self, hook: LogHook) {
+        lock_state(&self.0).log_hook = Some(hook);
     }
 
     pub fn push_error(&self, error: KernelError) {
@@ -598,7 +606,12 @@ impl TestBench for RealBench {
         since_unix_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<KernelError>, BenchError>> {
         Box::pin(async move {
-            let mut found = lock_state(&self.0).log.clone();
+            let mut st = lock_state(&self.0);
+            let cpu = st.cpu.clone();
+            if st.log_hook.as_mut().is_some_and(|hook| hook(&cpu)) {
+                return Err(BenchError::KernelLog(PlatformError::Io("no log".into())));
+            }
+            let mut found = st.log.clone();
             found.retain(|e| e.at_unix_ms >= since_unix_ms);
             Ok(found)
         })

@@ -546,26 +546,31 @@ pub struct PendingTrial {
     /// are its own: no other trial's verdict says anything about them.
     #[serde(default)]
     pub broken_attempts: u32,
-    /// Whether this limit trial is held because it could not be run.
+    /// What kept this limit trial from being run, and what follows from it.
     #[serde(default)]
     pub not_run: NotRun,
 }
 
-/// That a waiting limit trial could not be run, and whether the model knows.
+/// That a waiting limit trial could not be run. The model is told `why` in
+/// every consultation while it is so.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotRun {
     /// What kept its last attempt from being carried out; `None` while the
     /// trial only waits for the computer to be idle.
     pub why: Option<NotRunReason>,
-    /// The model answered a consultation that carried it. That is told once
-    /// per trial, so this stays when the trial is held again.
+    /// Whether it is held over that: no question is asked at once any more.
+    pub held: bool,
+    /// The model answered a consultation that carried it while the trial was
+    /// held. One is made for that per trial, so this stays when the trial is
+    /// held again.
     pub told: bool,
 }
 
 impl NotRun {
-    /// What the model has yet to hear of.
-    pub(crate) fn untold(&self) -> Option<NotRunReason> {
-        self.why.filter(|_| !self.told)
+    /// Whether a consultation is still to be made over this alone.
+    pub(crate) fn asks_for_a_consultation(&self) -> bool {
+        self.held && !self.told
     }
 }
 
@@ -2524,5 +2529,7 @@ mod tests {
         assert!(t.limit_factory.is_empty());
         assert_eq!(t.broken_attempts, 0);
         assert_eq!(t.not_run, NotRun::default());
+        let not_run: NotRun = serde_json::from_str(r#"{"why":"refused"}"#).unwrap();
+        assert!(!not_run.held && !not_run.told);
     }
 }

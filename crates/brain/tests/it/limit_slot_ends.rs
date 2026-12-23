@@ -1215,18 +1215,22 @@ async fn another_value_each_time_does_not_keep_the_asking_going() {
         // time comes: once per trial, so with every answer that made another
         // one, and there is one attempt per absence.
         let consults = scene.env.consults();
-        let told: Vec<_> = consults
-            .iter()
-            .filter(|c| c.waiting_trial_not_run.is_some())
-            .collect();
+        let (first, later) = consults.split_first().unwrap();
+        assert_eq!(first.waiting_trial_not_run, None, "{case}");
+        for consult in later {
+            assert!(consult.waiting_trial_not_run.is_some(), "{case}");
+        }
+        let (at_once, told) = later.split_at(4);
+        for consult in at_once {
+            assert_eq!(consult.reasons, [ConsultReason::ErrorEvent], "{case}");
+        }
         assert!((4..=6).contains(&told.len()), "{case}: {}", told.len());
-        for consult in &told {
+        for consult in told {
             assert_eq!(consult.reasons, [ConsultReason::Scheduled], "{case}");
         }
         for pair in told.windows(2) {
             assert_ne!(pair[0].waiting_trial, pair[1].waiting_trial, "{case}");
         }
-        assert_eq!(consults.len(), 1 + 4 + told.len(), "{case}");
 
         // Nor does a restart of the brain.
         let h = scene.spawn();

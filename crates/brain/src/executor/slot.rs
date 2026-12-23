@@ -101,6 +101,7 @@ impl Executor {
         // run is over, or shows again.
         if trial.applied_ms.is_some() && !trial.apply_unconfirmed {
             trial.not_run.why = None;
+            trial.not_run.held = false;
         }
         trial.applied_ms = None;
         trial.applied_boot = None;
@@ -127,21 +128,26 @@ impl Executor {
 
     /// An attempt of the limit trial could not be carried out: it waits again
     /// and is not repeated at once, and after a few in a row not before the
-    /// user has been seen or asks for the test. Held like that, for `held`, it
-    /// gives no reason to ask at once: the model hears of it when a
-    /// consultation is due.
-    pub(super) fn break_limit_trial(&mut self, reason: ConsultReason, held: Option<NotRunReason>) {
+    /// user has been seen or asks for the test. `held` like that, it gives no
+    /// reason to ask at once: a consultation about it is made when one is due.
+    pub(super) fn break_limit_trial(
+        &mut self,
+        reason: ConsultReason,
+        why: NotRunReason,
+        held: bool,
+    ) {
         self.return_to_slot();
         self.slot_backoff = true;
         self.test_now = false;
         let Some(session) = &mut self.session else {
             return;
         };
-        if held.is_some() {
+        if let Some(trial) = &mut session.load_trial {
+            trial.not_run.why = Some(why);
+            trial.not_run.held = held;
+        }
+        if held {
             self.slot_held = true;
-            if let Some(trial) = &mut session.load_trial {
-                trial.not_run.why = held;
-            }
         } else {
             add_reason(&mut session.pending_reasons, reason);
         }
@@ -342,8 +348,8 @@ impl Executor {
     /// Whether no scheduled consultation is to be made: a limit trial waits,
     /// and there is nothing else to decide meanwhile. In idle-only mode no
     /// other trial runs sooner than it, and where it holds every knob of the
-    /// phase that is left there is nothing to ask about. That it could not be
-    /// run is something to decide about, until the model has heard of it.
+    /// phase that is left there is nothing to ask about. That it is held
+    /// because it could not be run is something to decide about, once.
     pub(super) fn quiet_while_waiting(&self) -> bool {
         if matches!(self.waiting_start(), None | Some(Start::MissingKnob)) {
             return false;
@@ -354,7 +360,7 @@ impl Executor {
         let (Some(plan), Some(trial)) = (&session.plan, &session.load_trial) else {
             return false;
         };
-        if trial.not_run.untold().is_some() {
+        if trial.not_run.asks_for_a_consultation() {
             return false;
         }
         session.test_mode == TestMode::IdleOnly
@@ -367,40 +373,58 @@ impl Executor {
             })
     }
 
-    /// What the status says of the waiting limit trial: what it waits for
-    /// and what runs it. `None` where none waits, or a knob of it is missing,
-    /// which the status names.
+    /// What the status says of the waiting limit trial: whether it could not be
+    /// run, what it waits for and what runs it. `None` where none waits, or a
+    /// knob of it is missing, which the status names.
     pub(super) fn limit_trial_note(&self) -> Option<String> {
         let start = self.waiting_start()?;
         if start == Start::MissingKnob {
             return None;
         }
-        let (tr, en) = if start == Start::ErrorUntold {
-            (
-                "Bir sınır denemesi bekliyor: modele henüz bildirilmemiş bir hata var; model onu duyduktan sonra sıra denemeye gelir.",
-                "A limit trial waits: an error has yet to be reported to the model, and the trial runs after that.",
-            )
+        let session = self.session.as_ref()?;
+        let waiting = session.load_trial.as_ref()?;
+        let failed = start == Start::HeldAfterBreak || waiting.not_run.why.is_some();
+        let state = match failed {
+            true => (
+                "Bir sınır denemesi yapılamadı.",
+                "A limit trial could not be run.",
+            ),
+            false => ("Bir sınır denemesi bekliyor.", "A limit trial waits."),
+        };
+        let next = if start == Start::ErrorUntold {
+            if session.test_mode == TestMode::IdleOnly && self.gate.is_none() {
+                // The model is asked nothing there.
+                (
+                    "Modele henüz bildirilmemiş bir hata var; yalnız boştayken test etme modunda bu bilgisayarda modele sorulamadığı için deneme yapılmıyor. Normal kullanım modunda başlatırsanız yeni bir plan yapılır.",
+                    "An error has yet to be reported to the model, which cannot be asked on this computer in idle-only mode, so the trial is not run. A start in normal-use mode makes a new plan.",
+                )
+            } else {
+                (
+                    "Modele henüz bildirilmemiş bir hata var; model onu duyduktan sonra sıra denemeye gelir.",
+                    "An error has yet to be reported to the model, and the trial runs after that.",
+                )
+            }
         } else if self.gate.is_none() {
             (
-                "Bir sınır denemesi bekliyor. Bu bilgisayarda ne zaman uzakta olduğunuz anlaşılamadığı için onu yalnız \"şimdi test et\" dener.",
-                "A limit trial waits. This computer cannot tell when you are away, so only \"test now\" tests it.",
+                "Bu bilgisayarda ne zaman uzakta olduğunuz anlaşılamadığı için onu yalnız \"şimdi test et\" dener.",
+                "This computer cannot tell when you are away, so only \"test now\" tests it.",
             )
         } else if start == Start::HeldAfterBreak {
             (
-                "Bir sınır denemesi yapılamadı. Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
-                "A limit trial could not be run. The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
+                "Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
+                "The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
             )
         } else {
             (
-                "Bir sınır denemesi bilgisayarın boşta kalmasını bekliyor. \"Şimdi test et\" onu hemen çalıştırır.",
-                "A limit trial waits for the computer to be idle. \"Test now\" runs it at once.",
+                "Başlamak için bilgisayarın boşta kalmasını bekler. \"Şimdi test et\" onu hemen çalıştırır.",
+                "It is run once the computer is idle. \"Test now\" runs it at once.",
             )
         };
         let text = match self.cfg.lang {
-            Lang::Tr => tr,
-            Lang::En => en,
+            Lang::Tr => format!("{} {}", state.0, next.0),
+            Lang::En => format!("{} {}", state.1, next.1),
         };
-        Some(text.to_owned())
+        Some(text)
     }
 
     /// Whether a limit trial waits to be tested, which a request to test now
