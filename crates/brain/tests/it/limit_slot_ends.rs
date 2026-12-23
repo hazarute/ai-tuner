@@ -1202,6 +1202,23 @@ async fn restarts_of_the_brain_do_not_ask_about_a_lasting_refusal_again() {
 }
 
 #[tokio::test]
+async fn monitoring_does_not_ask_about_a_lasting_refusal_again() {
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], the_same_again()).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    // Every phase is done.
+    session.phase_index = 1;
+    session.load_trial = Some(waiting_ppt_trial());
+    scene.save(&session);
+    refuse_applies(&scene, not_yet(), None);
+    let h = scene.spawn();
+    absences(&scene, &h, 10).await;
+    h.close().await;
+    assert_eq!(error_consults(&scene), 2);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    assert!(scene.applies() >= 10, "{}", scene.applies());
+}
+
+#[tokio::test]
 async fn a_start_by_the_user_lets_the_refused_trial_ask_again() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
     refuse_applies(&scene, not_yet(), None);
