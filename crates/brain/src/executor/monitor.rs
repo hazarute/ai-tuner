@@ -471,15 +471,18 @@ impl Executor {
         {
             Ok(value) => {
                 // A later crash is blamed on what is kept now.
+                let mut now = knobs.clone();
+                now.retain(|k| k.spec.id == owed.knob);
+                for k in &mut now {
+                    k.lkg = value;
+                }
                 if let Some(session) = &mut self.session
                     && session.co_recheck
                 {
-                    let now = KnobState {
-                        lkg: value,
-                        ..knob.clone()
-                    };
-                    note_kept_co(&mut session.co_recheck_kept, &[now]);
+                    note_kept_co(&mut session.co_recheck_kept, &now);
                 }
+                now.extend(knobs.iter().filter(|k| k.spec.id != owed.knob).cloned());
+                self.note_seen(&now);
                 Settled::Done
             }
             Err(e) => {

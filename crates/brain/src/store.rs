@@ -266,6 +266,17 @@ pub struct Session {
     /// While a test runs, the due values of the cores it cannot load.
     #[serde(default)]
     pub co_recheck_absent: Vec<KnobChange>,
+    /// A limit changed while that test ran: however it ends, also by a crash,
+    /// it is due for every kept value again.
+    #[serde(default)]
+    pub co_recheck_reopened: bool,
+    /// The kept value of every tuned core as it was last seen, also of one
+    /// that is not offered now. Only kept on real hardware.
+    #[serde(default)]
+    pub co_seen: Vec<SeenCo>,
+    /// The boot in which the knobs were last read, where it can be told.
+    #[serde(default)]
+    pub co_seen_boot: Option<String>,
     /// Unattributed limit-trial failures (crash, MCE, wrong computation) in a
     /// row without a passed limit trial in between.
     #[serde(default)]
@@ -355,6 +366,9 @@ impl Session {
             co_recheck_kept: Vec::new(),
             co_recheck_done: Vec::new(),
             co_recheck_absent: Vec::new(),
+            co_recheck_reopened: false,
+            co_seen: Vec::new(),
+            co_seen_boot: None,
             limit_crash_streak: 0,
             limit_trials_stopped: false,
             limit_failures: 0,
@@ -375,6 +389,7 @@ impl Session {
     /// Makes a test of every kept value due.
     pub(crate) fn make_recheck_due(&mut self) {
         self.co_recheck = true;
+        self.co_recheck_reopened = self.co_recheck_running;
         self.co_recheck_done.clear();
         self.co_recheck_runs = FinishedRuns::default();
         self.co_recheck_hold = RetestHold::default();
@@ -389,6 +404,7 @@ impl Session {
         absent: Vec<KnobChange>,
     ) {
         self.co_recheck_running = true;
+        self.co_recheck_reopened = false;
         self.co_recheck_boot = boot;
         self.co_recheck_kept = kept;
         self.co_recheck_absent = absent;
@@ -415,6 +431,7 @@ impl Session {
     /// Clears the mark of the test, with what belongs to it.
     pub(crate) fn clear_recheck_mark(&mut self) {
         self.co_recheck_running = false;
+        self.co_recheck_reopened = false;
         self.co_recheck_boot = None;
         // While the test is still due, the values are what a crash is
         // blamed on.
@@ -427,6 +444,37 @@ impl Session {
             self.co_recheck_kept.clear();
             self.co_recheck_done.clear();
         }
+    }
+
+    /// Whether the kept value of `knob` may have been on the hardware in the
+    /// boot in which the knobs were last read. It was not where that boot was
+    /// seen without the knob: the daemon writes no knob it does not have.
+    pub(crate) fn co_was_on(&self, knob: &KnobId) -> bool {
+        let seen = self.co_seen.iter().find(|seen| seen.knob == *knob);
+        let then = seen.and_then(|seen| seen.boot.as_ref());
+        then.is_none() || self.co_seen_boot.is_none() || then == self.co_seen_boot.as_ref()
+    }
+
+    /// The due values, as they were last seen or stored, of knobs that are not
+    /// in `offered`.
+    pub(crate) fn co_away(&self, offered: impl Fn(&KnobId) -> bool) -> Vec<KnobChange> {
+        let mut away = self.co_recheck_kept.clone();
+        for seen in &self.co_seen {
+            if !away.iter().any(|c| c.knob == seen.knob) {
+                away.push(seen.change());
+            }
+        }
+        away.retain(|c| !self.co_recheck_done.contains(&c.knob) && !offered(&c.knob));
+        away
+    }
+
+    /// Every kept curve-optimizer value was given up, also of the knobs that
+    /// are not offered: there is nothing to test.
+    pub(crate) fn forget_kept_co(&mut self) {
+        self.co_seen.clear();
+        self.co_recheck_kept.clear();
+        self.co_recheck_absent.clear();
+        self.finish_recheck();
     }
 
     /// Forgets the plan and the progress made on it. What was learned from
@@ -482,6 +530,25 @@ impl Session {
             });
         }
         Some(trial)
+    }
+}
+
+/// The kept value of a tuned core as it was last seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenCo {
+    pub knob: KnobId,
+    pub value: i32,
+    /// The boot it was seen in, where it can be told.
+    #[serde(default)]
+    pub boot: Option<String>,
+}
+
+impl SeenCo {
+    fn change(&self) -> KnobChange {
+        KnobChange {
+            knob: self.knob.clone(),
+            value: self.value,
+        }
     }
 }
 
@@ -1777,6 +1844,13 @@ mod tests {
                 knob: knob(2),
                 value: -5,
             }],
+            co_recheck_reopened: true,
+            co_seen: vec![SeenCo {
+                knob: knob(3),
+                value: -5,
+                boot: Some("boot-1".into()),
+            }],
+            co_seen_boot: Some("boot-1".into()),
             limit_crash_streak: 0,
             limit_trials_stopped: false,
             limit_failures: 0,
@@ -2991,6 +3065,26 @@ mod tests {
                 co_recheck_kept: Vec::new(),
                 co_recheck_done: Vec::new(),
                 co_recheck_absent: Vec::new(),
+                ..full
+            }
+        );
+    }
+
+    #[test]
+    fn a_session_saved_before_the_kept_cores_were_noted_loads() {
+        let full = session();
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for name in ["co_recheck_reopened", "co_seen", "co_seen_boot"] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            old,
+            Session {
+                co_recheck_reopened: false,
+                co_seen: Vec::new(),
+                co_seen_boot: None,
                 ..full
             }
         );

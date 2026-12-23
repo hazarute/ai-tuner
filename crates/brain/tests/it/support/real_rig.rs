@@ -157,6 +157,7 @@ struct RealCpuState {
     hardware_id: String,
     hide_co: bool,
     hide_boost: bool,
+    hide_knob: Option<String>,
     fail_writes: bool,
     fail_next_write: bool,
 }
@@ -240,6 +241,7 @@ impl RealCpu {
             hardware_id: hardware_id.into(),
             hide_co: false,
             hide_boost: false,
+            hide_knob: None,
             fail_writes: false,
             fail_next_write: false,
         }));
@@ -275,6 +277,7 @@ impl HwModule for RealCpu {
             .filter(|s| {
                 !(st.hide_co && s.id.as_str().starts_with("cpu.co."))
                     && !(st.hide_boost && s.id.as_str() == REAL_BOOST)
+                    && st.hide_knob.as_deref() != Some(s.id.as_str())
             })
             .cloned()
             .collect()
@@ -335,6 +338,8 @@ pub struct RealHwdOptions {
     pub boot_loop_window_s: u64,
     pub hide_co: bool,
     pub hide_boost: bool,
+    /// One knob that this start of the daemon does not have.
+    pub hide_knob: Option<String>,
     /// A fan curve point next to the CPU.
     pub cooling: Option<Cooling>,
 }
@@ -348,6 +353,7 @@ impl Default for RealHwdOptions {
             boot_loop_window_s: 0,
             hide_co: false,
             hide_boost: false,
+            hide_knob: None,
             cooling: None,
         }
     }
@@ -374,6 +380,7 @@ pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
     let (module, cpu) = RealCpu::new(opts.hardware_id);
     cpu.hide_co(opts.hide_co);
     cpu.hide_boost(opts.hide_boost);
+    lock_state(&cpu.0).hide_knob = opts.hide_knob;
     let mut modules: Vec<Box<dyn HwModule>> = vec![Box::new(module)];
     if let Some(cooling) = opts.cooling {
         modules.push(Box::new(cooling));

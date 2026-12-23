@@ -557,12 +557,25 @@ impl Executor {
             } else if moved {
                 session.make_recheck_due();
             }
+            // Kept are now the values of the trial.
+            let mut now_kept = knobs.to_vec();
+            for k in &mut now_kept {
+                if let Some(c) = trial.changes.iter().find(|c| c.knob == k.spec.id) {
+                    k.lkg = c.value;
+                }
+            }
             if session.co_recheck && !session.co_recheck_running {
-                // Kept are now the values of the trial.
-                let mut now_kept = knobs.to_vec();
-                for k in &mut now_kept {
-                    if let Some(c) = trial.changes.iter().find(|c| c.knob == k.spec.id) {
-                        k.lkg = c.value;
+                // While the test is due only for a core that was away, a value
+                // of another core that passed was tested under the limits of
+                // now, as one is while no test is due.
+                if self.real_hardware && !session.co_recheck_done.is_empty() {
+                    for c in &trial.changes {
+                        let new = c.knob.as_str().starts_with("cpu.co.")
+                            && !session.co_recheck_done.contains(&c.knob)
+                            && !session.co_recheck_kept.iter().any(|k| k.knob == c.knob);
+                        if new {
+                            session.co_recheck_done.push(c.knob.clone());
+                        }
                     }
                 }
                 note_kept_co(&mut session.co_recheck_kept, &now_kept);
@@ -587,6 +600,7 @@ impl Executor {
             }
             session.trial = None;
             add_reason(&mut session.pending_reasons, ConsultReason::TrialPassed);
+            self.note_seen(&now_kept);
         }
     }
 

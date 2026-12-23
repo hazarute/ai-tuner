@@ -26,7 +26,7 @@ use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
-use crate::store::PendingTrial;
+use crate::store::{PendingTrial, SeenCo};
 
 /// The phase the runs of this test are recorded under.
 pub(super) const PHASE_ID: &str = "co_recheck";
@@ -108,7 +108,9 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.note_seen(&knobs);
         if self.cores_due(&knobs).is_empty() || self.step_back_offered(&knobs) {
+            self.end_empty_recheck(&knobs);
             self.monitor().await;
             return Ok(());
         }
@@ -160,6 +162,7 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.note_seen(&knobs);
         let tuned = self.cores_due(&knobs);
         if tuned.is_empty() || self.step_back_offered(&knobs) {
             return Ok(());
@@ -194,7 +197,6 @@ impl Executor {
         // that a crash during the test is told from one at any other time and
         // blamed on them. Without it no load starts.
         self.mark_recheck_running(knobs);
-        self.recheck_reopened = false;
         if !self.save() {
             self.clear_recheck_mark();
             drop(hold);
@@ -216,6 +218,8 @@ impl Executor {
         // What keeps failing is not tried on and on. A sweep cut by the user
         // or by a command says nothing about that.
         let mut cannot_run = untestable && matches!(ended, Sweep::Clean);
+        // A limit that changed meanwhile made every core due again.
+        let reopened = self.recheck_reopened();
         match &ended {
             Sweep::Cut(Pause::Blocked(_)) => {
                 self.cut_sweeps = self.cut_sweeps.saturating_add(1);
@@ -240,7 +244,7 @@ impl Executor {
         // With runs left, or one that cannot be made, it is not done. It is
         // tried again after a while, and that it cannot be run is told once.
         if self.real_hardware
-            && !self.recheck_reopened
+            && !reopened
             && (cannot_run || matches!(ended, Sweep::Consulted | Sweep::Unattributed))
             && let Some(session) = &mut self.session
         {
@@ -252,8 +256,7 @@ impl Executor {
             }
         }
         if let Some(session) = &mut self.session {
-            // A limit that changed meanwhile made every core due again.
-            if clear && !self.recheck_reopened {
+            if clear && !reopened {
                 session.finish_recheck();
             } else {
                 session.clear_recheck_mark();
@@ -305,16 +308,80 @@ impl Executor {
         cores
     }
 
+    /// Whether a limit changed since the running test began.
+    fn recheck_reopened(&self) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|s| s.co_recheck_reopened)
+    }
+
+    /// Ends the due test where nothing is left to test: every core is offered
+    /// that is known to have been tuned, and each is at factory or was tested.
+    fn end_empty_recheck(&mut self, knobs: &[KnobState]) {
+        let offers_co = knobs.iter().any(|k| co_core(&k.spec.id).is_some());
+        if self.real_hardware
+            && offers_co
+            && self.cores_due(knobs).is_empty()
+            && let Some(session) = &mut self.session
+            && session
+                .co_away(|id| knobs.iter().any(|k| k.spec.id == *id))
+                .is_empty()
+        {
+            session.finish_recheck();
+            self.save();
+        }
+    }
+
+    /// Stores what `knobs` say is kept of every tuned core, for the time when
+    /// one of them is not offered. Not before the daemon's events were taken
+    /// up: a crash is blamed on what the boot before was seen with.
+    pub(super) fn note_seen(&mut self, knobs: &[KnobState]) {
+        if !self.real_hardware || knobs.is_empty() {
+            return;
+        }
+        let boot = self.bench.boot_id();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let offered = |id: &KnobId| knobs.iter().any(|k| k.spec.id == *id);
+        // A session of the previous version has only what is due.
+        let mut seen = std::mem::take(&mut session.co_seen);
+        for due in session
+            .co_recheck_kept
+            .iter()
+            .chain(&session.co_recheck_absent)
+        {
+            if !seen.iter().any(|s| s.knob == due.knob) {
+                seen.push(SeenCo {
+                    knob: due.knob.clone(),
+                    value: due.value,
+                    boot: None,
+                });
+            }
+        }
+        seen.retain(|s| !offered(&s.knob));
+        let tuned = tuned_changes(knobs);
+        // One that is back at factory has nothing to be tested or blamed.
+        if !session.co_recheck_running {
+            session
+                .co_recheck_kept
+                .retain(|c| !offered(&c.knob) || tuned.iter().any(|t| t.knob == c.knob));
+        }
+        seen.extend(tuned.into_iter().map(|c| SeenCo {
+            knob: c.knob,
+            value: c.value,
+            boot: boot.clone(),
+        }));
+        session.co_seen = seen;
+        session.co_seen_boot = boot;
+        self.seen_noted = true;
+    }
+
     fn mark_recheck_running(&mut self, knobs: &[KnobState]) {
         let boot = self.bench.boot_id();
         if let Some(session) = &mut self.session {
             let mut loaded = tuned_changes(knobs);
             loaded.retain(|c| !session.co_recheck_done.contains(&c.knob));
-            let mut absent = session.co_recheck_kept.clone();
-            absent.retain(|c| {
-                !session.co_recheck_done.contains(&c.knob)
-                    && !knobs.iter().any(|k| k.spec.id == c.knob)
-            });
+            let absent = session.co_away(|id| knobs.iter().any(|k| k.spec.id == *id));
             session.mark_recheck_running(boot, loaded, absent);
         }
     }
@@ -350,9 +417,9 @@ impl Executor {
         // A value that is stored for a knob that is not offered, or that the
         // hardware does not hold, is not among what these runs test.
         let hidden = self.session.as_ref().is_some_and(|s| {
-            s.co_recheck_kept
-                .iter()
-                .any(|c| !knobs.iter().any(|k| k.spec.id == c.knob))
+            let stored = s.co_recheck_kept.iter().map(|c| &c.knob);
+            let mut known = stored.chain(s.co_seen.iter().map(|seen| &seen.knob));
+            known.any(|id| !knobs.iter().any(|k| k.spec.id == *id))
         });
         let whole = !untestable && !hidden && on_hardware(knobs);
         (steps.into_iter().map(|step| step.run).collect(), whole)
@@ -563,7 +630,7 @@ impl Executor {
     /// anew however the sweep ends.
     fn voided(&self) -> bool {
         self.real_hardware
-            && !self.recheck_reopened
+            && !self.recheck_reopened()
             && self.bench.boot_id().is_some()
             && self
                 .session

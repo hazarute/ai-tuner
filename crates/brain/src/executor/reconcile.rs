@@ -301,6 +301,7 @@ impl Executor {
         for event in events {
             self.take_event(event, &knobs, trial.as_ref(), blame_recheck);
         }
+        self.note_seen(&knobs);
         Ok(())
     }
 
@@ -471,6 +472,16 @@ impl Executor {
                 if let Some(session) = &mut self.session {
                     session.drop_plan();
                     session.forget_boost_gain();
+                    if self.real_hardware {
+                        session.forget_kept_co();
+                    }
+                }
+                None
+            }
+            // It drops what is kept, as a factory reset does.
+            EventKind::GuardAcknowledged if self.real_hardware => {
+                if let Some(session) = &mut self.session {
+                    session.forget_kept_co();
                 }
                 None
             }
@@ -559,17 +570,25 @@ impl Executor {
 
     /// Blames a crash during the kept-value re-test, or while it is due, on
     /// the kept values, owing one step back for each and ending the re-test so
-    /// it is not repeated. A running test is blamed on the values it loaded.
+    /// it is not repeated, unless a limit changed while it ran. A running test is blamed on the values it loaded.
     /// One still due is blamed on what `knobs` say is kept, and on the stored
     /// value of a knob that is not offered. With neither, it stays due.
     fn blame_recheck_crash(&mut self, knobs: &[KnobState]) {
-        let Some(session) = &self.session else {
+        let Some(session) = &mut self.session else {
             return;
         };
         let mut kept = session.co_recheck_kept.clone();
         if !session.co_recheck_running {
+            // Also what is due and could not be stored when it became so.
+            kept = session.co_away(|_| false);
             note_kept_co(&mut kept, knobs);
             kept.retain(|c| !session.co_recheck_done.contains(&c.knob));
+            // What the boot that crashed was seen without was not on: it
+            // stays due.
+            let (on, off) = kept.into_iter().partition(|c| session.co_was_on(&c.knob));
+            kept = on;
+            session.co_recheck_kept.clone_from(&kept);
+            session.co_recheck_absent = off;
         } else if kept.is_empty() {
             kept = tuned_changes(knobs);
         }
@@ -579,11 +598,17 @@ impl Executor {
         // The simulator's brain ends the test with any such crash.
         let known = !self.real_hardware
             || !kept.is_empty()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.co_recheck_absent.is_empty())
             || knobs
                 .iter()
                 .any(|k| k.spec.id.as_str().starts_with("cpu.co."));
         if let Some(session) = &mut self.session {
-            if known {
+            // After a limit that changed during the test, what it had tested
+            // counts no more, and each value is still to be tested.
+            if known && !session.co_recheck_reopened {
                 session.finish_recheck();
             } else {
                 session.clear_recheck_mark();
@@ -595,7 +620,6 @@ impl Executor {
     /// crash before the test is blamed on it whatever the daemon offers then.
     /// While a test runs, the values it loaded stay.
     fn mark_co_recheck_due(&mut self, knobs: &[KnobState]) {
-        self.recheck_reopened = true;
         if let Some(session) = &mut self.session {
             session.make_recheck_due();
             if !session.co_recheck_running {

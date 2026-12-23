@@ -224,9 +224,8 @@ pub struct Executor {
     /// Knobs of the deferred trial that are not offered; it is not ready for
     /// as long as there is one.
     deferred_missing: Vec<KnobId>,
-    /// A limit changed since the running test of the kept values began. Not
-    /// saved: a restart finds the test due for every core.
-    recheck_reopened: bool,
+    /// What is kept was seen since the brain started.
+    seen_noted: bool,
     /// Knobs of the limit trial in the slot that are not offered.
     slot_missing: Vec<KnobId>,
     /// Knobs of the pending trial that are not offered: it is kept, and the
@@ -322,7 +321,7 @@ impl Executor {
             unsaved_pass: None,
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
-            recheck_reopened: false,
+            seen_noted: false,
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
             slot_held: false,
@@ -412,6 +411,17 @@ impl Executor {
                 self.adopt_limit_trials(knobs);
             }
             self.drop_unwanted_limit_trial();
+            // What a boot is seen with, once: it tells what a crash of it can
+            // be blamed on.
+            match &read {
+                Some(knobs) => self.note_seen(knobs),
+                None if self.seen_noted => {}
+                None => {
+                    if let Ok(knobs) = self.hwd.knobs().await {
+                        self.note_seen(&knobs);
+                    }
+                }
+            }
         }
         self.note_parked_trial(read.as_deref());
         self.settle_set_aside(read.as_deref());
