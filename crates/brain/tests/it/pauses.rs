@@ -1054,3 +1054,43 @@ async fn shorter_tests_for_the_waiting_trial_bring_no_second_question() {
     assert_eq!(reasons[0], [ConsultReason::Interrupted]);
     assert_eq!(reasons[1], [ConsultReason::TrialPassed], "{reasons:?}");
 }
+
+/// A stop comes between the reservation and the apply, and with it an error.
+#[tokio::test]
+async fn an_error_is_not_blamed_on_a_trial_whose_values_were_never_sent() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    half_done(&scene, &finished).await;
+    // From here on nobody cuts a run.
+    scene.time = None;
+    scene.bench.on_fault(Box::new(|_, _, _| None));
+    scene.away();
+    let h = scene.spawn();
+    let once = Mutex::new(Some(h.commands.clone()));
+    let (bench, clock) = (scene.bench.clone(), scene.env.clock.clone());
+    let applies = scene.applies();
+    scene.client.on_call(
+        "reserve_candidate",
+        Box::new(move || {
+            if let Some(commands) = once.lock().unwrap().take() {
+                commands.try_send(Command::Stop).unwrap();
+                // After the last look at the log, and before the next one.
+                clock.advance(Duration::from_secs(1));
+                bench.push_error(mce(clock.now_unix_ms()));
+                clock.advance(Duration::from_secs(1));
+            }
+        }),
+    );
+    wait_for(|| scene.env.session().user_stopped).await;
+    assert_eq!(scene.applies(), applies);
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    let ended = |o: &TrialOutcome| matches!(o, TrialOutcome::Passed | TrialOutcome::Mce);
+    wait_for(|| scene.outcomes(REAL_PPT, 900).iter().any(ended)).await;
+    h.close().await;
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert_eq!(outcomes.last(), Some(&TrialOutcome::Passed), "{outcomes:?}");
+}

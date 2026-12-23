@@ -1365,8 +1365,12 @@ impl Executor {
         }
     }
 
-    /// [`Executor::retire_attempt`] for one whose apply was never sent.
+    /// [`Executor::retire_attempt`] for one whose apply was never sent: its
+    /// values were at no time on the hardware.
     fn retire_unsent(&mut self) {
+        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+            trial.applied_ms = None;
+        }
         self.retire_attempt();
         if let Some(session) = &mut self.session {
             session.limit_attempt_after = None;
