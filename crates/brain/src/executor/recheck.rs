@@ -215,7 +215,7 @@ impl Executor {
         drop(hold);
         // What keeps failing is not tried on and on. A sweep cut by the user
         // or by a command says nothing about that.
-        let mut cannot_run = false;
+        let mut cannot_run = untestable && matches!(ended, Sweep::Clean);
         match &ended {
             Sweep::Cut(Pause::Blocked(_)) => {
                 self.cut_sweeps = self.cut_sweeps.saturating_add(1);
@@ -237,11 +237,11 @@ impl Executor {
             Sweep::Unattributed => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
-        // With runs left it is not done. It is tried again after a while, and
-        // that it cannot be run is told once.
+        // With runs left, or one that cannot be made, it is not done. It is
+        // tried again after a while, and that it cannot be run is told once.
         if self.real_hardware
             && !self.recheck_reopened
-            && matches!(ended, Sweep::Consulted | Sweep::Unattributed)
+            && (cannot_run || matches!(ended, Sweep::Consulted | Sweep::Unattributed))
             && let Some(session) = &mut self.session
         {
             clear = false;

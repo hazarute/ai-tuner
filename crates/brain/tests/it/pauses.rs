@@ -1094,3 +1094,33 @@ async fn an_error_is_not_blamed_on_a_trial_whose_values_were_never_sent() {
     let outcomes = scene.outcomes(REAL_PPT, 900);
     assert_eq!(outcomes.last(), Some(&TrialOutcome::Passed), "{outcomes:?}");
 }
+
+/// The brain knows no logical CPU of the last core, so its load cannot be
+/// made: the re-test is not done, and the other loads are not made again.
+#[tokio::test]
+async fn a_retest_with_a_core_that_cannot_be_loaded_stays_due() {
+    let mut scene = due_retest().await;
+    scene.layout.pop();
+    let finished = Finished::default();
+    let all = finished.clone();
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if run.load {
+            let at = cpu.value_of(REAL_PPT);
+            all.0.lock().unwrap().push((at, run.clone()));
+        }
+        None
+    }));
+    scene.away();
+    let h = scene.spawn();
+    pass_time(&h, 72 * HOUR).await;
+    h.close().await;
+    assert!(scene.env.session().co_recheck);
+    let mut wanted = [RETEST; 9];
+    wanted[7] = Duration::ZERO;
+    assert_eq!(loaded(&finished.at(FACTORY)), wanted);
+    let asked = scene.env.consults();
+    let told = asked
+        .iter()
+        .filter(|c| c.reasons.contains(&ConsultReason::ErrorEvent));
+    assert_eq!(told.count(), 1);
+}

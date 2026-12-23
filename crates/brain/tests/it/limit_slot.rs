@@ -72,6 +72,8 @@ pub(crate) struct Scene {
     pub(crate) time: Option<Arc<dyn Clock>>,
     /// Length of each run of the re-test, where not a minute.
     pub(crate) retest: Option<Duration>,
+    /// The cores that the brain knows of.
+    pub(crate) layout: Vec<aituner_platform::PhysicalCore>,
 }
 
 impl Scene {
@@ -118,6 +120,7 @@ impl Scene {
             cpu_use: None,
             time: None,
             retest: None,
+            layout: cores(),
         };
         let mut session = scene.session(knobs, ALL_CORE).await;
         session.pending_reasons = vec![ConsultReason::PhaseStart];
@@ -162,7 +165,7 @@ impl Scene {
             gate,
             cfg,
             status: tx,
-            cores: cores(),
+            cores: self.layout.clone(),
             pace: Arc::new(PaceSetting::open(self.env.dir.path())),
             cpu_use: self.cpu_use.clone(),
         });
