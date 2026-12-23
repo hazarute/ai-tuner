@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, TrialOutcome};
-use aituner_brain::{Clock, Command, Interrupt, PendingTrial};
+use aituner_brain::{Clock, Command, HistoryStore, Interrupt, PendingTrial};
 use aituner_schema::{ApiError, EventKind, Goal, RevertReason, TestMode, WaitReason};
 
 use crate::executor::good_model;
@@ -248,6 +248,32 @@ async fn a_thermal_trip_after_an_attempt_ended_is_not_blamed_on_the_trial() {
             .outcomes(REAL_PPT, 900)
             .contains(&TrialOutcome::Thermal)
     );
+}
+
+#[tokio::test]
+async fn a_trip_is_not_blamed_on_a_trial_that_was_never_sent() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    scene
+        .client
+        .set_refusing("reserve_candidate", ApiError::StateChanged);
+    let client = Arc::downgrade(&scene.client);
+    let once = Mutex::new(Some(()));
+    scene.client.on_call(
+        "reserve_candidate",
+        Box::new(move || {
+            if let Some(client) = client.upgrade()
+                && once.lock().unwrap().take().is_some()
+            {
+                client.inject_event(trip());
+            }
+        }),
+    );
+    scene.away();
+    wait_for(|| scene.client.count("reserve_candidate") == 1).await;
+    scene.client.set_refusing_none("reserve_candidate");
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
 }
 
 // A value that is kept already.
@@ -731,6 +757,45 @@ async fn an_error_seen_while_monitoring_ends_the_parked_trial_openly() {
 }
 
 #[tokio::test]
+async fn an_error_right_after_a_limit_trial_took_a_parked_ones_place_is_not_its_end() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [REAL_PPT, co0.as_str(), co1.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.trial = Some(co_trial(TestMode::IdleOnly, &[(&co0, -5), (&co1, -5)]));
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    let (client, db) = (Arc::downgrade(&scene.client), scene.env.db.clone());
+    let once = Mutex::new(Some(()));
+    scene.client.on_call(
+        "events_since",
+        Box::new(move || {
+            let store = HistoryStore::open(&db).unwrap();
+            let taken = store.load_session().unwrap().is_some_and(|s| {
+                s.trial
+                    .is_some_and(|t| t.limit_trial && t.applied_ms.is_none())
+            });
+            if taken
+                && once.lock().unwrap().take().is_some()
+                && let Some(client) = client.upgrade()
+            {
+                client.inject_event(EventKind::RevertFailed {
+                    message: "no".into(),
+                });
+                // The daemon takes no apply while the brain sees fewer knobs.
+                client.show_hidden_knob();
+            }
+        }),
+    );
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
+}
+
+#[tokio::test]
 async fn a_stop_ends_a_trial_set_aside_like_the_pending_one() {
     // The model cannot be asked, so the error stays untold.
     let co0 = co(0);
@@ -751,7 +816,16 @@ async fn a_stop_ends_a_trial_set_aside_like_the_pending_one() {
     pass_time(&h, Duration::from_secs(5)).await;
     h.send(Command::Stop).await;
     wait_for(|| scene.env.session().user_stopped).await;
-    assert!(scene.env.session().held_trials.is_empty());
+    let stopped = scene.env.session();
+    assert!(stopped.held_trials.is_empty());
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Untested]);
+    assert!(
+        stopped
+            .pending_rejections
+            .iter()
+            .any(|r| matches!(r, aituner_ai::Rejected::WaitingTrialDropped { .. })),
+        "{stopped:?}"
+    );
     h.send(Command::Start {
         goal: Goal::PushLimits,
         test_mode: TestMode::IdleOnly,
@@ -825,6 +899,30 @@ async fn a_revision_is_not_held_up_by_values_the_brake_refuses() {
     pass_time(&h, Duration::from_secs(60)).await;
     h.close().await;
     assert_eq!(phase_knobs(&scene), [vec![id(REAL_TDC)]]);
+}
+
+#[tokio::test]
+async fn a_revision_keeps_a_phase_for_every_value_of_the_new_limit_trial() {
+    let knobs = [REAL_PPT, REAL_TDC];
+    let plain = revision(TestMode::NormalUse, &[REAL_TDC]);
+    // PPT at its kept value goes into the trial with TDC, which moves.
+    let new = plain.replace(
+        r#""actions":[]"#,
+        &format!(
+            r#""actions":[{{"knob":"{REAL_PPT}","value":1000}},{{"knob":"{REAL_TDC}","value":900}}]"#
+        ),
+    );
+    assert_ne!(new, plain);
+    let scene = Scene::new(TestMode::NormalUse, &knobs, vec![new]).await;
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    h.close().await;
+    assert_eq!(
+        scene.waiting_changes(),
+        Some(vec![change(REAL_PPT, 1000), change(REAL_TDC, 900)])
+    );
+    assert_eq!(phase_knobs(&scene), [vec![id(REAL_PPT), id(REAL_TDC)]]);
 }
 
 // What the user is told while an error is untold.

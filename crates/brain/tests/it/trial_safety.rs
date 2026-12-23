@@ -523,7 +523,12 @@ async fn saved_trial_with_a_boost_raise_does_not_pass_the_stop() {
     wait_for(|| env.session().trial.is_none()).await;
     h.close().await;
     assert_eq!(applies(&client), 0);
-    assert!(refused_as_stopped(&env.session().pending_rejections));
+    // Still to be told, or told by a consultation made before the close.
+    let pending = env.session().pending_rejections;
+    let consulted = env.consults();
+    assert!(
+        refused_as_stopped(&pending) || consulted.iter().any(|c| refused_as_stopped(&c.rejections))
+    );
 }
 
 #[tokio::test]

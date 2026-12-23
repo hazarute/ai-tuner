@@ -885,10 +885,8 @@ impl Executor {
             retests_co,
             ..trial
         };
-        if let Some(session) = &mut self.session {
-            session.limit_attempt_after = logged.filter(|_| slot);
-        }
-        if let Err(not_applied) = self.apply(&mut trial, &knobs).await {
+        let logged = logged.filter(|_| slot);
+        if let Err(not_applied) = self.apply(&mut trial, &knobs, logged).await {
             drop(hold);
             match not_applied {
                 NotApplied::Settled => {}
@@ -1130,6 +1128,7 @@ impl Executor {
         &mut self,
         trial: &mut PendingTrial,
         expected: &[KnobState],
+        logged: Option<u64>,
     ) -> Result<(), NotApplied> {
         let candidate_id = match self.hwd.reserve_candidate().await {
             Ok(id) => id,
@@ -1142,15 +1141,16 @@ impl Executor {
                 apply_unconfirmed: true,
                 ..trial.clone()
             });
+            session.limit_attempt_after = logged;
         }
         if !self.save() {
             // No apply was sent. Keep the proposed trial to try once storage
             // is available, and cancel the unused reservation.
-            self.retire_attempt();
+            self.retire_unsent();
             return Err(NotApplied::Blocked(self.bench_blocked()));
         }
         if self.inbox.is_pending() {
-            self.retire_attempt();
+            self.retire_unsent();
             return Err(NotApplied::Settled);
         }
         let applied = self
@@ -1233,6 +1233,14 @@ impl Executor {
                 NotApplied::Settled
             }
         })
+    }
+
+    /// [`Executor::retire_attempt`] for one whose apply was never sent.
+    fn retire_unsent(&mut self) {
+        self.retire_attempt();
+        if let Some(session) = &mut self.session {
+            session.limit_attempt_after = None;
+        }
     }
 
     /// Cancels the current attempt while retaining its proposal for retry.

@@ -51,9 +51,11 @@ impl Executor {
         self.trial_missing.clear();
         self.slot_held = false;
         // What was set aside was pending like the trial the stop ends.
-        if let Some(session) = &mut self.session {
-            session.held_trials.clear();
-        }
+        let held = self
+            .session
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.held_trials));
+        self.tell_given_up(&held.unwrap_or_default());
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
         self.revert_trial_candidate().await;

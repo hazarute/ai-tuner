@@ -313,6 +313,8 @@ impl Executor {
         }
         session.trial = Some(trial);
         self.idle_proven.clear();
+        // The trial that waited for a knob is not the pending one now.
+        self.trial_missing.clear();
     }
 
     /// Whether the waiting limit trial is the next thing to run: it may
@@ -505,16 +507,14 @@ pub(super) fn plan_keeps_waiting(
         .filter(|c| !braked.iter().any(|(refused, _)| refused == *c))
         .cloned()
         .collect();
-    let moving: Vec<KnobChange> = proposed
-        .iter()
-        .filter(|c| {
-            knobs
-                .iter()
-                .find(|k| k.spec.id == c.knob)
-                .is_none_or(|k| k.lkg != c.value)
-        })
-        .cloned()
-        .collect();
+    // As the decision makes its trial: none where every value is kept
+    // already, and otherwise one of all of them.
+    let moves = proposed.iter().any(|c| {
+        knobs
+            .iter()
+            .find(|k| k.spec.id == c.knob)
+            .is_none_or(|k| k.lkg != c.value)
+    });
     let waiting = session.load_trial.as_ref().filter(|waiting| {
         !proposed.iter().any(|c| {
             is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
@@ -522,8 +522,8 @@ pub(super) fn plan_keeps_waiting(
     });
     let needed: Vec<KnobId> = match waiting {
         Some(waiting) => waiting.changes.iter().map(|c| c.knob.clone()).collect(),
-        None if real_hardware && is_limit_trial(&moving, knobs) => {
-            moving.iter().map(|c| c.knob.clone()).collect()
+        None if real_hardware && moves && is_limit_trial(&proposed, knobs) => {
+            proposed.iter().map(|c| c.knob.clone()).collect()
         }
         None => Vec::new(),
     };

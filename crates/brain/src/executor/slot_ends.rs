@@ -287,7 +287,9 @@ impl Executor {
         true
     }
 
-    fn tell_given_up(&mut self, gone: &[PendingTrial]) {
+    /// Records trials that were taken out of the session as untested and has
+    /// the model told of them.
+    pub(super) fn tell_given_up(&mut self, gone: &[PendingTrial]) {
         let told: Vec<_> = gone
             .iter()
             .filter_map(|trial| self.give_up(trial, &[]))
