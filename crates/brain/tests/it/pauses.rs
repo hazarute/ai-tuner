@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome, WaitingTrialReturns, WindowBrief};
+use aituner_ai::{
+    BoxFuture, ConsultReason, EventBrief, TrialOutcome, WaitingTrialReturns, WindowBrief,
+};
 use aituner_brain::{
     ActivitySource, BenchRun, Clock, Command, FinishedRun, ManualClock, Returns, Session,
     wait_minutes,
@@ -953,7 +955,150 @@ async fn a_retest_that_overheats_every_time_is_neither_done_nor_repeated_at_once
         .iter()
         .filter(|c| c.reasons.contains(&ConsultReason::Thermal))
         .count();
-    assert!((2..=4).contains(&told), "{told}");
+    // News once, however often it comes back.
+    assert_eq!(told, 1);
+}
+
+/// What goes wrong in a load of the re-test, with no kept value to blame.
+#[derive(Clone, Copy)]
+enum Trouble {
+    MachineCheck,
+    Gpu,
+    Trip,
+}
+
+/// Makes `trouble` of the load with that number, and returns their count.
+fn troubled(
+    scene: &mut Scene,
+    trouble: impl Fn(u32) -> Option<Trouble> + Send + 'static,
+) -> Arc<Mutex<u32>> {
+    let client = scene.client.clone();
+    let clock = scene.env.clock.clone();
+    let count = Arc::new(Mutex::new(0));
+    let hits = count.clone();
+    hourly_with(scene, NINE_MINUTES, move |_, run, _| {
+        if run.phase_id != "co_recheck" {
+            return None;
+        }
+        let mut hits = hits.lock().unwrap();
+        let trouble = trouble(*hits)?;
+        *hits += 1;
+        let mut error = mce(clock.now_unix_ms());
+        match trouble {
+            Trouble::Trip => {
+                client.inject_event(trip_event());
+                return None;
+            }
+            Trouble::Gpu => error.kind = KernelErrorKind::NvidiaXid { xid: Some(79) },
+            Trouble::MachineCheck => {}
+        }
+        Some(RunFault::Kernel(error))
+    });
+    count
+}
+
+fn times_told(scene: &Scene, reason: ConsultReason) -> usize {
+    let asked = scene.env.consults();
+    asked.iter().filter(|c| c.reasons.contains(&reason)).count()
+}
+
+/// The same trouble in each re-test is news once: after that the model is
+/// asked no more often than if it had not come back, and the re-tests come
+/// further and further apart.
+#[tokio::test]
+async fn the_same_trouble_in_each_retest_is_told_once() {
+    for (trouble, reason) in [
+        (Trouble::MachineCheck, ConsultReason::ErrorEvent),
+        (Trouble::Trip, ConsultReason::Thermal),
+    ] {
+        let mut once = due_retest().await;
+        troubled(&mut once, move |hit| (hit == 0).then_some(trouble));
+        hours(&once, 240).await;
+        assert!(!once.env.session().co_recheck);
+        assert_eq!(times_told(&once, reason), 1);
+
+        let mut each = due_retest().await;
+        let hits = troubled(&mut each, move |_| Some(trouble));
+        hours(&each, 240).await;
+        assert!(each.env.session().co_recheck);
+        assert_eq!(times_told(&each, reason), 1);
+        // What came back is on record for the next question all the same.
+        let shown = each.env.consults();
+        let shown = shown.iter().filter(|c| {
+            let trip = |e: &EventBrief| matches!(e, EventBrief::ThermalTrip { .. });
+            let mut windows = c.windows.iter();
+            c.events.iter().any(trip)
+                || windows.any(|w| matches!(w, WindowBrief::Load(w) if !w.kernel_errors.is_empty()))
+        });
+        assert!(shown.count() >= 3, "{reason:?}");
+        let (once, each) = (once.env.consults().len(), each.env.consults().len());
+        assert!(each <= once + 1, "{reason:?}: {each} questions, {once}");
+        let hits = *hits.lock().unwrap();
+        assert!((3..=5).contains(&hits), "{reason:?}: {hits} re-tests");
+    }
+}
+
+#[tokio::test]
+async fn another_trouble_in_the_retest_is_news() {
+    let mut scene = due_retest().await;
+    let hits = troubled(&mut scene, |hit| {
+        Some(match hit % 2 {
+            0 => Trouble::MachineCheck,
+            _ => Trouble::Gpu,
+        })
+    });
+    hours(&scene, 240).await;
+    // Each of them once, also when they take turns.
+    assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 2);
+    let hits = *hits.lock().unwrap();
+    assert!((3..=6).contains(&hits), "{hits}");
+}
+
+#[tokio::test]
+async fn the_same_trouble_with_other_kept_values_is_news() {
+    let mut scene = due_retest().await;
+    troubled(&mut scene, |_| Some(Trouble::MachineCheck));
+    hours(&scene, 60).await;
+    assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 1);
+    keep_real_step(&scene.hwd, &[(co(7).as_str(), -3)]).await;
+    hours(&scene, 120).await;
+    assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 2);
+}
+
+/// Loads that never work leave the others to be made, however often the brain
+/// starts anew, and are all that stays due.
+#[tokio::test]
+async fn loads_that_never_work_do_not_keep_the_others_from_being_made() {
+    for broken in [vec![3], vec![2, 3, 4]] {
+        let mut scene = due_retest().await;
+        let works = Arc::new(Mutex::new(false));
+        let failed = Arc::new(Mutex::new(0));
+        let (count, mended, bad) = (failed.clone(), works.clone(), broken.clone());
+        let finished = hourly_with(&mut scene, NINE_MINUTES, move |_, run, _| {
+            let hit = run.phase_id == "co_recheck" && run.cpu.is_some_and(|c| bad.contains(&c));
+            (hit && !*mended.lock().unwrap()).then(|| {
+                *count.lock().unwrap() += 1;
+                RunFault::Error("no load".into())
+            })
+        });
+        for _ in 0..4 {
+            hours(&scene, 24).await;
+        }
+        let mut wanted = [RETEST; 9];
+        for &core in &broken {
+            wanted[core as usize] = Duration::ZERO;
+        }
+        assert_eq!(loaded(&finished.at(FACTORY)), wanted, "{broken:?}");
+        assert!(scene.env.session().co_recheck);
+        assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 1);
+        let failed = *failed.lock().unwrap();
+        assert!((4..=20).contains(&failed), "{broken:?}: {failed}");
+        // It is all that is left to be made once it works.
+        *works.lock().unwrap() = true;
+        hours(&scene, 48).await;
+        assert!(!scene.env.session().co_recheck);
+        assert_eq!(loaded(&finished.at(FACTORY)), [RETEST; 9], "{broken:?}");
+    }
 }
 
 #[tokio::test]

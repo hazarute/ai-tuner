@@ -26,7 +26,7 @@ use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
-use crate::store::{PendingTrial, SeenCo};
+use crate::store::{PendingTrial, RetestTrouble, SeenCo};
 
 /// The phase the runs of this test are recorded under.
 pub(super) const PHASE_ID: &str = "co_recheck";
@@ -50,7 +50,7 @@ enum Sweep {
     SteppedBack,
     /// Something went wrong that no kept value can be blamed for, or that
     /// keeps the test from being made. Another sweep would find the same.
-    Unattributed,
+    Unattributed(Vec<RetestTrouble>),
     /// The daemon reported something that the model is told, or that leaves
     /// it in doubt what the finished runs are worth.
     Consulted,
@@ -192,7 +192,14 @@ impl Executor {
             }
         }
         let (steps, untestable) = self.recheck_steps(tuned);
-        let steps = self.steps_left(steps, knobs);
+        let mut steps = self.steps_left(steps, knobs);
+        if self.real_hardware
+            && let Some(session) = &mut self.session
+        {
+            let hold = &mut session.co_recheck_hold;
+            hold.hold_to(&knob_values(knobs));
+            steps.sort_by_key(|step| hold.place_of(&step.run));
+        }
         // Stored before the first load, with the values that are loaded, so
         // that a crash during the test is told from one at any other time and
         // blamed on them. Without it no load starts.
@@ -227,7 +234,7 @@ impl Executor {
                     eprintln!("brain: the kept values could not be tested {MAX_CUT_SWEEPS} times");
                     self.cut_sweeps = 0;
                     cannot_run = true;
-                    ended = Sweep::Unattributed;
+                    ended = Sweep::Unattributed(Vec::new());
                 }
             }
             Sweep::Cut(_) => {}
@@ -238,20 +245,40 @@ impl Executor {
         let (mut clear, mut reason) = match &ended {
             Sweep::Clean if untestable => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::Clean | Sweep::Consulted => (true, None),
-            Sweep::Unattributed => (true, Some(ConsultReason::ErrorEvent)),
+            Sweep::Unattributed(_) => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
         // With runs left, or one that cannot be made, it is not done. It is
         // tried again after a while, and that it cannot be run is told once.
+        // So is each trouble: what comes back in every sweep is on record, and
+        // the model hears of it when it is next asked.
         if self.real_hardware
             && !reopened
-            && (cannot_run || matches!(ended, Sweep::Consulted | Sweep::Unattributed))
+            && (cannot_run || matches!(ended, Sweep::Consulted | Sweep::Unattributed(_)))
             && let Some(session) = &mut self.session
         {
             clear = false;
             let hold = &mut session.co_recheck_hold;
             hold.since_ms = Some(self.clock.now_unix_ms());
-            if cannot_run && std::mem::replace(&mut hold.told, true) {
+            let news = match &ended {
+                _ if cannot_run => !std::mem::replace(&mut hold.told, true),
+                Sweep::Unattributed(troubles) => hold.note(troubles),
+                _ => {
+                    let new = |r: &&ConsultReason| !told.contains(*r);
+                    let only_heat = session
+                        .pending_reasons
+                        .iter()
+                        .filter(new)
+                        .eq([&ConsultReason::Thermal]);
+                    let heat = only_heat.then_some(RetestTrouble::Overheated);
+                    let news = hold.note(heat.as_slice());
+                    if !news {
+                        session.pending_reasons.retain(|r| told.contains(r));
+                    }
+                    news
+                }
+            };
+            if !news {
                 reason = None;
             }
         }
@@ -484,7 +511,7 @@ impl Executor {
             && session.co_recheck_runs.boot.is_some()
         {
             session.co_recheck_runs.add(&step.run, iterations_per_s);
-            session.co_recheck_hold.told = false;
+            session.co_recheck_hold.load_works(&step.run);
             self.cut_sweeps = 0;
             self.save();
         }
@@ -592,6 +619,11 @@ impl Executor {
             // Says nothing about the values.
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
+                if self.real_hardware
+                    && let Some(session) = &mut self.session
+                {
+                    session.co_recheck_hold.load_failed(&step.run);
+                }
                 return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
             }
         };
@@ -696,10 +728,11 @@ impl Executor {
             self.owe_mismatch(core, before);
         }
         if self.owed_step_backs() > owed_before {
-            Sweep::SteppedBack
-        } else {
-            Sweep::Unattributed
+            return Sweep::SteppedBack;
         }
+        let mismatch = (!wrong.is_empty()).then_some(RetestTrouble::ComputeMismatch);
+        let logged = errors.iter().map(|e| RetestTrouble::Logged(e.kind.clone()));
+        Sweep::Unattributed(logged.chain(mismatch).collect())
     }
 
     /// Records the kept value of `core` as one that computed wrongly and

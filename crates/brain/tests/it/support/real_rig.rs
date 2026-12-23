@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use aituner_ai::{BoxFuture, MetricSummary, WindowSummary};
+use aituner_ai::{BoxFuture, KernelErrorBrief, MetricSummary, WindowSummary};
 use aituner_brain::{
     BenchError, BenchRun, CancelToken, Interrupt, ManualClock, Observation, SpeedReference,
     TestBench,
@@ -669,6 +669,11 @@ impl TestBench for RealBench {
                 }
                 Some(RunFault::Kernel(err)) => {
                     lock_state(&self.0).log.push(err.clone());
+                    // The real bench puts it into both, too.
+                    obs.window.kernel_errors.push(KernelErrorBrief {
+                        kind: err.kind.clone(),
+                        cpu: err.cpu,
+                    });
                     obs.kernel_errors.push(err);
                     Ok(obs)
                 }

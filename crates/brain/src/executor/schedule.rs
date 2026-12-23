@@ -31,7 +31,17 @@ impl Executor {
         // the wait had grown to. The brain's own apply of a candidate, and
         // the taking back it asked for, are no news: a trial that ended
         // without being tried leaves them, and they must not undo the wait.
-        let news = session.pending_events.iter().any(|event| !own_doing(event));
+        // Nor is it one that the re-test of the kept values was too hot again.
+        // Any other overheating has a reason of its own and does not wait.
+        let again = |event: &EventBrief| {
+            session.co_recheck_hold.repeats > 0
+                && matches!(
+                    event,
+                    EventBrief::ThermalTrip { .. } | EventBrief::CoolingRestored { .. }
+                )
+        };
+        let mut events = session.pending_events.iter();
+        let news = events.any(|event| !own_doing(event) && !again(event));
         let idle = if news { 0 } else { session.idle_consults };
         let minutes = wait_minutes(self.pace.current(), self.asked_minutes()?, idle);
         Some(

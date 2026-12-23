@@ -16,7 +16,8 @@ use aituner_ai::context::{
 };
 use aituner_ai::{CallFailure, CallRecord, NotRunReason};
 use aituner_schema::{
-    Decision, Event, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
+    Decision, Event, Goal, KernelErrorKind, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode,
+    WaitReason,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -906,6 +907,19 @@ impl Progress {
 /// The factory and the kept value of every knob offered at a time.
 pub type KnobValues = BTreeMap<KnobId, (i32, i32)>;
 
+/// Whether two readings show the same values. A GPU knob that one of them does
+/// not have is passed over: its driver comes and goes, and no test run loads
+/// the GPU.
+fn same_values(one: &KnobValues, other: &KnobValues) -> bool {
+    let within = |a: &KnobValues, b: &KnobValues| {
+        a.iter().all(|(id, value)| match b.get(id) {
+            Some(other) => other == value,
+            None => id.as_str().starts_with("gpu."),
+        })
+    };
+    within(one, other) && within(other, one)
+}
+
 /// Test runs that came to their end without an error, and the state of the
 /// computer that they were made in.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -919,20 +933,9 @@ pub struct FinishedRuns {
 
 impl FinishedRuns {
     /// Whether the runs count in `boot` with the values of `state`. A boot that
-    /// cannot be told may be any other. A GPU knob that one of the two does not
-    /// have is passed over: its driver comes and goes, and none of these runs
-    /// loads the GPU.
+    /// cannot be told may be any other.
     pub(crate) fn holds_for(&self, boot: Option<&str>, state: &KnobValues) -> bool {
-        let same = |a: &KnobValues, b: &KnobValues| {
-            a.iter().all(|(id, value)| match b.get(id) {
-                Some(other) => other == value,
-                None => id.as_str().starts_with("gpu."),
-            })
-        };
-        boot.is_some()
-            && self.boot.as_deref() == boot
-            && same(&self.state, state)
-            && same(state, &self.state)
+        boot.is_some() && self.boot.as_deref() == boot && same_values(&self.state, state)
     }
 
     /// Keeps the runs if they hold for `boot` and `state`, and starts anew if
@@ -980,20 +983,40 @@ impl FinishedRuns {
 }
 
 /// How long a test of the kept values that something ended waits before it is
-/// tried again.
+/// tried again: at first, and doubled so many times at most while it is always
+/// the same that ends it.
 const RETEST_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
+const RETEST_HOLD_DOUBLINGS: u32 = 2;
+
+/// What ended a test of the kept values without one of them to blame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetestTrouble {
+    Logged(KernelErrorKind),
+    ComputeMismatch,
+    Overheated,
+}
 
 /// What holds the due test of the kept values back: an error nobody can be
 /// blamed for, a report of the daemon, or loads that cannot be run ended it
 /// with runs left. It is not done, and trying it again at once would find the
 /// same.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RetestHold {
     /// When it ended last.
     pub since_ms: Option<u64>,
-    /// The model was told that it cannot be run, and none was finished since.
+    /// The model was told that it cannot be run.
     pub told: bool,
+    /// The values that were kept then.
+    pub state: KnobValues,
+    /// What ended it with them so far. Each is news to the model once.
+    pub troubles: Vec<RetestTrouble>,
+    /// How many times in a row nothing new ended it.
+    pub repeats: u32,
+    /// The loads that could not be run when they were last tried, by kind and
+    /// logical CPU, in the order they were tried.
+    pub failed_loads: Vec<(PatternKind, Option<u32>)>,
 }
 
 impl RetestHold {
@@ -1002,7 +1025,61 @@ impl RetestHold {
     pub(crate) fn holds(&self, now_ms: u64) -> bool {
         self.since_ms
             .and_then(|since| now_ms.checked_sub(since))
-            .is_some_and(|waited| waited < RETEST_HOLD_MS)
+            .is_some_and(|waited| {
+                waited < RETEST_HOLD_MS << self.repeats.min(RETEST_HOLD_DOUBLINGS)
+            })
+    }
+
+    /// Forgets what the model was told if other values are kept now. A session
+    /// of the previous version does not say which they were.
+    pub(crate) fn hold_to(&mut self, state: &KnobValues) {
+        if self.state.is_empty() || same_values(&self.state, state) {
+            self.state.extend(state.clone());
+        } else {
+            *self = Self {
+                since_ms: self.since_ms,
+                failed_loads: std::mem::take(&mut self.failed_loads),
+                state: state.clone(),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Notes what ended the test. `true` if that is news to the model.
+    pub(crate) fn note(&mut self, troubles: &[RetestTrouble]) -> bool {
+        let before = self.troubles.len();
+        for trouble in troubles {
+            if !self.troubles.contains(trouble) {
+                self.troubles.push(trouble.clone());
+            }
+        }
+        let news = troubles.is_empty() || self.troubles.len() > before;
+        self.repeats = match news {
+            true => 0,
+            false => self.repeats.saturating_add(1),
+        };
+        news
+    }
+
+    /// Puts a load that cannot be run behind all others.
+    pub(crate) fn load_failed(&mut self, run: &BenchRun) {
+        self.load_works(run);
+        self.failed_loads.push((run.kind, run.cpu));
+    }
+
+    pub(crate) fn load_works(&mut self, run: &BenchRun) {
+        self.failed_loads
+            .retain(|load| *load != (run.kind, run.cpu));
+    }
+
+    /// The place of `run` among the loads to be made: those that failed last
+    /// go last, so that they do not keep the others from being made.
+    pub(crate) fn place_of(&self, run: &BenchRun) -> usize {
+        let failed = |load: &(PatternKind, Option<u32>)| *load == (run.kind, run.cpu);
+        self.failed_loads
+            .iter()
+            .position(failed)
+            .map_or(0, |at| at + 1)
     }
 }
 
@@ -3343,10 +3420,45 @@ mod tests {
         let hold = RetestHold {
             since_ms: Some(1000),
             told: true,
+            ..RetestHold::default()
         };
         assert!(hold.holds(1000) && hold.holds(999 + RETEST_HOLD_MS));
         assert!(!hold.holds(1000 + RETEST_HOLD_MS) && !hold.holds(999));
         assert!(!RetestHold::default().holds(1000));
+    }
+
+    #[test]
+    fn a_retest_that_the_same_ends_again_waits_longer_up_to_a_bound() {
+        let mut hold = RetestHold {
+            since_ms: Some(0),
+            ..RetestHold::default()
+        };
+        let trip = [RetestTrouble::Overheated];
+        let waits = |hold: &RetestHold| (1..9).find(|days| !hold.holds(days * RETEST_HOLD_MS));
+        assert!(hold.note(&trip));
+        assert_eq!(waits(&hold), Some(1));
+        for days in [2, 4, 4] {
+            assert!(!hold.note(&trip));
+            assert_eq!(waits(&hold), Some(days));
+        }
+        assert!(hold.note(&[RetestTrouble::Overheated, RetestTrouble::ComputeMismatch]));
+        assert_eq!(waits(&hold), Some(1));
+    }
+
+    #[test]
+    fn what_was_told_of_a_retest_holds_for_the_values_it_was_seen_with() {
+        // As the previous version stored it.
+        let mut hold: RetestHold =
+            serde_json::from_str(r#"{"since_ms":1000,"told":true}"#).unwrap();
+        hold.hold_to(&knob_state(&[("cpu.ppt_w", 200)]));
+        assert!(hold.told);
+        hold.hold_to(&knob_state(&[
+            ("cpu.ppt_w", 200),
+            ("gpu.power_limit_w", 250),
+        ]));
+        assert!(hold.told);
+        hold.hold_to(&knob_state(&[("cpu.ppt_w", 190)]));
+        assert!(!hold.told && hold.since_ms == Some(1000));
     }
 
     fn a_run(cpu: u32) -> BenchRun {
