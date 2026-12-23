@@ -42,21 +42,21 @@ const SAME_SPEED: f64 = 1e-9;
 /// What the counted runs did: with all cores, then with a single one.
 type Speeds = [f64; 2];
 
-/// What the readings under a trial say against the reference.
+/// What the readings under a trial say against the reference. One run can be
+/// too fast and the other too slow.
 #[derive(Debug, PartialEq, Eq)]
-enum Pace {
-    /// A reading shows no work, or is no number.
-    NoReading,
-    /// Faster than factory by more than the allowance.
-    TooFast,
-    TooSlow,
-    Fine,
+struct Pace {
+    /// In a run faster than factory by more than the allowance.
+    too_fast: bool,
+    /// In a run slower than is accepted.
+    too_slow: bool,
 }
 
-/// Compares the readings unrounded, each with that of the same run.
-fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Pace {
+/// Compares the readings unrounded, each with that of the same run. `None`
+/// where a reading shows no work, or is no number.
+fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Option<Pace> {
     if !is_reading(reference) || !is_reading(trial) {
-        return Pace::NoReading;
+        return None;
     }
     let against = |pct: f64| {
         let pairs = reference.into_iter().zip(trial);
@@ -64,13 +64,10 @@ fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Pace {
     };
     let fastest = 100.0 + f64::from(SLOWDOWN_ALLOWANCE_PCT);
     let least = 100.0 - f64::from(accepted_pct);
-    if against(fastest).any(|(speed, bound)| speed > bound * (1.0 + SAME_SPEED)) {
-        Pace::TooFast
-    } else if against(least).any(|(speed, bound)| speed < bound * (1.0 - SAME_SPEED)) {
-        Pace::TooSlow
-    } else {
-        Pace::Fine
-    }
+    Some(Pace {
+        too_fast: against(fastest).any(|(speed, bound)| speed > bound * (1.0 + SAME_SPEED)),
+        too_slow: against(least).any(|(speed, bound)| speed < bound * (1.0 - SAME_SPEED)),
+    })
 }
 
 fn is_reading(speeds: Speeds) -> bool {
@@ -261,15 +258,15 @@ impl Executor {
             accepted_slowdown(s.goal, on.trial.max_slowdown_pct)
         });
         let pace = pace(whole, speeds, accepted_pct);
-        if pace == Pace::NoReading || pace == Pace::TooFast && nothing_speeds_up(on) {
+        let Some(pace) = pace.filter(|pace| !(pace.too_fast && nothing_speeds_up(on))) else {
             self.end_unclear(on).await;
             return Ok(None);
-        }
+        };
         if let Some(session) = &mut self.session {
             session.speed.unclear = 0;
         }
         let measured = measured(on, slowdown_pct(whole, speeds), accepted_pct, all_core);
-        if pace == Pace::TooSlow && !only_toward_factory(on) {
+        if pace.too_slow && !only_toward_factory(on) {
             self.end_too_slow(on.trial, &measured);
             self.revert_trial_candidate().await;
             return Ok(None);
@@ -734,22 +731,24 @@ mod tests {
     #[test]
     fn speeds_are_compared_unrounded_within_the_tolerance() {
         let whole = [1000.0, 10.0];
-        for (trial, accepted, expected) in [
-            ([790.0, 10.0], 21, Pace::Fine),
-            ([790.0 - 1e-10, 10.0], 21, Pace::Fine),
-            ([789.999, 10.0], 21, Pace::TooSlow),
-            ([1000.0, 7.9], 21, Pace::Fine),
-            ([1000.0, 7.899], 21, Pace::TooSlow),
+        for (trial, accepted, too_fast, too_slow) in [
+            ([790.0, 10.0], 21, false, false),
+            ([790.0 - 1e-10, 10.0], 21, false, false),
+            ([789.999, 10.0], 21, false, true),
+            ([1000.0, 7.9], 21, false, false),
+            ([1000.0, 7.899], 21, false, true),
             // 3.4 percent shows as 3 and is more than 3 all the same.
-            ([966.0, 10.0], 3, Pace::TooSlow),
-            ([1030.0, 10.3], 3, Pace::Fine),
-            ([1030.0 + 1e-10, 10.3], 3, Pace::Fine),
-            ([1030.001, 10.0], 3, Pace::TooFast),
-            // What is allowed downward is not allowed upward.
-            ([1040.0, 10.0], 50, Pace::TooFast),
-            ([1.0, 0.01], 100, Pace::Fine),
+            ([966.0, 10.0], 3, false, true),
+            ([1030.0, 10.3], 3, false, false),
+            ([1030.0 + 1e-10, 10.3], 3, false, false),
+            ([1030.001, 10.0], 3, true, false),
+            // What is accepted downward is not allowed upward.
+            ([1040.0, 10.0], 50, true, false),
+            ([700.0, 11.0], 3, true, true),
+            ([1.0, 0.01], 100, false, false),
         ] {
-            assert_eq!(pace(whole, trial, accepted), expected, "{trial:?}");
+            let expected = Pace { too_fast, too_slow };
+            assert_eq!(pace(whole, trial, accepted), Some(expected), "{trial:?}");
         }
     }
 
@@ -757,8 +756,8 @@ mod tests {
     fn a_reading_that_shows_no_work_is_none() {
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             for speeds in [[bad, 1.0], [1.0, bad]] {
-                assert_eq!(pace([1.0, 1.0], speeds, 100), Pace::NoReading);
-                assert_eq!(pace(speeds, [1.0, 1.0], 100), Pace::NoReading);
+                assert_eq!(pace([1.0, 1.0], speeds, 100), None);
+                assert_eq!(pace(speeds, [1.0, 1.0], 100), None);
             }
         }
     }

@@ -697,9 +697,13 @@ async fn a_stop_during_the_reference_takes_it_back_and_the_trial_waits() {
     save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
     scene.away();
     let h = scene.spawn();
-    let (commands, once) = (h.commands.clone(), AtomicBool::new(false));
+    let (commands, cpu) = (h.commands.clone(), scene.hwd.cpu.clone());
+    let stopped_at_factory = Arc::new(Mutex::new(None));
+    let seen = stopped_at_factory.clone();
     scene.bench.on_run(Box::new(move |_, run| {
-        if run.load && !once.swap(true, Ordering::SeqCst) {
+        let mut seen = seen.lock().unwrap();
+        if run.load && seen.is_none() {
+            *seen = Some(at_factory(&cpu));
             commands.try_send(Command::Stop).unwrap();
         }
     }));
@@ -709,6 +713,7 @@ async fn a_stop_during_the_reference_takes_it_back_and_the_trial_waits() {
     h.close().await;
     assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
     assert_eq!(scene.hwd.cpu.value_of(&core), -5);
+    assert_eq!(*stopped_at_factory.lock().unwrap(), Some(true));
     assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 50)]));
     assert_eq!(scene.env.session().speed.reference_run, None);
     assert!(scene.env.trials().is_empty());
@@ -984,6 +989,23 @@ async fn the_slower_of_the_two_runs_decides() {
 }
 
 #[tokio::test]
+async fn the_warm_up_is_not_counted() {
+    for at in [FACTORY, 900] {
+        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        let warm = AtomicBool::new(false);
+        scene.bench.on_window(Box::new(move |cpu, window| {
+            let here = window.load && cpu.value_of(REAL_PPT) == at;
+            if here && !warm.swap(true, Ordering::SeqCst) {
+                window.iterations_per_s = 10.0;
+            }
+        }));
+        let tried = judged(&scene).await;
+        assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{at}");
+        assert_eq!(measured(&tried[0]).slowdown_pct, 2, "{at}");
+    }
+}
+
+#[tokio::test]
 async fn the_other_values_of_a_slow_trial_are_only_interrupted() {
     let core = co(0);
     let values = [(REAL_PPT, 65), (core.as_str(), -5)];
@@ -1030,6 +1052,17 @@ async fn an_undervolt_may_pay_for_a_lower_limit() {
     assert!(tried.iter().all(|t| t.outcome == TrialOutcome::Passed));
     let limit = tried.iter().find(|t| t.knob == id(REAL_PPT)).unwrap();
     assert_eq!(measured(limit).slowdown_pct, -4);
+}
+
+#[tokio::test]
+async fn a_gain_on_one_core_does_not_hide_a_loss_on_all_of_them() {
+    let core = co(0);
+    let values = [(REAL_PPT, 65), (core.as_str(), -5)];
+    let scene = accepting(Goal::CoolQuiet, &[], &values, 20).await;
+    show(&scene, 110.0, |ppt, one| ppt == 65 && one);
+    judged(&scene).await;
+    assert_eq!(scene.outcomes(REAL_PPT, 65), [TrialOutcome::TooSlow]);
+    assert_eq!(scene.lkg(REAL_PPT).await, 1000);
 }
 
 #[tokio::test]
