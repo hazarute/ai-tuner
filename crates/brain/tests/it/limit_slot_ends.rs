@@ -276,6 +276,35 @@ async fn a_trip_is_not_blamed_on_a_trial_that_was_never_sent() {
     assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
 }
 
+#[tokio::test]
+async fn a_trip_after_a_stop_that_came_before_the_apply_is_not_blamed_on_the_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let (commands, client) = (h.commands.clone(), Arc::downgrade(&scene.client));
+    // Taken at the first call: a sender kept here would hold the brain open.
+    let once = Mutex::new(Some(commands));
+    scene.client.on_call(
+        "reserve_candidate",
+        Box::new(move || {
+            if let Some(commands) = once.lock().unwrap().take() {
+                commands.try_send(Command::Stop).unwrap();
+                if let Some(client) = client.upgrade() {
+                    client.inject_event(trip());
+                }
+            }
+        }),
+    );
+    scene.away();
+    wait_for(|| scene.env.session().user_stopped).await;
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
+}
+
 // A value that is kept already.
 
 /// `PPT 900` waiting for the user to leave, next to a tuned core.
