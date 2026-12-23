@@ -173,8 +173,8 @@ pub enum Rejected {
     PlanRevision {
         issues: Vec<String>,
     },
-    /// A trial that waited was given up untested; the knobs it would have
-    /// changed and that are not tried with the value it had.
+    /// A trial was given up with values it did not try: the knobs it would
+    /// have changed and that are not tried with the value it had.
     WaitingTrialDropped {
         knobs: Vec<KnobId>,
     },
