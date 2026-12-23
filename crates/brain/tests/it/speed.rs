@@ -11,7 +11,7 @@ use aituner_ai::{
 };
 use aituner_brain::{BenchRun, Clock, Command, ExecOutcome, Interrupt, Session};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{ApiError, EventKind, Goal, PatternKind, TestMode};
+use aituner_schema::{ApiError, EventKind, Goal, PatternKind, Rejection, TestMode};
 
 use crate::executor::START_MS;
 use crate::limit_blame::*;
@@ -1244,8 +1244,9 @@ fn note_fan(scene: &Scene, hot: bool) -> Arc<Mutex<Vec<(bool, i32)>>> {
 }
 
 #[tokio::test]
-async fn fans_are_at_factory_during_the_reference_and_kept_ones_survive_it() {
-    for fan in [100, 200] {
+async fn a_slow_fan_is_at_factory_during_the_reference_and_a_fast_one_stays() {
+    // 250 is further from factory than one change may slow a fan down.
+    for (fan, measured_with) in [(100, 150), (150, 150), (200, 200), (250, 250)] {
         let scene = with_fan(&[(REAL_PPT, 65), (FAN, fan)], &[(REAL_PPT, 70)]).await;
         let seen = note_fan(&scene, true);
         let h = scene.spawn();
@@ -1253,24 +1254,20 @@ async fn fans_are_at_factory_during_the_reference_and_kept_ones_survive_it() {
         h.close().await;
         let seen = seen.lock().unwrap().clone();
         let (reference, trial): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(at, _)| *at);
-        assert_eq!(reference, [(true, 150); 3], "{fan}");
+        assert_eq!(reference, [(true, measured_with); 3], "{fan}");
         assert_eq!(trial, [(false, fan); 4], "{fan}");
         assert_eq!(scene.lkg(FAN).await, fan);
         assert_eq!(scene.outcomes(FAN, fan), [], "{fan}");
         assert_eq!(counted_failures(&scene), [], "{fan}");
+        let reference = scene.env.session().speed.reference.unwrap();
+        assert_eq!(reference.cooling, [(id(FAN), measured_with)].into());
+        assert!(!reference.factory.contains_key(&id(FAN)));
     }
 }
 
 #[tokio::test]
-async fn a_fan_value_that_failed_near_factory_does_not_keep_the_fan_from_it() {
-    let scene = with_fan(&[], &[(REAL_PPT, 900)]).await;
-    {
-        let mut core = scene.hwd.hwd.lock().await;
-        let now = std::time::Instant::now();
-        core.apply_candidate(&[change(FAN, 145)], now).unwrap();
-        core.mark_candidate_failed("test".into()).unwrap();
-    }
-    // The brain knows of it too.
+async fn a_fan_value_that_failed_near_factory_does_not_keep_a_slow_fan_from_it() {
+    let scene = with_fan(&[(FAN, 100)], &[(REAL_PPT, 900)]).await;
     let failed = TrialRecord {
         goal: Goal::PushLimits,
         knob: id(FAN),
@@ -1280,7 +1277,6 @@ async fn a_fan_value_that_failed_near_factory_does_not_keep_the_fan_from_it() {
         measured: None,
     };
     scene.env.store().record_trial(&failed).unwrap();
-    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
     let seen = note_fan(&scene, false);
     let h = scene.spawn();
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
@@ -1288,36 +1284,48 @@ async fn a_fan_value_that_failed_near_factory_does_not_keep_the_fan_from_it() {
     assert_eq!(seen.lock().unwrap()[..3], [(true, 150); 3]);
 }
 
-/// What the daemon does by itself after a failure at factory values, as the
-/// model is told.
-#[tokio::test]
-async fn a_failure_at_factory_leaves_its_trace_in_the_daemon() {
-    let mut scene = with_fan(&[(FAN, 200), (REAL_BOOST, 5000)], &[(REAL_PPT, 900)]).await;
+/// The computer crashes during the reference and the daemon starts again.
+async fn crash_with_a_fan(mut scene: Scene) -> Scene {
     fault_the_reference(&scene, vec![RunFault::Crash]);
-    run_until_crash(scene.spawn()).await;
+    let ended = run_until_crash(scene.spawn()).await;
+    assert_eq!(ended, ExecOutcome::MachineCrashed);
     let opts = RealHwdOptions {
         cooling: Some(crate::support::Cooling::default()),
         ..RealHwdOptions::default()
     };
     scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
-    let mut core = scene.hwd.hwd.lock().await;
-    let above = REAL_BOOST_FACTORY + 25;
-    for (knob, value, taken) in [
-        (FAN, 150, true),
-        (FAN, 149, false),
-        (REAL_BOOST, REAL_BOOST_FACTORY, true),
-        (REAL_BOOST, above, false),
-    ] {
-        let now = std::time::Instant::now();
-        let applied = core.apply_candidate(&[change(knob, value)], now);
-        if taken {
-            applied.unwrap();
+    scene
+}
+
+#[tokio::test]
+async fn a_crash_during_the_reference_bars_no_fan_value() {
+    for fan in [200, 100, 250] {
+        let scene = with_fan(&[(FAN, fan)], &[(REAL_PPT, 900)]).await;
+        let scene = crash_with_a_fan(scene).await;
+        let mut core = scene.hwd.hwd.lock().await;
+        // In steps the daemon allows, down to the slowest value.
+        for value in [200, 150, 149, 100, 64] {
+            let now = std::time::Instant::now();
+            core.apply_candidate(&[change(FAN, value)], now).unwrap();
             core.promote_candidate(now).unwrap();
-        } else {
-            let refused = format!("{applied:?}");
-            assert!(refused.contains("MarginTooSmall"), "{knob}: {refused}");
         }
     }
+}
+
+/// What the daemon does by itself after a failure at factory values, as the
+/// model is told.
+#[tokio::test]
+async fn a_failure_at_factory_leaves_its_trace_in_the_daemon() {
+    let scene = with_fan(&[(REAL_BOOST, 5000)], &[(REAL_PPT, 900)]).await;
+    let scene = crash_with_a_fan(scene).await;
+    let mut core = scene.hwd.hwd.lock().await;
+    let now = std::time::Instant::now();
+    core.apply_candidate(&[change(REAL_BOOST, REAL_BOOST_FACTORY)], now)
+        .unwrap();
+    core.promote_candidate(now).unwrap();
+    let above = change(REAL_BOOST, REAL_BOOST_FACTORY + 25);
+    let refused = format!("{:?}", core.apply_candidate(&[above], now));
+    assert!(refused.contains("MarginTooSmall"), "{refused}");
     drop(core);
 
     // It overheats although the fan is at factory: a slow one goes for good.
@@ -1340,33 +1348,44 @@ async fn a_failure_at_factory_leaves_its_trace_in_the_daemon() {
 }
 
 #[tokio::test]
-async fn a_reference_holds_for_the_factory_values_of_the_fans_too() {
-    for (factory, measured) in [(Some(150), 0), (Some(140), 3), (None, 3)] {
-        let scene = with_fan(&[], &[(REAL_PPT, 900)]).await;
+async fn a_reference_holds_while_a_new_one_would_run_with_the_same_fans() {
+    for (before, after, measured) in [
+        (150, 150, 0),
+        (200, 200, 0),
+        // Both are put to factory for it.
+        (150, 100, 0),
+        (100, 120, 0),
+        (200, 150, 3),
+        (200, 210, 3),
+        (150, 200, 3),
+    ] {
+        let case = format!("{before} -> {after}");
+        let scene = with_fan(&[(FAN, before)], &[(REAL_PPT, 900)]).await;
         let h = scene.spawn();
         wait_for(|| scene.passed(REAL_PPT, 900)).await;
         h.close().await;
-        let mut speed = scene.env.session().speed;
-        let known = &mut speed.reference.as_mut().unwrap().factory;
-        assert_eq!(known.get(&id(FAN)), Some(&150));
-        match factory {
-            Some(value) => known.insert(id(FAN), value),
-            None => known.remove(&id(FAN)),
-        };
+        let speed = scene.env.session().speed;
+        assert!(speed.reference.is_some(), "{case}");
+        if after != before {
+            keep_real_step(&scene.hwd, &[(FAN, after)]).await;
+        }
         save_waiting(&scene, &[(REAL_PPT, 880)], |s| s.speed = speed).await;
         let loads = note_loads(&scene);
         let h = scene.spawn();
         wait_for(|| scene.passed(REAL_PPT, 880)).await;
         h.close().await;
-        assert_eq!(runs_at(&loads, FACTORY).len(), measured, "{factory:?}");
+        assert_eq!(runs_at(&loads, FACTORY).len(), measured, "{case}");
     }
 }
 
 #[tokio::test]
 async fn a_fan_the_daemon_does_not_put_to_factory_breaks_the_attempt_and_no_more() {
-    // Further from factory than one change may slow a fan down.
-    let kept = [(FAN, 210), (FAN, 220)];
-    let scene = with_fan(&kept, &[(REAL_PPT, 900)]).await;
+    let scene = with_fan(&[(FAN, 100)], &[(REAL_PPT, 900)]).await;
+    let refusal = ApiError::KnobRejected {
+        knob: id(FAN),
+        rejection: Rejection::DeltaTooLarge { max: 40 },
+    };
+    scene.client.set_refusing("apply_candidate", refusal);
     let h = scene.spawn();
     pauses(&scene, &h).await;
     h.close().await;
@@ -1377,41 +1396,41 @@ async fn a_fan_the_daemon_does_not_put_to_factory_breaks_the_attempt_and_no_more
     let tried = scene.applies();
     assert!((3..=13).contains(&tried), "{tried}");
     assert!(scene.env.consults().len() <= 4, "{:?}", reasons(&scene));
-    assert_eq!(scene.lkg(FAN).await, 220);
+    assert_eq!(scene.lkg(FAN).await, 100);
     assert_eq!(scene.env.trials(), []);
     assert_eq!(counted_failures(&scene), []);
 }
 
 #[tokio::test]
-async fn only_a_fan_faster_than_factory_explains_a_higher_speed() {
-    type Values = &'static [(&'static str, i32)];
-    let cases: [(Values, Values, TrialOutcome); 5] = [
-        (&[], &[(REAL_PPT, 900), (FAN, 200)], TrialOutcome::Passed),
-        (&[(FAN, 200)], &[(REAL_PPT, 900)], TrialOutcome::Passed),
-        // Faster than what is kept, and not than factory.
-        (
-            &[(FAN, 100)],
-            &[(REAL_PPT, 900), (FAN, 140)],
-            TrialOutcome::Untested,
-        ),
-        // The trial takes the reason away.
-        (
-            &[(FAN, 200)],
-            &[(REAL_PPT, 900), (FAN, 150)],
-            TrialOutcome::Untested,
-        ),
-        (&[(FAN, 100)], &[(REAL_PPT, 900)], TrialOutcome::Untested),
-    ];
-    for (kept, values, outcome) in cases {
-        let scene = with_fan(kept, values).await;
+async fn only_a_fan_faster_than_in_the_reference_explains_a_higher_speed() {
+    use TrialOutcome::{Passed, Untested};
+    // The fan kept, the one of the trial, and 150 from the factory.
+    for (kept, tried, outcome) in [
+        (150, Some(200), Passed),
+        (200, Some(250), Passed),
+        (100, Some(200), Passed),
+        // As fast as in the reference, which a fast one stays on for.
+        (200, None, Untested),
+        (250, None, Untested),
+        (100, Some(150), Untested),
+        // Slower than in it.
+        (100, None, Untested),
+        (100, Some(140), Untested),
+        (200, Some(150), Untested),
+        (250, Some(200), Untested),
+    ] {
+        let case = format!("{kept}, {tried:?}");
+        let mut values = vec![(REAL_PPT, 900)];
+        values.extend(tried.map(|fan| (FAN, fan)));
+        let scene = with_fan(&[(FAN, kept)], &values).await;
         show(&scene, 106.0, |ppt, _| ppt == 900);
-        let tried = judged(&scene).await;
-        assert!(!tried.is_empty());
-        let as_expected = tried.iter().all(|t| t.outcome == outcome);
-        assert!(as_expected, "{kept:?} {values:?}: {tried:?}");
-        if outcome == TrialOutcome::Passed {
-            let ppt = tried.iter().find(|t| t.knob == id(REAL_PPT)).unwrap();
-            assert_eq!(measured(ppt).slowdown_pct, -6);
+        let trials = judged(&scene).await;
+        assert_eq!(trials.len(), values.len(), "{case}: {trials:?}");
+        let as_expected = trials.iter().all(|t| t.outcome == outcome);
+        assert!(as_expected, "{case}: {trials:?}");
+        if outcome == Passed {
+            let ppt = trials.iter().find(|t| t.knob == id(REAL_PPT)).unwrap();
+            assert_eq!(measured(ppt).slowdown_pct, -6, "{case}");
         }
     }
 }

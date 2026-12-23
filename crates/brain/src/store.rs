@@ -488,15 +488,18 @@ pub struct SpeedState {
 pub struct SpeedReference {
     /// `None` where the boot cannot be told; it is then used once, at once.
     pub boot: Option<String>,
-    /// The factory value of every CPU and cooling knob offered then.
+    /// The factory value of every CPU knob offered then.
     pub factory: BTreeMap<KnobId, i32>,
+    /// The value of every cooling knob offered then that it ran with.
+    #[serde(default)]
+    pub cooling: BTreeMap<KnobId, i32>,
     pub duration_s: u64,
     pub all_core: f64,
     pub single_core: f64,
 }
 
 /// A measurement of the reference: a candidate of the program's own with
-/// every CPU and cooling knob at factory. It is no trial.
+/// every CPU knob at factory and no cooling one slower. It is no trial.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceRun {
     pub candidate_id: String,
@@ -1490,6 +1493,7 @@ mod tests {
                 reference: Some(SpeedReference {
                     boot: Some("boot-1".into()),
                     factory: BTreeMap::from([(knob(0), 0)]),
+                    cooling: BTreeMap::from([(knob(1), 150)]),
                     duration_s: 300,
                     all_core: 1234.5678901234567,
                     single_core: 0.1 + 0.2,

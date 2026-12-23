@@ -131,6 +131,7 @@ pub fn known_reference() -> SpeedReference {
     SpeedReference {
         boot: Some("boot-0".into()),
         factory: real_specs().into_iter().map(|(s, f)| (s.id, f)).collect(),
+        cooling: BTreeMap::new(),
         duration_s: 60,
         all_core: ppt_speed_pct(REAL_PPT_FACTORY),
         single_core: ppt_speed_pct(REAL_PPT_FACTORY),
@@ -140,8 +141,10 @@ pub fn known_reference() -> SpeedReference {
 /// [`known_reference`] of the computer of `hwd`, which may have a fan.
 pub async fn known_reference_of(hwd: &RealHwd) -> SpeedReference {
     let mut reference = known_reference();
-    if (hwd.hwd.lock().await.knobs().iter()).any(|k| k.spec.id == kid(FAN)) {
-        reference.factory.insert(kid(FAN), FAN_FACTORY);
+    let knobs = hwd.hwd.lock().await.knobs();
+    if let Some(fan) = knobs.iter().find(|k| k.spec.id == kid(FAN)) {
+        // A slow one is put to factory for it.
+        reference.cooling.insert(kid(FAN), fan.lkg.max(FAN_FACTORY));
     }
     reference
 }
