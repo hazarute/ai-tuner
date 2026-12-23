@@ -1,6 +1,7 @@
 //! What ends an attempt of the slot's limit trial from outside, what may
 //! leave the slot, and what happens to the trials beside it.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,12 +9,14 @@ use aituner_ai::{
     AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, Rejected, TrialOutcome,
 };
 use aituner_brain::{Clock, Command, HistoryStore, Interrupt, PendingTrial};
+use aituner_platform::Activity;
 use aituner_schema::{ApiError, EventKind, Goal, RevertReason, TestMode, WaitReason};
 
 use crate::executor::good_model;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::support::{REAL_PPT, REAL_TDC, RunFault};
+use crate::usage::{FakeUse, Reading};
 
 /// Every reason the model was asked with about `knob` at `value`.
 fn told(scene: &Scene, knob: &str, value: i32) -> Vec<RejectReason> {
@@ -1040,6 +1043,212 @@ async fn a_new_start_tries_a_trial_that_could_not_be_run_again() {
     .await;
     wait_for(|| scene.applies() > 3).await;
     h.close().await;
+}
+
+// A refusal that lasts and hits the limit trial alone.
+
+/// A model that proposes `answers` in turn and nothing after them, a waiting
+/// `PPT 900` and, beside it, a put-off trial of a core for the idle test.
+/// Every apply of a limit trial is refused before any write.
+async fn refused_beside_a_put_off_trial(answers: Vec<String>) -> (Scene, Arc<AtomicUsize>) {
+    let co0 = co(0);
+    let knobs = [REAL_PPT, co0.as_str()];
+    let mut scene = Scene::new(TestMode::NormalUse, &knobs, answers).await;
+    // A core kept at -5, so that -3 is on the way back and may be tried while
+    // the computer is in use.
+    keep_real_step(&scene.hwd, &[(&co0, -5)]).await;
+    scene.cpu_use = Some(FakeUse::new(&scene.env.clock, |_| Reading::Idle));
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    let mut put_off = co_trial(TestMode::NormalUse, &[(&co0, -3)]);
+    put_off.base = [(id(&co0), -5)].into();
+    put_off.lacking_cores = Some(vec![0]);
+    put_off.lacking_whole = Some(false);
+    session.deferred_trial = Some(put_off);
+    scene.save(&session);
+    let refused = refuse_limit_applies(&scene);
+    (scene, refused)
+}
+
+/// Every apply of a limit trial, and of no other, is refused before any
+/// write. The count of those refused is returned.
+fn refuse_limit_applies(scene: &Scene) -> Arc<AtomicUsize> {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let (client, db) = (Arc::downgrade(&scene.client), scene.env.db.clone());
+    let count = refused.clone();
+    scene.client.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            let store = HistoryStore::open(&db).unwrap();
+            let session = store.load_session().unwrap().unwrap();
+            if session.trial.is_some_and(|t| t.limit_trial) {
+                count.fetch_add(1, Ordering::SeqCst);
+                client.set_refusing("apply_candidate", not_yet());
+            } else {
+                client.set_refusing_none("apply_candidate");
+            }
+        }),
+    );
+    refused
+}
+
+async fn absences(scene: &Scene, h: &crate::support::ExecHarness, count: u32) {
+    for _ in 0..count {
+        scene.away();
+        pass_time(h, 2 * HOUR).await;
+        scene.back();
+        pass_time(h, HOUR).await;
+    }
+}
+
+fn error_consults(scene: &Scene) -> usize {
+    scene
+        .env
+        .consults()
+        .iter()
+        .filter(|c| c.reasons.contains(&ConsultReason::ErrorEvent))
+        .count()
+}
+
+/// The user comes back as soon as a load of the put-off trial has begun,
+/// until `cut` is cleared.
+fn cut_every_idle_test(scene: &Scene) -> Arc<AtomicBool> {
+    let cut = Arc::new(AtomicBool::new(true));
+    let (user, on) = (scene.user.clone(), cut.clone());
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        (run.load && on.load(Ordering::SeqCst)).then(|| {
+            user.set(Activity::Active);
+            RunFault::Cut(Interrupt::UserReturned)
+        })
+    }));
+    cut
+}
+
+/// What the model is asked and answers over ten absences: the same value
+/// every time, which keeps the trial.
+fn the_same_again() -> Vec<String> {
+    vec![propose(&[(REAL_PPT, 900)]); 40]
+}
+
+#[tokio::test]
+async fn a_lasting_refusal_is_not_asked_about_again_while_another_trial_is_put_off() {
+    let (scene, refused) = refused_beside_a_put_off_trial(the_same_again()).await;
+    let cut = cut_every_idle_test(&scene);
+    let h = scene.spawn();
+    absences(&scene, &h, 10).await;
+    assert_eq!(error_consults(&scene), 2);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+    let limit = refused.load(Ordering::SeqCst);
+    assert!((10..=13).contains(&limit), "{limit}");
+    // The other trial's idle test did run beside it, and was cut.
+    let put_off = scene.outcomes(&co(0), -3).len();
+    assert!(put_off >= 5, "{put_off}");
+    // Once the daemon takes it, it runs.
+    cut.store(false, Ordering::SeqCst);
+    scene.client.on_call("apply_candidate", Box::new(|| {}));
+    scene.client.set_refusing_none("apply_candidate");
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_lasting_refusal_is_not_asked_about_again_after_another_trial_passes() {
+    let (scene, _) = refused_beside_a_put_off_trial(the_same_again()).await;
+    let h = scene.spawn();
+    absences(&scene, &h, 10).await;
+    h.close().await;
+    assert!(scene.passed(&co(0), -3), "{:?}", scene.env.trials());
+    assert_eq!(error_consults(&scene), 2);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+}
+
+#[tokio::test]
+async fn another_value_in_the_refused_ones_place_is_asked_about_anew() {
+    let nothing = decision_json(&[], &[], "wait");
+    let answers = vec![
+        propose(&[(REAL_PPT, 900)]),
+        nothing,
+        propose(&[(REAL_PPT, 950)]),
+    ];
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], answers).await;
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    refuse_applies(&scene, not_yet(), None);
+    absences(&scene, &h, 5).await;
+    h.close().await;
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 950)]));
+    assert_eq!(error_consults(&scene), 4);
+}
+
+#[tokio::test]
+async fn restarts_of_the_brain_do_not_ask_about_a_lasting_refusal_again() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    refuse_applies(&scene, not_yet(), None);
+    absences(&scene, &h, 3).await;
+    h.close().await;
+    for _ in 0..3 {
+        scene.back();
+        let h = scene.spawn();
+        absences(&scene, &h, 2).await;
+        h.close().await;
+    }
+    assert_eq!(error_consults(&scene), 2);
+    assert!(scene.applies() >= 9, "{}", scene.applies());
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+}
+
+#[tokio::test]
+async fn a_start_by_the_user_lets_the_refused_trial_ask_again() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    refuse_applies(&scene, not_yet(), None);
+    absences(&scene, &h, 3).await;
+    assert_eq!(error_consults(&scene), 2);
+    h.send(Command::Stop).await;
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    absences(&scene, &h, 3).await;
+    h.close().await;
+    assert_eq!(error_consults(&scene), 4);
+}
+
+// What a trial starts from.
+
+#[tokio::test]
+async fn a_parked_trial_is_judged_from_what_is_kept_when_it_runs() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [co0.as_str(), co1.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    // Decided while -8 was kept; the cores have been put back to 0 since.
+    let mut parked = co_trial(TestMode::IdleOnly, &[(&co0, -5), (&co1, -5)]);
+    parked.base = [(id(&co0), -8), (id(&co1), -8)].into();
+    session.trial = Some(parked);
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    scene.bench.fault_at(
+        0,
+        RunFault::Mismatch {
+            count: 1,
+            cpus: Vec::new(),
+        },
+    );
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(scene.applies(), 0);
+    scene.client.show_hidden_knob();
+    scene.away();
+    wait_for(|| !scene.outcomes(&co0, -5).is_empty()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::ComputeMismatch]);
+    let failures = scene.env.store().failure_points().unwrap();
+    assert_eq!(failures.get(&id(&co0)), Some(&vec![-5]));
 }
 
 // A plan revision next to a take-back.

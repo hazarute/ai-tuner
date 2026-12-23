@@ -105,6 +105,9 @@ impl Executor {
             .is_some_and(|s| goal_changed || s.test_mode != test_mode || s.factory_reset_seen);
         let mut session = previous.unwrap_or_else(|| Session::new(goal, test_mode));
         session.user_stopped = false;
+        for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
+            trial.broken_attempts = 0;
+        }
         session.invalid_answers = 0;
         session.rejected_only_consults = 0;
         session.revision_only_consults = 0;

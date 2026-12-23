@@ -297,6 +297,7 @@ pub(crate) fn make_trial_session(
         limit_factory: BTreeMap::new(),
         max_slowdown_pct: None,
         retests_co: false,
+        broken_attempts: 0,
     });
     session
 }
@@ -1769,6 +1770,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         limit_factory: BTreeMap::new(),
         max_slowdown_pct: None,
         retests_co: false,
+        broken_attempts: 0,
     });
     store.save_session(&s).unwrap();
 
@@ -1778,10 +1780,21 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
     ))));
     let provider = Arc::new(FakeProvider::responder(finish_all_model));
     let (tx, _) = watch::channel(empty_status());
+    // The base is brought up to date as the trial is applied: what it was
+    // while the trial ran is noted.
+    let mut bench = ScriptedBench::new(vec![]);
+    let ran_from = Arc::new(Mutex::new(None));
+    let (noted, at) = (ran_from.clone(), db.clone());
+    bench.on_run(Box::new(move |_| {
+        let store = HistoryStore::open(&at).unwrap();
+        if let Some(trial) = store.load_session().unwrap().unwrap().trial {
+            noted.lock().unwrap().get_or_insert(trial.base);
+        }
+    }));
     let exec = Executor::new(ExecutorParts {
         hwd: client,
         providers: provider_source(provider),
-        bench: Box::new(ScriptedBench::new(vec![])),
+        bench: Box::new(bench),
         store: HistoryStore::open(&db).unwrap(),
         clock: clock.clone(),
         gate: None,
@@ -1792,13 +1805,10 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         cpu_use: None,
     });
     let mut h = spawn_executor(exec, clock);
-    until(&mut h, |_| {
-        store.load_session().unwrap().unwrap().trial.is_some()
-    })
-    .await;
+    until(&mut h, |_| ran_from.lock().unwrap().is_some()).await;
     // Simulator kept lkg = 0 (lower than old base = 25), and updated base to 0.
-    let restarted = store.load_session().unwrap().unwrap().trial.unwrap();
-    assert_eq!(restarted.base.get(&id("cpu.boost_override_mhz")), Some(&0));
+    let base = ran_from.lock().unwrap().clone().unwrap();
+    assert_eq!(base.get(&id("cpu.boost_override_mhz")), Some(&0));
     h.close().await;
 }
 
@@ -1840,16 +1850,25 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
         limit_factory: BTreeMap::new(),
         max_slowdown_pct: None,
         retests_co: false,
+        broken_attempts: 0,
     });
     env.store().save_session(&s).unwrap();
 
-    let mut h = env.spawn(
-        Arc::new(SocketHwdClient::new(&hwd.socket)),
-        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
-    );
-    until(&mut h, |_| env.session().trial.is_some()).await;
-    let restarted = env.session().trial.unwrap();
-    assert_eq!(restarted.base.get(&id(REAL_PPT)), Some(&90));
+    // The base is brought up to date as the trial is applied: what it was
+    // while the trial ran is noted.
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    let ran_from = Arc::new(Mutex::new(None));
+    let (noted, db) = (ran_from.clone(), env.db.clone());
+    bench.on_run(Box::new(move |_, _| {
+        let store = HistoryStore::open(&db).unwrap();
+        if let Some(trial) = store.load_session().unwrap().unwrap().trial {
+            noted.lock().unwrap().get_or_insert(trial.base);
+        }
+    }));
+    let mut h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
+    until(&mut h, |_| ran_from.lock().unwrap().is_some()).await;
+    let base = ran_from.lock().unwrap().clone().unwrap();
+    assert_eq!(base.get(&id(REAL_PPT)), Some(&90));
     h.close().await;
 }
 

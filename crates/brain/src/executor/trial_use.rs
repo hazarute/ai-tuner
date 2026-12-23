@@ -590,7 +590,6 @@ impl Executor {
             self.publish(Stage::Testing, None);
             return Ok(());
         }
-        trial.base = base_of(&trial, &knobs, self.real_hardware);
         trial.idle_test = idle_test;
         // One that waits for a knob is taken up again after this one.
         if let Some(parked) = session.trial.replace(trial) {
@@ -846,6 +845,7 @@ mod tests {
             limit_factory: std::collections::BTreeMap::new(),
             max_slowdown_pct: None,
             retests_co: false,
+            broken_attempts: 0,
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

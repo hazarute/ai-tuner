@@ -21,6 +21,7 @@ use super::model::{Blocked, Hold};
 use super::plan::IdleWait;
 use super::reconcile::Reconciled;
 use super::slot::Start;
+use super::trial_use::base_of;
 use super::{
     Executor, GPU_POWER_LIMIT, MachineCrashed, add_reason, blameable_kept, brake_refusal,
     is_brake_reason, is_ceiling, is_limit_trial,
@@ -877,6 +878,8 @@ impl Executor {
         };
         runs.extend(retest);
         let mut trial = PendingTrial {
+            // What is kept may have moved since the trial was decided.
+            base: base_of(&trial, &knobs, self.real_hardware),
             applied_ms: Some(applied_ms),
             applied_boot: self.bench.boot_id(),
             limit_trial,
@@ -1351,11 +1354,18 @@ impl Executor {
     /// Ends a trial that could not be carried out. What keeps one from
     /// running may keep the next one too, so after a few in a row the model
     /// is no longer asked at once.
+    /// A limit trial is kept, and counts its own attempts.
     pub(super) fn break_trial(&mut self, reason: ConsultReason) {
-        self.broken_trials = self.broken_trials.saturating_add(1);
         if self.running_limit_trial() {
-            self.break_limit_trial(reason, self.broken_trials >= MAX_BROKEN_TRIALS);
-        } else if self.broken_trials < MAX_BROKEN_TRIALS {
+            let mut for_good = false;
+            if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+                trial.broken_attempts = trial.broken_attempts.saturating_add(1);
+                for_good = trial.broken_attempts >= MAX_BROKEN_TRIALS;
+            }
+            return self.break_limit_trial(reason, for_good);
+        }
+        self.broken_trials = self.broken_trials.saturating_add(1);
+        if self.broken_trials < MAX_BROKEN_TRIALS {
             self.end_trial(reason);
         } else if let Some(session) = &mut self.session {
             session.take_trial();
@@ -1443,6 +1453,7 @@ mod tests {
             limit_factory: std::collections::BTreeMap::new(),
             max_slowdown_pct: None,
             retests_co: false,
+            broken_attempts: 0,
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();

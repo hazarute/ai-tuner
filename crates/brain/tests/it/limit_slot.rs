@@ -13,7 +13,7 @@ use aituner_brain::{
     Clock, Command, Executor, ExecutorParts, IdleGate, Interrupt, OwedStepBack, PaceSetting,
     PendingTrial, Session, SocketHwdClient,
 };
-use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_platform::{Activity, CpuUsage, KernelError, KernelErrorKind};
 use aituner_schema::{EventKind, Goal, KnobChange, KnobId, PatternKind, TestMode, WaitReason};
 use tokio::sync::watch;
 
@@ -63,6 +63,8 @@ pub(crate) struct Scene {
     /// Whether the brain can tell when the user is away.
     pub(crate) gate: bool,
     pub(crate) mode: TestMode,
+    /// What tells the use of the cores, where the computer can.
+    pub(crate) cpu_use: Option<Arc<dyn CpuUsage>>,
 }
 
 impl Scene {
@@ -104,6 +106,7 @@ impl Scene {
             user: Arc::new(FakeActivity::new(Activity::Active)),
             gate: true,
             mode,
+            cpu_use: None,
         };
         let mut session = scene.session(knobs, ALL_CORE).await;
         session.pending_reasons = vec![ConsultReason::PhaseStart];
@@ -143,7 +146,7 @@ impl Scene {
             status: tx,
             cores: cores(),
             pace: Arc::new(PaceSetting::open(self.env.dir.path())),
-            cpu_use: None,
+            cpu_use: self.cpu_use.clone(),
         });
         crate::support::spawn_executor(exec, self.env.clock.clone())
     }

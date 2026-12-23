@@ -536,6 +536,10 @@ pub struct PendingTrial {
     /// curve-optimizer value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retests_co: bool,
+    /// How many attempts of this limit trial could not be carried out. They
+    /// are its own: no other trial's verdict says anything about them.
+    #[serde(default)]
+    pub broken_attempts: u32,
 }
 
 /// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
@@ -1277,6 +1281,7 @@ mod tests {
                 limit_factory: BTreeMap::new(),
                 max_slowdown_pct: None,
                 retests_co: false,
+                broken_attempts: 0,
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1298,6 +1303,7 @@ mod tests {
                 limit_factory: BTreeMap::new(),
                 max_slowdown_pct: None,
                 retests_co: false,
+                broken_attempts: 0,
             }),
             load_trial: None,
             limit_attempt_after: None,

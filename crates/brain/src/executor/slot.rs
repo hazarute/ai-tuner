@@ -8,7 +8,6 @@ use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitR
 
 use super::model::Blocked;
 use super::slot_ends::is_unsorted_limit_trial;
-use super::trial_use::base_of;
 use super::{Executor, add_reason, brake_refusal, has_urgent_reason, is_ceiling, is_limit_trial};
 use crate::store::{PendingTrial, Session};
 
@@ -242,12 +241,7 @@ impl Executor {
                     })
             })
         {
-            let mut trial = session.held_trials.remove(at);
-            // What is kept may have moved while it was set aside.
-            if let Some(knobs) = knobs {
-                trial.base = base_of(&trial, knobs, real);
-            }
-            session.trial = Some(trial);
+            session.trial = Some(session.held_trials.remove(at));
         }
     }
 
@@ -295,21 +289,17 @@ impl Executor {
         if self.inbox.is_pending() {
             return true;
         }
-        self.take_out_of_slot(&knobs);
+        self.take_out_of_slot();
         self.publish(Stage::Testing, None);
         true
     }
 
-    /// Makes the waiting trial the pending one, from what is kept now.
-    fn take_out_of_slot(&mut self, knobs: &[KnobState]) {
+    /// Makes the waiting trial the pending one.
+    fn take_out_of_slot(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
-        let Some(mut trial) = session.load_trial.take() else {
-            return;
-        };
-        trial.base = base_of(&trial, knobs, self.real_hardware);
-        let Some(session) = &mut self.session else {
+        let Some(trial) = session.load_trial.take() else {
             return;
         };
         if let Some(mut other) = session.take_trial() {

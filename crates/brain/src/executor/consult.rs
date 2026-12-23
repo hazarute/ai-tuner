@@ -460,6 +460,7 @@ impl Executor {
                 limit_factory: BTreeMap::new(),
                 max_slowdown_pct: decision.max_slowdown_pct,
                 retests_co: false,
+                broken_attempts: 0,
             };
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {
