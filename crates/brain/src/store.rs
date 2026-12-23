@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{
-    ConsultReason, EventBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
+    ConsultReason, EventBrief, KernelErrorBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
 };
 use aituner_ai::{CallFailure, CallRecord, NotRunReason};
 use aituner_schema::{
@@ -1010,12 +1010,18 @@ impl FinishedRuns {
 const RETEST_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
 const RETEST_HOLD_DOUBLINGS: u32 = 2;
 
-/// What ended a test of the kept values without one of them to blame.
+/// What ended a test of the kept values without one of them to blame. The same
+/// on another physical core, or on one that is not named, is another trouble.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetestTrouble {
-    Logged(KernelErrorKind),
-    ComputeMismatch,
+    Logged {
+        kind: KernelErrorKind,
+        core: Option<usize>,
+    },
+    ComputeMismatch {
+        core: Option<usize>,
+    },
     Overheated,
 }
 
@@ -1033,12 +1039,15 @@ pub struct RetestHold {
     /// The values that were kept then.
     pub state: KnobValues,
     /// What ended it with them so far. Each is news to the model once.
-    pub troubles: Vec<RetestTrouble>,
+    pub known: Vec<RetestTrouble>,
     /// How many times in a row nothing new ended it.
     pub repeats: u32,
     /// The loads that could not be run when they were last tried, by kind and
     /// logical CPU, in the order they were tried.
     pub failed_loads: Vec<(PatternKind, Option<u32>)>,
+    /// Those that worked again after the model was told: that one of them
+    /// cannot be run is news once more.
+    pub mended_loads: Vec<(PatternKind, Option<u32>)>,
 }
 
 impl RetestHold {
@@ -1069,13 +1078,13 @@ impl RetestHold {
 
     /// Notes what ended the test. `true` if that is news to the model.
     pub(crate) fn note(&mut self, troubles: &[RetestTrouble]) -> bool {
-        let before = self.troubles.len();
+        let before = self.known.len();
         for trouble in troubles {
-            if !self.troubles.contains(trouble) {
-                self.troubles.push(trouble.clone());
+            if !self.known.contains(trouble) {
+                self.known.push(trouble.clone());
             }
         }
-        let news = troubles.is_empty() || self.troubles.len() > before;
+        let news = troubles.is_empty() || self.known.len() > before;
         self.repeats = match news {
             true => 0,
             false => self.repeats.saturating_add(1),
@@ -1083,15 +1092,30 @@ impl RetestHold {
         news
     }
 
+    /// Notes that the test cannot be run. `true` if that is news to the model.
+    pub(crate) fn note_not_run(&mut self) -> bool {
+        let failed = &self.failed_loads;
+        let before = self.mended_loads.len();
+        self.mended_loads.retain(|load| !failed.contains(load));
+        let again = self.mended_loads.len() < before;
+        !std::mem::replace(&mut self.told, true) || again
+    }
+
     /// Puts a load that cannot be run behind all others.
     pub(crate) fn load_failed(&mut self, run: &BenchRun) {
-        self.load_works(run);
-        self.failed_loads.push((run.kind, run.cpu));
+        let load = (run.kind, run.cpu);
+        self.failed_loads.retain(|failed| *failed != load);
+        self.failed_loads.push(load);
     }
 
     pub(crate) fn load_works(&mut self, run: &BenchRun) {
-        self.failed_loads
-            .retain(|load| *load != (run.kind, run.cpu));
+        let load = (run.kind, run.cpu);
+        if let Some(at) = self.failed_loads.iter().position(|failed| *failed == load) {
+            self.failed_loads.remove(at);
+            if self.told && !self.mended_loads.contains(&load) {
+                self.mended_loads.push(load);
+            }
+        }
     }
 
     /// The place of `run` among the loads to be made: those that failed last
@@ -1613,6 +1637,32 @@ impl HistoryStore {
                 window.phase_id,
                 serde_json::to_string(window)?
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Adds `errors` to the newest window if that is of phase `phase_id`: they
+    /// were logged after its load.
+    pub fn add_to_last_window(
+        &self,
+        phase_id: &str,
+        errors: &[KernelErrorBrief],
+    ) -> Result<(), StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, phase_id, json FROM windows ORDER BY id DESC LIMIT 1")?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(());
+        };
+        if row.get::<_, String>(1)? != phase_id {
+            return Ok(());
+        }
+        let mut window: WindowSummary = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        window.kernel_errors.extend_from_slice(errors);
+        self.conn.execute(
+            "UPDATE windows SET json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&window)?, row.get::<_, i64>(0)?],
         )?;
         Ok(())
     }
@@ -3474,15 +3524,17 @@ mod tests {
             assert!(!hold.note(&trip));
             assert_eq!(waits(&hold), Some(days));
         }
-        assert!(hold.note(&[RetestTrouble::Overheated, RetestTrouble::ComputeMismatch]));
+        let mismatch = RetestTrouble::ComputeMismatch { core: None };
+        assert!(hold.note(&[RetestTrouble::Overheated, mismatch]));
         assert_eq!(waits(&hold), Some(1));
     }
 
     #[test]
     fn what_was_told_of_a_retest_holds_for_the_values_it_was_seen_with() {
-        // As the previous version stored it.
-        let mut hold: RetestHold =
-            serde_json::from_str(r#"{"since_ms":1000,"told":true}"#).unwrap();
+        // As earlier versions stored it.
+        let troubles = r#""troubles":["compute_mismatch",{"logged":{"kind":"mce"}}]"#;
+        let json = format!(r#"{{"since_ms":1000,"told":true,{troubles}}}"#);
+        let mut hold: RetestHold = serde_json::from_str(&json).unwrap();
         hold.hold_to(&knob_state(&[("cpu.ppt_w", 200)]));
         assert!(hold.told);
         hold.hold_to(&knob_state(&[

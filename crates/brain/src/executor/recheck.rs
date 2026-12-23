@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use aituner_ai::context::KernelErrorBrief;
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::limits::moved_away;
@@ -265,7 +266,7 @@ impl Executor {
             let hold = &mut session.co_recheck_hold;
             hold.since_ms = Some(self.clock.now_unix_ms());
             let news = match &ended {
-                _ if cannot_run => !std::mem::replace(&mut hold.told, true),
+                _ if cannot_run => hold.note_not_run(),
                 _ => {
                     let mut troubles = match &ended {
                         Sweep::Unattributed(troubles) => troubles.clone(),
@@ -575,6 +576,11 @@ impl Executor {
             self.checked_log(began, &errors);
             return Sweep::Clean;
         }
+        if self.real_hardware
+            && let Err(e) = self.store.add_to_last_window(PHASE_ID, &briefs(&errors))
+        {
+            eprintln!("brain: cannot record the errors after a run: {e}");
+        }
         self.take_up_run_errors(&errors, &[], before, began).await
     }
 
@@ -636,18 +642,29 @@ impl Executor {
         };
         // An error seen during the run counts whatever cut the run short.
         if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
-            self.record_window(&seen.window);
             let wrong = self.mismatched_cores(step, &seen);
             // Lines logged since the sweep began, which the mark that follows
             // the errors of this run must not skip.
             let errors = self.logged_with(&seen.kernel_errors).await;
+            let mut window = seen.window.clone();
+            if self.real_hardware {
+                window.kernel_errors = briefs(&errors);
+            }
+            self.record_window(&window);
             let ended = self
                 .take_up_run_errors(&errors, &wrong, before, began)
                 .await;
             return Ok(Err(match ended {
                 // Also where it is not known which core made it.
                 Sweep::Unattributed(mut troubles) if seen.mismatches > 0 => {
-                    troubles.push(RetestTrouble::ComputeMismatch);
+                    let on = |core| RetestTrouble::ComputeMismatch { core };
+                    match wrong.is_empty() {
+                        true => troubles.push(on(None)),
+                        false => {
+                            let cores = wrong.iter().map(|&core| usize::try_from(core).ok());
+                            troubles.extend(cores.map(on));
+                        }
+                    }
                     Sweep::Unattributed(troubles)
                 }
                 ended => ended,
@@ -745,7 +762,12 @@ impl Executor {
         if self.owed_step_backs() > owed_before {
             return Sweep::SteppedBack;
         }
-        let logged = errors.iter().map(|e| RetestTrouble::Logged(e.kind.clone()));
+        let logged = errors.iter().map(|e| RetestTrouble::Logged {
+            kind: e.kind.clone(),
+            core: e
+                .cpu
+                .and_then(|cpu| self.cpus_to_cores(&[cpu]).first().copied()),
+        });
         Sweep::Unattributed(logged.collect())
     }
 
@@ -801,6 +823,15 @@ impl Executor {
         let now = self.hwd.knobs().await?;
         Ok(kept_values(before) == kept_values(&now) && on_hardware(&now))
     }
+}
+
+/// `errors` as a window shows them.
+fn briefs(errors: &[KernelError]) -> Vec<KernelErrorBrief> {
+    let brief = |e: &KernelError| KernelErrorBrief {
+        kind: e.kind.clone(),
+        cpu: e.cpu,
+    };
+    errors.iter().map(brief).collect()
 }
 
 /// `whole` in pieces of `piece`, the last one shorter where it does not divide.

@@ -16,6 +16,7 @@ use aituner_schema::{
     ConsultPace, Event, EventKind, Goal, PatternKind, RISK_TEXT_VERSION, TestMode,
 };
 
+use crate::chains::monitoring;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::support::{
@@ -1111,6 +1112,119 @@ async fn the_same_trouble_with_other_kept_values_is_news() {
     keep_real_step(&scene.hwd, &[(co(7).as_str(), -3)]).await;
     hours(&scene, 120).await;
     assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 2);
+}
+
+/// Cores 0 and 1 are tuned, and each load of all cores in the re-test has the
+/// fault that `fault` makes of its number.
+async fn faults_beside_the_tuned(
+    fault: impl Fn(usize, u64) -> RunFault + Send + 'static,
+) -> (Scene, Arc<Mutex<usize>>) {
+    let scene = monitoring(&[(0, -5), (1, -5)], |s| s.co_recheck = true).await;
+    let clock = scene.env.clock.clone();
+    let count = Arc::new(Mutex::new(0));
+    let hits = count.clone();
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        (run.phase_id == "co_recheck" && run.cpu.is_none()).then(|| {
+            let mut hits = hits.lock().unwrap();
+            *hits += 1;
+            fault(*hits - 1, clock.now_unix_ms())
+        })
+    }));
+    (scene, count)
+}
+
+/// An error on another core is another error, for a model that asks for no
+/// next consultation too. The second logical CPU of a core is no other core.
+#[tokio::test]
+async fn the_same_trouble_on_another_core_is_news() {
+    let checked = |cpu, at| RunFault::Kernel(KernelError { cpu, ..mce(at) });
+    let wrong = |cpu: Option<u32>, _| RunFault::Mismatch {
+        count: 1,
+        cpus: cpu.into_iter().collect(),
+    };
+    type Fault = fn(Option<u32>, u64) -> RunFault;
+    let faults: [(&str, Fault); 2] = [("machine check", checked), ("wrong result", wrong)];
+    for (name, fault) in faults {
+        for (cpus, told) in [
+            ([Some(5); 6], 1),
+            ([Some(5), Some(13), Some(5), Some(13), Some(5), Some(5)], 1),
+            ([Some(5), Some(6), Some(5), Some(7), Some(6), Some(7)], 3),
+            ([None, Some(5), None, Some(5), None, Some(5)], 2),
+        ] {
+            let (scene, hits) =
+                faults_beside_the_tuned(move |hit, at| fault(cpus[hit % 6], at)).await;
+            hours(&scene, 14 * 24).await;
+            let case = format!("{name} on {cpus:?}");
+            assert_eq!(
+                times_told(&scene, ConsultReason::ErrorEvent),
+                told,
+                "{case}"
+            );
+            let hits = *hits.lock().unwrap();
+            assert!((4..=20).contains(&hits), "{case}: {hits}");
+        }
+    }
+}
+
+/// An error that is logged between two loads, or after the last, is shown
+/// with the load before it or the one that found it, also as it comes back.
+#[tokio::test]
+async fn an_error_between_two_loads_of_the_retest_is_on_record() {
+    let scene = monitoring(&[(0, -5), (1, -5)], |s| s.co_recheck = true).await;
+    let loaded = Arc::new(Mutex::new(false));
+    let (began, bench) = (loaded.clone(), scene.bench.clone());
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        *began.lock().unwrap() |= run.phase_id == "co_recheck" && run.cpu.is_none();
+        None
+    }));
+    // The daemon is asked between two loads and after the last.
+    let clock = scene.env.clock.clone();
+    let logged = Arc::new(Mutex::new(0));
+    let count = logged.clone();
+    let log = move || {
+        if std::mem::take(&mut *loaded.lock().unwrap()) {
+            *count.lock().unwrap() += 1;
+            bench.push_error(mce(clock.now_unix_ms()));
+        }
+    };
+    scene.client.on_call("knobs", Box::new(log));
+    hours(&scene, 10 * 24).await;
+    assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 1);
+    let logged = *logged.lock().unwrap();
+    assert!(logged >= 3, "{logged}");
+    let windows = scene.env.store().windows_since(0, 10_000).unwrap();
+    let shown = windows.iter().filter(|w| !w.kernel_errors.is_empty());
+    assert_eq!(shown.count(), logged);
+}
+
+/// A load that could not be run, was told, and worked is news when it fails
+/// again.
+#[tokio::test]
+async fn a_load_that_worked_since_it_was_told_is_told_again() {
+    let mut scene = due_retest().await;
+    let bad = Arc::new(Mutex::new(vec![3, 4]));
+    let cpus = bad.clone();
+    hourly_with(&mut scene, NINE_MINUTES, move |_, run, _| {
+        let hit = run.phase_id == "co_recheck"
+            && run
+                .cpu
+                .is_some_and(|cpu| cpus.lock().unwrap().contains(&cpu));
+        hit.then(|| RunFault::Error("no load".into()))
+    });
+    let told = |scene: &Scene| times_told(scene, ConsultReason::ErrorEvent);
+    hours(&scene, 48).await;
+    assert_eq!(told(&scene), 1);
+    // The other one goes on failing, which the model knows.
+    *bad.lock().unwrap() = vec![4];
+    hours(&scene, 48).await;
+    assert_eq!(told(&scene), 1);
+    // An error has every load made again.
+    *bad.lock().unwrap() = vec![3, 4];
+    let at = scene.env.clock.now_unix_ms() + 1;
+    scene.bench.push_error(mce(at));
+    hours(&scene, 96).await;
+    assert_eq!(told(&scene), 2);
+    assert!(scene.env.session().co_recheck);
 }
 
 /// Loads that never work leave the others to be made, however often the brain
