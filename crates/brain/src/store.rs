@@ -3594,8 +3594,11 @@ mod tests {
             ("gpu.power_limit_w", 250),
         ]));
         assert!(hold.told);
+        hold.deaths = 2;
         hold.hold_to(&knob_state(&[("cpu.ppt_w", 190)]));
         assert!(!hold.told && hold.since_ms == Some(1000));
+        // What ends the program may do so under other values too.
+        assert_eq!(hold.deaths, 2);
     }
 
     fn a_run(cpu: u32) -> BenchRun {

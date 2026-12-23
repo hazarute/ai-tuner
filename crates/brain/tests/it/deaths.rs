@@ -332,9 +332,13 @@ async fn an_orderly_end_before_the_daemon_answered_is_not_counted() {
 /// Nor is a crash of the computer, which is told by the daemon.
 #[tokio::test]
 async fn a_crash_of_the_computer_in_a_load_is_not_counted() {
-    for unknown in [false, true] {
+    // Also where the daemon was shut down before, and logged no crash.
+    for (unknown, orderly) in [(false, false), (true, false), (false, true)] {
         let scene = due_retest().await;
         let scene = life(scene, Ends::Brain, |_| true).await.0;
+        if orderly {
+            scene.hwd.hwd.lock().await.shutdown();
+        }
         let boot = if unknown { "boot-0" } else { "boot-1" };
         let scene = starts_again(scene, boot, !unknown).await;
         if unknown {
