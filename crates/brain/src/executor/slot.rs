@@ -378,7 +378,9 @@ impl Executor {
     /// run, what it waits for and what runs it. `None` where none waits, or a
     /// knob of it is missing, which the status names.
     pub(super) fn limit_trial_note(&self) -> Option<String> {
-        let start = self.waiting_start()?;
+        let Some(start) = self.waiting_start() else {
+            return self.unmeasured_note();
+        };
         if start == Start::MissingKnob {
             return None;
         }

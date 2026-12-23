@@ -320,6 +320,7 @@ async fn a_model_that_looks_for_a_value_the_service_takes_gets_there() {
     for mode in BOTH_MODES {
         let answers = [900, 950, 900, 950, 900, 800].map(|v| propose(&[(REAL_PPT, v)]));
         let scene = Scene::new(mode, &[REAL_PPT], answers.to_vec()).await;
+        scene.bench.never_slower();
         let (client, db) = (Arc::downgrade(&scene.client), scene.env.db.clone());
         scene.client.on_call(
             "apply_candidate",

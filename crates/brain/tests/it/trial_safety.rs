@@ -395,7 +395,9 @@ async fn passed_limit_trial_stores_the_kept_values() {
     ));
     s.trial = Some(pending(&[(REAL_PPT, 90)], &[(REAL_PPT, 1000)]));
     env.store().save_session(&s).unwrap();
-    let h = spawn_without_gate(&env, client(&hwd), bench(&hwd, &env));
+    let bench = bench(&hwd, &env);
+    bench.never_slower();
+    let h = spawn_without_gate(&env, client(&hwd), bench);
     test_the_waiting_trial_now(&env, &h).await;
     wait_for(|| env.session().co_recheck).await;
     h.close().await;
@@ -1967,6 +1969,7 @@ async fn a_passed_limit_trial_makes_every_core_due_again() {
     s.trial = Some(pending(&[(REAL_PPT, 80)], &[(REAL_PPT, 90)]));
     env.store().save_session(&s).unwrap();
     let bench = bench(&hwd, &env);
+    bench.never_slower();
     // Every core is offered (an apply is refused while the brain sees fewer
     // knobs than the daemon has), and without an idle gate the test of the
     // kept values waits, so what became due can be read.

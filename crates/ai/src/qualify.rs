@@ -341,6 +341,10 @@ fn why(reason: &RejectReason) -> String {
             "the value could not be written to the hardware or read back; it was not tested"
                 .to_string()
         }
+        RejectReason::SpeedNotMeasured => {
+            "the speed could not be measured in a way that makes sense, three times in a row; the value was not judged"
+                .to_string()
+        }
         RejectReason::AnotherPhase => {
             "while monitoring a trial runs the tests of one phase, and this knob is not in it; propose it on its own"
                 .to_string()

@@ -856,7 +856,12 @@ impl Executor {
         if !self.clear_to_apply().await {
             return Ok(());
         }
-        if slot && self.take_reference(&knobs).is_none() {
+        let reference = if slot {
+            self.take_reference(&knobs)
+        } else {
+            None
+        };
+        if slot && reference.is_none() {
             let token = hold.as_ref().map(IdleHold::cancel_token);
             return self
                 .measure_reference(&knobs, &token.unwrap_or_default())
@@ -914,13 +919,15 @@ impl Executor {
             .unwrap_or_default();
         // The highest clock a single core reached in these runs.
         let mut reached = None;
-        if slot {
+        let mut measured = None;
+        if let Some(reference) = &reference {
             let on = Attempt {
                 trial: &trial,
                 knobs: &knobs,
                 applied_ms,
             };
-            if !self.measure_candidate(on, &token).await? {
+            measured = self.measure_candidate(on, &token, reference).await?;
+            if measured.is_none() {
                 return Ok(());
             }
         }
@@ -998,7 +1005,7 @@ impl Executor {
         {
             return Ok(());
         }
-        self.keep(trial, &knobs, reached).await;
+        self.keep(trial, &knobs, reached, measured.as_ref()).await;
         Ok(())
     }
 
@@ -1101,8 +1108,9 @@ impl Executor {
         })
     }
 
-    /// One run on the candidate. `false` means the trial does not go on, and
-    /// what the run showed has been dealt with.
+    /// One run on the candidate; `reached` is raised to the clock it got to.
+    /// `false` means the trial does not go on, and what the run showed has
+    /// been dealt with.
     pub(super) async fn run_pattern(
         &mut self,
         on: Attempt<'_>,
@@ -1111,6 +1119,25 @@ impl Executor {
         reached: &mut Option<i32>,
         waiting_for_use: bool,
     ) -> Result<bool, MachineCrashed> {
+        let seen = self
+            .run_on_candidate(on, run, token, waiting_for_use)
+            .await?;
+        let Some(window) = seen else {
+            return Ok(false);
+        };
+        *reached = (*reached).max(reached_mhz(&window, &self.cores));
+        Ok(true)
+    }
+
+    /// [`Executor::run_pattern`], returning what the run showed; `None` where
+    /// the trial does not go on.
+    pub(super) async fn run_on_candidate(
+        &mut self,
+        on: Attempt<'_>,
+        run: &BenchRun,
+        token: &CancelToken,
+        waiting_for_use: bool,
+    ) -> Result<Option<WindowSummary>, MachineCrashed> {
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
         let co_cores = co_cores_of(&on.trial.changes);
@@ -1129,7 +1156,7 @@ impl Executor {
             && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
         {
             self.condemn(on.trial, on.knobs, seen, began);
-            return Ok(false);
+            return Ok(None);
         }
         if interrupted == Some(Interrupt::UserReturned) {
             if self.is_idle_test() {
@@ -1137,17 +1164,17 @@ impl Executor {
             } else {
                 self.interrupt_trial(on).await;
             }
-            return Ok(false);
+            return Ok(None);
         }
         // The command takes the candidate back.
         if self.inbox.stop_requested() {
             self.give_way(on).await;
-            return Ok(false);
+            return Ok(None);
         }
         match result {
             Ok(seen) => {
-                *reached = (*reached).max(reached_mhz(&seen.window, &self.cores));
-                Ok(self.judge(on, seen).await)
+                let window = seen.window.clone();
+                Ok(self.judge(on, seen).await.then_some(window))
             }
             // Says nothing about the values.
             Err(e) => {
@@ -1155,7 +1182,7 @@ impl Executor {
                 if self.clear_of_errors(on).await {
                     self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LoadFailed);
                 }
-                Ok(false)
+                Ok(None)
             }
         }
     }

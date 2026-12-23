@@ -473,6 +473,13 @@ pub struct SpeedState {
     pub factory_failures: Vec<TrialOutcome>,
     /// Why limit trials are stopped, where it was not over their values.
     pub stop: Option<SpeedStop>,
+    /// Measurements in a row that were no verdict on the waiting trial.
+    pub unclear: u32,
+    /// Limit trials since the user started that ended untested because of
+    /// that; the second one stops limit trials.
+    pub unmeasured_trials: u32,
+    /// The status tells of the last of them, until another limit trial waits.
+    pub tell_unmeasured: bool,
 }
 
 /// The speed at factory values. Raw readings: they hold for one boot, the
@@ -517,6 +524,8 @@ pub enum SpeedStop {
     FactoryCrash,
     /// It failed twice at factory values, not by a crash each time.
     FactoryFailure,
+    /// The speed could not be measured for two trials.
+    Unmeasured,
 }
 
 /// How far an owed step back moves a kept value toward stability.
@@ -1455,6 +1464,9 @@ mod tests {
                 }),
                 factory_failures: vec![TrialOutcome::Crashed, TrialOutcome::Mce],
                 stop: Some(SpeedStop::FactoryFailure),
+                unclear: 2,
+                unmeasured_trials: 1,
+                tell_unmeasured: true,
             },
             invalid_answers: 2,
             rejected_only_consults: 1,

@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_ai::{
+    ConsultReason, Measured, MetricSummary, NotRunReason, RejectReason, Rejected, TrialOutcome,
+    TrialRecord,
+};
 use aituner_brain::{BenchRun, Command, ExecOutcome, Interrupt, Session};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{ApiError, EventKind, Goal, PatternKind, TestMode};
@@ -815,4 +818,397 @@ async fn an_error_logged_during_the_reference_is_not_the_kept_values() {
     assert_eq!(counted_failures(&scene), [TrialOutcome::Mce]);
     assert_eq!(scene.outcomes(&core, -5), []);
     assert_eq!(scene.lkg(&core).await, -5);
+}
+
+// The verdict.
+
+/// `values` wait on a computer with `goal` that keeps `kept`, and may cost
+/// `accepted` percent if the goal lets the model say so.
+async fn accepting(
+    goal: Goal,
+    kept: &[(&str, i32)],
+    values: &[(&str, i32)],
+    accepted: u32,
+) -> Scene {
+    let env = RealEnv::new(EN, scripted(Vec::new()));
+    let hwd = setup_real_hwd(env.dir.path(), goal).await;
+    if !kept.is_empty() {
+        keep_real_step(&hwd, kept).await;
+    }
+    let knobs: Vec<&str> = values.iter().map(|(knob, _)| *knob).collect();
+    let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
+    save_waiting(&scene, values, |s| {
+        s.goal = goal;
+        s.plan.as_mut().unwrap().goal = goal;
+        s.load_trial.as_mut().unwrap().max_slowdown_pct = Some(accepted);
+    })
+    .await;
+    scene.away();
+    scene
+}
+
+/// Runs until the waiting trial has an outcome and was told of.
+async fn judged(scene: &Scene) -> Vec<TrialRecord> {
+    let h = scene.spawn();
+    wait_for(|| !scene.env.trials().is_empty()).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    scene.env.trials()
+}
+
+fn measured(record: &TrialRecord) -> &Measured {
+    record.measured.as_ref().expect("a measurement")
+}
+
+const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+
+#[tokio::test]
+async fn a_limit_that_costs_too_much_speed_is_taken_back_in_every_goal() {
+    for goal in GOALS {
+        let scene = accepting(goal, &[], &[(REAL_PPT, 65)], 20).await;
+        let loads = note_loads(&scene);
+        let tried = judged(&scene).await;
+        assert_eq!(tried.len(), 1, "{goal:?}");
+        assert_eq!(tried[0].outcome, TrialOutcome::TooSlow, "{goal:?}");
+        let m = measured(&tried[0]);
+        let accepted = if goal == Goal::CoolQuiet { 20 } else { 3 };
+        assert_eq!((m.slowdown_pct, m.accepted_pct), (36, accepted), "{goal:?}");
+        assert_eq!(scene.lkg(REAL_PPT).await, 1000, "{goal:?}");
+        assert_eq!(scene.hwd.cpu.value_of(REAL_PPT), 1000, "{goal:?}");
+        // Found before the patterns of the phase.
+        assert_eq!(runs_at(&loads, 65), MEASURING, "{goal:?}");
+        let said = reasons(&scene);
+        assert_eq!(said[0], [ConsultReason::TrialTooSlow], "{goal:?}");
+        let again = said.iter().skip(1).flatten();
+        assert!(
+            !again.into_iter().any(|r| *r == ConsultReason::TrialTooSlow),
+            "{goal:?}: {said:?}"
+        );
+        assert_eq!(scene.waiting(), None, "{goal:?}");
+        // A low speed is no failure of the computer.
+        let session = scene.env.session();
+        assert_eq!(session.limit_failures, 0);
+        assert!(session.owed_step_backs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_accepted_loss_is_the_edge_and_only_cool_quiet_moves_it() {
+    for (goal, accepted, outcome, used) in [
+        (Goal::CoolQuiet, 20, TrialOutcome::TooSlow, 20),
+        (Goal::CoolQuiet, 21, TrialOutcome::Passed, 21),
+        (Goal::CoolPerformance, 21, TrialOutcome::TooSlow, 3),
+        (Goal::PushLimits, 21, TrialOutcome::TooSlow, 3),
+    ] {
+        let case = format!("{goal:?} {accepted}");
+        let scene = accepting(goal, &[], &[(REAL_PPT, 90)], accepted).await;
+        let tried = judged(&scene).await;
+        assert_eq!(tried.len(), 1, "{case}");
+        assert_eq!(tried[0].outcome, outcome, "{case}");
+        let m = measured(&tried[0]);
+        assert_eq!((m.slowdown_pct, m.accepted_pct), (21, used), "{case}");
+        let kept = if outcome == TrialOutcome::Passed {
+            90
+        } else {
+            1000
+        };
+        assert_eq!(scene.lkg(REAL_PPT).await, kept, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_names_no_loss_accepts_the_least() {
+    let scene = accepting(Goal::CoolQuiet, &[], &[(REAL_PPT, 90)], 0).await;
+    let mut session = scene.env.session();
+    session.load_trial.as_mut().unwrap().max_slowdown_pct = None;
+    scene.save(&session);
+    let tried = judged(&scene).await;
+    assert_eq!(tried[0].outcome, TrialOutcome::TooSlow);
+    assert_eq!(measured(&tried[0]).accepted_pct, 3);
+}
+
+#[tokio::test]
+async fn a_measurement_says_what_it_was_taken_under() {
+    let core = co(3);
+    let kept = [(REAL_TDC, 500), (core.as_str(), -5)];
+    let tried = [(REAL_PPT, 90)];
+    let scene = accepting(Goal::CoolQuiet, &kept, &tried, 30).await;
+    // The counted run on all cores is what the two readings are of.
+    scene.bench.on_window(Box::new(|cpu, window| {
+        let hot = f64::from(cpu.value_of(REAL_PPT));
+        window.metrics = [("cpu.package_w", hot - 0.4), ("cpu.temp_c", 71.6)]
+            .map(|(metric, avg)| MetricSummary {
+                metric: metric.parse().unwrap(),
+                min: avg,
+                avg,
+                max: avg + 5.0,
+                p95: avg,
+            })
+            .to_vec();
+        if window.cpu.is_some() {
+            window.metrics.clear();
+        }
+    }));
+    let tried = judged(&scene).await;
+    let m = measured(&tried[0]);
+    assert_eq!(tried[0].outcome, TrialOutcome::Passed);
+    let limits: Vec<(&str, i32)> = m.limits.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let mut expected = vec![
+        (REAL_BOOST, REAL_BOOST_FACTORY),
+        (REAL_PPT, 90),
+        (REAL_TDC, 500),
+        (REAL_EDC, 1000),
+        (REAL_TEMP, 95),
+    ];
+    expected.sort_unstable();
+    assert_eq!(limits, expected);
+    assert_eq!(m.co.get(&id(&core)), Some(&-5));
+    assert_eq!(m.co.len(), usize::from(REAL_CO_CORES));
+    assert_eq!(m.factory.len(), m.limits.len() + m.co.len());
+    assert_eq!(m.factory.get(&id(REAL_PPT)), Some(&1000));
+    assert_eq!((m.package_w, m.max_temp_c), (Some(90), Some(77)));
+}
+
+#[tokio::test]
+async fn the_slower_of_the_two_runs_decides() {
+    for single in [true, false] {
+        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        scene.bench.on_window(Box::new(move |cpu, window| {
+            let slow = cpu.value_of(REAL_PPT) == 900 && window.cpu.is_some() == single;
+            window.iterations_per_s = if slow { 88.0 } else { 101.0 };
+        }));
+        let tried = judged(&scene).await;
+        assert_eq!(tried[0].outcome, TrialOutcome::TooSlow, "{single}");
+        assert_eq!(measured(&tried[0]).slowdown_pct, 13, "{single}");
+    }
+}
+
+#[tokio::test]
+async fn the_other_values_of_a_slow_trial_are_only_interrupted() {
+    let core = co(0);
+    let values = [(REAL_PPT, 65), (core.as_str(), -5)];
+    let scene = accepting(Goal::CoolQuiet, &[], &values, 20).await;
+    judged(&scene).await;
+    assert_eq!(scene.outcomes(REAL_PPT, 65), [TrialOutcome::TooSlow]);
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Interrupted]);
+    let trials = scene.env.trials();
+    let other = trials.iter().find(|t| t.knob == id(&core)).unwrap();
+    assert_eq!(other.measured, None);
+    assert_eq!(scene.lkg(&core).await, 0);
+}
+
+#[tokio::test]
+async fn a_limit_moved_toward_factory_is_measured_but_never_too_slow() {
+    for (value, slowdown) in [(65, 36), (1000, 0)] {
+        let scene = accepting(Goal::PushLimits, &[(REAL_PPT, 45)], &[(REAL_PPT, value)], 0).await;
+        let tried = judged(&scene).await;
+        assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{value}");
+        assert_eq!(measured(&tried[0]).slowdown_pct, slowdown, "{value}");
+        assert_eq!(scene.lkg(REAL_PPT).await, value);
+    }
+    // One limit away from it is enough to be judged.
+    let kept = [(REAL_PPT, 45)];
+    let values = [(REAL_PPT, 65), (REAL_TDC, 500)];
+    let scene = accepting(Goal::PushLimits, &kept, &values, 0).await;
+    let tried = judged(&scene).await;
+    assert!(tried.iter().all(|t| t.outcome == TrialOutcome::TooSlow));
+    assert_eq!(scene.lkg(REAL_PPT).await, 45);
+}
+
+#[tokio::test]
+async fn an_undervolt_may_pay_for_a_lower_limit() {
+    let core = co(0);
+    let values = [(REAL_PPT, 90), (core.as_str(), -5)];
+    let scene = accepting(Goal::PushLimits, &[], &values, 0).await;
+    scene.bench.on_window(Box::new(|cpu, window| {
+        if cpu.value_of("cpu.co.core0") < 0 {
+            window.iterations_per_s += 25.0;
+        }
+    }));
+    let tried = judged(&scene).await;
+    // Faster than at factory, and the undervolt explains it.
+    assert!(tried.iter().all(|t| t.outcome == TrialOutcome::Passed));
+    let limit = tried.iter().find(|t| t.knob == id(REAL_PPT)).unwrap();
+    assert_eq!(measured(limit).slowdown_pct, -4);
+}
+
+#[tokio::test]
+async fn a_wrong_computation_in_a_measuring_run_condemns_the_values() {
+    for run in 0..3 {
+        let scene = accepting(Goal::CoolQuiet, &[], &[(REAL_PPT, 65)], 20).await;
+        let made = Mutex::new(0);
+        scene.bench.on_fault(Box::new(move |_, r, cpu| {
+            if !r.load || cpu.value_of(REAL_PPT) != 65 {
+                return None;
+            }
+            let mut made = made.lock().unwrap();
+            *made += 1;
+            (*made == run + 1).then(|| RunFault::Mismatch {
+                count: 1,
+                cpus: vec![0],
+            })
+        }));
+        let tried = judged(&scene).await;
+        assert_eq!(tried[0].outcome, TrialOutcome::ComputeMismatch, "{run}");
+        assert_eq!(tried[0].measured, None, "{run}");
+        assert_eq!(scene.lkg(REAL_PPT).await, 1000, "{run}");
+    }
+}
+
+// Measurements that are no verdict.
+
+/// Where `at` holds a load shows `speed` instead of what the rig makes of it.
+fn show(scene: &Scene, speed: f64, at: impl Fn(i32, bool) -> bool + Send + 'static) {
+    scene.bench.on_window(Box::new(move |cpu, window| {
+        if window.load && at(cpu.value_of(REAL_PPT), window.cpu.is_some()) {
+            window.iterations_per_s = speed;
+        }
+    }));
+}
+
+fn unmeasured(scene: &Scene) -> usize {
+    let consults = scene.env.consults();
+    let rejected = consults.iter().flat_map(|c| &c.rejections);
+    rejected
+        .filter(|r| {
+            matches!(
+                r,
+                Rejected::Action {
+                    reason: RejectReason::SpeedNotMeasured,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_measurement_that_cannot_be_right_is_no_verdict() {
+    type At = fn(i32, bool) -> bool;
+    let trial: At = |ppt, _| ppt == 900;
+    let cases: [(&str, f64, At); 7] = [
+        ("faster than factory", 103.1, trial),
+        ("one core faster", 103.1, |ppt, one| ppt == 900 && one),
+        ("nothing done", 0.0, trial),
+        ("one core did nothing", 0.0, |ppt, one| ppt == 900 && one),
+        ("no number", f64::NAN, trial),
+        ("no end", f64::INFINITY, trial),
+        ("no reference", 0.0, |ppt, _| ppt == FACTORY),
+    ];
+    for (case, speed, at) in cases {
+        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        show(&scene, speed, at);
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| !scene.env.trials().is_empty()).await;
+        wait_for(|| unmeasured(&scene) == 1).await;
+        let told = h.status.borrow().limit_trial_wait.clone();
+        pass_time(&h, HOUR).await;
+        h.close().await;
+        let tried = scene.env.trials();
+        assert_eq!(tried.len(), 1, "{case}");
+        assert_eq!(tried[0].outcome, TrialOutcome::Untested, "{case}");
+        assert_eq!(tried[0].measured, None, "{case}");
+        // Three measurements, each against a reference of its own.
+        assert_eq!(runs_at(&loads, FACTORY).len(), 9, "{case}");
+        assert_eq!(scene.lkg(REAL_PPT).await, 1000, "{case}");
+        assert_eq!(scene.waiting(), None, "{case}");
+        assert_eq!(unmeasured(&scene), 1, "{case}");
+        let told = told.unwrap_or_default();
+        assert!(told.contains("could not be measured"), "{case}: {told}");
+        assert!(!scene.env.session().limit_trials_stopped, "{case}");
+        assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+    }
+}
+
+#[tokio::test]
+async fn a_speed_within_the_allowance_above_factory_is_a_verdict() {
+    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    show(&scene, 103.0, |ppt, _| ppt == 900);
+    let tried = judged(&scene).await;
+    assert_eq!(tried[0].outcome, TrialOutcome::Passed);
+    assert_eq!(measured(&tried[0]).slowdown_pct, -3);
+}
+
+#[tokio::test]
+async fn a_kept_undervolt_or_boost_explains_a_higher_speed() {
+    let core = co(3);
+    for (kept, value) in [(core.as_str(), -5), (REAL_BOOST, REAL_BOOST_FACTORY + 25)] {
+        let scene = accepting(Goal::PushLimits, &[(kept, value)], &[(REAL_PPT, 900)], 0).await;
+        show(&scene, 110.0, |ppt, _| ppt == 900);
+        let tried = judged(&scene).await;
+        assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{kept}");
+        assert_eq!(measured(&tried[0]).slowdown_pct, -10, "{kept}");
+    }
+}
+
+#[tokio::test]
+async fn a_measurement_that_comes_right_ends_the_row() {
+    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let made = Mutex::new(0);
+    // Two attempts of three runs show nothing.
+    scene.bench.on_window(Box::new(move |cpu, window| {
+        if window.load && cpu.value_of(REAL_PPT) == 900 {
+            let mut made = made.lock().unwrap();
+            *made += 1;
+            if *made <= 6 {
+                window.iterations_per_s = 0.0;
+            }
+        }
+    }));
+    let tried = judged(&scene).await;
+    assert_eq!(tried[0].outcome, TrialOutcome::Passed);
+    assert_eq!(scene.env.session().speed.unclear, 0);
+}
+
+#[tokio::test]
+async fn test_now_tries_an_unclear_measurement_again_by_itself() {
+    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    scene.back();
+    show(&scene, 0.0, |ppt, _| ppt == 900);
+    let h = scene.spawn();
+    wait_for(|| h.status.borrow().trial_waits).await;
+    h.send(Command::TestNow).await;
+    wait_for(|| !scene.env.trials().is_empty()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Untested]);
+    assert_eq!(scene.applies(), 6);
+}
+
+#[tokio::test]
+async fn a_second_trial_that_cannot_be_measured_stops_limit_trials() {
+    for (lang, says) in [
+        (aituner_ai::Lang::En, "speed could not be measured"),
+        (aituner_ai::Lang::Tr, "hız ölçülemedi"),
+    ] {
+        let env = RealEnv::new(lang, scripted(vec![propose(&[(REAL_PPT, 880)])]));
+        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
+        save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+        show(&scene, 0.0, |ppt, _| ppt < FACTORY);
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().limit_trials_stopped).await;
+        let applied = scene.applies();
+        pass_time(&h, 8 * HOUR).await;
+        let status = h.status.borrow().clone();
+        let text = status.last_explain.unwrap();
+        assert!(text.contains(says), "{text}");
+        for value in [900, 880] {
+            assert_eq!(scene.outcomes(REAL_PPT, value), [TrialOutcome::Untested]);
+        }
+        // Three measurements for each of the two, and nothing after them.
+        assert_eq!(applied, 12);
+        assert_eq!(scene.applies(), applied);
+        assert_eq!(unmeasured(&scene), 2);
+        h.send(Command::Start {
+            goal: Goal::PushLimits,
+            test_mode: TestMode::IdleOnly,
+        })
+        .await;
+        wait_for(|| !h.status.borrow().limit_trials_stopped).await;
+        h.close().await;
+        let speed = scene.env.session().speed;
+        assert_eq!((speed.unmeasured_trials, speed.stop), (0, None));
+    }
 }

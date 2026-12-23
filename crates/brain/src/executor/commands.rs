@@ -120,6 +120,9 @@ impl Executor {
         session.gpu_power_return_failures = 0;
         session.speed.factory_failures.clear();
         session.speed.stop = None;
+        session.speed.unclear = 0;
+        session.speed.unmeasured_trials = 0;
+        session.speed.tell_unmeasured = false;
         session.waiting = None;
         if was_limit_stopped {
             self.last_explain = None;

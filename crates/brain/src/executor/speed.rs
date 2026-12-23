@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_ai::{
+    ConsultReason, Lang, Measured, NotRunReason, RejectReason, Rejected, SLOWDOWN_ALLOWANCE_PCT,
+    TrialOutcome, WindowSummary, accepted_slowdown,
+};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
@@ -11,10 +14,11 @@ use aituner_schema::{
     RevertReason, Sampling,
 };
 
+use super::consult::count_rejected;
 use super::monitor::{desired_target, margin_edge_for};
 use super::reconcile::Reconciled;
 use super::trial::{Attempt, NotApplied, first_cpu};
-use super::{Executor, MachineCrashed, add_reason, limit_stop_message};
+use super::{Executor, MachineCrashed, add_reason, is_ceiling, limit_stop_message};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::HwdError;
 use crate::store::{CandidateCleanup, ReferenceRun, SpeedReference, SpeedStop, StepBackTarget};
@@ -26,10 +30,63 @@ const TEMP_C: &str = "cpu.temp_c";
 /// The failure at factory values that stops limit trials.
 const MAX_FACTORY_FAILURES: usize = 2;
 
+/// Measurements in a row without a verdict that end a trial.
+const MAX_UNCLEAR: u32 = 3;
+
+/// The trial that ends like that and stops limit trials.
+const MAX_UNMEASURED_TRIALS: u32 = 2;
+
+/// Two speeds that differ by less than this part of them are the same.
+const SAME_SPEED: f64 = 1e-9;
+
+/// What the counted runs did: with all cores, then with a single one.
+type Speeds = [f64; 2];
+
+/// What the readings under a trial say against the reference.
+#[derive(Debug, PartialEq, Eq)]
+enum Pace {
+    /// A reading shows no work, or is no number.
+    NoReading,
+    /// Faster than factory by more than the allowance.
+    TooFast,
+    TooSlow,
+    Fine,
+}
+
+/// Compares the readings unrounded, each with that of the same run.
+fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Pace {
+    if !is_reading(reference) || !is_reading(trial) {
+        return Pace::NoReading;
+    }
+    let against = |pct: f64| {
+        let pairs = reference.into_iter().zip(trial);
+        pairs.map(move |(whole, speed)| (speed, whole * pct / 100.0))
+    };
+    let fastest = 100.0 + f64::from(SLOWDOWN_ALLOWANCE_PCT);
+    let least = 100.0 - f64::from(accepted_pct);
+    if against(fastest).any(|(speed, bound)| speed > bound * (1.0 + SAME_SPEED)) {
+        Pace::TooFast
+    } else if against(least).any(|(speed, bound)| speed < bound * (1.0 - SAME_SPEED)) {
+        Pace::TooSlow
+    } else {
+        Pace::Fine
+    }
+}
+
+fn is_reading(speeds: Speeds) -> bool {
+    speeds.iter().all(|speed| speed.is_finite() && *speed > 0.0)
+}
+
+/// The larger of the two losses in whole percent, to show; negative if faster.
+fn slowdown_pct(reference: Speeds, trial: Speeds) -> i32 {
+    let pairs = reference.into_iter().zip(trial);
+    let losses = pairs.map(|(whole, speed)| (whole - speed) / whole * 100.0);
+    losses.fold(f64::NEG_INFINITY, f64::max).round() as i32
+}
+
 /// How a measurement of the reference ended, as far as its own runs tell.
 enum ReferenceEnd {
-    /// The readings of the counted runs: all cores, then a single one.
-    Measured(f64, f64),
+    Measured(Speeds),
     /// The user came back or a command came; what the logs say may be more.
     Cut,
     Broken(NotRunReason),
@@ -51,6 +108,74 @@ fn hardware_failure(errors: &[KernelError]) -> TrialOutcome {
     match errors.iter().any(|e| e.kind == KernelErrorKind::Mce) {
         true => TrialOutcome::Mce,
         false => TrialOutcome::NvidiaXid,
+    }
+}
+
+/// The values on the hardware during the trial, each with its knob.
+fn in_effect(on: Attempt<'_>) -> impl Iterator<Item = (&KnobState, i32)> {
+    on.knobs.iter().map(move |k| {
+        let tried = on.trial.changes.iter().find(|c| c.knob == k.spec.id);
+        (k, tried.map_or(k.lkg, |c| c.value))
+    })
+}
+
+fn is_co(id: &KnobId) -> bool {
+    id.as_str().starts_with("cpu.co.")
+}
+
+/// Whether nothing on the hardware could make the CPU faster than at factory:
+/// no limit is above it, a boost value included, and no curve-optimizer value
+/// below it.
+fn nothing_speeds_up(on: Attempt<'_>) -> bool {
+    in_effect(on).all(|(k, value)| match &k.spec.id {
+        id if is_ceiling(id) => value <= k.factory,
+        id if is_co(id) => value >= k.factory,
+        _ => true,
+    })
+}
+
+/// Whether each limit of the trial moves from what is kept toward factory, and
+/// not past it.
+fn only_toward_factory(on: Attempt<'_>) -> bool {
+    let limits = on.trial.changes.iter().filter(|c| is_ceiling(&c.knob));
+    limits.into_iter().all(|c| {
+        let state = on.knobs.iter().find(|k| k.spec.id == c.knob);
+        state.is_some_and(|k| (k.lkg.min(k.factory)..=k.lkg.max(k.factory)).contains(&c.value))
+    })
+}
+
+/// What was measured, and under what; `all_core` is the counted run on every
+/// core.
+fn measured(
+    on: Attempt<'_>,
+    slowdown_pct: i32,
+    accepted_pct: u32,
+    all_core: &WindowSummary,
+) -> Measured {
+    let shown = |metric: &str| {
+        let mut seen = all_core.metrics.iter();
+        seen.find(|m| m.metric.as_str() == metric)
+    };
+    let whole = |value: f64| value.is_finite().then(|| value.round() as i32);
+    let values = |wanted: fn(&KnobId) -> bool| {
+        in_effect(on)
+            .filter(|(k, _)| wanted(&k.spec.id))
+            .map(|(k, value)| (k.spec.id.clone(), value))
+            .collect()
+    };
+    Measured {
+        slowdown_pct,
+        accepted_pct,
+        limits: values(is_ceiling),
+        co: values(is_co),
+        factory: on
+            .knobs
+            .iter()
+            .filter(|k| is_ceiling(&k.spec.id) || is_co(&k.spec.id))
+            .map(|k| (k.spec.id.clone(), k.factory))
+            .collect(),
+        package_w: shown(PACKAGE_W).and_then(|m| whole(m.avg)),
+        max_temp_c: shown(TEMP_C).and_then(|m| whole(m.max)),
     }
 }
 
@@ -87,13 +212,16 @@ impl Executor {
         })
     }
 
-    /// Makes the measuring runs on the candidate of a limit trial. `false`
-    /// means the trial does not go on, and that has been dealt with.
+    /// Makes the measuring runs on the candidate of a limit trial and compares
+    /// them with `reference`. `None` means the trial does not go on, and that
+    /// has been dealt with.
     pub(super) async fn measure_candidate(
         &mut self,
         on: Attempt<'_>,
         token: &CancelToken,
-    ) -> Result<bool, MachineCrashed> {
+        reference: &SpeedReference,
+    ) -> Result<Option<Measured>, MachineCrashed> {
+        let mut windows = Vec::new();
         let phase_id = self
             .phase_for(&on.trial.changes)
             .map(|phase| phase.id.clone())
@@ -101,22 +229,114 @@ impl Executor {
         for run in self.measure_runs(&phase_id) {
             if token.reason() == Some(Interrupt::UserReturned) {
                 self.interrupt_trial(on).await;
-                return Ok(false);
+                return Ok(None);
             }
             if self.inbox.is_pending() {
                 self.give_way(on).await;
-                return Ok(false);
+                return Ok(None);
             }
-            // The clock of its single core is not that of a tuned one.
-            let mut reached = None;
-            if !self
-                .run_pattern(on, &run, token, &mut reached, false)
-                .await?
-            {
-                return Ok(false);
+            match self.run_on_candidate(on, &run, token, false).await? {
+                Some(window) => windows.push(window),
+                None => return Ok(None),
             }
         }
-        Ok(true)
+        // An error that is in the log says more than the speed.
+        if !self.clear_of_errors(on).await {
+            return Ok(None);
+        }
+        if self.inbox.is_pending() {
+            self.give_way(on).await;
+            return Ok(None);
+        }
+        let [_, all_core, single] = &windows[..] else {
+            self.end_unclear(on).await;
+            return Ok(None);
+        };
+        let whole = [reference.all_core, reference.single_core];
+        let speeds = [all_core.iterations_per_s, single.iterations_per_s];
+        let accepted_pct = self.session.as_ref().map_or(SLOWDOWN_ALLOWANCE_PCT, |s| {
+            accepted_slowdown(s.goal, on.trial.max_slowdown_pct)
+        });
+        let pace = pace(whole, speeds, accepted_pct);
+        if pace == Pace::NoReading || pace == Pace::TooFast && nothing_speeds_up(on) {
+            self.end_unclear(on).await;
+            return Ok(None);
+        }
+        if let Some(session) = &mut self.session {
+            session.speed.unclear = 0;
+        }
+        let measured = measured(on, slowdown_pct(whole, speeds), accepted_pct, all_core);
+        if pace == Pace::TooSlow && !only_toward_factory(on) {
+            self.end_too_slow(on.trial, &measured);
+            self.revert_trial_candidate().await;
+            return Ok(None);
+        }
+        Ok(Some(measured))
+    }
+
+    /// Takes the candidate off after a measurement that is no verdict.
+    async fn end_unclear(&mut self, on: Attempt<'_>) {
+        self.note_verdict(on.trial.candidate_id.as_deref());
+        self.count_unclear();
+        self.revert_trial_candidate().await;
+    }
+
+    /// The speed of the pending limit trial, or of the reference made for it,
+    /// was measured and is no verdict. Both are measured again; after a few in
+    /// a row the trial ends untested, and the second one that ends like that
+    /// stops limit trials.
+    fn count_unclear(&mut self) {
+        self.go_reference = None;
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let speed = &mut session.speed;
+        speed.reference = None;
+        speed.unclear = speed.unclear.saturating_add(1);
+        if speed.unclear < MAX_UNCLEAR {
+            self.return_to_slot();
+            self.slot_backoff = true;
+            return;
+        }
+        speed.unclear = 0;
+        speed.unmeasured_trials = speed.unmeasured_trials.saturating_add(1);
+        speed.tell_unmeasured = true;
+        if speed.unmeasured_trials >= MAX_UNMEASURED_TRIALS {
+            let stop = Some(SpeedStop::Unmeasured);
+            speed.stop = stop;
+            session.limit_trials_stopped = true;
+            self.last_explain = Some(limit_stop_message(self.cfg.lang, stop).to_owned());
+        }
+        let Some(trial) = session.take_trial() else {
+            return;
+        };
+        let limits = trial.changes.iter().filter(|c| is_ceiling(&c.knob));
+        let told = limits.map(|c| Rejected::Action {
+            knob: c.knob.clone(),
+            value: c.value,
+            reason: RejectReason::SpeedNotMeasured,
+        });
+        session.pending_rejections.extend(told);
+        count_rejected(session);
+        self.record_trials(&trial.changes, TrialOutcome::Untested);
+        self.test_now = false;
+    }
+
+    /// What the status says of a limit trial that ended because its speed
+    /// could not be measured, until another one waits.
+    pub(super) fn unmeasured_note(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let tells =
+            session.speed.tell_unmeasured && !session.limit_trials_stopped && !session.user_stopped;
+        let text = match self.cfg.lang {
+            Lang::Tr => {
+                "Bir sınır denemesi sonuçsuz bitti: hız üç kez ölçülemedi. Denenen ayar geri alındı; modele bildirilir."
+            }
+            Lang::En => {
+                "A limit trial ended without a verdict: its speed could not be measured three times in a row. The setting was taken back, and the model is told."
+            }
+        };
+        tells.then(|| text.to_owned())
     }
 
     /// Whether a measurement of the reference has yet to be closed.
@@ -322,7 +542,7 @@ impl Executor {
             readings.push(seen.window.iterations_per_s);
         }
         Ok(match readings[..] {
-            [_, all_core, single_core] => ReferenceEnd::Measured(all_core, single_core),
+            [_, all_core, single_core] => ReferenceEnd::Measured([all_core, single_core]),
             _ => ReferenceEnd::Broken(NotRunReason::LoadFailed),
         })
     }
@@ -356,7 +576,11 @@ impl Executor {
             end => end,
         };
         match end {
-            ReferenceEnd::Measured(all_core, single_core) => {
+            ReferenceEnd::Measured(speeds) if !is_reading(speeds) => {
+                self.take_out_of_slot();
+                self.count_unclear();
+            }
+            ReferenceEnd::Measured([all_core, single_core]) => {
                 let measured = SpeedReference {
                     boot: self.bench.boot_id(),
                     factory: cpu_factory(knobs),
@@ -497,5 +721,55 @@ impl Executor {
         }
         self.slot_backoff = true;
         self.test_now = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speeds_are_compared_unrounded_within_the_tolerance() {
+        let whole = [1000.0, 10.0];
+        for (trial, accepted, expected) in [
+            ([790.0, 10.0], 21, Pace::Fine),
+            ([789.999_999_999_9, 10.0], 21, Pace::Fine),
+            ([789.999, 10.0], 21, Pace::TooSlow),
+            ([1000.0, 7.9], 21, Pace::Fine),
+            ([1000.0, 7.899], 21, Pace::TooSlow),
+            // 3.4 percent shows as 3 and is more than 3 all the same.
+            ([966.0, 10.0], 3, Pace::TooSlow),
+            ([1030.0, 10.3], 3, Pace::Fine),
+            ([1030.000_000_000_1, 10.3], 3, Pace::Fine),
+            ([1030.001, 10.0], 3, Pace::TooFast),
+            // What is allowed downward is not allowed upward.
+            ([1040.0, 10.0], 50, Pace::TooFast),
+            ([1.0, 0.01], 100, Pace::Fine),
+        ] {
+            assert_eq!(pace(whole, trial, accepted), expected, "{trial:?}");
+        }
+    }
+
+    #[test]
+    fn a_reading_that_shows_no_work_is_none() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for speeds in [[bad, 1.0], [1.0, bad]] {
+                assert_eq!(pace([1.0, 1.0], speeds, 100), Pace::NoReading);
+                assert_eq!(pace(speeds, [1.0, 1.0], 100), Pace::NoReading);
+            }
+        }
+    }
+
+    #[test]
+    fn the_shown_loss_is_the_larger_one_rounded() {
+        for (trial, shown) in [
+            ([640.0, 6.4], 36),
+            ([1000.0, 8.0], 20),
+            ([995.1, 10.0], 0),
+            ([995.0, 10.0], 1),
+            ([1100.0, 10.5], -5),
+        ] {
+            assert_eq!(slowdown_pct([1000.0, 10.0], trial), shown, "{trial:?}");
+        }
     }
 }

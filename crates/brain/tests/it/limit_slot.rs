@@ -938,6 +938,7 @@ async fn a_wrong_result_in_the_retest_of_a_raise_fails_it() {
 #[tokio::test]
 async fn a_lowering_leaves_the_retest_of_the_kept_co_values_due() {
     let scene = ppt_next_to_a_tuned_core(850).await;
+    scene.bench.never_slower();
     let h = scene.spawn();
     wait_for(|| scene.passed(REAL_PPT, 850)).await;
     // The re-test follows once every phase is done.

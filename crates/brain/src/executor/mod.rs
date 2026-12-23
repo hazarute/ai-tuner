@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    BoxFuture, ConsultReason, Lang, Provider, RejectReason, TrialOutcome, TrialRecord,
+    BoxFuture, ConsultReason, Lang, Measured, Provider, RejectReason, TrialOutcome, TrialRecord,
     WindowSummary, is_boost_knob, raises_boost,
 };
 use aituner_platform::{CpuUsage, KernelError, PhysicalCore};
@@ -748,6 +748,17 @@ impl Executor {
     }
 
     fn record_trials(&mut self, changes: &[KnobChange], outcome: TrialOutcome) {
+        self.record_measured(changes, outcome, None);
+    }
+
+    /// Records `changes` with `outcome`; `measured` goes with the limits among
+    /// them, whose cost it is.
+    fn record_measured(
+        &mut self,
+        changes: &[KnobChange],
+        outcome: TrialOutcome,
+        measured: Option<&Measured>,
+    ) {
         let Some(session) = &self.session else {
             return;
         };
@@ -759,7 +770,7 @@ impl Executor {
                 value: change.value,
                 outcome,
                 at_unix_ms,
-                measured: None,
+                measured: measured.filter(|_| is_ceiling(&change.knob)).cloned(),
             });
         }
     }
@@ -920,6 +931,12 @@ pub(super) fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>) -> &'stati
         }
         (Lang::En, Some(SpeedStop::FactoryFailure)) => {
             "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause; start again to allow them"
+        }
+        (Lang::Tr, Some(SpeedStop::Unmeasured)) => {
+            "sınır denemeleri durduruldu: iki denemede de hız ölçülemedi, bu yüzden denenen ayarların hıza etkisi bilinemiyor. Yeniden başlatana kadar izin verilmez"
+        }
+        (Lang::En, Some(SpeedStop::Unmeasured)) => {
+            "limit trials stopped: the speed could not be measured in two trials, so what the tried settings cost cannot be told; start again to allow them"
         }
         (Lang::Tr, None) => {
             "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı); yeniden başlatana kadar izin verilmez"

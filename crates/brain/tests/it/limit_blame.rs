@@ -864,10 +864,9 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     );
     s.limit_crash_streak = env.session().limit_crash_streak;
     env.store().save_session(&s).unwrap();
-    let mut h = env.spawn(
-        Arc::new(SocketHwdClient::new(&hwd.socket)),
-        RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
-    );
+    let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.never_slower();
+    let mut h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
     until(&mut h, |s| s.stage == Stage::Monitoring).await;
     h.close().await;
     assert_eq!(env.session().limit_crash_streak, 0);

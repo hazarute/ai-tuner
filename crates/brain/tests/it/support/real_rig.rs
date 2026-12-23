@@ -444,6 +444,7 @@ pub enum RunFault {
 type FaultHook = Box<dyn FnMut(usize, &BenchRun, &RealCpuHandle) -> Option<RunFault> + Send>;
 type RunHook = Box<dyn FnMut(usize, &BenchRun) + Send>;
 type LogHook = Box<dyn FnMut(&RealCpuHandle) -> bool + Send>;
+type WindowHook = Box<dyn FnMut(&RealCpuHandle, &mut WindowSummary) + Send>;
 
 struct RealBenchState {
     cpu: RealCpuHandle,
@@ -454,6 +455,7 @@ struct RealBenchState {
     fault_hook: Option<FaultHook>,
     run_hook: Option<RunHook>,
     log_hook: Option<LogHook>,
+    window_hook: Option<WindowHook>,
     boot: Option<String>,
     clock_mhz: Option<f64>,
 }
@@ -474,6 +476,7 @@ impl RealBench {
             fault_hook: None,
             run_hook: None,
             log_hook: None,
+            window_hook: None,
             boot: Some("boot-0".into()),
             clock_mhz: None,
         })))
@@ -517,6 +520,21 @@ impl RealBench {
     /// The log of hardware errors cannot be read where `hook` says so.
     pub fn on_log(&self, hook: LogHook) {
         lock_state(&self.0).log_hook = Some(hook);
+    }
+
+    /// `hook` changes what a run shows before it is handed on.
+    pub fn on_window(&self, hook: WindowHook) {
+        lock_state(&self.0).window_hook = Some(hook);
+    }
+
+    /// The computer is as fast at any limit as at factory: for a test of low
+    /// limits that is not about their speed.
+    pub fn never_slower(&self) {
+        self.on_window(Box::new(|_, window| {
+            if window.load {
+                window.iterations_per_s = ppt_speed_pct(REAL_PPT_FACTORY);
+            }
+        }));
     }
 
     pub fn push_error(&self, error: KernelError) {
@@ -593,6 +611,13 @@ impl TestBench for RealBench {
                 mismatch_cpus: Vec::new(),
                 interrupted: cancel.reason(),
             };
+            {
+                let mut st = lock_state(&self.0);
+                let cpu = st.cpu.clone();
+                if let Some(hook) = &mut st.window_hook {
+                    hook(&cpu, &mut obs.window);
+                }
+            }
             match fault {
                 None => Ok(obs),
                 Some(RunFault::Crash) => {

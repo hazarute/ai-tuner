@@ -477,6 +477,8 @@ impl Executor {
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {
                 session.load_trial = Some(trial);
+                session.speed.unclear = 0;
+                session.speed.tell_unmeasured = false;
             } else if let Some(parked) = session.trial.replace(trial) {
                 // A trial that waits for a knob is kept.
                 session.held_trials.push(parked);

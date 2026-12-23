@@ -228,6 +228,9 @@ pub enum RejectReason {
     /// On real hardware: the service could not write the value of a limit
     /// trial, or read it back. It is no failure of the value.
     NotWritten,
+    /// On real hardware: what a limit trial costs in speed could not be
+    /// measured, a few times in a row. It is no failure of the value.
+    SpeedNotMeasured,
     Limit {
         rejection: Rejection,
     },

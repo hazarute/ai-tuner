@@ -1,6 +1,8 @@
 //! What a finished test run says about the candidate.
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome, is_boost_knob, raises_boost};
+use aituner_ai::{
+    ConsultReason, Measured, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
+};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
@@ -430,7 +432,8 @@ impl Executor {
         }
     }
 
-    /// Makes the candidate that passed the last-known-good setting. `knobs`
+    /// Makes the candidate that passed the last-known-good setting. `measured`
+    /// is what a limit trial was found to cost in speed. `knobs`
     /// are those it was applied over and `reached` is the highest clock a
     /// single core got to in its test.
     pub(super) async fn keep(
@@ -438,13 +441,14 @@ impl Executor {
         trial: PendingTrial,
         knobs: &[KnobState],
         reached: Option<i32>,
+        measured: Option<&Measured>,
     ) {
         let Some(id) = trial.candidate_id.clone() else {
             self.break_trial(ConsultReason::Interrupted, NotRunReason::NotKept);
             return;
         };
         let error = match self.hwd.promote_owned(id).await {
-            Ok(()) => return self.pass(&trial, knobs, reached),
+            Ok(()) => return self.pass(&trial, knobs, reached, measured),
             Err(error) => error,
         };
         eprintln!("brain: cannot keep the candidate: {error}");
@@ -474,8 +478,31 @@ impl Executor {
         }
     }
 
-    fn pass(&mut self, trial: &PendingTrial, knobs: &[KnobState], reached: Option<i32>) {
-        self.record_trials(&trial.changes, TrialOutcome::Passed);
+    /// Ends a limit trial that costs more speed than is accepted: its other
+    /// values were not judged.
+    pub(super) fn end_too_slow(&mut self, trial: &PendingTrial, measured: &Measured) {
+        let (limits, others): (Vec<_>, Vec<_>) = trial
+            .changes
+            .iter()
+            .cloned()
+            .partition(|c| is_ceiling(&c.knob));
+        self.record_measured(&limits, TrialOutcome::TooSlow, Some(measured));
+        self.record_trials(&others, TrialOutcome::Interrupted);
+        self.note_verdict(trial.candidate_id.as_deref());
+        self.broken_trials = 0;
+        self.note_limit_verdict(trial);
+        self.learnt_from_trial();
+        self.end_trial(ConsultReason::TrialTooSlow);
+    }
+
+    fn pass(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        reached: Option<i32>,
+        measured: Option<&Measured>,
+    ) {
+        self.record_measured(&trial.changes, TrialOutcome::Passed, measured);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         self.note_limit_verdict(trial);
