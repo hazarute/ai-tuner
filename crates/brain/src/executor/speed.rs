@@ -100,6 +100,44 @@ fn cpu_factory(knobs: &[KnobState]) -> BTreeMap<KnobId, i32> {
         .collect()
 }
 
+/// When the candidate of a reference was on the hardware.
+#[derive(Debug, PartialEq, Eq)]
+enum TimeOn {
+    Never,
+    /// From its apply until then.
+    Until(u64),
+    /// It was on, and since when it is not cannot be told.
+    Unknown,
+}
+
+/// What the `events` of a daemon whose newest is `newest_seq` tell at `now`
+/// about the time `run` was on the hardware.
+fn time_on(run: &ReferenceRun, events: &[Event], newest_seq: u64, now: u64) -> TimeOn {
+    // The daemon lost its log and counts from the beginning again.
+    if newest_seq < run.after_seq {
+        return TimeOn::Unknown;
+    }
+    let mut on = TimeOn::Never;
+    for event in events.iter().filter(|e| e.seq > run.after_seq) {
+        match event.kind {
+            EventKind::CandidateApplied { .. } => on = TimeOn::Unknown,
+            // A time before the apply or after now is that of a clock that
+            // was set.
+            EventKind::CandidateReverted { .. } => {
+                let sound = (run.applied_ms..=now).contains(&event.at_unix_ms);
+                return match sound {
+                    true => TimeOn::Until(event.at_unix_ms),
+                    false => TimeOn::Unknown,
+                };
+            }
+            // Told by the next start of the daemon, not as it went off.
+            EventKind::CandidateDiscardedOnShutdown => return TimeOn::Unknown,
+            _ => {}
+        }
+    }
+    on
+}
+
 /// What hardware errors make of a measurement at factory values.
 fn hardware_failure(errors: &[KernelError]) -> TrialOutcome {
     match errors.iter().any(|e| e.kind == KernelErrorKind::Mce) {
@@ -457,10 +495,15 @@ impl Executor {
             Ok(id) => id,
             Err(e) => return Err(blocked(self.hwd_blocked(&e))),
         };
+        let after_seq = match self.hwd.status().await {
+            Ok(status) => status.last_event_seq,
+            Err(e) => return Err(blocked(self.hwd_blocked(&e))),
+        };
         let run = ReferenceRun {
             candidate_id: id.clone(),
             applied_ms: self.clock.now_unix_ms(),
             applied_boot: self.bench.boot_id(),
+            after_seq,
             failed: false,
             over: false,
             slept: false,
@@ -610,13 +653,17 @@ impl Executor {
     }
 
     /// Reads the log of hardware errors for a measurement of the reference
-    /// that is over. What it says is not blamed on the kept values, which
-    /// were not on then.
-    pub(super) async fn look_behind_reference(&mut self) {
-        let Some(run) = self
+    /// that is over. What it says up to when the reference went off, as told
+    /// by `events` of a daemon whose newest is `newest_seq`, is not blamed on
+    /// the kept values, which were not on then. Anything else in the log
+    /// stays unread for the next look, which judges what is kept: later
+    /// errors, and all of them where the end cannot be told or the log not
+    /// be read.
+    pub(super) async fn look_behind_reference(&mut self, events: &[Event], newest_seq: u64) {
+        let Some((run, since)) = self
             .session
             .as_ref()
-            .and_then(|s| s.speed.reference_run.clone())
+            .and_then(|s| Some((s.speed.reference_run.clone()?, s.last_check_ms)))
         else {
             return;
         };
@@ -627,8 +674,12 @@ impl Executor {
         {
             return;
         }
-        let began = self.clock.now_unix_ms();
-        let errors = match self.bench.errors_since(run.applied_ms).await {
+        let end = match time_on(&run, events, newest_seq, self.clock.now_unix_ms()) {
+            TimeOn::Never => return,
+            TimeOn::Until(end) => Some(end),
+            TimeOn::Unknown => None,
+        };
+        let errors = match self.bench.errors_since(since).await {
             Ok(errors) => errors,
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
@@ -637,13 +688,22 @@ impl Executor {
                 {
                     run.unread = true;
                 }
-                Vec::new()
+                return;
             }
         };
-        if !errors.is_empty() {
-            self.note_factory_failure(hardware_failure(&errors), ConsultReason::ErrorEvent);
+        let (earlier, mut later): (Vec<_>, Vec<_>) = errors
+            .into_iter()
+            .partition(|e| e.at_unix_ms < run.applied_ms);
+        later.retain(|e| end.is_none_or(|end| e.at_unix_ms <= end));
+        if !later.is_empty() {
+            self.note_factory_failure(hardware_failure(&later), ConsultReason::ErrorEvent);
         }
-        self.checked_log(began, &errors);
+        if let Some(end) = end
+            && earlier.is_empty()
+            && let Some(session) = &mut self.session
+        {
+            session.last_check_ms = since.max(end.saturating_add(1));
+        }
     }
 
     /// Takes up `event` of the daemon where it is about a reference that has
@@ -658,13 +718,16 @@ impl Executor {
         else {
             return false;
         };
+        // An event with an owner says itself which candidate it is about.
+        let own = match &event.candidate_id {
+            Some(id) => *id == run.candidate_id,
+            None => event.seq > run.after_seq,
+        };
+        if !own {
+            return false;
+        }
         match &event.kind {
-            EventKind::CandidateCrashed { .. }
-                if event
-                    .candidate_id
-                    .as_ref()
-                    .is_none_or(|id| *id == run.candidate_id) =>
-            {
+            EventKind::CandidateCrashed { .. } => {
                 run.over = true;
                 self.note_factory_failure(TrialOutcome::Crashed, ConsultReason::Crash);
                 true
@@ -749,6 +812,69 @@ mod tests {
         ] {
             let expected = Pace { too_fast, too_slow };
             assert_eq!(pace(whole, trial, accepted), Some(expected), "{trial:?}");
+        }
+    }
+
+    #[test]
+    fn the_time_of_the_reference_is_told_by_its_own_events_alone() {
+        use EventKind::{CandidateDiscardedOnShutdown, CandidateReverted};
+        let applied = || EventKind::CandidateApplied {
+            values: BTreeMap::new(),
+        };
+        let reverted = || CandidateReverted {
+            reason: RevertReason::HeartbeatLost,
+        };
+        let run = ReferenceRun {
+            candidate_id: "reference".into(),
+            applied_ms: 100,
+            applied_boot: None,
+            after_seq: 5,
+            failed: false,
+            over: false,
+            slept: false,
+            unread: false,
+        };
+        let cases = [
+            (vec![], 5, TimeOn::Never),
+            (vec![(6, 100, applied())], 6, TimeOn::Unknown),
+            (
+                vec![(6, 100, applied()), (7, 200, reverted())],
+                7,
+                TimeOn::Until(200),
+            ),
+            // One that was taken back earlier.
+            (
+                vec![(4, 100, applied()), (5, 150, reverted())],
+                5,
+                TimeOn::Never,
+            ),
+            // The first end is its own.
+            (
+                vec![(7, 200, reverted()), (9, 300, reverted())],
+                9,
+                TimeOn::Until(200),
+            ),
+            (vec![(7, 99, reverted())], 7, TimeOn::Unknown),
+            (vec![(7, 1001, reverted())], 7, TimeOn::Unknown),
+            (
+                vec![(7, 200, CandidateDiscardedOnShutdown)],
+                7,
+                TimeOn::Unknown,
+            ),
+            // The daemon counts from the beginning again.
+            (vec![(1, 200, reverted())], 1, TimeOn::Unknown),
+        ];
+        for (events, newest, expected) in cases {
+            let events: Vec<Event> = events
+                .into_iter()
+                .map(|(seq, at_unix_ms, kind)| Event {
+                    seq,
+                    at_unix_ms,
+                    candidate_id: None,
+                    kind,
+                })
+                .collect();
+            assert_eq!(time_on(&run, &events, newest, 1000), expected, "{events:?}");
         }
     }
 

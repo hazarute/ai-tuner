@@ -502,6 +502,10 @@ pub struct ReferenceRun {
     pub candidate_id: String,
     pub applied_ms: u64,
     pub applied_boot: Option<String>,
+    /// The newest event of the daemon before it was applied: what is told of
+    /// a candidate up to there is about an earlier one.
+    #[serde(default)]
+    pub after_seq: u64,
     /// It is counted as failed already.
     #[serde(default)]
     pub failed: bool,
@@ -1494,6 +1498,7 @@ mod tests {
                     candidate_id: "reference-1".into(),
                     applied_ms: DEC_8,
                     applied_boot: Some("boot-1".into()),
+                    after_seq: 7,
                     failed: true,
                     over: true,
                     slept: true,

@@ -910,6 +910,245 @@ async fn an_error_logged_during_the_reference_is_not_the_kept_values() {
     assert_eq!(scene.lkg(&core).await, -5);
 }
 
+// What happens after the reference is off again.
+
+/// The kept value of core 3 while the brain falls silent in the first run of
+/// the reference, and what becomes of the reference then.
+async fn silent_at_factory(core: &str) -> Scene {
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(core, -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    scene
+}
+
+/// The daemon takes the reference back by itself.
+async fn taken_back(scene: &Scene) {
+    let reason = aituner_schema::RevertReason::HeartbeatLost;
+    scene.hwd.hwd.lock().await.revert_to_lkg(reason).unwrap();
+    scene.client.date_events().await;
+}
+
+/// A machine check of core 3 is logged now.
+fn log_mce(scene: &Scene) {
+    scene.bench.push_error(KernelError {
+        at_unix_ms: scene.env.clock.now_unix_ms(),
+        ..mce(Some(3))
+    });
+}
+
+fn hours_pass(scene: &Scene) {
+    scene.env.clock.advance(3 * HOUR);
+}
+
+/// Runs with the user at the computer until the errors in the log were told.
+async fn errors_taken_up(scene: &Scene) {
+    scene.back();
+    let h = scene.spawn();
+    pass_time(&h, 8 * HOUR).await;
+    h.close().await;
+    assert_eq!(scene.env.session().speed.reference_run, None);
+}
+
+/// How often an error in the log was a reason to ask.
+fn errors_told(scene: &Scene) -> usize {
+    let told = reasons(scene);
+    let error = [ConsultReason::ErrorEvent, ConsultReason::Monitoring];
+    let is_error = |r: &&Vec<ConsultReason>| r.iter().any(|r| error.contains(r));
+    told.iter().filter(is_error).count()
+}
+
+#[tokio::test]
+async fn an_error_after_the_reference_was_off_is_the_kept_values() {
+    let core = co(3);
+    for during in [false, true] {
+        let scene = silent_at_factory(&core).await;
+        if during {
+            log_mce(&scene);
+            scene.env.clock.advance(std::time::Duration::from_secs(60));
+        }
+        taken_back(&scene).await;
+        assert_eq!(scene.hwd.cpu.value_of(&core), -5);
+        hours_pass(&scene);
+        log_mce(&scene);
+        hours_pass(&scene);
+        errors_taken_up(&scene).await;
+        let at_factory = if during {
+            vec![TrialOutcome::Mce]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(counted_failures(&scene), at_factory, "{during}");
+        assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce], "{during}");
+        assert_eq!(scene.lkg(&core).await, -4, "{during}");
+        let told = errors_told(&scene);
+        assert!((1..=2).contains(&told), "{during}: {:?}", reasons(&scene));
+    }
+}
+
+#[tokio::test]
+async fn an_error_after_a_restart_of_the_daemon_is_the_kept_values() {
+    let core = co(3);
+    let mut scene = silent_at_factory(&core).await;
+    scene.hwd.hwd.lock().await.shutdown();
+    scene.client.date_events().await;
+    scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), RealHwdOptions::default()).await;
+    scene.bench.set_cpu(scene.hwd.cpu.clone());
+    hours_pass(&scene);
+    log_mce(&scene);
+    errors_taken_up(&scene).await;
+    assert_eq!(counted_failures(&scene), []);
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+/// The calls that a daemon out of reach does not answer.
+const CALLS: [&str; 7] = [
+    "status",
+    "knobs",
+    "events_since",
+    "reserve_candidate",
+    "apply_candidate",
+    "revert",
+    "set_goal",
+];
+
+#[tokio::test]
+async fn an_error_while_the_reference_could_not_be_closed_is_the_kept_values() {
+    // The daemon goes out of reach in the first run or with the apply, and
+    // with it the user stops or does not.
+    let core = co(3);
+    for (at_apply, stop) in [(false, false), (false, true), (true, false)] {
+        let case = format!("at the apply {at_apply}, stop {stop}");
+        let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+        keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+        save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+        let gone = Arc::new(AtomicBool::new(false));
+        let client = scene.client.clone();
+        let (done, h) = (gone.clone(), scene.spawn());
+        let commands = h.commands.clone();
+        let vanish = move || {
+            if !done.swap(true, Ordering::SeqCst) {
+                CALLS.iter().for_each(|call| client.set_failing(call, true));
+                if stop {
+                    commands.try_send(Command::Stop).unwrap();
+                }
+            }
+        };
+        if at_apply {
+            scene.client.on_call("apply_candidate", Box::new(vanish));
+        } else {
+            scene.bench.on_run(Box::new(move |_, run| {
+                if run.load {
+                    vanish();
+                }
+            }));
+        }
+        scene.away();
+        wait_for(|| gone.load(Ordering::SeqCst)).await;
+        pass_time(&h, HOUR).await;
+        assert!(scene.env.session().speed.reference_run.is_some(), "{case}");
+        let active = scene.hwd.hwd.lock().await.status().candidate_active;
+        assert_eq!(active, !at_apply, "{case}");
+        if active {
+            taken_back(&scene).await;
+        }
+        pass_time(&h, HOUR).await;
+        log_mce(&scene);
+        scene.back();
+        pass_time(&h, HOUR).await;
+        let calls = CALLS.iter();
+        calls.for_each(|call| scene.client.set_failing(call, false));
+        if stop {
+            h.send(Command::Start {
+                goal: Goal::PushLimits,
+                test_mode: TestMode::IdleOnly,
+            })
+            .await;
+        }
+        wait_for(|| !scene.outcomes(&core, -5).is_empty()).await;
+        pass_time(&h, 8 * HOUR).await;
+        // They hold a sender of the commands, which are to end.
+        scene.bench.on_run(Box::new(|_, _| ()));
+        scene.client.on_call("apply_candidate", Box::new(|| ()));
+        h.close().await;
+        assert_eq!(counted_failures(&scene), [], "{case}");
+        assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce], "{case}");
+        assert_eq!(scene.lkg(&core).await, -4, "{case}");
+        assert_eq!(scene.env.session().speed.reference_run, None, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn where_the_end_of_the_reference_cannot_be_told_the_kept_values_are_blamed_too() {
+    type Hide = fn(&EventKind) -> bool;
+    let reverted: Hide = |kind| matches!(kind, EventKind::CandidateReverted { .. });
+    let core = co(3);
+    // The event is lost, or its time cannot be right.
+    for at in [None, Some(0), Some(u64::MAX)] {
+        let scene = silent_at_factory(&core).await;
+        taken_back(&scene).await;
+        match at {
+            None => scene.client.lose_events(reverted),
+            Some(at) => scene.client.date_events_to(at, reverted).await,
+        }
+        hours_pass(&scene);
+        log_mce(&scene);
+        errors_taken_up(&scene).await;
+        assert_eq!(counted_failures(&scene), [TrialOutcome::Mce], "{at:?}");
+        assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce], "{at:?}");
+        assert_eq!(scene.lkg(&core).await, -4, "{at:?}");
+    }
+}
+
+#[tokio::test]
+async fn errors_that_could_not_be_read_behind_the_reference_are_not_lost() {
+    let core = co(3);
+    let scene = silent_at_factory(&core).await;
+    taken_back(&scene).await;
+    hours_pass(&scene);
+    log_mce(&scene);
+    // The first look after the start fails.
+    let failed = AtomicBool::new(false);
+    scene
+        .bench
+        .on_log(Box::new(move |_| !failed.swap(true, Ordering::SeqCst)));
+    errors_taken_up(&scene).await;
+    assert_eq!(counted_failures(&scene), []);
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+#[tokio::test]
+async fn an_older_candidate_does_not_hide_the_crash_of_the_reference() {
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(REAL_PPT, 45)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+    // Logged between the last look at the events and the apply.
+    let hwd = Mutex::new(Some(scene.hwd.hwd.clone()));
+    let older = Box::new(move || {
+        if let Some(hwd) = hwd.lock().unwrap().take() {
+            let mut core = locked(&hwd);
+            core.apply_candidate(&[change(REAL_PPT, 46)], std::time::Instant::now())
+                .unwrap();
+            core.revert_to_lkg(aituner_schema::RevertReason::Requested)
+                .unwrap();
+        }
+    });
+    scene.client.on_call("reserve_candidate", older);
+    scene.away();
+    let scene = crash_during_the_reference(scene, "boot-1").await;
+    fault_the_reference(&scene, Vec::new());
+    scene.back();
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
+    assert_eq!(scene.env.trials(), []);
+}
+
 // The verdict.
 
 /// `values` wait on a computer with `goal` that keeps `kept`, and may cost

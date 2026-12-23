@@ -87,6 +87,7 @@ pub async fn run_until(
 }
 
 type Hook = Box<dyn Fn() + Send>;
+type WhichEvents = fn(&EventKind) -> bool;
 
 /// Counts every call made to the daemon, can make some of them fail and can
 /// look around as one is made.
@@ -105,6 +106,11 @@ pub struct CountingHwd {
     hidden_knob: Mutex<Option<String>>,
     lkg_stable_in: Mutex<Option<u64>>,
     injected_events: Mutex<Vec<EventKind>>,
+    /// The clock of the test and the time on it at which each event of the
+    /// daemon was first seen, by sequence number.
+    clock: Mutex<Option<Arc<ManualClock>>>,
+    event_times: Mutex<BTreeMap<u64, u64>>,
+    lost_events: Mutex<Option<WhichEvents>>,
 }
 
 impl CountingHwd {
@@ -123,6 +129,9 @@ impl CountingHwd {
             hidden_knob: Mutex::default(),
             lkg_stable_in: Mutex::default(),
             injected_events: Mutex::default(),
+            clock: Mutex::default(),
+            event_times: Mutex::default(),
+            lost_events: Mutex::default(),
         }
     }
 
@@ -136,6 +145,43 @@ impl CountingHwd {
                 }
             }
         }
+    }
+
+    /// Gives the daemon's events the time of `clock`: the daemon itself only
+    /// knows the time of the computer the test runs on.
+    pub fn follow_clock(&self, clock: Arc<ManualClock>) {
+        *self.clock.lock().unwrap() = Some(clock);
+    }
+
+    /// Dates every event logged since the last look to now. For what the
+    /// daemon did by itself, before the test lets time pass.
+    pub async fn date_events(&self) {
+        let events = self.inner.events_since(0).await.unwrap();
+        self.date(&events);
+    }
+
+    fn date(&self, events: &[Event]) {
+        let Some(clock) = &*self.clock.lock().unwrap() else {
+            return;
+        };
+        let mut times = self.event_times.lock().unwrap();
+        for event in events {
+            times.entry(event.seq).or_insert(clock.now_unix_ms());
+        }
+    }
+
+    /// Dates the events of `kind` that are logged by now to `at_unix_ms`.
+    pub async fn date_events_to(&self, at_unix_ms: u64, kind: WhichEvents) {
+        let events = self.inner.events_since(0).await.unwrap();
+        let mut times = self.event_times.lock().unwrap();
+        for event in events.iter().filter(|e| kind(&e.kind)) {
+            times.insert(event.seq, at_unix_ms);
+        }
+    }
+
+    /// Leaves the events for which `lost` holds out of the daemon's log.
+    pub fn lose_events(&self, lost: WhichEvents) {
+        *self.lost_events.lock().unwrap() = Some(lost);
     }
 
     pub fn inject_event(&self, kind: EventKind) {
@@ -406,6 +452,15 @@ impl HwdClient for CountingHwd {
             let mut events = self
                 .call("events_since", self.inner.events_since(seq))
                 .await?;
+            self.date(&events);
+            for event in &mut events {
+                if let Some(at) = self.event_times.lock().unwrap().get(&event.seq) {
+                    event.at_unix_ms = *at;
+                }
+            }
+            if let Some(lost) = *self.lost_events.lock().unwrap() {
+                events.retain(|e| !lost(&e.kind));
+            }
             let extra: Vec<_> = self.injected_events.lock().unwrap().drain(..).collect();
             let start_seq = events.last().map_or(seq, |e| e.seq) + 1;
             for (next_seq, kind) in (start_seq..).zip(extra) {

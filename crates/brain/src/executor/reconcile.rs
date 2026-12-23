@@ -84,7 +84,8 @@ impl Executor {
             return Reconciled::Blocked(blocked);
         }
         if reference && !rebooted {
-            self.look_behind_reference().await;
+            self.look_behind_reference(&events, status.last_event_seq)
+                .await;
         }
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);

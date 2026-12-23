@@ -60,6 +60,8 @@ pub(crate) struct Scene {
     pub(crate) client: Arc<CountingHwd>,
     pub(crate) bench: RealBench,
     pub(crate) user: Arc<FakeActivity>,
+    /// The request that keeps the computer awake during a test.
+    pub(crate) awake: Arc<FakeAwake>,
     /// Whether the brain can tell when the user is away.
     pub(crate) gate: bool,
     pub(crate) mode: TestMode,
@@ -97,6 +99,7 @@ impl Scene {
         let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
             &hwd.socket,
         ))));
+        client.follow_clock(env.clock.clone());
         let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
         let scene = Self {
             env,
@@ -104,6 +107,7 @@ impl Scene {
             client,
             bench,
             user: Arc::new(FakeActivity::new(Activity::Active)),
+            awake: Arc::default(),
             gate: true,
             mode,
             cpu_use: None,
@@ -135,7 +139,7 @@ impl Scene {
         let (tx, _) = watch::channel(empty_status());
         let gate = self
             .gate
-            .then(|| IdleGate::new(self.user.clone(), Arc::new(FakeAwake::default())));
+            .then(|| IdleGate::new(self.user.clone(), self.awake.clone()));
         let exec = Executor::new(ExecutorParts {
             hwd: self.client.clone(),
             providers: provider_source(self.env.provider.clone()),
