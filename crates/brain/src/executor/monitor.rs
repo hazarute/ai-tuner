@@ -80,22 +80,37 @@ impl Executor {
     /// `None` once a step has to see to it.
     async fn sleep_for_absent(&mut self, wait: Duration) -> Option<bool> {
         let mut left = wait;
-        while let Some((_, pause)) = &mut self.absent_step_backs
-            && *pause < left
-        {
-            let now = *pause;
-            *pause = (now * 2).min(MAX_ABSENT_PAUSE);
-            left -= now;
-            let woke = self.sleep_held(now).await;
+        while let Some(pause) = self.next_absent_pause(left) {
+            left -= pause;
+            let woke = self.sleep_held(pause).await;
             if woke || self.inbox.is_pending() {
                 return Some(woke);
             }
-            match self.hwd.knobs().await {
-                Ok(knobs) if !self.step_back_offered(&knobs) => {}
-                _ => return None,
+            if self.absent_core_is_back().await {
+                return None;
             }
         }
         Some(self.sleep_held(left).await)
+    }
+
+    /// How long to wait before the knob list is read for a core that a step
+    /// back is owed for, if that is sooner than `left`.
+    pub(super) fn next_absent_pause(&mut self, left: Duration) -> Option<Duration> {
+        let (_, pause) = self.absent_step_backs.as_mut()?;
+        let now = *pause;
+        (now < left).then(|| {
+            *pause = (now * 2).min(MAX_ABSENT_PAUSE);
+            now
+        })
+    }
+
+    /// Whether such a core is offered now, or that cannot be told: a step has
+    /// to see to it.
+    pub(super) async fn absent_core_is_back(&mut self) -> bool {
+        match self.hwd.knobs().await {
+            Ok(knobs) => self.step_back_offered(&knobs),
+            Err(_) => true,
+        }
     }
 
     /// Gives the consultation the model asked for its reason once its time

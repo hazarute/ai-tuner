@@ -62,29 +62,39 @@ impl Executor {
     }
 
     /// Waits for the user to be away, at most for `limit`, and keeps the
-    /// computer awake.
+    /// computer awake. A core that a step back is owed for ends a wait with a
+    /// limit when it comes back.
     pub(super) async fn wait_for_idle(&mut self, why: &str, limit: Option<Duration>) -> IdleWait {
         let Some(gate) = self.gate.clone() else {
             return IdleWait::Nothing;
         };
         self.publish(Stage::Waiting, Some(WaitReason::NotIdle));
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
-        let idle = async {
-            let Some(limit) = limit else {
-                gate.wait_idle().await;
-                return true;
+        let mut left = limit;
+        loop {
+            let pause = left.and_then(|left| self.next_absent_pause(left));
+            let now = pause.or(left);
+            let idle = async {
+                let Some(now) = now else {
+                    gate.wait_idle().await;
+                    return true;
+                };
+                tokio::select! {
+                    biased;
+                    () = gate.wait_idle() => true,
+                    // The user is there meanwhile: their use is counted.
+                    () = meter.sleep(clock.as_ref(), now) => false,
+                }
             };
-            tokio::select! {
-                biased;
-                () = gate.wait_idle() => true,
-                // The user is there meanwhile: their use is counted.
-                () = meter.sleep(clock.as_ref(), limit) => false,
+            match self.inbox.unless_command(idle).await {
+                None => return IdleWait::Nothing,
+                Some(true) => break,
+                Some(false) => {}
             }
-        };
-        match self.inbox.unless_command(idle).await {
-            None => return IdleWait::Nothing,
-            Some(false) => return IdleWait::TooLong,
-            Some(true) => {}
+            match (pause, &mut left) {
+                (Some(pause), Some(left)) if !self.absent_core_is_back().await => *left -= pause,
+                _ => return IdleWait::TooLong,
+            }
         }
         match self.inbox.unless_command(gate.hold(why)).await {
             None => IdleWait::Nothing,
