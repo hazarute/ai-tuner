@@ -170,7 +170,10 @@ impl Executor {
         knobs: &[KnobState],
         began_ms: u64,
     ) -> Vec<KernelError> {
-        let on = |trial: &PendingTrial, e: &KernelError| trial.progress.was_on(e.at_unix_ms);
+        let boot = self.bench.boot_id();
+        let on = |trial: &PendingTrial, e: &KernelError| {
+            trial.progress.was_on(e.at_unix_ms, boot.as_deref())
+        };
         let Some(session) = &mut self.session else {
             return errors.to_vec();
         };

@@ -315,7 +315,7 @@ async fn an_error_from_under_the_trial_that_is_logged_later_still_fails_it() {
     let finished = hourly(&mut scene, NINE_MINUTES);
     let before = half_done(&scene, &finished).await;
     let on = scene.waiting().unwrap().progress.on_hardware;
-    let last = *on.last().unwrap();
+    let last = on.last().unwrap().clone();
     assert!(last.to_ms.unwrap() > last.from_ms, "{on:?}");
     // The log was not looked at since that attempt began.
     let mut session = scene.env.session();
@@ -493,6 +493,49 @@ async fn a_speed_under_the_trial_is_not_compared_across_a_restart() {
         let runs = (finished.at(FACTORY).len(), finished.at(900).len());
         assert_eq!(runs, made);
     }
+}
+
+#[tokio::test]
+async fn a_pause_with_room_for_the_warm_up_only_loses_no_finished_measurement() {
+    let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
+    hourly(&mut scene, (25, 27));
+    hours(&scene, 3).await;
+    let readings = |scene: &Scene| scene.waiting().unwrap().progress.readings;
+    let before = readings(&scene).unwrap();
+    assert!(before.all_core.is_some() && before.single_core.is_none());
+    let finished = hourly(&mut scene, (25, 26));
+    hours(&scene, 1).await;
+    assert_eq!(finished.at(900).len(), 1);
+    assert_eq!(readings(&scene), Some(before));
+}
+
+#[tokio::test]
+async fn an_error_of_a_new_boot_is_not_blamed_on_a_trial_that_was_on_in_the_last_one() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 3).await;
+    // The computer was shut down while the values were on.
+    let candidate = "shut-down";
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        core.apply_candidate(&[change(REAL_PPT, 900)], Instant::now())
+            .unwrap();
+    }
+    let mut session = scene.env.session();
+    let mut trial = session.load_trial.take().unwrap();
+    trial.applied_ms = Some(scene.env.clock.now_unix_ms());
+    trial.applied_boot = Some("boot-0".into());
+    trial.candidate_id = Some(candidate.into());
+    session.trial = Some(trial);
+    scene.save(&session);
+    let scene = reboot(scene, true, "boot-1").await;
+    scene.env.clock.advance(Duration::from_secs(120));
+    let at = scene.env.clock.now_unix_ms();
+    scene.bench.push_error(mce(at - MINUTE));
+    hours(&scene, 1).await;
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert!(!outcomes.contains(&TrialOutcome::Mce), "{outcomes:?}");
+    assert!(scene.waiting().is_some());
 }
 
 #[tokio::test]

@@ -224,8 +224,12 @@ impl Executor {
             self.void_progress();
         }
         let named = !self.cores_named(errors).is_empty();
+        let boot = self.bench.boot_id();
         let late = self.session.as_ref().is_some_and(|s| {
-            let on = |t: &PendingTrial| errors.iter().any(|e| t.progress.was_on(e.at_unix_ms));
+            let on = |t: &PendingTrial| {
+                let mut at = errors.iter().map(|e| e.at_unix_ms);
+                at.any(|at| t.progress.was_on(at, boot.as_deref()))
+            };
             s.load_trial.as_ref().is_some_and(on)
         });
         if named || late {

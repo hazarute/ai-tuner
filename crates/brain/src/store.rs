@@ -680,6 +680,7 @@ impl PendingTrial {
             // The log is not read that far back again.
             on.retain(|time| time.to_ms.is_none_or(|to| to >= last_check_ms));
             on.push(TimeOn {
+                boot: self.applied_boot.take(),
                 from_ms,
                 to_ms: None,
             });
@@ -706,8 +707,10 @@ pub struct Returns {
 
 /// When the values of an attempt were on the hardware. Without an end they
 /// still are, as far as is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeOn {
+    /// The boot they were applied in: they were off in every later one.
+    pub boot: Option<String>,
     pub from_ms: u64,
     pub to_ms: Option<u64>,
 }
@@ -739,10 +742,14 @@ impl Progress {
         };
     }
 
-    /// Whether the values were on the hardware at `at_ms`.
-    pub(crate) fn was_on(&self, at_ms: u64) -> bool {
-        let mut times = self.on_hardware.iter();
-        times.any(|time| time.from_ms <= at_ms && time.to_ms.is_none_or(|to| at_ms <= to))
+    /// Whether the values were on the hardware at `at_ms` of the present
+    /// `boot`. A boot that cannot be told may be the same.
+    pub(crate) fn was_on(&self, at_ms: u64, boot: Option<&str>) -> bool {
+        self.on_hardware.iter().any(|time| {
+            let then = time.boot.as_deref();
+            let same = then.is_none() || boot.is_none() || then == boot;
+            same && time.from_ms <= at_ms && time.to_ms.is_none_or(|to| at_ms <= to)
+        })
     }
 
     /// Starts anew unless it was made in `boot`, which must be known, and with

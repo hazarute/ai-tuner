@@ -309,14 +309,18 @@ impl Executor {
         reference: &SpeedReference,
     ) -> Result<Option<Measured>, MachineCrashed> {
         let needs = self.measuring_needs();
-        let known = trial.progress.readings.take();
-        let mut readings = known
-            .filter(|known| known.reference == *reference)
-            .unwrap_or_else(|| TrialReadings {
-                reference: reference.clone(),
-                all_core: None,
-                single_core: None,
-            });
+        // What still counts stays with the trial: a warm-up may be all that
+        // this pause has room for.
+        let progress = &mut trial.progress;
+        progress.readings = progress
+            .readings
+            .take()
+            .filter(|known| known.reference == *reference);
+        let mut readings = progress.readings.clone().unwrap_or_else(|| TrialReadings {
+            reference: reference.clone(),
+            all_core: None,
+            single_core: None,
+        });
         let phase_id = self
             .phase_for(&trial.changes)
             .map(|phase| phase.id.clone())
