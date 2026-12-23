@@ -3,6 +3,7 @@
 //! a model, and it goes on while the model cannot be asked.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use aituner_ai::{ConsultReason, TrialOutcome};
 use aituner_platform::{KernelError, KernelErrorKind};
@@ -52,14 +53,12 @@ impl Executor {
         }
         // A value still to be stepped back is not left on the hardware until
         // the next look.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| !s.owed_step_backs.is_empty())
-        {
+        if self.absent_step_backs.is_none() && self.owed_step_backs() > 0 {
             wait = wait.min(self.cfg.hwd_retry);
         }
-        let woke = self.sleep_held(wait).await;
+        let Some(woke) = self.sleep_for_absent(wait).await else {
+            return;
+        };
         if self.inbox.is_pending() {
             return;
         }
@@ -69,6 +68,30 @@ impl Executor {
         }
         self.monitor_check().await;
         self.note_scheduled();
+    }
+
+    /// [`Executor::sleep_held`] until the next look. While a step back waits
+    /// for a knob that is not offered, the list is read meanwhile, with longer
+    /// and longer pauses: nothing else is asked and nothing stored for it.
+    /// `None` once a step has to see to it.
+    async fn sleep_for_absent(&mut self, wait: Duration) -> Option<bool> {
+        let mut left = wait;
+        while let Some((_, pause)) = &mut self.absent_step_backs
+            && *pause < left
+        {
+            let now = *pause;
+            *pause = (now * 2).min(self.cfg.monitor_interval);
+            left -= now;
+            let woke = self.sleep_held(now).await;
+            if woke || self.inbox.is_pending() {
+                return Some(woke);
+            }
+            match self.hwd.knobs().await {
+                Ok(knobs) if !self.step_back_offered(&knobs) => {}
+                _ => return None,
+            }
+        }
+        Some(self.sleep_held(left).await)
     }
 
     /// Gives the consultation the model asked for its reason once its time
@@ -388,6 +411,7 @@ impl Executor {
     pub(super) async fn settle_step_backs(&mut self) -> Result<(), Blocked> {
         let mut result = Ok(());
         let mut at = 0;
+        let mut absent = 0;
         while let Some(owed) = self
             .session
             .as_ref()
@@ -405,6 +429,10 @@ impl Executor {
                     self.save();
                 }
                 Settled::Owed => at += 1,
+                Settled::Absent => {
+                    absent += 1;
+                    at += 1;
+                }
                 Settled::Foreign => {
                     result = Err(Blocked {
                         reason: WaitReason::CandidateActive,
@@ -414,6 +442,14 @@ impl Executor {
                 }
             }
         }
+        // The pause grows for as long as the same ones wait for their knobs.
+        let owed = self.session.as_ref().map(|s| s.owed_step_backs.clone());
+        let owed = owed.filter(|o| self.real_hardware && absent > 0 && o.len() == absent);
+        let before = self.absent_step_backs.take();
+        self.absent_step_backs = owed.map(|owed| match before {
+            Some(before) if before.0 == owed => before,
+            _ => (owed, self.cfg.hwd_retry),
+        });
         result
     }
 
@@ -428,7 +464,7 @@ impl Executor {
         };
         // Without the knob there is nothing to write to for now.
         let Some(knob) = knobs.iter().find(|k| k.spec.id == owed.knob) else {
-            return Settled::Owed;
+            return Settled::Absent;
         };
         // A value kept since that is nearer factory than the failed one ends
         // it, and is not written over.
@@ -583,6 +619,8 @@ enum Settled {
     /// Taken, or nothing is left to take.
     Done,
     Owed,
+    /// Its knob is not offered.
+    Absent,
     /// A candidate of somebody else is on the hardware.
     Foreign,
 }

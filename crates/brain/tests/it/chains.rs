@@ -1,11 +1,11 @@
 //! Rare chains: a crash, a restart, a missing knob or a lost answer at a time
 //! at which something else had just happened.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aituner_ai::{AiError, ConsultReason, NotRunReason, TrialOutcome};
-use aituner_brain::{Command, ExecOutcome, Interrupt, PendingTrial, Session};
+use aituner_brain::{Clock, Command, ExecOutcome, Interrupt, OwedStepBack, PendingTrial, Session};
 use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode};
 
 use crate::limit_blame::*;
@@ -761,4 +761,113 @@ async fn a_failed_write_is_no_refusal_for_a_daemon_that_can_log_nothing() {
     h.close().await;
     assert_eq!(scene.applies(), 1);
     assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Rejected]);
+}
+
+// A step back that waits for its core.
+
+/// Core 0 is away, and it is owed a step back if `owed`.
+async fn a_core_away(owed: bool, edit: impl FnOnce(&mut Session)) -> Scene {
+    let scene = monitoring(&[(0, -5), (1, -5)], |s| {
+        if owed {
+            s.owed_step_backs = vec![OwedStepBack {
+                knob: id(&co(0)),
+                kept: -5,
+                target: Default::default(),
+            }];
+        }
+        edit(s);
+    })
+    .await;
+    scene.client.hide_knob(&co(0));
+    scene
+}
+
+/// Waiting for the core costs a few readings of the knob list and nothing
+/// else: the looks for errors keep their pace and the session is not written.
+#[tokio::test]
+async fn a_step_back_owed_for_a_core_that_is_away_is_waited_for_quietly() {
+    let mut without = None;
+    for owed in [false, true] {
+        let scene = a_core_away(owed, |_| ()).await;
+        let db = rusqlite::Connection::open(&scene.env.db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE writes (n INTEGER);
+             CREATE TRIGGER count_i AFTER INSERT ON session BEGIN INSERT INTO writes VALUES (1); END;
+             CREATE TRIGGER count_u AFTER UPDATE ON session BEGIN INSERT INTO writes VALUES (1); END;",
+        )
+        .unwrap();
+        let looks = Arc::new(Mutex::new(0));
+        let count = looks.clone();
+        scene.bench.on_log(Box::new(move |_| {
+            *count.lock().unwrap() += 1;
+            false
+        }));
+        hours(&scene, 6).await;
+        let writes = "SELECT count(*) FROM writes";
+        let writes: u32 = db.query_row(writes, [], |row| row.get(0)).unwrap();
+        let calls = |method| scene.client.count(method);
+        let looks = *looks.lock().unwrap();
+        let seen = [
+            calls("status"),
+            calls("events_since"),
+            looks,
+            writes as usize,
+        ];
+        let knobs = calls("knobs");
+        println!("owed {owed}: status, events, looks, writes {seen:?}, knob lists {knobs}");
+        let Some((before, few)) = without.replace((seen, knobs)) else {
+            assert!(looks >= 60, "{looks}");
+            continue;
+        };
+        for (with, without) in seen.into_iter().zip(before) {
+            assert!(with <= without + 8, "{seen:?} {before:?}");
+        }
+        // One in each round, and those of the growing pause.
+        assert!(knobs <= few + looks + 12, "{knobs} {few}");
+        // It is found with no other reason to read the list.
+        scene.client.show_hidden_knob();
+        hours(&scene, 1).await;
+        assert_eq!(scene.lkg(&co(0)).await, -4);
+        assert!(scene.env.session().owed_step_backs.is_empty());
+    }
+}
+
+/// With the pause grown long, any reading of the list that shows the core has
+/// its value stepped back at once.
+#[tokio::test]
+async fn a_core_seen_again_has_its_value_stepped_back_at_once() {
+    for reading in 20..26 {
+        // The re-test of the core that is away has the list read as well.
+        let scene = a_core_away(true, |s| {
+            s.co_recheck = true;
+            s.co_recheck_done = vec![id(&co(1))];
+            s.co_recheck_kept = vec![change(&co(0), -5)];
+        })
+        .await;
+        let (client, clock) = (scene.client.clone(), scene.env.clock.clone());
+        let back = Arc::new(Mutex::new((0, None)));
+        let seen = back.clone();
+        let show = move || {
+            let mut seen = seen.lock().unwrap();
+            seen.0 += 1;
+            if seen.0 == reading {
+                seen.1 = Some(clock.now_unix_ms());
+                client.show_hidden_knob();
+            }
+        };
+        scene.client.on_call("knobs", Box::new(show));
+        let clock = scene.env.clock.clone();
+        let taken = Arc::new(Mutex::new(None));
+        let first = taken.clone();
+        let apply = move || {
+            let now = clock.now_unix_ms();
+            first.lock().unwrap().get_or_insert(now);
+        };
+        scene.client.on_call("apply_candidate", Box::new(apply));
+        hours(&scene, 6).await;
+        let back = back.lock().unwrap().1.expect("read so often");
+        let taken = taken.lock().unwrap().expect("stepped back");
+        assert_eq!(taken - back, 0, "reading {reading}");
+        assert_eq!(scene.lkg(&co(0)).await, -4);
+    }
 }

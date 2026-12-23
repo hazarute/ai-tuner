@@ -110,6 +110,18 @@ impl Executor {
             }
         };
         self.note_seen(&knobs);
+        // A core that came back since the step began has its value stepped back
+        // before the wait. One that cannot be taken is waited for below.
+        if self.absent_step_backs.is_some() && self.step_back_offered(&knobs) {
+            let before = self.owed_step_backs();
+            if let Err(blocked) = self.settle_step_backs().await {
+                self.hold_back_noting(blocked).await;
+                return Ok(());
+            }
+            if self.owed_step_backs() < before {
+                return Ok(());
+            }
+        }
         if self.cores_due(&knobs).is_empty() || self.step_back_offered(&knobs) {
             self.end_empty_recheck(&knobs);
             self.monitor().await;
@@ -321,7 +333,7 @@ impl Executor {
 
     /// Whether a step back is owed that can be taken now: it goes before the
     /// test. One of a knob that is not offered holds nothing up.
-    fn step_back_offered(&self, knobs: &[KnobState]) -> bool {
+    pub(super) fn step_back_offered(&self, knobs: &[KnobState]) -> bool {
         self.session.as_ref().is_some_and(|s| {
             s.owed_step_backs
                 .iter()
@@ -780,7 +792,7 @@ impl Executor {
         }
     }
 
-    fn owed_step_backs(&self) -> usize {
+    pub(super) fn owed_step_backs(&self) -> usize {
         self.session.as_ref().map_or(0, |s| s.owed_step_backs.len())
     }
 

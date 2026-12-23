@@ -663,9 +663,10 @@ impl Executor {
 
     /// Blames a crash during the kept-value re-test, or while it is due, on
     /// the kept values, owing one step back for each and ending the re-test so
-    /// it is not repeated, unless a limit changed while it ran. A running test is blamed on the values it loaded.
-    /// One still due is blamed on what `knobs` say is kept, and on the stored
-    /// value of a knob that is not offered. With neither, it stays due.
+    /// it is not repeated, unless a limit changed while it ran. A running test
+    /// is blamed on the values it loaded. One still due is blamed on what
+    /// `knobs` say is kept, and on the stored value of a knob that is not
+    /// offered. With neither, it stays due.
     fn blame_recheck_crash(&mut self, knobs: &[KnobState]) {
         let Some(session) = &mut self.session else {
             return;

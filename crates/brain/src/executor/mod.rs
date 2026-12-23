@@ -44,8 +44,8 @@ use crate::idle_gate::IdleGate;
 use crate::pace::PaceSetting;
 use crate::provider_registry::account;
 use crate::store::{
-    HistoryStore, MonthCost, PendingTrial, ReferenceRun, Session, SpeedReference, SpeedStop,
-    StepBackTarget,
+    HistoryStore, MonthCost, OwedStepBack, PendingTrial, ReferenceRun, Session, SpeedReference,
+    SpeedStop, StepBackTarget,
 };
 use inbox::Inbox;
 use model::{Blocked, Hold};
@@ -227,6 +227,9 @@ pub struct Executor {
     /// What is kept was seen since the brain started, and since a value of a
     /// core was kept.
     seen_noted: bool,
+    /// The step backs that wait for knobs not offered when the list was last
+    /// read, and how long to wait before the list is read for them again.
+    absent_step_backs: Option<(Vec<OwedStepBack>, Duration)>,
     /// Knobs of the limit trial in the slot that are not offered.
     slot_missing: Vec<KnobId>,
     /// Knobs of the pending trial that are not offered: it is kept, and the
@@ -324,6 +327,7 @@ impl Executor {
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
             seen_noted: false,
+            absent_step_backs: None,
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
             slot_held,
