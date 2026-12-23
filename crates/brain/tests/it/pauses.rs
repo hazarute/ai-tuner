@@ -123,6 +123,16 @@ impl Finished {
 /// Has the user of `scene` leave the computer every hour, idle for the given
 /// minutes of it, and notes the runs that were finished.
 fn hourly(scene: &mut Scene, idle: (u64, u64)) -> Finished {
+    hourly_with(scene, idle, |_, _, _| None)
+}
+
+/// [`hourly`] with the faults of `extra`, which come before the user's return.
+/// It gets the hour since the scene began, the run and the power limit.
+fn hourly_with(
+    scene: &mut Scene,
+    idle: (u64, u64),
+    mut extra: impl FnMut(u64, &BenchRun, i32) -> Option<RunFault> + Send + 'static,
+) -> Finished {
     let time = Arc::new(Hourly {
         clock: scene.env.clock.clone(),
         user: scene.user.clone(),
@@ -136,12 +146,16 @@ fn hourly(scene: &mut Scene, idle: (u64, u64)) -> Finished {
         if !run.load {
             return None;
         }
+        let at = cpu.value_of(REAL_PPT);
+        let hour = (user.clock.now_unix_ms() - user.began) / (60 * MINUTE);
+        if let Some(fault) = extra(hour, run, at) {
+            return Some(fault);
+        }
         let left = Duration::from_millis(user.left().unwrap_or(0));
         if left < run.duration {
             user.user.set(Activity::Active);
             return Some(RunFault::ReturnedAfter(left));
         }
-        let at = cpu.value_of(REAL_PPT);
         seen.0.lock().unwrap().push((at, run.clone()));
         None
     }));
@@ -552,25 +566,28 @@ async fn a_daemon_that_lost_its_event_log_voids_the_finished_runs() {
     assert_eq!(finished.patterns(900), once_more(&before));
 }
 
+/// Without the consent the daemon only monitors, and logs no such restart. One
+/// of the previous version does not tell of it otherwise either.
 #[tokio::test]
 async fn an_unclean_restart_that_no_event_tells_of_voids_the_finished_runs() {
-    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
-    let finished = hourly(&mut scene, NINE_MINUTES);
-    let before = half_done(&scene, &finished).await;
-    // Without the consent the daemon only monitors, and logs no such restart.
-    std::fs::remove_file(scene.env.dir.path().join("state/consent.json")).unwrap();
-    let scene = reboot(scene, false, "boot-1").await;
-    let told = scene.hwd.hwd.lock().await.events_since(0);
-    let unclean = |e: &Event| matches!(e.kind, EventKind::UncleanBootAtLkg { .. });
-    assert!(!told.iter().any(unclean), "{told:?}");
-    hours(&scene, 1).await;
-    {
-        let mut core = scene.hwd.hwd.lock().await;
-        core.accept_risk(RISK_TEXT_VERSION, Instant::now()).unwrap();
+    for previous in [false, true] {
+        let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+        if previous {
+            scene.client.pretend_previous_version();
+        }
+        let finished = hourly(&mut scene, NINE_MINUTES);
+        let before = half_done(&scene, &finished).await;
+        withdraw_consent(&scene);
+        let scene = reboot(scene, false, "boot-1").await;
+        let told = scene.hwd.hwd.lock().await.events_since(0);
+        let unclean = |e: &Event| matches!(e.kind, EventKind::UncleanBootAtLkg { .. });
+        assert!(!told.iter().any(unclean), "{told:?}");
+        hours(&scene, 1).await;
+        give_consent(&scene).await;
+        hours(&scene, 8).await;
+        assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+        assert_eq!(finished.patterns(900), once_more(&before), "{previous}");
     }
-    hours(&scene, 8).await;
-    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
-    assert_eq!(finished.patterns(900), once_more(&before));
 }
 
 #[tokio::test]
@@ -785,4 +802,48 @@ async fn a_raise_finishes_the_retest_it_makes_over_short_absences() {
     let minutes: Vec<u32> = retest.iter().map(|w| w.minutes).collect();
     assert_eq!(minutes, [6, 6]);
     assert!(!plan.is_empty());
+}
+
+// What the review of the first version found.
+
+/// Takes the risk consent away, as an update with a new risk text does.
+fn withdraw_consent(scene: &Scene) {
+    std::fs::remove_file(scene.env.dir.path().join("state/consent.json")).unwrap();
+}
+
+async fn give_consent(scene: &Scene) {
+    let mut core = scene.hwd.hwd.lock().await;
+    core.accept_risk(RISK_TEXT_VERSION, Instant::now()).unwrap();
+}
+
+#[tokio::test]
+async fn a_consent_given_before_the_brain_looks_hides_no_unclean_restart() {
+    // Also when the computer was started again since, this time cleanly.
+    for restarts in [&["boot-1"][..], &["boot-1", "boot-2"]] {
+        let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+        let finished = hourly(&mut scene, NINE_MINUTES);
+        let before = half_done(&scene, &finished).await;
+        withdraw_consent(&scene);
+        for (at, boot) in restarts.iter().enumerate() {
+            scene = reboot(scene, at > 0, boot).await;
+        }
+        give_consent(&scene).await;
+        hours(&scene, 8).await;
+        assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+        assert_eq!(finished.patterns(900), once_more(&before), "{restarts:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_clean_restart_without_the_consent_keeps_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    half_done(&scene, &finished).await;
+    withdraw_consent(&scene);
+    let scene = reboot(scene, true, "boot-1").await;
+    hours(&scene, 1).await;
+    give_consent(&scene).await;
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), [1; 6]);
 }

@@ -150,6 +150,12 @@ pub struct Status {
     pub candidate_id: Option<String>,
     pub hardware_id: String,
     pub last_event_seq: u64,
+    /// Changes at each start of the daemon that found no mark of an orderly
+    /// shutdown, also where the event log tells nothing of it: hwd wrote
+    /// nothing then, so it speaks against no value. `None` from a daemon that
+    /// does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclean_start_id: Option<String>,
     #[serde(default = "default_real_hardware")]
     pub real_hardware: bool,
     #[serde(default)]
@@ -169,6 +175,22 @@ mod tests {
         ).unwrap();
         assert!(status.real_hardware);
         assert_eq!(status.lkg_stable_in_s, None);
+        assert_eq!(status.unclean_start_id, None);
+    }
+
+    /// A field of a newer daemon is passed over, unlike an event of a kind
+    /// that is not known, which makes the whole answer unreadable.
+    #[test]
+    fn a_status_with_more_fields_is_read_and_an_unknown_event_is_not() {
+        let answer = |body: &str| format!(r#"{{"v":3,"id":1,"ok":{body}}}"#);
+        let status = answer(
+            r#"{"type":"status","goal":null,"monitor_only":true,"guard_tripped":false,"stopped":false,"candidate_active":false,"hardware_id":"new","last_event_seq":0,"told_by_a_newer_one":"id"}"#,
+        );
+        assert!(serde_json::from_str::<super::ResponseEnvelope>(&status).is_ok());
+        let event = answer(
+            r#"{"type":"events","events":[{"seq":1,"at_unix_ms":2,"type":"told_by_a_newer_one"}]}"#,
+        );
+        assert!(serde_json::from_str::<super::ResponseEnvelope>(&event).is_err());
     }
     use std::collections::BTreeMap;
 
@@ -517,6 +539,7 @@ mod tests {
                 candidate_id: Some("candidate".into()),
                 hardware_id: "hw".into(),
                 last_event_seq: u64::MAX,
+                unclean_start_id: Some("start".into()),
                 real_hardware: true,
                 lkg_stable_in_s: Some(23),
             })),

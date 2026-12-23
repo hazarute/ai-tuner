@@ -155,7 +155,19 @@ impl Hwd {
             Err(_) => operation_id(),
         };
 
-        let unclean = !first_start && !h.store.exists(store::CLEAN);
+        // Told whatever the check below makes of it, and stored before the
+        // log can say anything: a brain that looks later finds it still.
+        let clean = h.store.exists(store::CLEAN);
+        h.unclean_start_id = match h.load::<String>(store::UNCLEAN_START) {
+            Some(id) if clean => id,
+            None if clean && !h.store.exists(store::UNCLEAN_START) => String::new(),
+            _ => {
+                let id = operation_id();
+                h.store.write_json(store::UNCLEAN_START, &id)?;
+                id
+            }
+        };
+        let unclean = !first_start && !clean;
         h.check_boot(unclean, guard, &saved_factory, &plain_base)?;
         h.record_previous_boot_errors(kernel_log);
 
@@ -1041,6 +1053,53 @@ mod tests {
             }
         }
         values
+    }
+
+    /// What is told of the starts that followed no orderly shutdown.
+    fn unclean_id(h: &Hwd) -> String {
+        h.status().unclean_start_id.expect("it is told")
+    }
+
+    #[test]
+    fn an_unclean_start_is_told_where_the_log_does_not_tell_of_it() {
+        let unreadable = |dir: &TempDir| {
+            fs::write(state(dir).path(store::FACTORY), b"{").unwrap();
+        };
+        let gone = |dir: &TempDir| {
+            fs::remove_file(state(dir).path(store::FACTORY)).unwrap();
+        };
+        let other_marker = |dir: &TempDir| {
+            let marker = CandidateFile {
+                hardware_id: Some("other".into()),
+                candidate_id: None,
+                base: BTreeMap::new(),
+                values: BTreeMap::new(),
+                dirs: BTreeMap::new(),
+            };
+            state(dir).write_json(store::CANDIDATE, &marker).unwrap();
+        };
+        let nothing = |_: &TempDir| {};
+        let cases: [(&str, &dyn Fn(&TempDir)); 4] = [
+            ("the log tells of it", &nothing),
+            ("factory unreadable", &unreadable),
+            ("factory gone", &gone),
+            ("candidate of other hardware", &other_marker),
+        ];
+        for (case, damage) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, _) = boot(&dir);
+            let first = unclean_id(&h);
+            drop(h);
+            damage(&dir);
+            let (mut h, _) = boot(&dir);
+            let second = unclean_id(&h);
+            assert_ne!(first, second, "{case}");
+            // An orderly shutdown leaves it as it was.
+            h.shutdown();
+            drop(h);
+            let (h, _) = boot(&dir);
+            assert_eq!(unclean_id(&h), second, "{case}");
+        }
     }
 
     #[test]
@@ -4859,6 +4918,7 @@ mod tests {
                     },
                 )
                 .unwrap();
+            let mut told = std::collections::BTreeSet::new();
             for n in 2..=5 {
                 let rig = busy(vec![(boost_spec(), 5400), (co_spec(C3), 0)]);
                 let h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(n), t0).unwrap();
@@ -4875,7 +4935,10 @@ mod tests {
                     "boot {n}: {events:?}"
                 );
                 // Dropped without a clean shutdown, like a crash.
+                told.insert(h.status().unclean_start_id);
             }
+            // The brain is told of each: the first one followed a shutdown.
+            assert_eq!(told.len(), 4);
             let guard: GuardFile = file(&dir, store::GUARD);
             assert_eq!(guard.quick_crash_count, 0);
             assert!(!guard.tripped);

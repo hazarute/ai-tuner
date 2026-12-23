@@ -105,6 +105,7 @@ pub struct CountingHwd {
     co_hidden: Mutex<bool>,
     hidden_knob: Mutex<Option<String>>,
     lkg_stable_in: Mutex<Option<u64>>,
+    previous_version: Mutex<bool>,
     injected_events: Mutex<Vec<EventKind>>,
     /// The clock of the test and the time on it at which each event of the
     /// daemon was first seen, by sequence number.
@@ -128,6 +129,7 @@ impl CountingHwd {
             co_hidden: Mutex::default(),
             hidden_knob: Mutex::default(),
             lkg_stable_in: Mutex::default(),
+            previous_version: Mutex::default(),
             injected_events: Mutex::default(),
             clock: Mutex::default(),
             event_times: Mutex::default(),
@@ -196,6 +198,11 @@ impl CountingHwd {
             .get(method)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Leaves out of the status what the daemon has told only of late.
+    pub fn pretend_previous_version(&self) {
+        *self.previous_version.lock().unwrap() = true;
     }
 
     pub fn pretend_real_hardware(&self) {
@@ -309,6 +316,9 @@ impl HwdClient for CountingHwd {
             }
             if let Some(secs) = *self.lkg_stable_in.lock().unwrap() {
                 status.lkg_stable_in_s = Some(secs);
+            }
+            if *self.previous_version.lock().unwrap() {
+                status.unclean_start_id = None;
             }
             Ok(status)
         })

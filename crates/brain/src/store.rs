@@ -168,6 +168,10 @@ pub struct Session {
     pub phase_index: usize,
     pub done_knobs: Vec<KnobId>,
     pub last_event_seq: Option<u64>,
+    /// The last start after no orderly shutdown that the daemon told of, as
+    /// taken up by the finished runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclean_start_id: Option<String>,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -319,6 +323,7 @@ impl Session {
             phase_index: 0,
             done_knobs: Vec::new(),
             last_event_seq: None,
+            unclean_start_id: None,
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -1615,6 +1620,7 @@ mod tests {
             phase_index: 0,
             done_knobs: vec![knob(1)],
             last_event_seq: Some(7),
+            unclean_start_id: Some("start".into()),
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
             last_check_ms: DEC_8_NOON,
@@ -3008,7 +3014,7 @@ mod tests {
         full.load_trial = full.trial.clone();
         let mut json = serde_json::to_value(&full).unwrap();
         let fields = json.as_object_mut().unwrap();
-        for name in ["co_recheck_runs", "returns_asked"] {
+        for name in ["co_recheck_runs", "returns_asked", "unclean_start_id"] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
         let speed = fields["speed"].as_object_mut().unwrap();
@@ -3021,6 +3027,7 @@ mod tests {
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.co_recheck_runs, FinishedRuns::default());
         assert!(!old.returns_asked);
+        assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {
             assert_eq!(trial.progress, Progress::default());

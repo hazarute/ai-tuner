@@ -28,6 +28,8 @@ pub const GOAL: &str = "goal.json";
 pub const CANDIDATE: &str = "candidate.pending";
 /// Marker written on orderly shutdown.
 pub const CLEAN: &str = "clean_shutdown";
+/// The identity of the last start that found no `CLEAN`.
+pub const UNCLEAN_START: &str = "unclean_start.json";
 /// Marker that the last-known-good values have proven stable.
 pub const LKG_STABLE: &str = "lkg_stable";
 /// The latest factory reset's identity while tuning is stopped.

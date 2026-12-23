@@ -242,6 +242,9 @@ pub struct Hwd {
     pub(crate) guard_tripped: bool,
     pub(crate) stopped: bool,
     pub(crate) factory_reset_id: String,
+    /// The identity of the last start that followed no orderly shutdown,
+    /// empty where none is known.
+    pub(crate) unclean_start_id: String,
     pub(crate) last_heartbeat: Instant,
     /// When the current LKG was put on the hardware, if it differs from
     /// factory; used to decide when it counts as stable.
@@ -359,6 +362,7 @@ impl Hwd {
             guard_tripped: false,
             stopped: false,
             factory_reset_id: String::new(),
+            unclean_start_id: String::new(),
             last_heartbeat: now,
             lkg_applied_at: None,
             lkg_restart_pending: false,
@@ -556,6 +560,7 @@ impl Hwd {
             candidate_id: self.candidate_id.clone(),
             hardware_id: self.hardware_id.clone(),
             last_event_seq: self.events.last_seq(),
+            unclean_start_id: Some(self.unclean_start_id.clone()),
             real_hardware: self
                 .knobs
                 .values()

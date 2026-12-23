@@ -65,17 +65,21 @@ impl Executor {
     /// Takes the finished runs over into the present boot, once what the daemon
     /// logged up to now was taken up: an unclean restart is among that, and
     /// has voided them. `lost_log` says that the log it was looked for in is
-    /// not the one known before. A daemon that only monitors does not log
-    /// every unclean restart.
+    /// not the one known before. The daemon does not log every unclean
+    /// restart, but its status tells of each. One of the previous version
+    /// does not: of the restarts it is known to keep quiet about, none can be
+    /// told from a clean one.
     pub(super) fn carry_progress_over(&mut self, status: &Status, lost_log: bool) {
         let boot = self.bench.boot_id();
         let Some(session) = &mut self.session else {
             return;
         };
-        let mut void = lost_log || boot.is_none();
+        let told = &status.unclean_start_id;
+        let mut void = lost_log || boot.is_none() || session.unclean_start_id != *told;
+        session.unclean_start_id.clone_from(told);
         for done in finished_runs(session).filter(|done| done.boot.is_some()) {
             if done.boot != boot {
-                void |= status.monitor_only;
+                void |= status.monitor_only && told.is_none();
                 done.boot.clone_from(&boot);
             }
         }
