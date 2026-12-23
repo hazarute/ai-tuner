@@ -1261,6 +1261,33 @@ async fn fans_are_at_factory_during_the_reference_and_kept_ones_survive_it() {
     }
 }
 
+#[tokio::test]
+async fn a_fan_value_that_failed_near_factory_does_not_keep_the_fan_from_it() {
+    let scene = with_fan(&[], &[(REAL_PPT, 900)]).await;
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        let now = std::time::Instant::now();
+        core.apply_candidate(&[change(FAN, 145)], now).unwrap();
+        core.mark_candidate_failed("test".into()).unwrap();
+    }
+    // The brain knows of it too.
+    let failed = TrialRecord {
+        goal: Goal::PushLimits,
+        knob: id(FAN),
+        value: 145,
+        outcome: TrialOutcome::Overheated,
+        at_unix_ms: START_MS,
+        measured: None,
+    };
+    scene.env.store().record_trial(&failed).unwrap();
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    let seen = note_fan(&scene, false);
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(seen.lock().unwrap()[..3], [(true, 150); 3]);
+}
+
 /// What the daemon does by itself after a failure at factory values, as the
 /// model is told.
 #[tokio::test]
