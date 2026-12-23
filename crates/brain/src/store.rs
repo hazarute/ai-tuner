@@ -8,17 +8,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{
     ConsultReason, EventBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
 };
 use aituner_ai::{CallFailure, CallRecord, NotRunReason};
-use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
+use aituner_schema::{
+    Decision, Goal, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode, WaitReason,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::bench::BenchRun;
 use crate::executor::is_ceiling;
 
 /// Version 3 keeps what a trial measured. Version 2 added the verdicts of the
@@ -191,6 +195,11 @@ pub struct Session {
     /// limit trial last got a verdict or the user last started.
     #[serde(default)]
     pub limit_break_asks: u32,
+    /// The model was asked at once over a limit trial that the user's returns
+    /// keep from its runs, whatever its values, since a limit trial last got a
+    /// verdict or the user last started. Later questions wait for their time.
+    #[serde(default)]
+    pub returns_asked: bool,
     /// Trials that were pending, not on the hardware, when `trial` was needed
     /// for another one. Each is taken up again when `trial` is free.
     #[serde(default)]
@@ -228,6 +237,10 @@ pub struct Session {
     /// is away.
     #[serde(default)]
     pub co_recheck: bool,
+    /// The runs of that test that were finished in the pauses of the user so
+    /// far, and the state they were made in.
+    #[serde(default)]
+    pub co_recheck_runs: FinishedRuns,
     /// That test is under way. Stays set in the store if the computer went
     /// down during it.
     #[serde(default)]
@@ -317,6 +330,7 @@ impl Session {
             load_trial: None,
             limit_attempt_after: None,
             limit_break_asks: 0,
+            returns_asked: false,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: Vec::new(),
@@ -326,6 +340,7 @@ impl Session {
             boost_best_mhz: None,
             boost_plateau: false,
             co_recheck: false,
+            co_recheck_runs: FinishedRuns::default(),
             co_recheck_running: false,
             co_recheck_boot: None,
             co_recheck_kept: Vec::new(),
@@ -352,6 +367,7 @@ impl Session {
     pub(crate) fn make_recheck_due(&mut self) {
         self.co_recheck = true;
         self.co_recheck_done.clear();
+        self.co_recheck_runs = FinishedRuns::default();
     }
 
     /// Sets the mark of a test of the kept values that is under way, with
@@ -371,6 +387,7 @@ impl Session {
     /// The test is over for the values it loaded. It stays due for those it
     /// could not load.
     pub(crate) fn finish_recheck(&mut self) {
+        self.co_recheck_runs = FinishedRuns::default();
         if self.co_recheck_absent.is_empty() {
             self.co_recheck = false;
         } else {
@@ -464,6 +481,8 @@ impl Session {
 pub struct SpeedState {
     /// The last reference measured while the user was away.
     pub reference: Option<SpeedReference>,
+    /// The half of a reference that was cut by the user's return.
+    pub half_reference: Option<HalfReference>,
     /// A measurement of the reference that has yet to be closed. Set from
     /// before its values go on until they are off and the logs were read, so
     /// that what happens meanwhile is told from anything else.
@@ -496,6 +515,17 @@ pub struct SpeedReference {
     pub duration_s: u64,
     pub all_core: f64,
     pub single_core: f64,
+}
+
+/// The finished run on every core of a [`SpeedReference`] whose other run was
+/// cut. It counts under the same conditions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HalfReference {
+    pub boot: Option<String>,
+    pub factory: BTreeMap<KnobId, i32>,
+    pub cooling: BTreeMap<KnobId, i32>,
+    pub duration_s: u64,
+    pub all_core: f64,
 }
 
 /// A measurement of the reference: a candidate of the program's own with
@@ -569,7 +599,7 @@ pub struct CandidateCleanup {
 }
 
 /// Changes under test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingTrial {
     pub changes: Vec<KnobChange>,
     /// Knobs to count as finished if the trial passes.
@@ -631,6 +661,187 @@ pub struct PendingTrial {
     /// What kept this limit trial from being run, and what follows from it.
     #[serde(default)]
     pub not_run: NotRun,
+    /// What the runs of this limit trial have shown so far.
+    #[serde(default)]
+    pub progress: Progress,
+    /// The last returns of the user, if this limit trial waits in the slot.
+    #[serde(default)]
+    pub returns: Returns,
+}
+
+impl PendingTrial {
+    /// The attempt is over: its values go off the hardware. When they were on
+    /// is kept for a limit trial, for errors that show in the log later.
+    pub(crate) fn end_attempt(&mut self, last_check_ms: u64) {
+        if let Some(from_ms) = self.applied_ms.take()
+            && self.limit_trial
+        {
+            let on = &mut self.progress.on_hardware;
+            // The log is not read that far back again.
+            on.retain(|time| time.to_ms.is_none_or(|to| to >= last_check_ms));
+            on.push(TimeOn {
+                from_ms,
+                to_ms: None,
+            });
+        }
+        self.applied_boot = None;
+    }
+}
+
+/// Returns of the user in a row that each cut a limit trial, or the
+/// measurement it needs, with no run finished since.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Returns {
+    pub in_a_row: u32,
+    /// The longest time any of these goes had until the user was back.
+    pub longest_ms: u64,
+    /// The undisturbed time that the run cut last needs.
+    pub needs_ms: u64,
+    /// That run is one of the program's own: no plan makes it shorter.
+    pub own: bool,
+    /// The model has yet to be told.
+    pub tell: bool,
+}
+
+/// When the values of an attempt were on the hardware. Without an end they
+/// still are, as far as is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeOn {
+    pub from_ms: u64,
+    pub to_ms: Option<u64>,
+}
+
+/// What a limit trial of the slot has shown in the pauses of the user so far.
+/// It speaks for the state it was made under and for no other.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    /// The finished runs of its phase, and those of the re-test it makes.
+    pub done: FinishedRuns,
+    /// The counted measuring runs, as long as they are not judged for good.
+    pub readings: Option<TrialReadings>,
+    /// What the trial was found to cost. It stands for the measuring runs,
+    /// also after a clean restart.
+    pub measured: Option<Measured>,
+    /// The highest clock a single core reached in the finished runs.
+    pub reached_mhz: Option<i32>,
+    /// When the values were on the hardware in the attempts that were cut.
+    pub on_hardware: Vec<TimeOn>,
+}
+
+impl Progress {
+    /// Nothing that was shown counts any more.
+    pub(crate) fn void(&mut self) {
+        *self = Self {
+            on_hardware: std::mem::take(&mut self.on_hardware),
+            ..Self::default()
+        };
+    }
+
+    /// Whether the values were on the hardware at `at_ms`.
+    pub(crate) fn was_on(&self, at_ms: u64) -> bool {
+        let mut times = self.on_hardware.iter();
+        times.any(|time| time.from_ms <= at_ms && time.to_ms.is_none_or(|to| at_ms <= to))
+    }
+
+    /// Starts anew unless it was made in `boot`, which must be known, and with
+    /// the values of `state`.
+    pub(crate) fn hold_to(&mut self, boot: Option<&str>, state: &KnobValues) {
+        if !self.done.holds_for(boot, state) {
+            self.void();
+            self.done.boot = boot.map(str::to_owned);
+            self.done.state = state.clone();
+        }
+    }
+}
+
+/// The factory and the kept value of every knob offered at a time.
+pub type KnobValues = BTreeMap<KnobId, (i32, i32)>;
+
+/// Test runs that came to their end without an error, and the state of the
+/// computer that they were made in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FinishedRuns {
+    /// The boot the daemon was last heard in with nothing against them.
+    pub boot: Option<String>,
+    pub state: KnobValues,
+    pub runs: Vec<FinishedRun>,
+}
+
+impl FinishedRuns {
+    /// Whether the runs count in `boot` with the values of `state`. A boot that
+    /// cannot be told may be any other.
+    pub(crate) fn holds_for(&self, boot: Option<&str>, state: &KnobValues) -> bool {
+        boot.is_some() && self.boot.as_deref() == boot && &self.state == state
+    }
+
+    pub(crate) fn add(&mut self, run: &BenchRun, iterations_per_s: f64) {
+        self.runs.push(FinishedRun {
+            kind: run.kind,
+            cpu: run.cpu,
+            period_ms: run.period_ms,
+            duration_ms: millis(run.duration),
+            // What is not a number could not be read back.
+            iterations_per_s: match iterations_per_s.is_finite() {
+                true => iterations_per_s,
+                false => 0.0,
+            },
+        });
+    }
+
+    /// Those of `runs` that are still to be made: each finished one stands for
+    /// one identical run.
+    pub(crate) fn left_of<T>(&self, runs: Vec<T>, run_of: impl Fn(&T) -> &BenchRun) -> Vec<T> {
+        let mut finished: Vec<&FinishedRun> = self.runs.iter().collect();
+        runs.into_iter()
+            .filter(|run| {
+                let at = finished.iter().position(|done| done.is(run_of(run)));
+                at.map(|at| finished.swap_remove(at)).is_none()
+            })
+            .collect()
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One finished run under a load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    pub kind: PatternKind,
+    pub cpu: Option<u32>,
+    pub period_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub iterations_per_s: f64,
+}
+
+impl FinishedRun {
+    fn is(&self, run: &BenchRun) -> bool {
+        self.kind == run.kind
+            && self.cpu == run.cpu
+            && self.period_ms == run.period_ms
+            && self.duration_ms == millis(run.duration)
+    }
+}
+
+/// The counted measuring runs under a limit trial. Raw speeds, so they are
+/// only compared with the reference they were made for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialReadings {
+    pub reference: SpeedReference,
+    pub all_core: Option<AllCoreReading>,
+    pub single_core: Option<f64>,
+}
+
+/// The counted run on every core, with what is shown of it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AllCoreReading {
+    pub iterations_per_s: f64,
+    pub package_w: Option<i32>,
+    pub max_temp_c: Option<i32>,
 }
 
 /// That a waiting limit trial could not be run. The model is told `why` in
@@ -1434,6 +1645,8 @@ mod tests {
                 retests_co: false,
                 broken_attempts: 0,
                 not_run: Default::default(),
+                progress: Default::default(),
+                returns: Default::default(),
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1457,10 +1670,13 @@ mod tests {
                 retests_co: false,
                 broken_attempts: 0,
                 not_run: Default::default(),
+                progress: Default::default(),
+                returns: Default::default(),
             }),
             load_trial: None,
             limit_attempt_after: None,
             limit_break_asks: 0,
+            returns_asked: false,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: vec![OwedStepBack {
@@ -1474,6 +1690,7 @@ mod tests {
             boost_best_mhz: Some(5_505),
             boost_plateau: true,
             co_recheck: true,
+            co_recheck_runs: FinishedRuns::default(),
             co_recheck_running: true,
             co_recheck_boot: Some("boot-1".into()),
             co_recheck_kept: vec![KnobChange {
@@ -1497,6 +1714,13 @@ mod tests {
                     duration_s: 300,
                     all_core: 1234.5678901234567,
                     single_core: 0.1 + 0.2,
+                }),
+                half_reference: Some(HalfReference {
+                    boot: Some("boot-1".into()),
+                    factory: BTreeMap::from([(knob(0), 0)]),
+                    cooling: BTreeMap::from([(knob(1), 150)]),
+                    duration_s: 300,
+                    all_core: 0.7 + 0.1,
                 }),
                 reference_run: Some(ReferenceRun {
                     candidate_id: "reference-1".into(),

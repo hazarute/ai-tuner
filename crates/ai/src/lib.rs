@@ -22,7 +22,7 @@ pub use check::{
 pub use context::{
     ConsultContext, ConsultReason, CoreBusy, DeferredIdleTest, EventBrief, KernelErrorBrief,
     Measured, MetricSummary, NotRunReason, ObservationBrief, ObservationKind, PlanContext,
-    TrialOutcome, TrialRecord, WindowBrief, WindowSummary,
+    TrialOutcome, TrialRecord, WaitingTrialReturns, WindowBrief, WindowSummary,
 };
 pub use extract::{MAX_ANSWER_BYTES, extract_json_object};
 pub use parse::{AnswerError, parse_decision, parse_plan};

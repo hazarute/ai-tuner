@@ -18,6 +18,7 @@ use aituner_schema::{ApiError, KnobChange, KnobId, KnobState, PatternKind, Sampl
 use super::model::Blocked;
 use super::monitor::Look;
 use super::plan::IdleWait;
+use super::progress::knob_values;
 use super::reconcile::Reconciled;
 use super::slot::Start;
 use super::trial::first_cpu;
@@ -25,10 +26,10 @@ use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
-use crate::store::PendingTrial;
+use crate::store::{FinishedRuns, PendingTrial};
 
 /// The phase the runs of this test are recorded under.
-const PHASE_ID: &str = "co_recheck";
+pub(super) const PHASE_ID: &str = "co_recheck";
 
 /// One run of a sweep, and the core it tests (none for all cores).
 struct Step {
@@ -186,6 +187,7 @@ impl Executor {
             }
         }
         let (steps, untestable) = self.recheck_steps(tuned);
+        let steps = self.steps_left(steps, knobs);
         // Stored before the first load, with the values that are loaded, so
         // that a crash during the test is told from one at any other time and
         // blamed on them. Without it no load starts.
@@ -341,15 +343,27 @@ impl Executor {
     /// The runs of a sweep over `tuned`, and whether a core had to be left
     /// out because no logical CPU of it is known.
     fn recheck_steps(&self, tuned: &[u32]) -> (Vec<Step>, bool) {
-        let run = |kind, cpu| BenchRun {
-            phase_id: PHASE_ID.to_owned(),
-            kind,
-            cpu,
-            period_ms: None,
-            duration: self.cfg.co_recheck,
-            sampling: Duration::from_secs(Sampling::default().interval_s.into()),
-            metrics: Vec::new(),
-            load: true,
+        // On real hardware each is made up of pieces that fit in the shorter
+        // pauses of the user.
+        let whole = self.cfg.co_recheck;
+        let piece = match self.real_hardware {
+            true => self.cfg.baseline,
+            false => whole,
+        };
+        let step = |core, kind, cpu| {
+            pieces(whole, piece).map(move |duration| Step {
+                core,
+                run: BenchRun {
+                    phase_id: PHASE_ID.to_owned(),
+                    kind,
+                    cpu,
+                    period_ms: None,
+                    duration,
+                    sampling: Duration::from_secs(Sampling::default().interval_s.into()),
+                    metrics: Vec::new(),
+                    load: true,
+                },
+            })
         };
         let mut steps = Vec::new();
         let mut untestable = false;
@@ -359,16 +373,40 @@ impl Executor {
                 untestable = true;
                 continue;
             };
-            steps.push(Step {
-                core: Some(core),
-                run: run(PatternKind::CpuSingleCoreLight, Some(cpu)),
-            });
+            steps.extend(step(Some(core), PatternKind::CpuSingleCoreLight, Some(cpu)));
         }
-        steps.push(Step {
-            core: None,
-            run: run(PatternKind::CpuAllCoreHeavy, None),
-        });
+        steps.extend(step(None, PatternKind::CpuAllCoreHeavy, None));
         (steps, untestable)
+    }
+
+    /// Those of `steps` that no earlier pause finished for what is kept in
+    /// `knobs`. What it finished for anything else counts no more.
+    fn steps_left(&mut self, steps: Vec<Step>, knobs: &[KnobState]) -> Vec<Step> {
+        let boot = self.bench.boot_id();
+        let Some(session) = self.session.as_mut().filter(|_| self.real_hardware) else {
+            return steps;
+        };
+        let state = knob_values(knobs);
+        let done = &mut session.co_recheck_runs;
+        if !done.holds_for(boot.as_deref(), &state) {
+            *done = FinishedRuns {
+                boot,
+                state,
+                runs: Vec::new(),
+            };
+        }
+        done.left_of(steps, |step| &step.run)
+    }
+
+    /// Stores that `step` was finished without an error. In a boot that cannot
+    /// be told it counts for this sweep only.
+    fn keep_step(&mut self, step: &Step, iterations_per_s: f64) {
+        if let Some(session) = &mut self.session
+            && session.co_recheck_runs.boot.is_some()
+        {
+            session.co_recheck_runs.add(&step.run, iterations_per_s);
+            self.save();
+        }
     }
 
     /// Runs `steps` in turn on what is kept, as it was read into `before`.
@@ -383,8 +421,16 @@ impl Executor {
             if let Some(cut) = self.cut_before_run(token, before).await {
                 return Ok(Sweep::Cut(cut));
             }
-            if let Some(ended) = self.run_step(token, before, &step, told).await? {
-                return Ok(ended);
+            let iterations_per_s = match self.run_step(token, before, &step, told).await? {
+                Ok(iterations_per_s) => iterations_per_s,
+                Err(ended) => return Ok(ended),
+            };
+            // It counts for the values that are still kept after it.
+            if self.real_hardware {
+                if let Some(cut) = self.cut_by_change(before).await {
+                    return Ok(Sweep::Cut(cut));
+                }
+                self.keep_step(&step, iterations_per_s);
             }
         }
         // Every run is done: only what is kept can still speak against them.
@@ -441,14 +487,14 @@ impl Executor {
         self.inbox.is_pending().then_some(Pause::Nothing)
     }
 
-    /// One run of a sweep. `None` means the sweep goes on.
+    /// One run of a sweep, and its speed. `Err` ends the sweep.
     async fn run_step(
         &mut self,
         token: &CancelToken,
         before: &[KnobState],
         step: &Step,
         told: &[ConsultReason],
-    ) -> Result<Option<Sweep>, MachineCrashed> {
+    ) -> Result<Result<f64, Sweep>, MachineCrashed> {
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
         let result = self
@@ -465,7 +511,7 @@ impl Executor {
             // Says nothing about the values.
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
-                return Ok(Some(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
+                return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
             }
         };
         // An error seen during the run counts whatever cut the run short.
@@ -475,26 +521,25 @@ impl Executor {
             // Lines logged since the sweep began, which the mark that follows
             // the errors of this run must not skip.
             let errors = self.logged_with(&seen.kernel_errors).await;
-            return Ok(Some(
-                self.take_up_run_errors(&errors, &wrong, before, began)
-                    .await,
-            ));
+            return Ok(Err(self
+                .take_up_run_errors(&errors, &wrong, before, began)
+                .await));
         }
         match interrupted {
-            Some(Interrupt::UserReturned) => return Ok(Some(Sweep::Cut(Pause::UserReturned))),
-            Some(_) => return Ok(Some(Sweep::Cut(Pause::Nothing))),
+            Some(Interrupt::UserReturned) => return Ok(Err(Sweep::Cut(Pause::UserReturned))),
+            Some(_) => return Ok(Err(Sweep::Cut(Pause::Nothing))),
             None => {}
         }
         if self.inbox.is_pending() {
-            return Ok(Some(Sweep::Cut(Pause::Nothing)));
+            return Ok(Err(Sweep::Cut(Pause::Nothing)));
         }
         self.record_window(&seen.window);
         // A computer that overheats on every sweep must not go back and forth
         // between sweeps and consultations.
-        Ok(self
-            .consultation_demanded(told)
-            .await
-            .then_some(Sweep::Consulted))
+        Ok(match self.consultation_demanded(told).await {
+            true => Err(Sweep::Consulted),
+            false => Ok(seen.window.iterations_per_s),
+        })
     }
 
     /// The cores a run found to compute wrongly: the one it tested, or for
@@ -547,6 +592,7 @@ impl Executor {
         began_ms: u64,
     ) -> Sweep {
         let owed_before = self.owed_step_backs();
+        self.void_progress();
         if !errors.is_empty() {
             self.take_up_errors(began_ms, errors, Some(before)).await;
         }
@@ -612,6 +658,17 @@ impl Executor {
         let now = self.hwd.knobs().await?;
         Ok(kept_values(before) == kept_values(&now) && on_hardware(&now))
     }
+}
+
+/// `whole` in pieces of `piece`, the last one shorter where it does not divide.
+fn pieces(whole: Duration, piece: Duration) -> impl Iterator<Item = Duration> {
+    let piece = if piece.is_zero() { whole } else { piece };
+    let mut left = whole;
+    std::iter::from_fn(move || {
+        let next = piece.min(left);
+        left -= next;
+        (!next.is_zero()).then_some(next)
+    })
 }
 
 /// The number of the core a curve-optimizer knob belongs to, if it is one of

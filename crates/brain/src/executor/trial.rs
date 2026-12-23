@@ -1,6 +1,7 @@
 //! One trial of a candidate setting: putting it on the hardware and running
 //! the tests of its phase on it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use tokio::time::MissedTickBehavior;
 use super::consult::count_rejected;
 use super::model::{Blocked, Hold};
 use super::plan::IdleWait;
+use super::progress::{Needs, knob_values};
+use super::recheck::PHASE_ID as RETEST_PHASE;
 use super::reconcile::Reconciled;
 use super::slot::Start;
 use super::trial_use::base_of;
@@ -32,8 +35,9 @@ use crate::idle_gate::IdleHold;
 use crate::pace::USE_TABLE;
 use crate::store::{PendingTrial, Session, co_core_of, co_cores_of, lacking_of};
 
-/// How often a trial is begun again after the user came back.
-const MAX_INTERRUPTIONS: u32 = 3;
+/// How often in a row a trial is begun again after the user came back. One in
+/// the slot goes on after it; the model or the user is told.
+pub(super) const MAX_INTERRUPTIONS: u32 = 3;
 /// Trials in a row that could not be carried out before the next
 /// consultation waits for its time.
 pub(super) const MAX_BROKEN_TRIALS: u32 = 3;
@@ -307,6 +311,24 @@ pub(super) struct Attempt<'a> {
     pub(super) knobs: &'a [KnobState],
     /// The time just before it was applied.
     pub(super) applied_ms: u64,
+    /// What the run made on it now asks of the user's absence.
+    pub(super) needs: Needs,
+}
+
+/// The kept values and the factory values that a failure of a limit trial of
+/// `changes` over `knobs` is judged by.
+pub(super) fn limits_before(
+    changes: &[KnobChange],
+    knobs: &[KnobState],
+) -> (Vec<KnobChange>, BTreeMap<KnobId, i32>) {
+    let factory = |c: &KnobChange| {
+        let state = knobs.iter().find(|k| k.spec.id == c.knob)?;
+        Some((c.knob.clone(), state.factory))
+    };
+    (
+        blameable_kept(knobs),
+        changes.iter().filter_map(factory).collect(),
+    )
 }
 
 /// Why the changes are not on the hardware, as far as there is something
@@ -856,12 +878,31 @@ impl Executor {
         if !self.clear_to_apply().await {
             return Ok(());
         }
-        let reference = if slot {
+        // Only now, with the log read and the values that are handed to the
+        // daemon, can it be told what earlier runs are worth.
+        let mut trial = trial;
+        if slot {
+            let boot = self.bench.boot_id();
+            trial
+                .progress
+                .hold_to(boot.as_deref(), &knob_values(&knobs));
+            if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+                pending.progress = trial.progress.clone();
+            }
+            // The attempt after a measurement of the reference is of its go.
+            self.run_kept &= self.go_reference.is_some();
+        }
+        let relies = trial.progress.measured.is_some()
+            || trial.progress.readings.is_some()
+            || !trial.progress.done.runs.is_empty();
+        let mut measured = self.known_cost(&trial);
+        let measures = slot && measured.is_none();
+        let reference = if measures {
             self.take_reference(&knobs)
         } else {
             None
         };
-        if slot && reference.is_none() {
+        if measures && reference.is_none() {
             let token = hold.as_ref().map(IdleHold::cancel_token);
             let waits = self
                 .measure_reference(&knobs, &token.unwrap_or_default())
@@ -875,24 +916,10 @@ impl Executor {
             return Ok(());
         }
         let limit_trial = is_limit_trial(&trial.changes, &knobs);
-        let limit_kept = if limit_trial {
-            blameable_kept(&knobs)
+        let (limit_kept, limit_factory) = if limit_trial {
+            limits_before(&trial.changes, &knobs)
         } else {
-            Vec::new()
-        };
-        let limit_factory = if limit_trial {
-            trial
-                .changes
-                .iter()
-                .filter_map(|c| {
-                    knobs
-                        .iter()
-                        .find(|k| k.spec.id == c.knob)
-                        .map(|k| (c.knob.clone(), k.factory))
-                })
-                .collect()
-        } else {
-            std::collections::BTreeMap::new()
+            Default::default()
         };
         // A raise next to a curve-optimizer value off factory tests that
         // value on its way.
@@ -902,6 +929,7 @@ impl Executor {
             (Vec::new(), false)
         };
         runs.extend(retest);
+        let runs = trial.progress.done.left_of(runs, |run| run);
         let mut trial = PendingTrial {
             // What is kept may have moved since the trial was decided.
             base: base_of(&trial, &knobs, self.real_hardware),
@@ -925,15 +953,11 @@ impl Executor {
             .map(IdleHold::cancel_token)
             .unwrap_or_default();
         // The highest clock a single core reached in these runs.
-        let mut reached = None;
-        let mut measured = None;
+        let mut reached = trial.progress.reached_mhz;
         if let Some(reference) = &reference {
-            let on = Attempt {
-                trial: &trial,
-                knobs: &knobs,
-                applied_ms,
-            };
-            measured = self.measure_candidate(on, &token, reference).await?;
+            measured = self
+                .measure_candidate(&mut trial, &knobs, applied_ms, &token, reference)
+                .await?;
             if measured.is_none() {
                 return Ok(());
             }
@@ -945,6 +969,10 @@ impl Executor {
                 trial: &trial,
                 knobs: &knobs,
                 applied_ms,
+                needs: Needs {
+                    time: run.duration,
+                    own: run.phase_id == RETEST_PHASE,
+                },
             };
             // The user may have come back between two runs.
             if token.reason() == Some(Interrupt::UserReturned) {
@@ -959,11 +987,14 @@ impl Executor {
                 self.give_way(on).await;
                 return Ok(());
             }
-            if !self
+            let Some(speed) = self
                 .run_pattern(on, run, &token, &mut reached, false)
                 .await?
-            {
+            else {
                 return Ok(());
+            };
+            if slot {
+                self.keep_run(&mut trial, run, speed, reached);
             }
             if idle_test
                 && let Some(cpu) = run.cpu
@@ -992,6 +1023,7 @@ impl Executor {
             trial: &trial,
             knobs: &knobs,
             applied_ms,
+            needs: Needs::default(),
         };
         if !self.clear_of_errors(on).await {
             return Ok(());
@@ -1010,6 +1042,13 @@ impl Executor {
                 .wait_for_use(on, &runs, &used_before, &mut reached)
                 .await?
         {
+            return Ok(());
+        }
+        // Nothing is kept on runs that something spoke against meanwhile.
+        if slot && relies && self.lost_progress() {
+            self.hold_slot_back();
+            self.return_to_slot();
+            self.revert_trial_candidate().await;
             return Ok(());
         }
         self.keep(trial, &knobs, reached, measured.as_ref()).await;
@@ -1035,6 +1074,7 @@ impl Executor {
             }
             Some(Err(e)) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
+                self.void_progress();
                 self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LogUnreadable);
                 false
             }
@@ -1116,8 +1156,8 @@ impl Executor {
     }
 
     /// One run on the candidate; `reached` is raised to the clock it got to.
-    /// `false` means the trial does not go on, and what the run showed has
-    /// been dealt with.
+    /// Returns its speed; `None` means the trial does not go on, and what the
+    /// run showed has been dealt with.
     pub(super) async fn run_pattern(
         &mut self,
         on: Attempt<'_>,
@@ -1125,15 +1165,15 @@ impl Executor {
         token: &CancelToken,
         reached: &mut Option<i32>,
         waiting_for_use: bool,
-    ) -> Result<bool, MachineCrashed> {
+    ) -> Result<Option<f64>, MachineCrashed> {
         let seen = self
             .run_on_candidate(on, run, token, waiting_for_use)
             .await?;
         let Some(window) = seen else {
-            return Ok(false);
+            return Ok(None);
         };
         *reached = (*reached).max(reached_mhz(&window, &self.cores));
-        Ok(true)
+        Ok(Some(window.iterations_per_s))
     }
 
     /// [`Executor::run_pattern`], returning what the run showed; `None` where
@@ -1348,8 +1388,7 @@ impl Executor {
             && let Some(mut pending) = session.take_trial()
         {
             pending.candidate_id = None;
-            pending.applied_ms = None;
-            pending.applied_boot = None;
+            pending.end_attempt(session.last_check_ms);
             pending.apply_unconfirmed = false;
             session.trial = Some(pending);
         }
@@ -1468,7 +1507,8 @@ impl Executor {
         }
     }
 
-    /// The user came back: the trial is begun again later, a few times.
+    /// The user came back: the trial is begun again later, a few times. One of
+    /// the slot goes on with the runs that are left, however often it is cut.
     pub(super) async fn interrupt_trial(&mut self, on: Attempt<'_>) {
         if !self.clear_of_errors(on).await {
             return;
@@ -1479,9 +1519,12 @@ impl Executor {
             return;
         };
         pending.interruptions = pending.interruptions.saturating_add(1);
-        if pending.interruptions >= MAX_INTERRUPTIONS {
+        let too_often = pending.interruptions >= MAX_INTERRUPTIONS;
+        if self.return_to_slot() {
+            self.note_return(on.applied_ms, on.needs);
+        } else if too_often {
             self.end_trial(ConsultReason::Interrupted);
-        } else if !self.return_to_slot() {
+        } else {
             self.retire_attempt();
         }
         self.revert_trial_candidate().await;
@@ -1551,6 +1594,8 @@ mod tests {
             retests_co: false,
             broken_attempts: 0,
             not_run: Default::default(),
+            progress: Default::default(),
+            returns: Default::default(),
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();

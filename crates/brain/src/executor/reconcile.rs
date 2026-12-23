@@ -9,6 +9,7 @@ use aituner_schema::{
 use crate::store::PendingTrial;
 
 use super::model::{Blocked, Hold};
+use super::progress::casts_doubt;
 use super::recheck::{note_kept_co, tuned_changes};
 use super::{Executor, add_reason, is_ceiling, missing_plan_knobs};
 use crate::hwd_client::HwdError;
@@ -54,6 +55,9 @@ impl Executor {
             return Reconciled::Stopped;
         };
         let goal = session.goal;
+        let lost_log = session
+            .last_event_seq
+            .is_some_and(|seq| seq > status.last_event_seq);
         // A first session starts from now. A daemon that lost its event log
         // counts from the beginning again.
         let since = session
@@ -90,6 +94,7 @@ impl Executor {
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
+        self.carry_progress_over(&status, lost_log);
         if reference && let Some(session) = &mut self.session {
             self.closed_reference = session.speed.reference_run.take();
         }
@@ -250,9 +255,10 @@ impl Executor {
         let began = self.clock.now_unix_ms();
         match self.bench.errors_since(applied_ms).await {
             Ok(errors) if errors.is_empty() => {
-                if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
-                    trial.applied_ms = None;
-                    trial.applied_boot = None;
+                if let Some(session) = &mut self.session
+                    && let Some(trial) = &mut session.trial
+                {
+                    trial.end_attempt(session.last_check_ms);
                 }
             }
             Ok(errors) => {
@@ -260,7 +266,10 @@ impl Executor {
                 let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
                 self.fail_trial(&trial, &knobs, 0, &[], &errors, began);
             }
-            Err(e) => eprintln!("brain: cannot look for hardware errors: {e}"),
+            Err(e) => {
+                eprintln!("brain: cannot look for hardware errors: {e}");
+                self.void_progress();
+            }
         }
         Ok(())
     }
@@ -356,6 +365,9 @@ impl Executor {
     ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
+        }
+        if casts_doubt(&event.kind) {
+            self.void_progress();
         }
         if self.take_reference_event(event) {
             return;

@@ -3,11 +3,14 @@
 //! While it runs it is the pending trial like any other; what cuts it without
 //! saying anything about its values puts it back.
 
+use std::time::Duration;
+
 use aituner_ai::{ConsultReason, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
 use super::slot_ends::is_unsorted_limit_trial;
+use super::trial::MAX_INTERRUPTIONS;
 use super::{Executor, add_reason, brake_refusal, has_urgent_reason, is_ceiling, is_limit_trial};
 use crate::store::{PendingTrial, Session};
 
@@ -103,8 +106,7 @@ impl Executor {
             trial.not_run.why = None;
             trial.not_run.held = false;
         }
-        trial.applied_ms = None;
-        trial.applied_boot = None;
+        trial.end_attempt(session.last_check_ms);
         trial.candidate_id = None;
         trial.apply_unconfirmed = false;
         trial.limit_kept.clear();
@@ -138,7 +140,7 @@ impl Executor {
         held: bool,
     ) {
         self.return_to_slot();
-        self.slot_backoff = true;
+        self.hold_slot_back();
         self.test_now = false;
         let Some(session) = &mut self.session else {
             return;
@@ -279,10 +281,14 @@ impl Executor {
         if !may {
             return false;
         }
-        // A broken attempt is not repeated at once.
-        if std::mem::take(&mut self.slot_backoff) {
-            self.sleep(self.cfg.hwd_retry).await;
-            return true;
+        // A broken attempt is not repeated at once. A wait that is over by now
+        // takes nothing from the user's next absence.
+        if let Some(at) = self.slot_not_before.take() {
+            let left = Duration::from_millis(at.saturating_sub(self.clock.now_unix_ms()));
+            if !left.is_zero() {
+                self.sleep(left.min(self.cfg.hwd_retry)).await;
+                return true;
+            }
         }
         let knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
@@ -312,6 +318,12 @@ impl Executor {
         self.take_out_of_slot();
         self.publish(Stage::Testing, None);
         true
+    }
+
+    /// The next attempt of the slot does not follow at once.
+    pub(super) fn hold_slot_back(&mut self) {
+        let wait = u64::try_from(self.cfg.hwd_retry.as_millis()).unwrap_or(u64::MAX);
+        self.slot_not_before = Some(self.clock.now_unix_ms().saturating_add(wait));
     }
 
     /// Makes the waiting trial the pending one.
@@ -361,7 +373,7 @@ impl Executor {
         let (Some(plan), Some(trial)) = (&session.plan, &session.load_trial) else {
             return false;
         };
-        if trial.not_run.asks_for_a_consultation() {
+        if trial.not_run.asks_for_a_consultation() || trial.returns.tell {
             return false;
         }
         session.test_mode == TestMode::IdleOnly
@@ -417,6 +429,18 @@ impl Executor {
                 "Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
                 "The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
             )
+        } else if waiting.returns.own && waiting.returns.in_a_row >= MAX_INTERRUPTIONS {
+            let minutes = waiting.returns.needs_ms.div_ceil(60_000);
+            return Some(match self.cfg.lang {
+                Lang::Tr => format!(
+                    "{} Programın kendi ölçümü, bilgisayar boşta sayıldıktan sonra en az {minutes} dakika daha kullanılmamasını gerektiriyor; son molalar buna yetmedi. \"Şimdi test et\" onu hemen çalıştırır.",
+                    state.0
+                ),
+                Lang::En => format!(
+                    "{} The program's own measurement needs the computer to stay unused for at least {minutes} more minutes once it counts as idle, and the last pauses were too short. \"Test now\" runs it at once.",
+                    state.1
+                ),
+            });
         } else {
             (
                 "Başlamak için bilgisayarın boşta kalmasını bekler. \"Şimdi test et\" onu hemen çalıştırır.",

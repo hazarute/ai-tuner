@@ -6,7 +6,7 @@ use aituner_schema::{ApiError, Goal, Stage, TestMode};
 use super::model::Blocked;
 use super::{Command, Executor, add_reason, missing_plan_knobs};
 use crate::hwd_client::HwdError;
-use crate::store::{NotRun, Session};
+use crate::store::{NotRun, Returns, Session};
 
 impl Executor {
     pub(super) async fn handle(&mut self, command: Command) {
@@ -108,8 +108,10 @@ impl Executor {
         for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
             trial.broken_attempts = 0;
             trial.not_run = NotRun::default();
+            trial.returns = Returns::default();
         }
         session.limit_break_asks = 0;
+        session.returns_asked = false;
         session.invalid_answers = 0;
         session.rejected_only_consults = 0;
         session.revision_only_consults = 0;
@@ -205,6 +207,7 @@ impl Executor {
             Ok(()) | Err(HwdError::Api(ApiError::NoCandidate | ApiError::StateChanged)) => {}
             Err(e) => return Err(self.hwd_blocked(&e)),
         }
+        self.note_off_hardware();
         if let Some(session) = &mut self.session
             && session
                 .candidate_cleanup

@@ -12,7 +12,7 @@ use aituner_schema::{
 };
 
 use crate::hwd_client::HwdError;
-use crate::store::{CandidateCleanup, OwedStepBack, Session, StepBackTarget};
+use crate::store::{CandidateCleanup, OwedStepBack, PendingTrial, Session, StepBackTarget};
 
 use super::model::{Blocked, Hold};
 use super::recheck::note_kept_co;
@@ -220,8 +220,15 @@ impl Executor {
         errors: &[KernelError],
         known: Option<&[KnobState]>,
     ) -> bool {
+        if !errors.is_empty() {
+            self.void_progress();
+        }
         let named = !self.cores_named(errors).is_empty();
-        if named {
+        let late = self.session.as_ref().is_some_and(|s| {
+            let on = |t: &PendingTrial| errors.iter().any(|e| t.progress.was_on(e.at_unix_ms));
+            s.load_trial.as_ref().is_some_and(on)
+        });
+        if named || late {
             let read;
             let knobs = match known {
                 Some(known) => known,
@@ -236,7 +243,8 @@ impl Executor {
                     &read
                 }
             };
-            self.owe_named_cores(errors, knobs, &[]);
+            let others = self.condemn_late(errors, knobs, began_ms);
+            self.owe_named_cores(&others, knobs, &[]);
         }
         self.checked_log(began_ms, errors);
         true

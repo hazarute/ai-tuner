@@ -403,6 +403,8 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             retests_co: false,
             broken_attempts: 0,
             not_run: Default::default(),
+            progress: Default::default(),
+            returns: Default::default(),
         }),
         ..Session::new(Goal::CoolQuiet, TestMode::NormalUse)
     }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, PlanIssue, Provider,
-    Purpose, Rejected, WindowBrief, ask, check_decision, check_plan_with_cores, consult_messages,
-    core_count, cores_of, parse_decision,
+    Purpose, Rejected, WaitingTrialReturns, WindowBrief, ask, check_decision,
+    check_plan_with_cores, consult_messages, core_count, cores_of, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
@@ -21,7 +21,7 @@ use super::{
     Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
     missing_phase_knobs,
 };
-use crate::store::{PendingTrial, Session};
+use crate::store::{PendingTrial, Returns, Session};
 
 /// Most measurement windows sent with one consultation.
 const WINDOW_LIMIT: usize = 20;
@@ -174,6 +174,14 @@ impl Executor {
                 .load_trial
                 .as_ref()
                 .and_then(|trial| trial.not_run.why),
+            waiting_trial_returns: session
+                .load_trial
+                .as_ref()
+                .filter(|trial| trial.returns.tell)
+                .map(|trial| WaitingTrialReturns {
+                    in_a_row: trial.returns.in_a_row,
+                    longest_minutes: whole_minutes(trial.returns.longest_ms),
+                }),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
             deferred_idle_test: self.deferred_prompt_idle_state(),
@@ -265,6 +273,21 @@ impl Executor {
         {
             trial.not_run.told |= trial.not_run.held;
         }
+        // What was told of the user's returns is told once; three more are news.
+        let told_returns = context.waiting_trial_returns.is_some();
+        if told_returns && let Some(trial) = &mut session.load_trial {
+            trial.returns = Returns::default();
+        }
+        // One over the returns alone counts as idle whatever comes of it: only
+        // a verdict shows that it led to something.
+        let only_returns = told_returns
+            && context.waiting_trial_not_run.is_none()
+            && session.pending_reasons.iter().all(|reason| {
+                matches!(
+                    reason,
+                    ConsultReason::Interrupted | ConsultReason::Scheduled
+                )
+            });
         // A consultation for no other reason than the time that leads to
         // nothing is an idle one.
         let only_scheduled = session.pending_reasons == [ConsultReason::Scheduled];
@@ -476,6 +499,8 @@ impl Executor {
                 retests_co: false,
                 broken_attempts: 0,
                 not_run: Default::default(),
+                progress: Default::default(),
+                returns: Default::default(),
             };
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {
@@ -522,7 +547,7 @@ impl Executor {
         // for any reason but the time (an error, an interruption, an event).
         let nothing_came_of_it =
             !finished_a_knob && (!moved || waits) && (!revised_the_plan || waits);
-        session.idle_consults = if only_scheduled && nothing_came_of_it {
+        session.idle_consults = if only_returns || (only_scheduled && nothing_came_of_it) {
             session.idle_consults.saturating_add(1)
         } else if only_repeating && nothing_came_of_it {
             // The quick repeats do not add to the count, nor end it.
@@ -566,6 +591,10 @@ fn proposed_values(review: &DecisionReview, context: &ConsultContext) -> Vec<Kno
     });
     let finals = finals.filter(|c| !kept(c));
     review.accepted.iter().cloned().chain(finals).collect()
+}
+
+fn whole_minutes(ms: u64) -> u32 {
+    u32::try_from(ms / 60_000).unwrap_or(u32::MAX)
 }
 
 /// Counts a round that ended in a refusal and asks again at once, unless

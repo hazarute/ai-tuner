@@ -2,6 +2,7 @@
 //! while the user is away, or when the user asks for the test.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +68,10 @@ pub(crate) struct Scene {
     pub(crate) mode: TestMode,
     /// What tells the use of the cores, where the computer can.
     pub(crate) cpu_use: Option<Arc<dyn CpuUsage>>,
+    /// What the brain waits by, where time brings the user with it.
+    pub(crate) time: Option<Arc<dyn Clock>>,
+    /// Length of each run of the re-test, where not a minute.
+    pub(crate) retest: Option<Duration>,
 }
 
 impl Scene {
@@ -111,6 +116,8 @@ impl Scene {
             gate: true,
             mode,
             cpu_use: None,
+            time: None,
+            retest: None,
         };
         let mut session = scene.session(knobs, ALL_CORE).await;
         session.pending_reasons = vec![ConsultReason::PhaseStart];
@@ -140,14 +147,20 @@ impl Scene {
         let gate = self
             .gate
             .then(|| IdleGate::new(self.user.clone(), self.awake.clone()));
+        let mut cfg = cfg_for(self.env.lang);
+        cfg.co_recheck = self.retest.unwrap_or(cfg.co_recheck);
+        let clock: Arc<dyn Clock> = match &self.time {
+            Some(clock) => clock.clone(),
+            None => self.env.clock.clone(),
+        };
         let exec = Executor::new(ExecutorParts {
             hwd: self.client.clone(),
             providers: provider_source(self.env.provider.clone()),
             bench: Box::new(self.bench.clone()),
             store: self.env.store(),
-            clock: self.env.clock.clone(),
+            clock,
             gate,
-            cfg: cfg_for(self.env.lang),
+            cfg,
             status: tx,
             cores: cores(),
             pace: Arc::new(PaceSetting::open(self.env.dir.path())),
@@ -650,24 +663,48 @@ async fn a_user_who_returns_sends_the_trial_back_to_wait() {
 }
 
 #[tokio::test]
-async fn the_third_return_ends_the_limit_trial() {
-    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
-    let user = scene.user.clone();
-    scene.bench.on_fault(Box::new(move |_, run, _| {
-        run.load.then(|| {
-            user.set(Activity::Active);
-            RunFault::Cut(Interrupt::UserReturned)
-        })
-    }));
-    for n in 1..=3 {
+async fn returns_during_the_programs_own_measurement_neither_end_the_trial_nor_ask() {
+    for (lang, needs) in [
+        (aituner_ai::Lang::Tr, "en az 2 dakika"),
+        (EN, "at least 2 more minutes"),
+    ] {
+        let decision = propose(&[(REAL_PPT, 900)]);
+        let mut scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], vec![decision]).await;
+        scene.env.lang = lang;
+        let h = scene.spawn();
+        wait_for(|| scene.waiting().is_some()).await;
+        let asked = scene.env.consults().len();
+        let user = scene.user.clone();
+        let cut = Arc::new(AtomicBool::new(true));
+        let on = cut.clone();
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            (run.load && on.load(Ordering::SeqCst)).then(|| {
+                user.set(Activity::Active);
+                RunFault::Cut(Interrupt::UserReturned)
+            })
+        }));
+        let note = || {
+            h.status
+                .borrow()
+                .limit_trial_wait
+                .clone()
+                .unwrap_or_default()
+        };
+        for n in 1..=5 {
+            assert_eq!(note().contains(needs), n > 3, "{n}: {}", note());
+            scene.away();
+            wait_for(|| scene.outcomes(REAL_PPT, 900).len() == n).await;
+            pass_time(&h, HOUR).await;
+        }
+        assert_eq!(scene.waiting().unwrap().changes, [change(REAL_PPT, 900)]);
+        assert_eq!(scene.env.consults().len(), asked);
+        // What is said is over once the runs are finished.
+        cut.store(false, Ordering::SeqCst);
         scene.away();
-        wait_for(|| scene.outcomes(REAL_PPT, 900).len() == n).await;
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        assert!(!note().contains(needs), "{}", note());
+        h.close().await;
     }
-    pass_time(&h, HOUR).await;
-    h.close().await;
-    assert_eq!(scene.waiting(), None);
-    assert!(scene.env.session().trial.is_none());
-    assert_eq!(scene.applies(), 3);
 }
 
 #[tokio::test]

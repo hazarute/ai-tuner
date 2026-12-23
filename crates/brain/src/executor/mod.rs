@@ -10,6 +10,7 @@ mod inbox;
 mod model;
 mod monitor;
 mod plan;
+mod progress;
 mod recheck;
 mod reconcile;
 mod schedule;
@@ -233,13 +234,18 @@ pub struct Executor {
     /// Attempts of the limit trial could not be carried out again and again:
     /// none is made until the user has been seen or asks for the test.
     slot_held: bool,
-    /// An attempt of the limit trial was just broken off: the next waits.
-    slot_backoff: bool,
+    /// An attempt of the limit trial was broken off: the next one does not
+    /// begin before this time.
+    slot_not_before: Option<u64>,
     /// The reference that was just measured, for the attempt that follows it.
     go_reference: Option<SpeedReference>,
     /// The measurement of the reference that was closed last, for whoever
     /// made it.
     closed_reference: Option<ReferenceRun>,
+    /// The finished run on every core of the reference that is measured now.
+    half_read: Option<f64>,
+    /// A run was finished and stored since the user last left.
+    run_kept: bool,
 }
 
 impl Executor {
@@ -315,9 +321,11 @@ impl Executor {
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
             slot_held: false,
-            slot_backoff: false,
+            slot_not_before: None,
             go_reference: None,
             closed_reference: None,
+            half_read: None,
+            run_kept: false,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),

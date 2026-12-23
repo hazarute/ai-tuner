@@ -469,6 +469,10 @@ pub struct ConsultContext {
     /// carried out, for as long as none was since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_trial_not_run: Option<NotRunReason>,
+    /// How the user's returns keep the waiting limit trial from a test of its
+    /// phase. Not sent while they do not, or once it was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_trial_returns: Option<WaitingTrialReturns>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
@@ -477,6 +481,15 @@ pub struct ConsultContext {
     /// idle; only selects the system prompt text, so it is not sent.
     #[serde(skip)]
     pub deferred_idle_test: DeferredIdleTest,
+}
+
+/// Returns of the user in a row that each cut the same limit trial, with no
+/// test run finished since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingTrialReturns {
+    pub in_a_row: u32,
+    /// The longest undisturbed time among them, in whole minutes.
+    pub longest_minutes: u32,
 }
 
 /// What kept a limit trial from being run. It says nothing about its values.

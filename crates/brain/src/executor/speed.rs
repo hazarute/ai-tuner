@@ -16,12 +16,16 @@ use aituner_schema::{
 
 use super::consult::count_rejected;
 use super::monitor::{desired_target, margin_edge_for};
+use super::progress::Needs;
 use super::reconcile::Reconciled;
 use super::trial::{Attempt, NotApplied, first_cpu};
 use super::{Executor, MachineCrashed, add_reason, is_ceiling, limit_stop_message};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::HwdError;
-use crate::store::{CandidateCleanup, ReferenceRun, SpeedReference, SpeedStop, StepBackTarget};
+use crate::store::{
+    AllCoreReading, CandidateCleanup, HalfReference, PendingTrial, ReferenceRun, SpeedReference,
+    SpeedStop, StepBackTarget, TrialReadings,
+};
 
 /// What the measuring runs sample besides the speed.
 const PACKAGE_W: &str = "cpu.package_w";
@@ -71,7 +75,34 @@ fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Option<Pace> {
 }
 
 fn is_reading(speeds: Speeds) -> bool {
-    speeds.iter().all(|speed| speed.is_finite() && *speed > 0.0)
+    speeds.into_iter().all(shows_work)
+}
+
+fn shows_work(speed: f64) -> bool {
+    speed.is_finite() && speed > 0.0
+}
+
+/// What a measuring run is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Brings the CPU to the temperature it is measured at.
+    WarmUp,
+    AllCore,
+    SingleCore,
+}
+
+/// The counted run on every core, as `window` shows it.
+fn all_core_reading(window: &WindowSummary) -> AllCoreReading {
+    let shown = |metric: &str| {
+        let mut seen = window.metrics.iter();
+        seen.find(|m| m.metric.as_str() == metric)
+    };
+    let whole = |value: f64| value.is_finite().then(|| value.round() as i32);
+    AllCoreReading {
+        iterations_per_s: window.iterations_per_s,
+        package_w: shown(PACKAGE_W).and_then(|m| whole(m.avg)),
+        max_temp_c: shown(TEMP_C).and_then(|m| whole(m.max)),
+    }
 }
 
 /// The larger of the two losses in whole percent, to show; negative if faster.
@@ -84,8 +115,10 @@ fn slowdown_pct(reference: Speeds, trial: Speeds) -> i32 {
 /// How a measurement of the reference ended, as far as its own runs tell.
 enum ReferenceEnd {
     Measured(Speeds),
-    /// The user came back or a command came; what the logs say may be more.
+    /// A command came; what the logs say may be more.
     Cut,
+    /// The user came back.
+    Returned,
     Broken(NotRunReason),
     /// The daemon takes no candidate now.
     NotApplied(NotApplied),
@@ -203,13 +236,8 @@ fn measured(
     on: Attempt<'_>,
     slowdown_pct: i32,
     accepted_pct: u32,
-    all_core: &WindowSummary,
+    all_core: AllCoreReading,
 ) -> Measured {
-    let shown = |metric: &str| {
-        let mut seen = all_core.metrics.iter();
-        seen.find(|m| m.metric.as_str() == metric)
-    };
-    let whole = |value: f64| value.is_finite().then(|| value.round() as i32);
     let values = |wanted: fn(&KnobId) -> bool| {
         in_effect(on)
             .filter(|(k, _)| wanted(&k.spec.id))
@@ -222,16 +250,17 @@ fn measured(
         limits: values(is_ceiling),
         co: values(is_co),
         factory: measured_factory(on.knobs),
-        package_w: shown(PACKAGE_W).and_then(|m| whole(m.avg)),
-        max_temp_c: shown(TEMP_C).and_then(|m| whole(m.max)),
+        package_w: all_core.package_w,
+        max_temp_c: all_core.max_temp_c,
     }
 }
 
 impl Executor {
     /// The runs that measure the speed, in order: a warm-up that is not
     /// counted, all cores under the heavy load, and one core under the light
-    /// load.
-    fn measure_runs(&self, phase_id: &str) -> Vec<BenchRun> {
+    /// load. A counted one that was `made` in an earlier pause is left out;
+    /// the warm-up goes before whatever is still to be counted.
+    fn measure_runs(&self, phase_id: &str, made: [bool; 2]) -> Vec<(Part, BenchRun)> {
         let metrics = [PACKAGE_W, TEMP_C].iter().filter_map(|m| m.parse().ok());
         let all_core = BenchRun {
             phase_id: phase_id.to_owned(),
@@ -248,7 +277,14 @@ impl Executor {
             cpu: Some(first_cpu(&self.cores, 0).unwrap_or(0)),
             ..all_core.clone()
         };
-        vec![all_core.clone(), all_core, single]
+        let [all_core_made, single_made] = made;
+        let runs = [
+            (Part::WarmUp, all_core.clone(), all_core_made && single_made),
+            (Part::AllCore, all_core, all_core_made),
+            (Part::SingleCore, single, single_made),
+        ];
+        let left = runs.into_iter().filter(|(_, _, made)| !made);
+        left.map(|(part, run, _)| (part, run)).collect()
     }
 
     /// Whether the phase of `changes` asks for nothing but watching: a limit
@@ -260,21 +296,39 @@ impl Executor {
         })
     }
 
-    /// Makes the measuring runs on the candidate of a limit trial and compares
-    /// them with `reference`. `None` means the trial does not go on, and that
+    /// Makes the measuring runs on the candidate of a limit trial, as far as
+    /// an earlier pause did not make them for the same `reference`, and
+    /// compares them with it. `None` means the trial does not go on, and that
     /// has been dealt with.
     pub(super) async fn measure_candidate(
         &mut self,
-        on: Attempt<'_>,
+        trial: &mut PendingTrial,
+        knobs: &[KnobState],
+        applied_ms: u64,
         token: &CancelToken,
         reference: &SpeedReference,
     ) -> Result<Option<Measured>, MachineCrashed> {
-        let mut windows = Vec::new();
+        let needs = self.measuring_needs();
+        let known = trial.progress.readings.take();
+        let mut readings = known
+            .filter(|known| known.reference == *reference)
+            .unwrap_or_else(|| TrialReadings {
+                reference: reference.clone(),
+                all_core: None,
+                single_core: None,
+            });
         let phase_id = self
-            .phase_for(&on.trial.changes)
+            .phase_for(&trial.changes)
             .map(|phase| phase.id.clone())
             .unwrap_or_default();
-        for run in self.measure_runs(&phase_id) {
+        let made = [readings.all_core.is_some(), readings.single_core.is_some()];
+        for (part, run) in self.measure_runs(&phase_id, made) {
+            let on = Attempt {
+                trial,
+                knobs,
+                applied_ms,
+                needs,
+            };
             if token.reason() == Some(Interrupt::UserReturned) {
                 self.interrupt_trial(on).await;
                 return Ok(None);
@@ -283,11 +337,29 @@ impl Executor {
                 self.give_way(on).await;
                 return Ok(None);
             }
-            match self.run_on_candidate(on, &run, token, false).await? {
-                Some(window) => windows.push(window),
-                None => return Ok(None),
+            let Some(window) = self.run_on_candidate(on, &run, token, false).await? else {
+                return Ok(None);
+            };
+            match part {
+                Part::WarmUp => continue,
+                Part::AllCore => readings.all_core = Some(all_core_reading(&window)),
+                Part::SingleCore => readings.single_core = Some(window.iterations_per_s),
             }
+            // One that shows no work is no verdict, and not worth keeping.
+            let sound = readings
+                .all_core
+                .is_none_or(|r| shows_work(r.iterations_per_s))
+                && readings.single_core.is_none_or(shows_work);
+            trial.progress.readings = sound.then(|| readings.clone());
+            self.store_progress(trial);
+            self.note_run_kept(trial.progress.readings.is_some());
         }
+        let on = Attempt {
+            trial,
+            knobs,
+            applied_ms,
+            needs,
+        };
         // An error that is in the log says more than the speed.
         if !self.clear_of_errors(on).await {
             return Ok(None);
@@ -296,15 +368,13 @@ impl Executor {
             self.give_way(on).await;
             return Ok(None);
         }
-        let [_, all_core, single] = &windows[..] else {
+        let (Some(all_core), Some(single_core)) = (readings.all_core, readings.single_core) else {
             self.end_unclear(on).await;
             return Ok(None);
         };
         let whole = [reference.all_core, reference.single_core];
-        let speeds = [all_core.iterations_per_s, single.iterations_per_s];
-        let accepted_pct = self.session.as_ref().map_or(SLOWDOWN_ALLOWANCE_PCT, |s| {
-            accepted_slowdown(s.goal, on.trial.max_slowdown_pct)
-        });
+        let speeds = [all_core.iterations_per_s, single_core];
+        let accepted_pct = self.accepted_pct(trial);
         let pace = pace(whole, speeds, accepted_pct);
         let Some(pace) =
             pace.filter(|pace| !(pace.too_fast && nothing_speeds_up(on, &reference.cooling)))
@@ -321,11 +391,32 @@ impl Executor {
             self.revert_trial_candidate().await;
             return Ok(None);
         }
+        trial.progress.measured = Some(measured.clone());
+        self.store_progress(trial);
         Ok(Some(measured))
+    }
+
+    /// A measuring run counts only behind a warm-up.
+    fn measuring_needs(&self) -> Needs {
+        Needs {
+            time: self.cfg.baseline * 2,
+            own: true,
+        }
+    }
+
+    /// The loss of speed that is accepted for `trial` now.
+    pub(super) fn accepted_pct(&self, trial: &PendingTrial) -> u32 {
+        self.session.as_ref().map_or(SLOWDOWN_ALLOWANCE_PCT, |s| {
+            accepted_slowdown(s.goal, trial.max_slowdown_pct)
+        })
     }
 
     /// Takes the candidate off after a measurement that is no verdict.
     async fn end_unclear(&mut self, on: Attempt<'_>) {
+        // Its runs are made again, or the same readings would come back.
+        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+            trial.progress.readings = None;
+        }
         self.note_verdict(on.trial.candidate_id.as_deref());
         self.count_unclear();
         self.revert_trial_candidate().await;
@@ -342,10 +433,11 @@ impl Executor {
         };
         let speed = &mut session.speed;
         speed.reference = None;
+        speed.half_reference = None;
         speed.unclear = speed.unclear.saturating_add(1);
         if speed.unclear < MAX_UNCLEAR {
             self.return_to_slot();
-            self.slot_backoff = true;
+            self.hold_slot_back();
             return;
         }
         speed.unclear = 0;
@@ -414,6 +506,43 @@ impl Executor {
         valid.then(|| stored.clone())
     }
 
+    /// The finished run on every core of a reference over `knobs` that was
+    /// cut, where such a reference would be valid.
+    fn half_reference(&self, knobs: &[KnobState]) -> Option<f64> {
+        let boot = self.bench.boot_id();
+        let half = self.session.as_ref()?.speed.half_reference.as_ref()?;
+        let valid = !self.test_now
+            && boot.is_some()
+            && half.boot == boot
+            && half.factory == measured_factory(knobs)
+            && half.cooling == reference_cooling(knobs)
+            && half.duration_s == self.cfg.baseline.as_secs();
+        valid.then_some(half.all_core)
+    }
+
+    /// Stores the finished run of a reference over `knobs` that was cut, for
+    /// the next pause. With the user at the computer it serves no other.
+    /// `true` if it is a new one.
+    fn keep_half_reference(&mut self, knobs: &[KnobState]) -> bool {
+        let boot = self.bench.boot_id();
+        if let Some(all_core) = self.half_read.take().filter(|&speed| shows_work(speed))
+            && boot.is_some()
+            && !self.test_now
+            && let Some(session) = &mut self.session
+        {
+            let half = HalfReference {
+                boot,
+                factory: measured_factory(knobs),
+                cooling: reference_cooling(knobs),
+                duration_s: self.cfg.baseline.as_secs(),
+                all_core,
+            };
+            let known = session.speed.half_reference.replace(half);
+            return known != session.speed.half_reference;
+        }
+        false
+    }
+
     /// Measures the speed at factory values with a candidate of the program's
     /// own, which is taken back whatever comes of it. The limit trial that is
     /// to be compared with it waits in its slot meanwhile, so that nothing
@@ -427,6 +556,7 @@ impl Executor {
     ) -> Result<Option<NotApplied>, MachineCrashed> {
         self.return_to_slot();
         self.closed_reference = None;
+        self.half_read = self.half_reference(knobs);
         let end = match self.apply_factory(knobs).await {
             Ok(()) => self.run_reference(token).await?,
             Err(end) => end,
@@ -557,10 +687,13 @@ impl Executor {
     /// The measuring runs at factory values. Their windows are not kept: the
     /// model would take them for runs of a trial.
     async fn run_reference(&mut self, token: &CancelToken) -> Result<ReferenceEnd, MachineCrashed> {
-        let mut readings = Vec::new();
-        for run in self.measure_runs("") {
-            if token.reason() == Some(Interrupt::UserReturned) || self.inbox.is_pending() {
+        let mut single_core = None;
+        for (part, run) in self.measure_runs("", [self.half_read.is_some(), false]) {
+            if self.inbox.is_pending() {
                 return Ok(ReferenceEnd::Cut);
+            }
+            if token.reason() == Some(Interrupt::UserReturned) {
+                return Ok(ReferenceEnd::Returned);
             }
             let seen = match self.watched_run(&run, token, &[], false).await {
                 Ok(seen) => seen,
@@ -582,8 +715,11 @@ impl Executor {
                 self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
                 return Ok(ReferenceEnd::Cut);
             }
-            if seen.interrupted == Some(Interrupt::UserReturned) || self.inbox.stop_requested() {
+            if self.inbox.stop_requested() {
                 return Ok(ReferenceEnd::Cut);
+            }
+            if seen.interrupted == Some(Interrupt::UserReturned) {
+                return Ok(ReferenceEnd::Returned);
             }
             // What the events say of it is seen as the measurement is closed.
             let ours = match (self.hwd.status().await, &self.session) {
@@ -601,10 +737,14 @@ impl Executor {
             if !ours || seen.interrupted.is_some() {
                 return Ok(ReferenceEnd::Broken(NotRunReason::TakenBack));
             }
-            readings.push(seen.window.iterations_per_s);
+            match part {
+                Part::WarmUp => {}
+                Part::AllCore => self.half_read = Some(seen.window.iterations_per_s),
+                Part::SingleCore => single_core = Some(seen.window.iterations_per_s),
+            }
         }
-        Ok(match readings[..] {
-            [_, all_core, single_core] => ReferenceEnd::Measured([all_core, single_core]),
+        Ok(match (self.half_read, single_core) {
+            (Some(all_core), Some(single)) => ReferenceEnd::Measured([all_core, single]),
             _ => ReferenceEnd::Broken(NotRunReason::LoadFailed),
         })
     }
@@ -629,7 +769,12 @@ impl Executor {
             return Some(NotApplied::Blocked(blocked));
         }
         let closed = self.closed_reference.take();
+        let closed_ms = closed.as_ref().map(|run| run.applied_ms);
         let failed = closed.as_ref().is_some_and(|run| run.failed);
+        let sound = |run: &ReferenceRun| !run.failed && !run.unread && !run.slept;
+        if closed.as_ref().is_some_and(sound) && self.keep_half_reference(knobs) {
+            self.note_run_kept(true);
+        }
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
         if failed || stopped {
             return None;
@@ -662,11 +807,17 @@ impl Executor {
                     && let Some(session) = &mut self.session
                 {
                     session.speed.reference = Some(measured.clone());
+                    session.speed.half_reference = None;
                 }
+                self.note_run_kept(!self.test_now);
                 self.go_reference = Some(measured);
             }
             // The next try does not follow at once: nothing counts these.
-            ReferenceEnd::Cut => self.slot_backoff = true,
+            ReferenceEnd::Cut => self.hold_slot_back(),
+            ReferenceEnd::Returned => {
+                let began = closed_ms.unwrap_or_else(|| self.clock.now_unix_ms());
+                self.note_return(began, self.measuring_needs());
+            }
             ReferenceEnd::NotApplied(waits) => return Some(waits),
             ReferenceEnd::Broken(why) => {
                 self.take_out_of_slot();
@@ -797,6 +948,7 @@ impl Executor {
             _ => return,
         }
         speed.reference = None;
+        speed.half_reference = None;
         speed.factory_failures.push(outcome);
         add_reason(&mut session.pending_reasons, reason);
         if let Some(trial) = &mut session.load_trial {
@@ -812,8 +964,11 @@ impl Executor {
             session.limit_trials_stopped = true;
             self.last_explain = Some(limit_stop_message(self.cfg.lang, Some(stop)).to_owned());
         }
-        self.slot_backoff = true;
+        self.hold_slot_back();
         self.test_now = false;
+        // A computer that fails at factory leaves it in doubt what clean runs
+        // under other values are worth.
+        self.void_progress();
     }
 }
 

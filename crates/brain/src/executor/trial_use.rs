@@ -251,6 +251,7 @@ impl Executor {
             if !self
                 .run_pattern(on, &run, &CancelToken::new(), reached, true)
                 .await?
+                .is_some()
             {
                 return Ok(false);
             }
@@ -295,6 +296,7 @@ impl Executor {
             if !self
                 .run_pattern(on, run, &CancelToken::new(), reached, false)
                 .await?
+                .is_some()
             {
                 return Ok(false);
             }
@@ -849,6 +851,8 @@ mod tests {
             retests_co: false,
             broken_attempts: 0,
             not_run: Default::default(),
+            progress: Default::default(),
+            returns: Default::default(),
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

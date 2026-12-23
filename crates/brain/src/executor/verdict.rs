@@ -8,6 +8,7 @@ use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
 
 use super::consult::finish;
+use super::progress::casts_doubt;
 use super::recheck::note_kept_co;
 use super::trial::Attempt;
 use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
@@ -66,6 +67,7 @@ impl Executor {
             // As little a verdict as a run that could not be made.
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
+                self.void_progress();
                 self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LogUnreadable);
             }
         }
@@ -247,6 +249,9 @@ impl Executor {
         let planned = session.plan.is_some();
         let goes_on = !crashed && planned;
         session.trial = Some(trial.clone());
+        if events.iter().any(|e| casts_doubt(&e.kind)) {
+            self.void_progress();
+        }
         // A crash of its own candidate, or a plan that is gone, ends it; a
         // limit trial waits again after any other.
         let own_crash = events.iter().any(|e| {
@@ -475,6 +480,7 @@ impl Executor {
             && let Some(session) = &mut self.session
         {
             session.limit_break_asks = 0;
+            session.returns_asked = false;
         }
     }
 

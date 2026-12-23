@@ -447,9 +447,14 @@ pub fn ppt_speed_pct(ppt_w: i32) -> f64 {
 #[derive(Debug, Clone)]
 pub enum RunFault {
     Crash,
-    Mismatch { count: u64, cpus: Vec<u32> },
+    Mismatch {
+        count: u64,
+        cpus: Vec<u32>,
+    },
     Kernel(KernelError),
     Cut(Interrupt),
+    /// The user comes back this long after the run began.
+    ReturnedAfter(Duration),
     Error(String),
 }
 
@@ -592,7 +597,10 @@ impl TestBench for RealBench {
             };
             tokio::task::yield_now().await;
             if let Some(clock) = clock {
-                clock.advance(run.duration);
+                clock.advance(match &fault {
+                    Some(RunFault::ReturnedAfter(ran)) => *ran,
+                    _ => run.duration,
+                });
             }
             let metrics = match (run.cpu, clock_mhz) {
                 (Some(cpu), Some(p95)) => vec![MetricSummary {
@@ -649,6 +657,10 @@ impl TestBench for RealBench {
                 }
                 Some(RunFault::Cut(reason)) => {
                     obs.interrupted = Some(reason);
+                    Ok(obs)
+                }
+                Some(RunFault::ReturnedAfter(_)) => {
+                    obs.interrupted = Some(Interrupt::UserReturned);
                     Ok(obs)
                 }
                 Some(RunFault::Error(msg)) => Err(BenchError::KernelLog(PlatformError::Io(msg))),

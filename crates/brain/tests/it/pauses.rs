@@ -1,0 +1,339 @@
+//! A limit trial and the re-test of the kept values come to an end over short
+//! pauses of a user who is at the computer most of the day.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome, WaitingTrialReturns};
+use aituner_brain::{BenchRun, Clock, ManualClock, Session, wait_minutes};
+use aituner_platform::Activity;
+use aituner_schema::{ConsultPace, PatternKind, TestMode};
+
+use crate::limit_blame::*;
+use crate::limit_slot::*;
+use crate::support::{
+    FakeActivity, REAL_CO_CORES, REAL_PPT, REAL_TDC, RealHwdOptions, RunFault, restart_real_hwd,
+};
+
+const FACTORY: i32 = 1000;
+const MINUTE: u64 = 60_000;
+
+/// Six patterns of a minute, each of another kind or core.
+const SIX: &str = r#"{"kind":"cpu_single_core_light","core":1,"minutes":1},
+    {"kind":"cpu_single_core_light","core":2,"minutes":1},
+    {"kind":"cpu_single_core_heavy","core":3,"minutes":1},
+    {"kind":"cpu_single_core_heavy","core":4,"minutes":1},
+    {"kind":"cpu_single_core_light","core":5,"minutes":1},
+    {"kind":"cpu_transitions","core":6,"minutes":1}"#;
+const SIX_KINDS: [(PatternKind, u32); 6] = [
+    (PatternKind::CpuSingleCoreLight, 1),
+    (PatternKind::CpuSingleCoreLight, 2),
+    (PatternKind::CpuSingleCoreHeavy, 3),
+    (PatternKind::CpuSingleCoreHeavy, 4),
+    (PatternKind::CpuSingleCoreLight, 5),
+    (PatternKind::CpuTransitions, 6),
+];
+
+/// A user who leaves the computer once an hour. `idle` are the minutes of the
+/// hour from when it counts as idle until the user is back.
+struct Hourly {
+    clock: Arc<ManualClock>,
+    user: Arc<FakeActivity>,
+    began: u64,
+    idle: (u64, u64),
+}
+
+impl Hourly {
+    fn since_the_hour(&self) -> u64 {
+        (self.clock.now_unix_ms() - self.began) % (60 * MINUTE)
+    }
+
+    /// The time left until the user is back, while the computer is idle.
+    fn left(&self) -> Option<u64> {
+        let at = self.since_the_hour();
+        let (from, until) = (self.idle.0 * MINUTE, self.idle.1 * MINUTE);
+        (from..until).contains(&at).then(|| until - at)
+    }
+
+    fn update(&self) {
+        self.user.set(match self.left() {
+            Some(_) => Activity::Idle { since_unix_ms: 1 },
+            None => Activity::Active,
+        });
+    }
+
+    /// The time until the user next leaves or comes back.
+    fn until_change(&self) -> u64 {
+        let at = self.since_the_hour();
+        let changes = [self.idle.0, self.idle.1, 60 + self.idle.0];
+        let next = changes.into_iter().map(|m| m * MINUTE).find(|&m| m > at);
+        next.unwrap() - at
+    }
+}
+
+impl Clock for Hourly {
+    fn now_unix_ms(&self) -> u64 {
+        self.clock.now_unix_ms()
+    }
+
+    fn sleep(&self, d: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut left = u64::try_from(d.as_millis()).unwrap();
+            loop {
+                let step = left.min(self.until_change());
+                self.clock.advance(Duration::from_millis(step));
+                left -= step;
+                self.update();
+                tokio::task::yield_now().await;
+                if left == 0 {
+                    return;
+                }
+            }
+        })
+    }
+}
+
+/// Every run with a load that was not cut, and the power limit it was made at.
+#[derive(Clone, Default)]
+struct Finished(Arc<Mutex<Vec<(i32, BenchRun)>>>);
+
+impl Finished {
+    fn at(&self, ppt: i32) -> Vec<BenchRun> {
+        let runs = self.0.lock().unwrap();
+        let at = runs.iter().filter(|(limit, _)| *limit == ppt);
+        at.map(|(_, run)| run.clone()).collect()
+    }
+
+    /// How often each of the six patterns was finished at `ppt`.
+    fn patterns(&self, ppt: i32) -> Vec<usize> {
+        let runs = self.at(ppt);
+        let count = |(kind, cpu): (PatternKind, u32)| {
+            let same = |r: &&BenchRun| r.kind == kind && r.cpu == Some(cpu);
+            runs.iter().filter(same).count()
+        };
+        SIX_KINDS.into_iter().map(count).collect()
+    }
+}
+
+/// Has the user of `scene` leave the computer every hour, idle for the given
+/// minutes of it, and notes the runs that were finished.
+fn hourly(scene: &mut Scene, idle: (u64, u64)) -> Finished {
+    let time = Arc::new(Hourly {
+        clock: scene.env.clock.clone(),
+        user: scene.user.clone(),
+        began: scene.env.clock.now_unix_ms(),
+        idle,
+    });
+    time.update();
+    let finished = Finished::default();
+    let (seen, user) = (finished.clone(), time.clone());
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if !run.load {
+            return None;
+        }
+        let left = Duration::from_millis(user.left().unwrap_or(0));
+        if left < run.duration {
+            user.user.set(Activity::Active);
+            return Some(RunFault::ReturnedAfter(left));
+        }
+        let at = cpu.value_of(REAL_PPT);
+        seen.0.lock().unwrap().push((at, run.clone()));
+        None
+    }));
+    scene.time = Some(time);
+    finished
+}
+
+/// Nine minutes away in the hour: the computer counts as idle after five.
+const NINE_MINUTES: (u64, u64) = (25, 29);
+
+/// A trial of a power limit of 900 W waits, in a phase over `knobs` that runs
+/// `patterns`. No speed was measured yet.
+async fn waiting_with(knobs: &[&str], patterns: &str, edit: impl FnOnce(&mut Session)) -> Scene {
+    let scene = Scene::new(TestMode::IdleOnly, knobs, Vec::new()).await;
+    let mut session = scene.session(knobs, patterns).await;
+    session.speed.reference = None;
+    session.load_trial = Some(waiting_ppt_trial());
+    edit(&mut session);
+    scene.save(&session);
+    scene
+}
+
+/// The computer starts again: `clean`, or after a crash.
+async fn reboot(mut scene: Scene, clean: bool, boot: &str) -> Scene {
+    if clean {
+        scene.hwd.hwd.lock().await.shutdown();
+    }
+    let opts = RealHwdOptions::default();
+    scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
+    scene.bench.set_cpu(scene.hwd.cpu.clone());
+    scene.bench.set_boot(boot);
+    scene
+}
+
+async fn hours(scene: &Scene, count: u32) {
+    let h = scene.spawn();
+    pass_time(&h, count * HOUR).await;
+    h.close().await;
+}
+
+// The trial comes to a verdict.
+
+#[tokio::test]
+async fn one_short_absence_an_hour_brings_a_limit_trial_to_its_verdict() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(scene.lkg(REAL_PPT).await, 900);
+    assert_eq!(finished.patterns(900), [1; 6]);
+    // The speed at factory values was measured once as well.
+    assert_eq!(finished.at(FACTORY).len(), 3);
+    // Nobody was asked before the verdict.
+    let asked = scene.env.consults();
+    assert_eq!(asked[0].reasons, [ConsultReason::TrialPassed]);
+}
+
+#[tokio::test]
+async fn a_clean_restart_keeps_the_finished_runs_and_the_judged_speed() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 3).await;
+    let before = finished.patterns(900);
+    assert!(before.contains(&1) && before.contains(&0), "{before:?}");
+    let scene = reboot(scene, true, "boot-1").await;
+    hours(&scene, 5).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), [1; 6]);
+    assert_eq!(finished.at(FACTORY).len(), 3);
+}
+
+#[tokio::test]
+async fn a_restart_before_the_speed_was_judged_measures_it_again() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 1).await;
+    assert_eq!(finished.at(FACTORY).len(), 3);
+    let scene = reboot(scene, true, "boot-1").await;
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.at(FACTORY).len(), 6);
+    assert_eq!(finished.patterns(900), [1; 6]);
+}
+
+#[tokio::test]
+async fn an_unclean_restart_begins_the_trial_again() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 3).await;
+    let before = finished.patterns(900);
+    assert!(before.contains(&1) && before.contains(&0), "{before:?}");
+    let scene = reboot(scene, false, "boot-1").await;
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    let again: Vec<usize> = before.iter().map(|n| n + 1).collect();
+    assert_eq!(finished.patterns(900), again);
+}
+
+#[tokio::test]
+async fn a_core_value_kept_between_two_pauses_voids_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 3).await;
+    let before = finished.patterns(900);
+    assert!(before.contains(&1) && before.contains(&0), "{before:?}");
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        core.apply_candidate(&[change(&co(7), -3)], Instant::now())
+            .unwrap();
+        core.promote_candidate(Instant::now()).unwrap();
+    }
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    let again: Vec<usize> = before.iter().map(|n| n + 1).collect();
+    assert_eq!(finished.patterns(900), again);
+}
+
+#[tokio::test]
+async fn a_few_idle_minutes_at_a_time_are_enough_for_the_reference_too() {
+    // Two minutes: a warm-up and one counted run fit in.
+    let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
+    let finished = hourly(&mut scene, (25, 27));
+    hours(&scene, 12).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+    // Two for the reference, each with a warm-up.
+    assert_eq!(finished.at(FACTORY).len(), 4);
+}
+
+// Pauses that are too short.
+
+#[tokio::test]
+async fn pauses_too_short_for_the_test_of_the_plan_are_told_once_and_then_at_the_pace() {
+    let long = r#"{"kind":"cpu_all_core_heavy","minutes":10}"#;
+    let mut scene = waiting_with(&[REAL_PPT], long, |_| ()).await;
+    hourly(&mut scene, NINE_MINUTES);
+    let h = scene.spawn();
+    pass_time(&h, 7 * HOUR).await;
+    let asked = scene.env.consults();
+    assert_eq!(asked.len(), 1, "{:?}", asked.len());
+    assert_eq!(asked[0].reasons, [ConsultReason::Interrupted]);
+    let told = WaitingTrialReturns {
+        in_a_row: 3,
+        longest_minutes: 4,
+    };
+    assert_eq!(asked[0].waiting_trial_returns, Some(told));
+    let session = scene.env.session();
+    let waits = session.load_trial.or(session.trial);
+    assert_eq!(waits.unwrap().changes, [change(REAL_PPT, 900)]);
+    assert_eq!(session.idle_consults, 1);
+    pass_time(&h, 41 * HOUR).await;
+    h.close().await;
+    // Each further question came after three more returns, one an hour, and
+    // no sooner than the pace allows after so many idle ones.
+    let asked = scene.env.consults();
+    assert!(asked.len() > 2, "{}", asked.len());
+    for (idle, consult) in (1u32..).zip(&asked[1..]) {
+        let waited = consult.minutes_since_last_consult;
+        let pace = wait_minutes(ConsultPace::default(), 5, idle);
+        assert!(waited >= pace.max(120), "{idle}: {waited} {pace}");
+        let returns = consult.waiting_trial_returns.unwrap();
+        assert!(returns.in_a_row >= 3, "{returns:?}");
+        assert_eq!(returns.longest_minutes, 4);
+    }
+    assert!(
+        !scene
+            .outcomes(REAL_PPT, 900)
+            .contains(&TrialOutcome::Passed)
+    );
+}
+
+// The re-test of the kept values.
+
+#[tokio::test]
+async fn the_retest_of_eight_cores_is_finished_over_short_absences() {
+    let mut scene = Scene::new(TestMode::IdleOnly, &[REAL_TDC], Vec::new()).await;
+    let cores: Vec<String> = (0..REAL_CO_CORES).map(co).collect();
+    let kept: Vec<(&str, i32)> = cores.iter().map(|c| (c.as_str(), -5)).collect();
+    keep_real_step(&scene.hwd, &kept).await;
+    let mut session = scene.session(&[REAL_TDC], ALL_CORE).await;
+    session.phase_index = 1;
+    session.done_knobs = vec![id(REAL_TDC)];
+    session.co_recheck = true;
+    scene.save(&session);
+    // Longer than an absence leaves idle.
+    scene.retest = Some(Duration::from_secs(6 * 60));
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let h = scene.spawn();
+    pass_time(&h, 20 * HOUR).await;
+    h.close().await;
+    let session = scene.env.session();
+    assert!(!session.co_recheck, "{}", finished.at(FACTORY).len());
+    // Each core and all of them together for its six minutes, and no more.
+    let runs = finished.at(FACTORY);
+    for cpu in (0..u32::from(REAL_CO_CORES)).map(Some).chain([None]) {
+        let of_cpu = runs.iter().filter(|r| r.cpu == cpu);
+        let ran: Duration = of_cpu.map(|r| r.duration).sum();
+        assert_eq!(ran, Duration::from_secs(6 * 60), "{cpu:?}");
+    }
+    assert_eq!(scene.lkg(&cores[3]).await, -5);
+}

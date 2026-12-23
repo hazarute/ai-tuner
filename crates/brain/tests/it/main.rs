@@ -18,6 +18,7 @@ mod missing_knobs;
 mod monitor;
 mod nothing_tried;
 mod pace;
+mod pauses;
 mod qualification;
 mod recheck;
 mod scripted_bench;

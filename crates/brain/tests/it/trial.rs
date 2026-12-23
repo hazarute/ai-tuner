@@ -134,6 +134,8 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             retests_co: false,
             broken_attempts: 0,
             not_run: Default::default(),
+            progress: Default::default(),
+            returns: Default::default(),
         }),
         ..planned(seq, &knobs)
     }
