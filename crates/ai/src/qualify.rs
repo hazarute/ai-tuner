@@ -301,7 +301,7 @@ fn refusal(rejected: &Rejected) -> String {
             format!("The plan revision was refused: {}", issues.join(" "))
         }
         Rejected::WaitingTrialDropped { knobs } => format!(
-            "The waiting trial of {} was dropped untested.",
+            "The trial of {} was dropped untested.",
             knobs
                 .iter()
                 .map(KnobId::as_str)

@@ -1174,6 +1174,13 @@ impl Executor {
             Err(error) => error,
         };
         eprintln!("brain: the candidate was not applied: {error}");
+        // Only a limit trial of the slot has a mark to look from.
+        let write_failed = match (&error, logged) {
+            (HwdError::Api(ApiError::Hardware { .. }), Some(mark)) => {
+                self.took_back_a_write(mark).await
+            }
+            _ => false,
+        };
         // Move the reservation into cleanup even if the daemon rejected the
         // request: an ambiguous reply cannot prove that the write did not run.
         self.retire_attempt();
@@ -1224,7 +1231,7 @@ impl Executor {
                 self.end_unwritten(Some(&knob));
                 NotApplied::Settled
             }
-            HwdError::Api(ApiError::Hardware { .. }) if self.running_limit_trial() => {
+            HwdError::Api(ApiError::Hardware { .. }) if write_failed => {
                 self.end_unwritten(None);
                 NotApplied::Settled
             }

@@ -133,6 +133,7 @@ struct RealCpuState {
     hide_co: bool,
     hide_boost: bool,
     fail_writes: bool,
+    fail_next_write: bool,
 }
 
 fn lock_state<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,6 +184,11 @@ impl RealCpuHandle {
     pub fn set_fail_writes(&self, fail: bool) {
         lock_state(&self.0).fail_writes = fail;
     }
+
+    /// The next write fails, and those after it go through.
+    pub fn fail_next_write(&self) {
+        lock_state(&self.0).fail_next_write = true;
+    }
 }
 
 /// Hardware module claiming `real_hardware() == true` with 8 CO knobs, boost,
@@ -210,6 +216,7 @@ impl RealCpu {
             hide_co: false,
             hide_boost: false,
             fail_writes: false,
+            fail_next_write: false,
         }));
         (Self(Arc::clone(&inner)), RealCpuHandle(inner))
     }
@@ -258,7 +265,7 @@ impl HwModule for RealCpu {
 
     fn write_knob(&mut self, id: &KnobId, value: i32) -> Result<(), HwError> {
         let mut st = lock_state(&self.0);
-        if st.fail_writes {
+        if std::mem::take(&mut st.fail_next_write) || st.fail_writes {
             return Err(HwError::Device("test write failure".into()));
         }
         let spec = st

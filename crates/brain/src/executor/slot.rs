@@ -173,7 +173,11 @@ impl Executor {
             .as_ref()
             .filter(|_| self.real_hardware)
             .and_then(|s| s.trial.as_ref())
-            .filter(|t| t.applied_ms.is_none() && !self.is_slot_trial(t))
+            // One that may be on the hardware is not parked: what the log
+            // says of it is its own.
+            .filter(|t| {
+                t.applied_ms.is_none() && t.candidate_id.is_none() && !self.is_slot_trial(t)
+            })
             .map(|t| t.changes.clone());
         match (changes, knobs) {
             (None, _) => self.trial_missing.clear(),
@@ -238,7 +242,12 @@ impl Executor {
                     })
             })
         {
-            session.trial = Some(session.held_trials.remove(at));
+            let mut trial = session.held_trials.remove(at);
+            // What is kept may have moved while it was set aside.
+            if let Some(knobs) = knobs {
+                trial.base = base_of(&trial, knobs, real);
+            }
+            session.trial = Some(trial);
         }
     }
 

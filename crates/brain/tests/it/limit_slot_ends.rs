@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, TrialOutcome};
+use aituner_ai::{
+    AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, Rejected, TrialOutcome,
+};
 use aituner_brain::{Clock, Command, HistoryStore, Interrupt, PendingTrial};
 use aituner_schema::{ApiError, EventKind, Goal, RevertReason, TestMode, WaitReason};
 
@@ -408,13 +410,14 @@ async fn a_value_that_cannot_be_written_or_verified_ends_the_trial() {
         wrote: 900,
         read: 950,
     };
-    let hardware = ApiError::Hardware {
-        message: "write failed".into(),
-    };
-    for (error, event) in [(mismatch, Some(mismatch_event())), (hardware, None)] {
-        let case = format!("{error}");
+    for refused in [Some(mismatch), None] {
+        let case = format!("{refused:?}");
         let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
-        refuse_applies(&scene, error, event);
+        match refused {
+            Some(error) => refuse_applies(&scene, error, Some(mismatch_event())),
+            // A write that fails on the hardware, as the daemon reports it.
+            None => fail_the_write(&scene),
+        }
         ten_pauses(&scene, &h).await;
         h.close().await;
         assert_eq!(scene.applies(), 1, "{case}");
@@ -435,6 +438,86 @@ async fn a_value_that_cannot_be_written_or_verified_ends_the_trial() {
             "{case}"
         );
     }
+}
+
+/// The write of every apply fails on the hardware; what the daemon writes to
+/// take it back goes through.
+fn fail_the_write(scene: &Scene) {
+    let cpu = scene.hwd.cpu.clone();
+    scene
+        .client
+        .on_call("apply_candidate", Box::new(move || cpu.fail_next_write()));
+}
+
+/// As the daemon refuses before it writes anything: no event is logged.
+fn not_yet() -> ApiError {
+    ApiError::Hardware {
+        message: "boot/resume reapply pending".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_before_any_write_keeps_the_limit_trial() {
+    // Nothing logged, or a candidate taken back for another reason.
+    let other = EventKind::CandidateReverted {
+        reason: RevertReason::Requested,
+    };
+    for event in [None, Some(other)] {
+        let case = format!("{event:?}");
+        let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+        refuse_applies(&scene, not_yet(), event);
+        scene.away();
+        pass_time(&h, 8 * HOUR).await;
+        assert_eq!(scene.applies(), 3, "{case}");
+        assert!(scene.waiting().is_some(), "{case}");
+        assert_eq!(scene.outcomes(REAL_PPT, 900), [], "{case}");
+        assert_eq!(told(&scene, REAL_PPT, 900), [], "{case}");
+        let errors = scene
+            .env
+            .consults()
+            .iter()
+            .filter(|c| c.reasons.contains(&ConsultReason::ErrorEvent))
+            .count();
+        assert_eq!(errors, 2, "{case}");
+        assert_not_asked_for_ever(&scene);
+        // Once the daemon takes it, the same trial runs.
+        scene.client.set_refusing_none("apply_candidate");
+        scene.back();
+        pass_time(&h, HOUR).await;
+        scene.away();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_write_with_an_unread_log_is_decided_at_the_next_attempt() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let (cpu, client) = (scene.hwd.cpu.clone(), Arc::downgrade(&scene.client));
+    let first = Mutex::new(Some(()));
+    scene.client.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            cpu.fail_next_write();
+            if let Some(client) = client.upgrade()
+                && first.lock().unwrap().take().is_some()
+            {
+                client.set_failing("events_since", true);
+            }
+        }),
+    );
+    scene.away();
+    wait_for(|| scene.applies() == 1).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    assert!(scene.waiting().is_some(), "{:?}", scene.env.session());
+    assert_eq!(scene.outcomes(REAL_PPT, 900), []);
+    scene.client.set_failing("events_since", false);
+    wait_for(|| scene.waiting().is_none() && scene.env.session().trial.is_none()).await;
+    ten_pauses(&scene, &h).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 2);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Rejected]);
+    assert!(told(&scene, REAL_PPT, 900).contains(&RejectReason::NotWritten));
 }
 
 /// Within the hour only a few consultations were asked for at once; the rest
@@ -507,6 +590,34 @@ async fn a_write_that_fails_on_another_value_is_still_told_of_the_trial() {
         told(&scene, REAL_PPT, 900).contains(&RejectReason::NotWritten),
         "{:?}",
         scene.env.consults()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_write_tells_of_the_other_values_of_the_trial_too() {
+    let knobs = [REAL_PPT, REAL_TDC];
+    let answers = vec![propose(&[(REAL_PPT, 900), (REAL_TDC, 900)])];
+    let scene = Scene::new(TestMode::NormalUse, &knobs, answers).await;
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    let mismatch = ApiError::ReadbackMismatch {
+        knob: id(REAL_PPT),
+        wrote: 900,
+        read: 950,
+    };
+    refuse_applies(&scene, mismatch, None);
+    ten_pauses(&scene, &h).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 1);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Rejected]);
+    assert_eq!(scene.outcomes(REAL_TDC, 900), [TrialOutcome::Untested]);
+    let consults = scene.env.consults();
+    let dropped = Rejected::WaitingTrialDropped {
+        knobs: vec![id(REAL_TDC)],
+    };
+    assert!(
+        consults.iter().any(|c| c.rejections.contains(&dropped)),
+        "{consults:?}"
     );
 }
 
@@ -739,6 +850,52 @@ async fn an_error_ends_a_trial_set_aside_that_has_since_lost_a_knob() {
     h.close().await;
     assert!(scene.env.session().held_trials.is_empty());
     assert_eq!(scene.outcomes(&co1, -5), [TrialOutcome::Untested]);
+}
+
+#[tokio::test]
+async fn a_trial_set_aside_is_judged_from_what_is_kept_when_it_is_taken_up() {
+    let co0 = co(0);
+    let knobs = [co0.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    // Set aside while -8 was kept; the core has been stepped back to 0 since.
+    let mut set_aside = co_trial(TestMode::IdleOnly, &[(&co0, -5)]);
+    set_aside.base.insert(id(&co0), -8);
+    session.held_trials = vec![set_aside];
+    scene.save(&session);
+    scene.bench.fault_at(
+        0,
+        RunFault::Mismatch {
+            count: 1,
+            cpus: Vec::new(),
+        },
+    );
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !scene.outcomes(&co0, -5).is_empty()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::ComputeMismatch]);
+}
+
+#[tokio::test]
+async fn a_trip_on_a_trial_that_lost_a_knob_over_a_restart_is_thermal() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [co0.as_str(), co1.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    // Left on the hardware by the brain that ended; the daemon took it back.
+    let mut on = co_trial(TestMode::IdleOnly, &[(&co0, -5), (&co1, -5)]);
+    on.candidate_id = Some("before".into());
+    on.applied_ms = Some(scene.env.clock.now_unix_ms());
+    session.trial = Some(on);
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    scene.client.inject_event(trip());
+    let h = scene.spawn();
+    wait_for(|| scene.env.session().trial.is_none()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Thermal]);
+    assert_eq!(scene.outcomes(&co1, -5), [TrialOutcome::Thermal]);
 }
 
 #[tokio::test]

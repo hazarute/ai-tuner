@@ -3,7 +3,7 @@
 //! kept value and a decision about its knobs.
 
 use aituner_ai::{RejectReason, Rejected, TrialOutcome, is_boost_knob};
-use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState};
+use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState, RevertReason};
 
 use super::consult::count_rejected;
 use super::trial::MAX_BROKEN_TRIALS;
@@ -201,6 +201,26 @@ impl Executor {
         })
     }
 
+    /// Whether the daemon logged after event `mark` that it took a candidate
+    /// back over a write. A hardware error without that is a refusal before
+    /// anything was written; a log that cannot be read says nothing.
+    pub(super) async fn took_back_a_write(&mut self, mark: u64) -> bool {
+        match self.hwd.events_since(mark).await {
+            Ok(events) => events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::CandidateReverted {
+                        reason: RevertReason::HardwareError | RevertReason::ReadbackMismatch
+                    }
+                )
+            }),
+            Err(e) => {
+                eprintln!("brain: {e}");
+                false
+            }
+        }
+    }
+
     /// Ends the limit trial because the daemon could not write or verify the
     /// value of `knob`, or of one of them where that cannot be told. It is no
     /// failure of the values. A few in a row no longer ask at once.
@@ -218,10 +238,12 @@ impl Executor {
         let named = knob.filter(|knob| names(&trial, knob));
         let judged: Vec<KnobChange> = trial
             .changes
-            .into_iter()
+            .iter()
             .filter(|c| named.is_none_or(|knob| &c.knob == knob))
+            .cloned()
             .collect();
         self.record_trials(&judged, TrialOutcome::Rejected);
+        let untried = self.give_up(&trial, &judged);
         self.test_now = false;
         self.broken_trials = self.broken_trials.saturating_add(1);
         let ask = self.broken_trials < MAX_BROKEN_TRIALS;
@@ -236,6 +258,7 @@ impl Executor {
                 value: c.value,
                 reason: RejectReason::NotWritten,
             }));
+        session.pending_rejections.extend(untried);
         if ask {
             count_rejected(session);
         }
