@@ -186,6 +186,11 @@ pub struct Session {
     /// temperature trip logged later is the trial's own.
     #[serde(default)]
     pub limit_attempt_after: Option<u64>,
+    /// How often the model has been asked at once over an attempt of a limit
+    /// trial that could not be carried out, whatever its values, since a
+    /// limit trial last got a verdict or the user last started.
+    #[serde(default)]
+    pub limit_break_asks: u32,
     /// Trials that were pending, not on the hardware, when `trial` was needed
     /// for another one. Each is taken up again when `trial` is free.
     #[serde(default)]
@@ -308,6 +313,7 @@ impl Session {
             deferred_trial: None,
             load_trial: None,
             limit_attempt_after: None,
+            limit_break_asks: 0,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: Vec::new(),
@@ -1307,6 +1313,7 @@ mod tests {
             }),
             load_trial: None,
             limit_attempt_after: None,
+            limit_break_asks: 0,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: vec![OwedStepBack {

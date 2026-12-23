@@ -108,6 +108,7 @@ impl Executor {
         for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
             trial.broken_attempts = 0;
         }
+        session.limit_break_asks = 0;
         session.invalid_answers = 0;
         session.rejected_only_consults = 0;
         session.revision_only_consults = 0;

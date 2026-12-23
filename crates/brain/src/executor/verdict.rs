@@ -416,6 +416,7 @@ impl Executor {
         self.note_gpu_power_failure(trial, knobs, outcome);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
+        self.note_limit_verdict(trial);
         self.learnt_from_trial();
         self.checked_log(look_began_ms, errors);
         self.end_trial(ConsultReason::ErrorEvent);
@@ -462,10 +463,21 @@ impl Executor {
         }
     }
 
+    /// A limit trial that got a verdict shows that attempts can be carried
+    /// out again.
+    fn note_limit_verdict(&mut self, trial: &PendingTrial) {
+        if self.is_slot_trial(trial)
+            && let Some(session) = &mut self.session
+        {
+            session.limit_break_asks = 0;
+        }
+    }
+
     fn pass(&mut self, trial: &PendingTrial, knobs: &[KnobState], reached: Option<i32>) {
         self.record_trials(&trial.changes, TrialOutcome::Passed);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
+        self.note_limit_verdict(trial);
         self.learnt_from_trial();
         if let Some(session) = &mut self.session {
             // The daemon's report of this promote is not news to the verdict.

@@ -1185,6 +1185,95 @@ async fn another_value_in_the_refused_ones_place_is_asked_about_anew() {
 }
 
 #[tokio::test]
+async fn another_value_each_time_does_not_keep_the_asking_going() {
+    for at_the_apply in [false, true] {
+        let case = format!("at the apply: {at_the_apply}");
+        // Every answer to a failure is the other of two values.
+        let answers: Vec<_> = (0..60)
+            .map(|i| propose(&[(REAL_PPT, if i % 2 == 0 { 900 } else { 950 })]))
+            .collect();
+        let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], answers).await;
+        let h = scene.spawn();
+        wait_for(|| scene.waiting().is_some()).await;
+        if at_the_apply {
+            refuse_applies(&scene, not_yet(), None);
+        } else {
+            scene.bench.on_fault(Box::new(|_, run, _| {
+                run.load.then(|| RunFault::Error("no bench".into()))
+            }));
+        }
+        scene.away();
+        pass_time(&h, 8 * HOUR).await;
+        scene.back();
+        pass_time(&h, HOUR).await;
+        absences(&scene, &h, 5).await;
+        h.close().await;
+        assert_eq!(error_consults(&scene), 4, "{case}");
+        assert!(scene.waiting().is_some(), "{case}");
+
+        // Nor does a restart of the brain.
+        let h = scene.spawn();
+        absences(&scene, &h, 3).await;
+        assert_eq!(error_consults(&scene), 4, "{case}");
+        // A start by the user does.
+        h.send(Command::Stop).await;
+        h.send(Command::Start {
+            goal: Goal::PushLimits,
+            test_mode: TestMode::NormalUse,
+        })
+        .await;
+        absences(&scene, &h, 3).await;
+        h.close().await;
+        assert_eq!(error_consults(&scene), 8, "{case}");
+    }
+}
+
+/// A waiting `PPT 900` in a session that has asked as often as it may.
+async fn waiting_ppt_asked_out() -> (Scene, crate::support::ExecHarness) {
+    let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], Vec::new()).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    session.load_trial = Some(waiting_ppt_trial());
+    session.limit_break_asks = 4;
+    scene.save(&session);
+    let h = scene.spawn();
+    (scene, h)
+}
+
+#[tokio::test]
+async fn a_verdict_on_a_limit_trial_lets_a_later_one_ask_again() {
+    for wrong in [false, true] {
+        let (scene, h) = waiting_ppt_asked_out().await;
+        if wrong {
+            scene.bench.fault_at(
+                0,
+                RunFault::Mismatch {
+                    count: 1,
+                    cpus: Vec::new(),
+                },
+            );
+        }
+        scene.away();
+        wait_for(|| !scene.outcomes(REAL_PPT, 900).is_empty()).await;
+        h.close().await;
+        assert_eq!(scene.env.session().limit_break_asks, 0, "wrong: {wrong}");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_on_another_trial_lets_no_limit_trial_ask_again() {
+    let (scene, _) = refused_beside_a_put_off_trial(Vec::new()).await;
+    let mut session = scene.env.session();
+    session.limit_break_asks = 4;
+    scene.save(&session);
+    let h = scene.spawn();
+    absences(&scene, &h, 5).await;
+    h.close().await;
+    assert!(scene.passed(&co(0), -3), "{:?}", scene.env.trials());
+    assert_eq!(error_consults(&scene), 0);
+    assert_eq!(scene.env.session().limit_break_asks, 4);
+}
+
+#[tokio::test]
 async fn restarts_of_the_brain_do_not_ask_about_a_lasting_refusal_again() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
     refuse_applies(&scene, not_yet(), None);
@@ -1233,6 +1322,19 @@ async fn a_start_by_the_user_lets_the_refused_trial_ask_again() {
     absences(&scene, &h, 3).await;
     h.close().await;
     assert_eq!(error_consults(&scene), 4);
+}
+
+#[tokio::test]
+async fn an_unwritable_value_beside_a_put_off_trial_is_not_asked_about_for_ever() {
+    let (scene, _) = refused_beside_a_put_off_trial(the_same_again()).await;
+    scene.client.set_refusing_none("apply_candidate");
+    fail_the_write(&scene);
+    let _cut = cut_every_idle_test(&scene);
+    let h = scene.spawn();
+    absences(&scene, &h, 10).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 3);
+    assert_eq!(scene.env.consults().len(), 2);
 }
 
 // What a trial starts from.

@@ -38,6 +38,11 @@ const MAX_INTERRUPTIONS: u32 = 3;
 /// consultation waits for its time.
 pub(super) const MAX_BROKEN_TRIALS: u32 = 3;
 
+/// How often the model is asked at once over limit attempts that could not be
+/// carried out, whatever their values: a decision can put another value in the
+/// place of the waiting trial, and its count starts anew.
+const MAX_LIMIT_BREAK_ASKS: u32 = 4;
+
 /// Watches for the daemon taking the candidate back and then cancels the run
 /// with [`Interrupt::HwdReverted`]. Looks every `every`, which must not be
 /// zero, in real time. A daemon that does not answer has not taken anything
@@ -1358,9 +1363,15 @@ impl Executor {
     pub(super) fn break_trial(&mut self, reason: ConsultReason) {
         if self.running_limit_trial() {
             let mut for_good = false;
-            if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+            if let Some(session) = &mut self.session
+                && let Some(trial) = &mut session.trial
+            {
                 trial.broken_attempts = trial.broken_attempts.saturating_add(1);
-                for_good = trial.broken_attempts >= MAX_BROKEN_TRIALS;
+                for_good = trial.broken_attempts >= MAX_BROKEN_TRIALS
+                    || session.limit_break_asks >= MAX_LIMIT_BREAK_ASKS;
+                if !for_good {
+                    session.limit_break_asks += 1;
+                }
             }
             return self.break_limit_trial(reason, for_good);
         }
