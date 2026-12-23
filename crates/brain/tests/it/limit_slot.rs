@@ -581,7 +581,8 @@ async fn a_plan_without_a_knob_that_is_not_offered_drops_the_waiting_trial() {
         line: "mce".into(),
         cpu: None,
     });
-    wait_for(|| scene.env.consults().len() == 2).await;
+    // Simulated time runs on, and with it the consultations of the schedule.
+    wait_for(|| scene.env.consults().len() >= 2).await;
     wait_for(|| scene.waiting().is_none()).await;
     h.close().await;
     assert_eq!(phase_knobs(&scene), [vec![id(REAL_TDC)]]);

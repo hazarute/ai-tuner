@@ -274,7 +274,8 @@ async fn a_trip_is_not_blamed_on_a_trial_that_was_never_sent() {
         }),
     );
     scene.away();
-    wait_for(|| scene.client.count("reserve_candidate") == 1).await;
+    // Refused, it is tried again for as long as simulated time runs on.
+    wait_for(|| scene.client.count("reserve_candidate") >= 1).await;
     scene.client.set_refusing_none("reserve_candidate");
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
     h.close().await;
