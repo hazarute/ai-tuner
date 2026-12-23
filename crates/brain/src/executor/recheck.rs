@@ -37,8 +37,8 @@ struct Step {
     run: BenchRun,
 }
 
-/// Sweeps in a row cut by a failure of the bench or the daemon before the
-/// test is given up.
+/// Sweeps in a row cut by a failure of the bench or the daemon, with no run
+/// finished between them, before the model is told and the test held back.
 const MAX_CUT_SWEEPS: u32 = 3;
 
 /// How a sweep ended.
@@ -51,7 +51,8 @@ enum Sweep {
     /// Something went wrong that no kept value can be blamed for, or that
     /// keeps the test from being made. Another sweep would find the same.
     Unattributed,
-    /// A consultation of the model is on its way.
+    /// The daemon reported something that the model is told, or that leaves
+    /// it in doubt what the finished runs are worth.
     Consulted,
     /// Over without a verdict: what was kept stays to be tested.
     Cut(Pause),
@@ -82,6 +83,7 @@ impl Executor {
             )
             && self.session.as_ref().is_some_and(|s| {
                 s.co_recheck
+                    && !s.co_recheck_hold.holds(self.clock.now_unix_ms())
                     && s.is_monitoring()
                     && (s.trial.is_none() || !self.trial_missing.is_empty())
                     && (s.pending_reasons.is_empty() || model_blocked)
@@ -211,14 +213,16 @@ impl Executor {
             .unwrap_or_default();
         let mut ended = self.sweep(&token, knobs, steps, &told).await?;
         drop(hold);
-        // What keeps failing is not tried for ever. A sweep cut by the user
+        // What keeps failing is not tried on and on. A sweep cut by the user
         // or by a command says nothing about that.
+        let mut cannot_run = false;
         match &ended {
             Sweep::Cut(Pause::Blocked(_)) => {
                 self.cut_sweeps = self.cut_sweeps.saturating_add(1);
                 if self.cut_sweeps >= MAX_CUT_SWEEPS {
                     eprintln!("brain: the kept values could not be tested {MAX_CUT_SWEEPS} times");
                     self.cut_sweeps = 0;
+                    cannot_run = true;
                     ended = Sweep::Unattributed;
                 }
             }
@@ -227,12 +231,26 @@ impl Executor {
         }
 
         // A core that could not be tested leaves the sweep unfinished.
-        let (clear, reason) = match &ended {
+        let (mut clear, mut reason) = match &ended {
             Sweep::Clean if untestable => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::Clean | Sweep::Consulted => (true, None),
             Sweep::Unattributed => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
+        // With runs left it is not done. It is tried again after a while, and
+        // that it cannot be run is told once.
+        if self.real_hardware
+            && !self.recheck_reopened
+            && matches!(ended, Sweep::Consulted | Sweep::Unattributed)
+            && let Some(session) = &mut self.session
+        {
+            clear = false;
+            let hold = &mut session.co_recheck_hold;
+            hold.since_ms = Some(self.clock.now_unix_ms());
+            if cannot_run && std::mem::replace(&mut hold.told, true) {
+                reason = None;
+            }
+        }
         if let Some(session) = &mut self.session {
             // A limit that changed meanwhile made every core due again.
             if clear && !self.recheck_reopened {
@@ -405,6 +423,8 @@ impl Executor {
             && session.co_recheck_runs.boot.is_some()
         {
             session.co_recheck_runs.add(&step.run, iterations_per_s);
+            session.co_recheck_hold.told = false;
+            self.cut_sweeps = 0;
             self.save();
         }
     }
@@ -536,10 +556,25 @@ impl Executor {
         self.record_window(&seen.window);
         // A computer that overheats on every sweep must not go back and forth
         // between sweeps and consultations.
-        Ok(match self.consultation_demanded(told).await {
-            true => Err(Sweep::Consulted),
-            false => Ok(seen.window.iterations_per_s),
-        })
+        Ok(
+            match self.consultation_demanded(told).await || self.voided() {
+                true => Err(Sweep::Consulted),
+                false => Ok(seen.window.iterations_per_s),
+            },
+        )
+    }
+
+    /// Whether the finished runs were voided since the sweep began: the runs
+    /// it left out are to be made again. After a changed limit the test is due
+    /// anew however the sweep ends.
+    fn voided(&self) -> bool {
+        self.real_hardware
+            && !self.recheck_reopened
+            && self.bench.boot_id().is_some()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.co_recheck_runs.boot.is_none())
     }
 
     /// The cores a run found to compute wrongly: the one it tested, or for

@@ -245,6 +245,9 @@ pub struct Session {
     /// far, and the state they were made in.
     #[serde(default)]
     pub co_recheck_runs: FinishedRuns,
+    /// That test, still due, came to no end of its own.
+    #[serde(default)]
+    pub co_recheck_hold: RetestHold,
     /// That test is under way. Stays set in the store if the computer went
     /// down during it.
     #[serde(default)]
@@ -346,6 +349,7 @@ impl Session {
             boost_plateau: false,
             co_recheck: false,
             co_recheck_runs: FinishedRuns::default(),
+            co_recheck_hold: RetestHold::default(),
             co_recheck_running: false,
             co_recheck_boot: None,
             co_recheck_kept: Vec::new(),
@@ -373,6 +377,7 @@ impl Session {
         self.co_recheck = true;
         self.co_recheck_done.clear();
         self.co_recheck_runs = FinishedRuns::default();
+        self.co_recheck_hold = RetestHold::default();
     }
 
     /// Sets the mark of a test of the kept values that is under way, with
@@ -393,6 +398,7 @@ impl Session {
     /// could not load.
     pub(crate) fn finish_recheck(&mut self) {
         self.co_recheck_runs = FinishedRuns::default();
+        self.co_recheck_hold = RetestHold::default();
         if self.co_recheck_absent.is_empty() {
             self.co_recheck = false;
         } else {
@@ -813,6 +819,33 @@ impl FinishedRuns {
                 at.map(|at| finished.swap_remove(at)).is_none()
             })
             .collect()
+    }
+}
+
+/// How long a test of the kept values that something ended waits before it is
+/// tried again.
+const RETEST_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// What holds the due test of the kept values back: an error nobody can be
+/// blamed for, a report of the daemon, or loads that cannot be run ended it
+/// with runs left. It is not done, and trying it again at once would find the
+/// same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetestHold {
+    /// When it ended last.
+    pub since_ms: Option<u64>,
+    /// The model was told that it cannot be run, and none was finished since.
+    pub told: bool,
+}
+
+impl RetestHold {
+    /// Whether the test waits at `now_ms`. A clock that was set back does not
+    /// make it wait longer.
+    pub(crate) fn holds(&self, now_ms: u64) -> bool {
+        self.since_ms
+            .and_then(|since| now_ms.checked_sub(since))
+            .is_some_and(|waited| waited < RETEST_HOLD_MS)
     }
 }
 
@@ -1704,6 +1737,7 @@ mod tests {
             boost_plateau: true,
             co_recheck: true,
             co_recheck_runs: FinishedRuns::default(),
+            co_recheck_hold: RetestHold::default(),
             co_recheck_running: true,
             co_recheck_boot: Some("boot-1".into()),
             co_recheck_kept: vec![KnobChange {
@@ -3014,7 +3048,12 @@ mod tests {
         full.load_trial = full.trial.clone();
         let mut json = serde_json::to_value(&full).unwrap();
         let fields = json.as_object_mut().unwrap();
-        for name in ["co_recheck_runs", "returns_asked", "unclean_start_id"] {
+        for name in [
+            "co_recheck_runs",
+            "co_recheck_hold",
+            "returns_asked",
+            "unclean_start_id",
+        ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
         let speed = fields["speed"].as_object_mut().unwrap();
@@ -3028,11 +3067,23 @@ mod tests {
         assert_eq!(old.co_recheck_runs, FinishedRuns::default());
         assert!(!old.returns_asked);
         assert_eq!(old.unclean_start_id, None);
+        assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {
             assert_eq!(trial.progress, Progress::default());
             assert_eq!(trial.returns, Returns::default());
         }
+    }
+
+    #[test]
+    fn a_held_retest_waits_a_day_and_no_longer_when_the_clock_goes_back() {
+        let hold = RetestHold {
+            since_ms: Some(1000),
+            told: true,
+        };
+        assert!(hold.holds(1000) && hold.holds(999 + RETEST_HOLD_MS));
+        assert!(!hold.holds(1000 + RETEST_HOLD_MS) && !hold.holds(999));
+        assert!(!RetestHold::default().holds(1000));
     }
 
     fn a_run(cpu: u32) -> BenchRun {

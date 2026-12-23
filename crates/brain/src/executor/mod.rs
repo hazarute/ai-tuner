@@ -212,7 +212,8 @@ pub struct Executor {
     /// lack of an answer.
     lock_given_up: bool,
     /// Sweeps in a row of the test of the kept curve-optimizer values that
-    /// were cut by a failure of the bench or the daemon.
+    /// were cut by a failure of the bench or the daemon, with no run finished
+    /// between them.
     cut_sweeps: u32,
     /// What the model said about its last decision.
     last_explain: Option<String>,

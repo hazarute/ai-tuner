@@ -847,3 +847,149 @@ async fn a_clean_restart_without_the_consent_keeps_the_finished_runs() {
     assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
     assert_eq!(finished.patterns(900), [1; 6]);
 }
+#[tokio::test]
+async fn single_failures_hours_apart_do_not_end_the_retest() {
+    let mut scene = due_retest().await;
+    let mut failed = std::collections::BTreeSet::new();
+    let finished = hourly_with(&mut scene, NINE_MINUTES, move |hour, run, _| {
+        let fails = [1, 4, 7].contains(&hour) && run.phase_id == "co_recheck";
+        (fails && failed.insert(hour)).then(|| RunFault::Error("no load".into()))
+    });
+    hours(&scene, 30).await;
+    assert!(!scene.env.session().co_recheck);
+    assert_eq!(loaded(&finished.at(FACTORY)), [RETEST; 9]);
+}
+
+/// The same for the reference and the trial: what was finished before a
+/// failure stays, and no number of them ends the trial or lets it pass early.
+#[tokio::test]
+async fn single_failures_hours_apart_do_not_end_a_limit_trial() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let failed = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let seen = failed.clone();
+    let finished = hourly_with(&mut scene, NINE_MINUTES, move |hour, _, at| {
+        let fails = [0, 2, 3, 4, 5].contains(&hour);
+        let new = fails && seen.lock().unwrap().insert(hour, at).is_none();
+        new.then(|| RunFault::Error("no load".into()))
+    });
+    hours(&scene, 24).await;
+    let failed = failed.lock().unwrap();
+    assert_eq!(failed[&0], FACTORY);
+    assert_eq!(failed.values().filter(|at| **at == 900).count(), 4);
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+    assert_eq!(finished.patterns(900), [1; 6]);
+}
+
+/// The loads do not work: the test is not done, the computer is not kept busy
+/// with it, and the model hears of it once. Nor does a load that works end the
+/// count in a boot that cannot be told, where it is made again every time.
+#[tokio::test]
+async fn a_retest_whose_loads_never_work_stays_due_and_is_told_once() {
+    for known in [true, false] {
+        let mut scene = due_retest().await;
+        if !known {
+            scene.bench.forget_boot();
+        }
+        let failed = Arc::new(Mutex::new(0));
+        let count = failed.clone();
+        hourly_with(&mut scene, NINE_MINUTES, move |_, run, _| {
+            let fails = run.phase_id == "co_recheck" && (known || run.cpu != Some(0));
+            fails.then(|| {
+                *count.lock().unwrap() += 1;
+                RunFault::Error("no load".into())
+            })
+        });
+        scene.retest = Some(Duration::from_secs(60));
+        hours(&scene, 72).await;
+        let session = scene.env.session();
+        assert!(session.co_recheck && !session.co_recheck_running);
+        let failed = *failed.lock().unwrap();
+        // Three sweeps a day, and the days are not given up.
+        assert!((6..=12).contains(&failed), "{known}: {failed}");
+        let asked = scene.env.consults();
+        let told = asked
+            .iter()
+            .filter(|c| c.reasons.contains(&ConsultReason::ErrorEvent));
+        assert_eq!(told.count(), 1, "{known}");
+    }
+}
+
+fn trip_event() -> EventKind {
+    EventKind::ThermalTrip {
+        metric: "cpu.temp_c".parse().unwrap(),
+        value_c: 99.0,
+        limit_c: 95.0,
+        cooling: std::collections::BTreeMap::new(),
+    }
+}
+
+/// The computer overheats in the second load of every sweep.
+#[tokio::test]
+async fn a_retest_that_overheats_every_time_is_neither_done_nor_repeated_at_once() {
+    let mut scene = due_retest().await;
+    let client = scene.client.clone();
+    let runs = Arc::new(Mutex::new(0));
+    let count = runs.clone();
+    hourly_with(&mut scene, NINE_MINUTES, move |_, run, _| {
+        if run.phase_id == "co_recheck" {
+            let mut runs = count.lock().unwrap();
+            *runs += 1;
+            if *runs % 2 == 0 {
+                client.inject_event(trip_event());
+            }
+        }
+        None
+    });
+    hours(&scene, 72).await;
+    assert!(scene.env.session().co_recheck);
+    let runs = *runs.lock().unwrap();
+    assert!((4..=16).contains(&runs), "{runs}");
+    let asked = scene.env.consults();
+    let told = asked
+        .iter()
+        .filter(|c| c.reasons.contains(&ConsultReason::Thermal))
+        .count();
+    assert!((2..=4).contains(&told), "{told}");
+}
+
+#[tokio::test]
+async fn a_trip_that_waits_to_be_told_does_not_leave_the_retest_done() {
+    let mut scene = due_retest().await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 5).await;
+    assert_eq!(loaded(&finished.at(FACTORY))[0], RETEST);
+    // The model cannot be asked, and an earlier trip waits to be told.
+    let refused = (0..500).map(|_| Err(aituner_ai::AiError::Auth)).collect();
+    scene.env.provider = Arc::new(crate::trial::consulting(refused));
+    let mut session = scene.env.session();
+    session.pending_reasons = vec![ConsultReason::Thermal];
+    scene.save(&session);
+    let client = scene.client.clone();
+    let mut once = Some(());
+    let seen = Finished::default();
+    let all = seen.clone();
+    scene.time = None;
+    scene.away();
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if run.load {
+            if once.take().is_some() {
+                client.inject_event(trip_event());
+            }
+            let at = cpu.value_of(REAL_PPT);
+            all.0.lock().unwrap().push((at, run.clone()));
+        }
+        None
+    }));
+    let h = scene.spawn();
+    pass_time(&h, 5 * HOUR).await;
+    assert!(scene.env.session().co_recheck);
+    // The sweep did not go on with what the trip had left in doubt.
+    assert_eq!(seen.at(FACTORY).len(), 1);
+    // It is made again, whole, once the computer had time to cool down.
+    pass_time(&h, 25 * HOUR).await;
+    h.close().await;
+    assert!(!scene.env.session().co_recheck);
+    let mut again = loaded(&seen.at(FACTORY));
+    again[seen.at(FACTORY)[0].cpu.unwrap() as usize] -= seen.at(FACTORY)[0].duration;
+    assert_eq!(again, [RETEST; 9]);
+}

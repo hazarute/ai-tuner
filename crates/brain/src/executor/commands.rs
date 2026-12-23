@@ -6,7 +6,7 @@ use aituner_schema::{ApiError, Goal, Stage, TestMode};
 use super::model::Blocked;
 use super::{Command, Executor, add_reason, missing_plan_knobs};
 use crate::hwd_client::HwdError;
-use crate::store::{NotRun, Returns, Session};
+use crate::store::{NotRun, RetestHold, Returns, Session};
 
 impl Executor {
     pub(super) async fn handle(&mut self, command: Command) {
@@ -110,6 +110,7 @@ impl Executor {
             trial.not_run = NotRun::default();
             trial.returns = Returns::default();
         }
+        session.co_recheck_hold = RetestHold::default();
         session.limit_break_asks = 0;
         session.returns_asked = false;
         session.invalid_answers = 0;
