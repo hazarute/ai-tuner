@@ -41,7 +41,7 @@ fn instructions(
         )
     };
     let co_rule = if real_hardware {
-        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming a core whose trial or kept value is off `factory`, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between). Limit trials stop at once on such a failure with every CPU voltage value at factory and no boost above factory, unless a fan or GPU value of that trial failed off `factory` (a fan or GPU value that is merely kept changes nothing). The third such failure since the user started also stops them, whatever it held and whatever passed in between. Stopped limit trials are rejected with `limit_trials_stopped` until the user starts again.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase, unless only a trial that is kept waits for it and another knob of the phase can be worked on; errors are still reported at once.\n- A trial that changes a CPU limit other than by a boost raise (a limit trial) is run only under the program's own load, in both test modes: while the user is away, or when the user asks for it. Until then `waiting_trial` lists its values; it has not failed, needs no use and needs no new proposal. Proposing the same values keeps it. Another value for one of its limit knobs replaces it, and its `lkg` value takes it back; what is no longer tried is reported as `waiting_trial_dropped`. Any other limit trial, or one that shares only another knob with it, and `mark_done` of one of its knobs at `lkg`, are rejected with `trial_waits`. A plan revision must keep a phase for each offered knob of it; the phases may be reordered so that work on other knobs goes on. Stopped limit trials drop it.\n- While a limit trial waits and each of its knobs is offered, no scheduled consultation is made in `idle_only` mode, nor in `normal_use` mode where every unfinished knob of the current phase is one of its knobs, so `next_consult_minutes` does not count then; errors are still reported at once.\n- A value that is kept already is not tried: `already_kept`. A limit trial ends when the service cannot write or read back a value: `not_written` names that value, or every value of the trial where it cannot be told, with the history outcome `rejected`, which is no failure of the value; any other value of the trial is reported as `waiting_trial_dropped`.\n- A trial other than a limit trial that waits, for a knob or for its turn, is given up when a decision finishes or proposes one of its knobs or a plan revision has no phase for one, and one that waits for a knob also when there is an error; what is not tried is reported as `waiting_trial_dropped`.\n- A limit trial that raises a limit while a curve optimizer value is off `factory` runs those re-tests itself before it is kept, and none follows it. A re-test of the kept values waits while a limit trial waits."
+        "\n- In `normal_use` mode, curve optimizer values may only move toward `stable_direction`.\n- If a CPU limit was lowered after a value was decided, that value is rejected with `lowered_since_decided` so the user's lowering is not overwritten; decide again from the present value.\n- When a CPU limit trial (one that changes a CPU limit other than by a boost raise, whatever else it changes) fails with a crash, machine check or wrong computation without naming a core whose trial or kept value is off `factory`, kept curve optimizer and raised boost values are stepped back by `min_margin_steps` steps (all the way to `factory` on a second such failure without a passed limit trial in between). Limit trials stop at once on such a failure with every CPU voltage value at factory and no boost above factory, unless a fan or GPU value of that trial failed off `factory` (a fan or GPU value that is merely kept changes nothing). The third such failure since the user started also stops them, whatever it held and whatever passed in between. Stopped limit trials are rejected with `limit_trials_stopped` until the user starts again.\n- The kept values are also re-tested after a limit whose saved value is not offered, and a crash while that re-test is due counts like one during it.\n- A trial of a knob that is not offered is kept and waits until the knob is back.\n- While a knob of the current phase is not offered, no scheduled consultation is made for that phase, unless only a trial that is kept waits for it and another knob of the phase can be worked on; errors are still reported at once.\n- A trial that changes a CPU limit other than by a boost raise (a limit trial) is run only under the program's own load, in both test modes: while the user is away, or when the user asks for it. Until then `waiting_trial` lists its values; it has not failed, needs no use and, unless `waiting_trial_not_run` is there, needs no new proposal. Proposing the same values keeps it. Another value for one of its limit knobs replaces it, and its `lkg` value takes it back; what is no longer tried is reported as `waiting_trial_dropped`. Any other limit trial, or one that shares only another knob with it, and `mark_done` of one of its knobs at `lkg`, are rejected with `trial_waits`. A plan revision must keep a phase for each offered knob of it; the phases may be reordered so that work on other knobs goes on. Stopped limit trials drop it.\n- While a limit trial waits and each of its knobs is offered, no scheduled consultation is made in `idle_only` mode, nor in `normal_use` mode where every unfinished knob of the current phase is one of its knobs, so `next_consult_minutes` does not count then, except for the one consultation that tells you `waiting_trial_not_run`; errors are still reported at once.\n- `waiting_trial_not_run` says that the attempts to run the waiting limit trial could not be carried out, so that it does not merely wait, and what kept the last one from it: `refused` (the service did not take the values), `taken_back` (it took them back during the test), `load_failed` (the load could not be run), `log_unreadable`, `not_saved`, `not_kept` (the runs went well and the service did not keep the values) or `no_test`. It is no verdict on the values and is told to you once per trial, at the next consultation that is made anyway: after a few such attempts you are not asked at once any more. The trial stays and is tried once more each time the user has been back and is away again, or when the user asks for it. Propose another value for one of its limit knobs, take it back with the `lkg` value, or leave it if the cause may pass.\n- A value that is kept already is not tried: `already_kept`. A limit trial ends when the service cannot write or read back a value: `not_written` names that value, or every value of the trial where it cannot be told, with the history outcome `rejected`, which is no failure of the value; any other value of the trial is reported as `waiting_trial_dropped`.\n- A trial other than a limit trial that waits, for a knob or for its turn, is given up when a decision finishes or proposes one of its knobs or a plan revision has no phase for one, and one that waits for a knob also when there is an error; what is not tried is reported as `waiting_trial_dropped`.\n- A limit trial that raises a limit while a curve optimizer value is off `factory` runs those re-tests itself before it is kept, and none follows it. A re-test of the kept values waits while a limit trial waits."
     } else {
         ""
     };
@@ -213,7 +213,7 @@ fn messages(
 mod tests {
     use super::*;
     use crate::check::{RejectReason, Rejected};
-    use crate::context::{ConsultReason, EventBrief, TrialOutcome, TrialRecord};
+    use crate::context::{ConsultReason, EventBrief, NotRunReason, TrialOutcome, TrialRecord};
     use crate::extract::extract_json_object;
     use crate::provider::Role;
     use aituner_schema::{
@@ -296,6 +296,7 @@ mod tests {
             }],
             deferred_trial: Vec::new(),
             waiting_trial: Vec::new(),
+            waiting_trial_not_run: None,
             minutes_since_last_consult: 30,
             real_hardware: false,
             deferred_idle_test: DeferredIdleTest::default(),
@@ -602,12 +603,40 @@ mod tests {
 
     #[test]
     fn prompt_says_when_a_waiting_limit_trial_stops_scheduled_consultations() {
-        let sentence = "While a limit trial waits and each of its knobs is offered, no scheduled consultation is made in `idle_only` mode, nor in `normal_use` mode where every unfinished knob of the current phase is one of its knobs, so `next_consult_minutes` does not count then; errors are still reported at once.";
+        let sentence = "While a limit trial waits and each of its knobs is offered, no scheduled consultation is made in `idle_only` mode, nor in `normal_use` mode where every unfinished knob of the current phase is one of its knobs, so `next_consult_minutes` does not count then, except for the one consultation that tells you `waiting_trial_not_run`; errors are still reported at once.";
         for lang in [Lang::En, Lang::Tr] {
             let real = instructions(lang, true, None);
             assert!(real.contains(sentence), "{real}");
             assert!(!system_prompt(lang).contains(sentence));
         }
+    }
+
+    #[test]
+    fn prompt_says_what_a_waiting_trial_that_could_not_be_run_means() {
+        let sentences = [
+            "it has not failed, needs no use and, unless `waiting_trial_not_run` is there, needs no new proposal.",
+            "`waiting_trial_not_run` says that the attempts to run the waiting limit trial could not be carried out, so that it does not merely wait, and what kept the last one from it: `refused` (the service did not take the values), `taken_back` (it took them back during the test), `load_failed` (the load could not be run), `log_unreadable`, `not_saved`, `not_kept` (the runs went well and the service did not keep the values) or `no_test`.",
+            "It is no verdict on the values and is told to you once per trial, at the next consultation that is made anyway: after a few such attempts you are not asked at once any more.",
+            "The trial stays and is tried once more each time the user has been back and is away again, or when the user asks for it.",
+            "Propose another value for one of its limit knobs, take it back with the `lkg` value, or leave it if the cause may pass.",
+        ];
+        for lang in [Lang::En, Lang::Tr] {
+            let real = instructions(lang, true, None);
+            for sentence in sentences {
+                assert!(real.contains(sentence), "missing: {sentence}\n{real}");
+                assert!(!system_prompt(lang).contains(sentence));
+            }
+        }
+    }
+
+    #[test]
+    fn a_waiting_trial_that_could_not_be_run_goes_out_with_its_reason() {
+        let mut context = consult_context();
+        let text = serde_json::to_string(&context).unwrap();
+        assert!(!text.contains("waiting_trial_not_run"), "{text}");
+        context.waiting_trial_not_run = Some(NotRunReason::LoadFailed);
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(value["waiting_trial_not_run"], "load_failed");
     }
 
     #[test]
@@ -866,6 +895,28 @@ mod tests {
         names
     }
 
+    fn not_run_reasons() -> Vec<NotRunReason> {
+        use NotRunReason::*;
+        variants(Refused, |r| match r {
+            Refused => Some(TakenBack),
+            TakenBack => Some(LoadFailed),
+            LoadFailed => Some(LogUnreadable),
+            LogUnreadable => Some(NotSaved),
+            NotSaved => Some(NotKept),
+            NotKept => Some(NoTest),
+            NoTest => None,
+        })
+    }
+
+    /// Every reason that can be sent is explained.
+    #[test]
+    fn prompt_names_every_reason_a_waiting_trial_could_not_be_run_for() {
+        let real = instructions(Lang::En, true, None);
+        for name in wire(&not_run_reasons()) {
+            assert!(real.contains(&format!("`{name}`")), "{name}");
+        }
+    }
+
     fn outcomes() -> Vec<TrialOutcome> {
         use TrialOutcome::*;
         variants(Passed, |o| match o {
@@ -941,6 +992,7 @@ mod tests {
             knob: knob(),
             value: -5,
         }];
+        consult_context.waiting_trial_not_run = Some(NotRunReason::Refused);
         let dropped = serde_json::to_value(Rejected::WaitingTrialDropped { knobs: Vec::new() });
         let dropped = dropped.unwrap()["kind"].as_str().map(str::to_owned);
         // A trial that was put off, so that its fields are known too.
@@ -956,6 +1008,7 @@ mod tests {
         keys(&serde_json::to_value(full_decision()).unwrap(), &mut known);
         known.extend(enum_names());
         known.extend(wire(&outcomes()));
+        known.extend(wire(&not_run_reasons()));
         // The reasons a value is rejected for, as they are told.
         for reason in [
             RejectReason::NoLoadOnCore,

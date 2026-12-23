@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    ConsultReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count, cores_of,
-    is_boost_knob, raises_boost,
+    ConsultReason, NotRunReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count,
+    cores_of, is_boost_knob, raises_boost,
 };
 use aituner_platform::PhysicalCore;
 use aituner_schema::limits::{check_margin, is_cpu_limit, moved_away};
@@ -597,7 +597,7 @@ impl Executor {
         if runs.is_empty() || untested {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
-            self.break_trial(ConsultReason::ErrorEvent);
+            self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NoTest);
             return Ok(());
         }
         if runs.iter().any(|run| run.load)
@@ -1006,7 +1006,7 @@ impl Executor {
             }
             Some(Err(e)) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
-                self.break_trial(ConsultReason::ErrorEvent);
+                self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LogUnreadable);
                 false
             }
         }
@@ -1124,7 +1124,7 @@ impl Executor {
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
                 if self.clear_of_errors(on).await {
-                    self.break_trial(ConsultReason::ErrorEvent);
+                    self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LoadFailed);
                 }
                 Ok(false)
             }
@@ -1174,7 +1174,7 @@ impl Executor {
                 return if self.save() {
                     Ok(())
                 } else {
-                    self.break_trial(ConsultReason::ErrorEvent);
+                    self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NotSaved);
                     self.revert_trial_candidate().await;
                     Err(NotApplied::Blocked(self.bench_blocked()))
                 };
@@ -1244,7 +1244,7 @@ impl Executor {
                 NotApplied::Settled
             }
             HwdError::Api(_) | HwdError::Protocol(_) => {
-                self.break_trial(ConsultReason::ErrorEvent);
+                self.break_trial(ConsultReason::ErrorEvent, NotRunReason::Refused);
                 NotApplied::Settled
             }
         })
@@ -1359,8 +1359,9 @@ impl Executor {
     /// Ends a trial that could not be carried out. What keeps one from
     /// running may keep the next one too, so after a few in a row the model
     /// is no longer asked at once.
-    /// A limit trial is kept, and counts its own attempts.
-    pub(super) fn break_trial(&mut self, reason: ConsultReason) {
+    /// A limit trial is kept, and counts its own attempts; `why` is what the
+    /// model is told of it once it is held.
+    pub(super) fn break_trial(&mut self, reason: ConsultReason, why: NotRunReason) {
         if self.running_limit_trial() {
             let mut for_good = false;
             if let Some(session) = &mut self.session
@@ -1373,7 +1374,7 @@ impl Executor {
                     session.limit_break_asks += 1;
                 }
             }
-            return self.break_limit_trial(reason, for_good);
+            return self.break_limit_trial(reason, for_good.then_some(why));
         }
         self.broken_trials = self.broken_trials.saturating_add(1);
         if self.broken_trials < MAX_BROKEN_TRIALS {
@@ -1465,6 +1466,7 @@ mod tests {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
+            not_run: Default::default(),
         };
         let kept = |id: &str, lkg: i32| {
             let mut state = lowered();

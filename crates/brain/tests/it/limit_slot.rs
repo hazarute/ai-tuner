@@ -801,6 +801,25 @@ async fn a_thermal_trip_under_the_limit_trial_is_its_own() {
     assert_eq!(scene.applies(), 1);
 }
 
+/// The model was asked at once over two attempts that could not be carried out
+/// and heard of the third when a consultation was due, and that was all.
+#[track_caller]
+fn assert_asked_about_it(scene: &Scene, mode: TestMode) {
+    let asked: Vec<_> = scene
+        .env
+        .consults()
+        .into_iter()
+        .map(|c| c.reasons)
+        .collect();
+    let expected = [
+        [ConsultReason::PhaseStart],
+        [ConsultReason::ErrorEvent],
+        [ConsultReason::ErrorEvent],
+        [ConsultReason::Scheduled],
+    ];
+    assert_eq!(asked, expected, "{mode:?}");
+}
+
 #[tokio::test]
 async fn a_bench_that_always_fails_is_not_tried_again_and_again() {
     for mode in BOTH_MODES {
@@ -811,7 +830,7 @@ async fn a_bench_that_always_fails_is_not_tried_again_and_again() {
         scene.away();
         pass_time(&h, 8 * HOUR).await;
         assert_eq!(scene.applies(), 3, "{mode:?}");
-        assert!(scene.env.consults().len() <= 3, "{mode:?}");
+        assert_asked_about_it(&scene, mode);
         assert!(scene.waiting().is_some(), "{mode:?}");
         // The user was there: one more attempt.
         scene.back();
@@ -819,7 +838,7 @@ async fn a_bench_that_always_fails_is_not_tried_again_and_again() {
         scene.away();
         pass_time(&h, 8 * HOUR).await;
         assert_eq!(scene.applies(), 4, "{mode:?}");
-        assert!(scene.env.consults().len() <= 3, "{mode:?}");
+        assert_asked_about_it(&scene, mode);
         // And one for a request.
         h.send(Command::TestNow).await;
         wait_for(|| scene.applies() == 5).await;

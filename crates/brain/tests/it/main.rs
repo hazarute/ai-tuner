@@ -11,6 +11,7 @@ mod executor;
 mod hwd_client;
 mod idle_gate;
 mod limit_blame;
+mod limit_not_run;
 mod limit_slot;
 mod limit_slot_ends;
 mod missing_knobs;

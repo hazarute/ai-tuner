@@ -123,7 +123,7 @@ async fn a_put_off_trial_proposed_while_monitoring_is_tried_again() {
 
 // A thermal trip of the trial, read when the trial is off the hardware again.
 
-fn trip() -> EventKind {
+pub(crate) fn trip() -> EventKind {
     EventKind::ThermalTrip {
         metric: "cpu.temp_c".parse().unwrap(),
         value_c: 99.0,
@@ -385,7 +385,7 @@ fn mismatch_event() -> EventKind {
 }
 
 /// Every apply is refused with `error`, and `event` is logged for it.
-fn refuse_applies(scene: &Scene, error: ApiError, event: Option<EventKind>) {
+pub(crate) fn refuse_applies(scene: &Scene, error: ApiError, event: Option<EventKind>) {
     scene.client.set_refusing("apply_candidate", error);
     let client = Arc::downgrade(&scene.client);
     scene.client.on_call(
@@ -454,7 +454,7 @@ fn fail_the_write(scene: &Scene) {
 }
 
 /// As the daemon refuses before it writes anything: no event is logged.
-fn not_yet() -> ApiError {
+pub(crate) fn not_yet() -> ApiError {
     ApiError::Hardware {
         message: "boot/resume reapply pending".into(),
     }
@@ -1096,7 +1096,7 @@ fn refuse_limit_applies(scene: &Scene) -> Arc<AtomicUsize> {
     refused
 }
 
-async fn absences(scene: &Scene, h: &crate::support::ExecHarness, count: u32) {
+pub(crate) async fn absences(scene: &Scene, h: &crate::support::ExecHarness, count: u32) {
     for _ in 0..count {
         scene.away();
         pass_time(h, 2 * HOUR).await;
@@ -1105,7 +1105,7 @@ async fn absences(scene: &Scene, h: &crate::support::ExecHarness, count: u32) {
     }
 }
 
-fn error_consults(scene: &Scene) -> usize {
+pub(crate) fn error_consults(scene: &Scene) -> usize {
     scene
         .env
         .consults()
@@ -1211,6 +1211,22 @@ async fn another_value_each_time_does_not_keep_the_asking_going() {
         h.close().await;
         assert_eq!(error_consults(&scene), 4, "{case}");
         assert!(scene.waiting().is_some(), "{case}");
+        // From then on the model hears that a trial could not be run when the
+        // time comes: once per trial, so with every answer that made another
+        // one, and there is one attempt per absence.
+        let consults = scene.env.consults();
+        let told: Vec<_> = consults
+            .iter()
+            .filter(|c| c.waiting_trial_not_run.is_some())
+            .collect();
+        assert!((4..=6).contains(&told.len()), "{case}: {}", told.len());
+        for consult in &told {
+            assert_eq!(consult.reasons, [ConsultReason::Scheduled], "{case}");
+        }
+        for pair in told.windows(2) {
+            assert_ne!(pair[0].waiting_trial, pair[1].waiting_trial, "{case}");
+        }
+        assert_eq!(consults.len(), 1 + 4 + told.len(), "{case}");
 
         // Nor does a restart of the brain.
         let h = scene.spawn();

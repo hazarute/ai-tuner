@@ -1,6 +1,6 @@
 //! What a finished test run says about the candidate.
 
-use aituner_ai::{ConsultReason, TrialOutcome, is_boost_knob, raises_boost};
+use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
@@ -64,7 +64,7 @@ impl Executor {
             // As little a verdict as a run that could not be made.
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");
-                self.break_trial(ConsultReason::ErrorEvent);
+                self.break_trial(ConsultReason::ErrorEvent, NotRunReason::LogUnreadable);
             }
         }
         false
@@ -167,6 +167,7 @@ impl Executor {
             });
             if thermal {
                 self.record_trials(&trial.changes, TrialOutcome::Thermal);
+                self.note_limit_verdict(trial);
                 self.end_trial(ConsultReason::Thermal);
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
@@ -175,7 +176,7 @@ impl Executor {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
                 // A daemon that keeps taking the candidate back would have
                 // the model asked about every trial.
-                self.break_trial(ConsultReason::Interrupted);
+                self.break_trial(ConsultReason::Interrupted, NotRunReason::TakenBack);
             }
             return false;
         }
@@ -439,7 +440,7 @@ impl Executor {
         reached: Option<i32>,
     ) {
         let Some(id) = trial.candidate_id.clone() else {
-            self.break_trial(ConsultReason::Interrupted);
+            self.break_trial(ConsultReason::Interrupted, NotRunReason::NotKept);
             return;
         };
         let error = match self.hwd.promote_owned(id).await {
@@ -458,14 +459,14 @@ impl Executor {
             _ => {
                 // Matching LKG values cannot prove who promoted them.
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
-                self.break_trial(ConsultReason::Interrupted);
+                self.break_trial(ConsultReason::Interrupted, NotRunReason::NotKept);
             }
         }
     }
 
     /// A limit trial that got a verdict shows that attempts can be carried
     /// out again.
-    fn note_limit_verdict(&mut self, trial: &PendingTrial) {
+    pub(super) fn note_limit_verdict(&mut self, trial: &PendingTrial) {
         if self.is_slot_trial(trial)
             && let Some(session) = &mut self.session
         {

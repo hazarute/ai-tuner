@@ -388,6 +388,7 @@ impl Executor {
                     // trial, not the daemon event (which is empty when the
                     // candidate equals the kept values).
                     self.blame_limit_failure(t, knobs, TrialOutcome::Crashed);
+                    self.note_limit_verdict(t);
                     self.note_gpu_power_failure(t, knobs, TrialOutcome::Crashed);
                 } else {
                     // The only record of the trial that crashed.
@@ -610,6 +611,7 @@ impl Executor {
         if let Some(trial) = self.session.as_mut().and_then(|s| s.take_trial()) {
             self.record_trials(&trial.changes, outcome);
             self.note_verdict(trial.candidate_id.as_deref());
+            self.note_limit_verdict(&trial);
         }
     }
 }

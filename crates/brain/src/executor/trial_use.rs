@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{CONSULT_MINUTES, ConsultReason, TrialOutcome};
+use aituner_ai::{CONSULT_MINUTES, ConsultReason, NotRunReason, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, KnobState, PatternKind, Stage, TestMode, WaitReason};
 
 use super::plan::IdleWait;
@@ -276,7 +276,7 @@ impl Executor {
         if loads.is_empty() {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
-            self.break_trial(ConsultReason::ErrorEvent);
+            self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NoTest);
             return Ok(false);
         }
         if !loads_every_tuned_core(&on.trial.changes, &loads, &self.cores) {
@@ -846,6 +846,7 @@ mod tests {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
+            not_run: Default::default(),
         };
         assert!(!idle_eligible_for(&trial(Some(vec![0]), Some(true))));
         assert!(!idle_eligible_for(&trial(Some(vec![0]), None)));

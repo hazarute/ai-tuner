@@ -451,6 +451,10 @@ pub struct ConsultContext {
     /// Empty (and not sent) when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_trial: Vec<KnobChange>,
+    /// Why the attempts to run the waiting limit trial could not be carried
+    /// out, where they are held over that; told once per trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_trial_not_run: Option<NotRunReason>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
@@ -459,6 +463,26 @@ pub struct ConsultContext {
     /// idle; only selects the system prompt text, so it is not sent.
     #[serde(skip)]
     pub deferred_idle_test: DeferredIdleTest,
+}
+
+/// What kept a limit trial from being run. It says nothing about its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotRunReason {
+    /// The service did not take the values.
+    Refused,
+    /// The service took the values back while they were tested.
+    TakenBack,
+    /// The load could not be run.
+    LoadFailed,
+    /// The log of hardware errors could not be read.
+    LogUnreadable,
+    /// The program could not save its own state.
+    NotSaved,
+    /// The runs went well and the service did not keep the values.
+    NotKept,
+    /// The plan has no test for the values.
+    NoTest,
 }
 
 /// Whether a waiting deferred trial will be tested automatically while idle.

@@ -298,6 +298,7 @@ pub(crate) fn make_trial_session(
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        not_run: Default::default(),
     });
     session
 }
@@ -1771,6 +1772,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        not_run: Default::default(),
     });
     store.save_session(&s).unwrap();
 
@@ -1851,6 +1853,7 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        not_run: Default::default(),
     });
     env.store().save_session(&s).unwrap();
 

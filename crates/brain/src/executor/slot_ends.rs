@@ -153,6 +153,7 @@ impl Executor {
         }
         if let Some(trial) = self.take_attempted() {
             self.record_trials(&trial.changes, TrialOutcome::Thermal);
+            self.note_limit_verdict(&trial);
             self.note_verdict(trial.candidate_id.as_deref());
         }
         true

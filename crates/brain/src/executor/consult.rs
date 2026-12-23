@@ -167,6 +167,10 @@ impl Executor {
                 .as_ref()
                 .map(|trial| trial.changes.clone())
                 .unwrap_or_default(),
+            waiting_trial_not_run: session
+                .load_trial
+                .as_ref()
+                .and_then(|trial| trial.not_run.untold()),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
             deferred_idle_test: self.deferred_prompt_idle_state(),
@@ -251,6 +255,12 @@ impl Executor {
             return;
         };
         session.invalid_answers = 0;
+        // Before the decision is taken up: a trial it makes is told anew.
+        if context.waiting_trial_not_run.is_some()
+            && let Some(trial) = &mut session.load_trial
+        {
+            trial.not_run.told = true;
+        }
         // A consultation for no other reason than the time that leads to
         // nothing is an idle one.
         let only_scheduled = session.pending_reasons == [ConsultReason::Scheduled];
@@ -461,6 +471,7 @@ impl Executor {
                 max_slowdown_pct: decision.max_slowdown_pct,
                 retests_co: false,
                 broken_attempts: 0,
+                not_run: Default::default(),
             };
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {

@@ -3,7 +3,7 @@
 //! While it runs it is the pending trial like any other; what cuts it without
 //! saying anything about its values puts it back.
 
-use aituner_ai::{ConsultReason, Lang, RejectReason, Rejected, TrialOutcome};
+use aituner_ai::{ConsultReason, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
@@ -97,6 +97,11 @@ impl Executor {
         let Some(mut trial) = session.take_trial() else {
             return false;
         };
+        // Its values were taken and put to the test: what kept it from being
+        // run is over, or shows again.
+        if trial.applied_ms.is_some() && !trial.apply_unconfirmed {
+            trial.not_run.why = None;
+        }
         trial.applied_ms = None;
         trial.applied_boot = None;
         trial.candidate_id = None;
@@ -122,14 +127,22 @@ impl Executor {
 
     /// An attempt of the limit trial could not be carried out: it waits again
     /// and is not repeated at once, and after a few in a row not before the
-    /// user has been seen or asks for the test.
-    pub(super) fn break_limit_trial(&mut self, reason: ConsultReason, for_good: bool) {
+    /// user has been seen or asks for the test. Held like that, for `held`, it
+    /// gives no reason to ask at once: the model hears of it when a
+    /// consultation is due.
+    pub(super) fn break_limit_trial(&mut self, reason: ConsultReason, held: Option<NotRunReason>) {
         self.return_to_slot();
         self.slot_backoff = true;
         self.test_now = false;
-        if for_good {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if held.is_some() {
             self.slot_held = true;
-        } else if let Some(session) = &mut self.session {
+            if let Some(trial) = &mut session.load_trial {
+                trial.not_run.why = held;
+            }
+        } else {
             add_reason(&mut session.pending_reasons, reason);
         }
     }
@@ -329,7 +342,8 @@ impl Executor {
     /// Whether no scheduled consultation is to be made: a limit trial waits,
     /// and there is nothing else to decide meanwhile. In idle-only mode no
     /// other trial runs sooner than it, and where it holds every knob of the
-    /// phase that is left there is nothing to ask about.
+    /// phase that is left there is nothing to ask about. That it could not be
+    /// run is something to decide about, until the model has heard of it.
     pub(super) fn quiet_while_waiting(&self) -> bool {
         if matches!(self.waiting_start(), None | Some(Start::MissingKnob)) {
             return false;
@@ -340,6 +354,9 @@ impl Executor {
         let (Some(plan), Some(trial)) = (&session.plan, &session.load_trial) else {
             return false;
         };
+        if trial.not_run.untold().is_some() {
+            return false;
+        }
         session.test_mode == TestMode::IdleOnly
             || plan.phases.get(session.phase_index).is_some_and(|phase| {
                 phase
@@ -370,8 +387,8 @@ impl Executor {
             )
         } else if start == Start::HeldAfterBreak {
             (
-                "Bir sınır denemesi art arda yapılamadı. Bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde tekrar denenir.",
-                "A limit trial could not be run several times in a row. It is tried again after you have been back at the computer and left it, or on \"test now\".",
+                "Bir sınır denemesi yapılamadı. Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
+                "A limit trial could not be run. The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
             )
         } else {
             (

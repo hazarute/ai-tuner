@@ -13,7 +13,7 @@ use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{
     ConsultReason, EventBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
 };
-use aituner_ai::{CallFailure, CallRecord};
+use aituner_ai::{CallFailure, CallRecord, NotRunReason};
 use aituner_schema::{Decision, Goal, KnobChange, KnobId, Plan, Stage, TestMode, WaitReason};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -546,6 +546,27 @@ pub struct PendingTrial {
     /// are its own: no other trial's verdict says anything about them.
     #[serde(default)]
     pub broken_attempts: u32,
+    /// Whether this limit trial is held because it could not be run.
+    #[serde(default)]
+    pub not_run: NotRun,
+}
+
+/// That a waiting limit trial could not be run, and whether the model knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotRun {
+    /// What kept its last attempt from being carried out; `None` while the
+    /// trial only waits for the computer to be idle.
+    pub why: Option<NotRunReason>,
+    /// The model answered a consultation that carried it. That is told once
+    /// per trial, so this stays when the trial is held again.
+    pub told: bool,
+}
+
+impl NotRun {
+    /// What the model has yet to hear of.
+    pub(crate) fn untold(&self) -> Option<NotRunReason> {
+        self.why.filter(|_| !self.told)
+    }
 }
 
 /// Curve Optimizer core index of `knob`, if it is `cpu.co.coreN`.
@@ -1288,6 +1309,7 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
+                not_run: Default::default(),
             }),
             deferred_trial: Some(PendingTrial {
                 changes: vec![KnobChange {
@@ -1310,6 +1332,7 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
+                not_run: Default::default(),
             }),
             load_trial: None,
             limit_attempt_after: None,
@@ -2486,6 +2509,8 @@ mod tests {
             trial.remove("limit_trial");
             trial.remove("limit_kept");
             trial.remove("limit_factory");
+            assert!(trial.remove("broken_attempts").is_some());
+            assert!(trial.remove("not_run").is_some());
         }
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.limit_crash_streak, 0);
@@ -2497,5 +2522,7 @@ mod tests {
         assert!(!t.limit_trial);
         assert!(t.limit_kept.is_empty());
         assert!(t.limit_factory.is_empty());
+        assert_eq!(t.broken_attempts, 0);
+        assert_eq!(t.not_run, NotRun::default());
     }
 }
