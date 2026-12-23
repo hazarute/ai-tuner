@@ -211,9 +211,15 @@ impl Scene {
 }
 
 /// Lets `d` of simulated time pass.
+/// Each hour has the time limit of [`wait_for`] to itself, so that a long time
+/// also passes on a busy computer.
 pub(crate) async fn pass_time(h: &ExecHarness, d: Duration) {
-    let end = h.clock.now_unix_ms() + u64::try_from(d.as_millis()).unwrap();
-    wait_for(|| h.clock.now_unix_ms() >= end).await;
+    let mut at = h.clock.now_unix_ms();
+    let end = at + u64::try_from(d.as_millis()).unwrap();
+    while at < end {
+        at = end.min(at + 3_600_000);
+        wait_for(|| h.clock.now_unix_ms() >= at).await;
+    }
 }
 
 #[track_caller]
