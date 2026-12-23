@@ -1233,6 +1233,57 @@ async fn fans_are_at_factory_during_the_reference_and_kept_ones_survive_it() {
     }
 }
 
+/// What the daemon does by itself after a failure at factory values, as the
+/// model is told.
+#[tokio::test]
+async fn a_failure_at_factory_leaves_its_trace_in_the_daemon() {
+    let mut scene = with_fan(&[(FAN, 200), (REAL_BOOST, 5000)], &[(REAL_PPT, 900)]).await;
+    fault_the_reference(&scene, vec![RunFault::Crash]);
+    run_until_crash(scene.spawn()).await;
+    let opts = RealHwdOptions {
+        cooling: Some(crate::support::Cooling::default()),
+        ..RealHwdOptions::default()
+    };
+    scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
+    let mut core = scene.hwd.hwd.lock().await;
+    let above = REAL_BOOST_FACTORY + 25;
+    for (knob, value, taken) in [
+        (FAN, 150, true),
+        (FAN, 149, false),
+        (REAL_BOOST, REAL_BOOST_FACTORY, true),
+        (REAL_BOOST, above, false),
+    ] {
+        let now = std::time::Instant::now();
+        let applied = core.apply_candidate(&[change(knob, value)], now);
+        if taken {
+            applied.unwrap();
+            core.promote_candidate(now).unwrap();
+        } else {
+            let refused = format!("{applied:?}");
+            assert!(refused.contains("MarginTooSmall"), "{knob}: {refused}");
+        }
+    }
+    drop(core);
+
+    // It overheats although the fan is at factory: a slow one goes for good.
+    let scene = with_fan(&[(FAN, 100)], &[(REAL_PPT, 900)]).await;
+    let (hwd, once) = (scene.hwd.hwd.clone(), AtomicBool::new(false));
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if run.load && at_factory(cpu) && !once.swap(true, Ordering::SeqCst) {
+            cpu.set_metric("cpu.temp_c", 99.0);
+            locked(&hwd).tick(std::time::Instant::now());
+            cpu.set_metric("cpu.temp_c", 55.0);
+        }
+        None
+    }));
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Thermal]);
+    assert_eq!(scene.outcomes(FAN, 100), [TrialOutcome::Overheated]);
+    assert_eq!(scene.lkg(FAN).await, 150);
+}
+
 #[tokio::test]
 async fn a_reference_holds_for_the_factory_values_of_the_fans_too() {
     for (factory, measured) in [(Some(150), 0), (Some(140), 3), (None, 3)] {

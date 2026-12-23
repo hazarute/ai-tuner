@@ -774,8 +774,13 @@ impl Executor {
     }
 
     /// The computer failed at factory values, once for each measurement. It
-    /// is no failure of any value and nothing is recorded; the waiting trial
-    /// says why it was not run. The second one stops limit trials.
+    /// is no failure of the waiting trial's values, and the history of the
+    /// brain records none; that trial says why it was not run. The second one
+    /// stops limit trials. The daemon keeps a record of its own: after a
+    /// crash, a factory value further from stability than the kept one counts
+    /// as failed there. For a boost kept below factory that bars every raise
+    /// above it, for a fan kept faster every slower value. After an overheat
+    /// it sets a fan kept slower to factory.
     fn note_factory_failure(&mut self, outcome: TrialOutcome, reason: ConsultReason) {
         let Some(session) = &mut self.session else {
             return;
