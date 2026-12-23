@@ -202,6 +202,28 @@ async fn a_thermal_trip_while_the_trial_only_waits_is_not_blamed_on_it() {
     assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
 }
 
+#[tokio::test]
+async fn a_thermal_trip_after_an_attempt_ended_is_not_blamed_on_the_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let user = scene.user.clone();
+    cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), move || {
+        user.set(aituner_platform::Activity::Active)
+    });
+    scene.away();
+    wait_for(|| scene.outcomes(REAL_PPT, 900) == [TrialOutcome::Interrupted]).await;
+    pass_time(&h, HOUR).await;
+    scene.client.inject_event(trip());
+    pass_time(&h, HOUR).await;
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert!(
+        !scene
+            .outcomes(REAL_PPT, 900)
+            .contains(&TrialOutcome::Thermal)
+    );
+}
+
 // A value that is kept already.
 
 /// `PPT 900` waiting for the user to leave, next to a tuned core.
@@ -397,6 +419,27 @@ async fn a_write_that_fails_on_another_value_is_still_told_of_the_trial() {
 }
 
 #[tokio::test]
+async fn a_kept_value_that_cannot_be_put_back_says_nothing_of_the_trial() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    let client = scene.client.clone();
+    let mut once = Some(());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && once.take().is_some() {
+            // The daemon failed to restore what is kept, not to write 900.
+            client.inject_event(EventKind::ReadbackMismatch {
+                knob: id(REAL_PPT),
+                wrote: 1000,
+                read: 950,
+            });
+        }
+    }));
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert!(!told(&scene, REAL_PPT, 900).contains(&RejectReason::NotWritten));
+}
+
+#[tokio::test]
 async fn a_daemon_that_cannot_be_reached_leaves_the_trial_waiting() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
     scene.client.set_failing("apply_candidate", true);
@@ -569,6 +612,29 @@ async fn an_error_that_ends_a_trial_waiting_for_a_knob_is_told_with_it() {
 }
 
 #[tokio::test]
+async fn an_error_ends_a_trial_set_aside_that_has_since_lost_a_knob() {
+    let (co0, co1) = (co(0), co(1));
+    let knobs = [co0.as_str(), co1.as_str()];
+    let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.held_trials = vec![co_trial(TestMode::IdleOnly, &[(&co1, -5)])];
+    session.pending_reasons = vec![ConsultReason::ErrorEvent];
+    scene.save(&session);
+    scene.client.hide_knob(&co1);
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    h.close().await;
+    assert!(scene.env.session().held_trials.is_empty());
+    assert_eq!(scene.outcomes(&co1, -5), [TrialOutcome::Untested]);
+}
+
+#[tokio::test]
+async fn proposing_the_value_of_a_trial_set_aside_again_carries_it_on() {
+    let (scene, co0) = decided_after_the_failure(propose(&[(&co(0), -5)])).await;
+    assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Passed]);
+}
+
+#[tokio::test]
 async fn a_stop_ends_a_trial_set_aside_like_the_pending_one() {
     // The model cannot be asked, so the error stays untold.
     let co0 = co(0);
@@ -642,6 +708,27 @@ async fn a_revision_that_drops_the_taken_back_knob_is_taken_up() {
             .any(|r| matches!(r, aituner_ai::Rejected::PlanRevision { .. })),
         "{told:?}"
     );
+}
+
+#[tokio::test]
+async fn a_revision_is_not_held_up_by_values_the_brake_refuses() {
+    let knobs = [REAL_PPT, REAL_TDC];
+    let plain = revision(TestMode::NormalUse, &[REAL_TDC]);
+    let new = plain.replace(
+        r#""actions":[]"#,
+        &format!(r#""actions":[{{"knob":"{REAL_PPT}","value":900}}]"#),
+    );
+    assert_ne!(new, plain);
+    let scene = Scene::new(TestMode::NormalUse, &knobs, vec![new]).await;
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.limit_trials_stopped = true;
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    h.close().await;
+    assert_eq!(phase_knobs(&scene), [vec![id(REAL_TDC)]]);
 }
 
 // What the user is told while an error is untold.
