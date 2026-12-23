@@ -1197,6 +1197,34 @@ async fn an_error_between_two_loads_of_the_retest_is_on_record() {
     assert_eq!(shown.count(), logged);
 }
 
+/// So is one that was logged before the load that has an error of its own.
+#[tokio::test]
+async fn an_error_before_a_load_with_another_is_on_record() {
+    let (scene, hits) = faults_beside_the_tuned(|_, at| RunFault::Kernel(mce(at))).await;
+    let (bench, clock) = (scene.bench.clone(), scene.env.clock.clone());
+    let left = Arc::new(Mutex::new(scene.bench.runs().len()));
+    let log = move || {
+        // After the first load of the re-test.
+        let runs = bench.runs();
+        let mut left = left.lock().unwrap();
+        if runs.len() > *left && runs.last().is_some_and(|run| run.cpu == Some(0)) {
+            *left = runs.len();
+            bench.push_error(KernelError {
+                cpu: Some(6),
+                ..mce(clock.now_unix_ms())
+            });
+        }
+    };
+    scene.client.on_call("knobs", Box::new(log));
+    hours(&scene, 12).await;
+    assert_eq!(*hits.lock().unwrap(), 1);
+    let windows = scene.env.store().windows_since(0, 10_000).unwrap();
+    let shown: Vec<_> = windows.iter().flat_map(|w| &w.kernel_errors).collect();
+    let mut cpus: Vec<_> = shown.iter().map(|error| error.cpu).collect();
+    cpus.sort_unstable();
+    assert_eq!(cpus, [None, Some(6)]);
+}
+
 /// A load that could not be run, was told, and worked is news when it fails
 /// again.
 #[tokio::test]

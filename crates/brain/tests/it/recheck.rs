@@ -1382,6 +1382,23 @@ async fn recheck_crash_with_the_co_knobs_absent_is_stepped_back_when_they_return
     assert!(runs.lock().unwrap().is_empty());
 }
 
+/// Only on real hardware is a knob that is away looked for less and less.
+#[tokio::test]
+async fn in_the_simulator_an_absent_core_is_looked_for_at_the_same_pace() {
+    let mut k = crash_reboot(Kept::new(&[(C3, -10)]).await).await;
+    k.crashed_during_recheck(&[(C3, -10)]);
+    k.calls.hide_co_knobs(true);
+    let mut bench = ScriptedBench::new(Vec::new());
+    bench.set_boot("boot-2");
+    let mut h = k.spawn(bench);
+    until(&mut h, |_| !k.rig.session().owed_step_backs.is_empty()).await;
+    let (began, before) = (k.rig.clock.now_unix_ms(), k.calls.count("status"));
+    until(&mut h, |_| k.rig.clock.now_unix_ms() >= began + 3_600_000).await;
+    let retry = crate::executor::config().hwd_retry.as_secs();
+    let asked = k.calls.count("status") - before;
+    assert!(asked as u64 >= 3_600 / retry / 2, "{asked} every {retry} s");
+}
+
 #[tokio::test]
 async fn recheck_crash_blames_the_values_stored_not_the_ones_kept_since() {
     // The kept value is nearer factory than the stored one by now.
