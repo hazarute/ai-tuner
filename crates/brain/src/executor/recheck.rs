@@ -532,7 +532,8 @@ impl Executor {
         {
             session.co_recheck_runs.add(&step.run, iterations_per_s);
             session.co_recheck_hold.load_works(&step.run);
-            session.co_recheck_hold.deaths = 0;
+            let finished = session.co_recheck_runs.runs.len();
+            session.co_recheck_hold.note_finished(finished);
             self.cut_sweeps = 0;
             self.save();
         }

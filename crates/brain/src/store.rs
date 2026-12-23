@@ -421,7 +421,7 @@ impl Session {
         self.co_recheck_reopened = self.co_recheck_running;
         self.co_recheck_done.clear();
         self.co_recheck_runs = FinishedRuns::default();
-        self.co_recheck_hold = RetestHold::default();
+        self.co_recheck_hold.make_due();
     }
 
     /// Sets the mark of a test of the kept values that is under way, with
@@ -1085,9 +1085,36 @@ pub struct RetestHold {
     /// How many of its loads in a row ended with the program, or with the
     /// daemon alone, while the computer went on.
     pub deaths: u32,
+    /// The most runs of it that were finished at a time: only one more than
+    /// that is progress, and not one that is made anew.
+    pub furthest: usize,
 }
 
+/// How many tries of a load in a row may end with the program or the daemon
+/// before it is held.
+pub(crate) const MAX_LOAD_DEATHS: u32 = 3;
+
 impl RetestHold {
+    /// The test is due anew and waits no more, unless its loads end the
+    /// program: a daemon may ask for the test at each of its starts.
+    fn make_due(&mut self) {
+        if self.deaths < MAX_LOAD_DEATHS {
+            *self = Self {
+                deaths: self.deaths,
+                furthest: self.furthest,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Notes that `finished` runs of the test are stored now.
+    pub(crate) fn note_finished(&mut self, finished: usize) {
+        if finished > self.furthest {
+            self.furthest = finished;
+            self.deaths = 0;
+        }
+    }
+
     /// Whether the test waits at `now_ms`. A clock that was set back does not
     /// make it wait longer.
     pub(crate) fn holds(&self, now_ms: u64) -> bool {
@@ -1107,6 +1134,7 @@ impl RetestHold {
             *self = Self {
                 since_ms: self.since_ms,
                 deaths: self.deaths,
+                furthest: self.furthest,
                 failed_loads: std::mem::take(&mut self.failed_loads),
                 state: state.clone(),
                 ..Self::default()
@@ -3594,11 +3622,11 @@ mod tests {
             ("gpu.power_limit_w", 250),
         ]));
         assert!(hold.told);
-        hold.deaths = 2;
+        (hold.deaths, hold.furthest) = (2, 5);
         hold.hold_to(&knob_state(&[("cpu.ppt_w", 190)]));
         assert!(!hold.told && hold.since_ms == Some(1000));
         // What ends the program may do so under other values too.
-        assert_eq!(hold.deaths, 2);
+        assert_eq!((hold.deaths, hold.furthest), (2, 5));
     }
 
     fn a_run(cpu: u32) -> BenchRun {

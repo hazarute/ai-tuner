@@ -11,10 +11,12 @@ use aituner_platform::Activity;
 use aituner_schema::{RevertReason, TestMode};
 
 use crate::chains::{hours, monitoring, waiting_beside_a_core};
-use crate::killed::{core_trial, due, killed, retest_loads, starts_again, tried, with_daemon};
+use crate::killed::{
+    core_trial, due, killed, retest_loads, starts_again, starts_with, tried, with_daemon,
+};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
-use crate::support::{REAL_PPT, RunFault};
+use crate::support::{REAL_PPT, REAL_TDC, RealHwdOptions, RunFault};
 
 const MINUTE: u64 = 60_000;
 
@@ -23,6 +25,8 @@ const MINUTE: u64 = 60_000;
 enum Ends {
     Brain,
     Both,
+    /// Both, and the daemon is never offered the kept power limit.
+    BothWithoutLimit,
 }
 
 /// One life of the brain, which begins with the user reported as there for ten
@@ -66,8 +70,19 @@ async fn life(
     scene.bench.on_fault(Box::new(|_, _, _| None));
     match ends {
         Ends::Both if died => (killed(scene, true).await, true),
+        Ends::BothWithoutLimit if died => (without_limit(scene).await, true),
         _ => (scene, died),
     }
+}
+
+/// The daemon starts, and is not offered the power limit.
+async fn without_limit(scene: Scene) -> Scene {
+    let opts = RealHwdOptions {
+        boot: Some("boot-0".into()),
+        hide_knob: Some(REAL_PPT.into()),
+        ..RealHwdOptions::default()
+    };
+    starts_with(scene, "boot-0", opts).await
 }
 
 /// How many of `lives` ended in their first load.
@@ -118,6 +133,37 @@ async fn a_retest_that_ends_the_program_each_time_is_held_and_told_once() {
     }
 }
 
+/// A daemon that is not offered a kept limit reports so at each start, which
+/// makes the test of the kept values due anew.
+#[tokio::test]
+async fn a_limit_reported_away_at_each_start_does_not_begin_the_count_anew() {
+    for deadly in [1, 2] {
+        let scene = monitoring(&[(0, -5), (1, -5)], due(false)).await;
+        keep_real_step(&scene.hwd, &[(REAL_PPT, 900)]).await;
+        scene.hwd.hwd.lock().await.shutdown();
+        let mut scene = without_limit(scene).await;
+        let mut deaths = 0;
+        for _ in 0..12 {
+            let mut loads = 0;
+            let kills = move |_: &BenchRun| {
+                loads += 1;
+                loads == deadly
+            };
+            let ended;
+            (scene, ended) = life(scene, Ends::BothWithoutLimit, kills).await;
+            deaths += usize::from(ended);
+        }
+        assert_eq!(deaths, 3, "load {deadly}");
+        // Nor does one more start of the daemon end the wait.
+        scene.hwd.hwd.lock().await.shutdown();
+        let scene = without_limit(scene).await;
+        let (scene, deaths) = lives(scene, Ends::BothWithoutLimit, 3).await;
+        assert_eq!(deaths, 0, "load {deadly}");
+        assert_eq!(told_at_once(&scene), 1, "load {deadly}");
+        assert!(scene.env.session().co_recheck, "load {deadly}");
+    }
+}
+
 /// Time passes with the user at the computer.
 async fn hours_present(scene: &Scene, count: u32) {
     scene.back();
@@ -162,6 +208,58 @@ async fn test_now_runs_a_limit_trial_that_ended_the_program() {
     assert_eq!(scene.applies(), 3);
     h.send(Command::TestNow).await;
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+/// The same report leaves the runs of a waiting limit trial as they are.
+#[tokio::test]
+async fn a_limit_trial_beside_a_limit_reported_away_is_held_too() {
+    let without = || RealHwdOptions {
+        boot: Some("boot-0".into()),
+        hide_knob: Some(REAL_TDC.into()),
+        ..RealHwdOptions::default()
+    };
+    for deadly in [1, 2] {
+        let scene = waiting_beside_a_core(Vec::new()).await;
+        keep_real_step(
+            &scene.hwd,
+            &[(REAL_TDC, scene.hwd.cpu.value_of(REAL_TDC) - 5)],
+        )
+        .await;
+        scene.hwd.hwd.lock().await.shutdown();
+        let mut scene = starts_with(scene, "boot-0", without()).await;
+        let mut deaths = 0;
+        for _ in 0..12 {
+            let mut loads = 0;
+            let ended;
+            (scene, ended) = life(scene, Ends::Brain, move |_| {
+                loads += 1;
+                loads == deadly
+            })
+            .await;
+            deaths += usize::from(ended);
+            scene = starts_with(scene, "boot-0", without()).await;
+        }
+        assert_eq!(deaths, 3, "load {deadly}");
+    }
+}
+
+/// Values of an ordinary trial, of which nothing waits any more.
+#[tokio::test]
+async fn test_now_lets_values_that_ended_the_program_be_tried_again() {
+    let core = co(2);
+    let answers = (0..500).map(|_| propose(&[(core.as_str(), -5)]));
+    let scene = Scene::new(TestMode::IdleOnly, &[&core], answers.collect()).await;
+    let scene = with_daemon(scene, true).await;
+    let (scene, deaths) = lives(scene, Ends::Both, 8).await;
+    assert_eq!(deaths, 3);
+    scene.back();
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert!(scene.env.session().load_deaths.iter().all(|d| d.held));
+    h.send(Command::TestNow).await;
+    pass_time(&h, HOUR).await;
+    assert!(scene.env.session().load_deaths.iter().all(|d| !d.held));
     h.close().await;
 }
 

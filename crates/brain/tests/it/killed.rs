@@ -17,11 +17,15 @@ use crate::usage::{FakeUse, Reading};
 /// which takes its own death for a crash of the computer.
 const DAEMONS: [bool; 2] = [true, false];
 
-pub(crate) async fn starts_again(mut scene: Scene, boot: &str, knows: bool) -> Scene {
+pub(crate) async fn starts_again(scene: Scene, boot: &str, knows: bool) -> Scene {
     let opts = RealHwdOptions {
         boot: knows.then(|| boot.into()),
         ..RealHwdOptions::default()
     };
+    starts_with(scene, boot, opts).await
+}
+
+pub(crate) async fn starts_with(mut scene: Scene, boot: &str, opts: RealHwdOptions) -> Scene {
     scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
     scene.bench.set_cpu(scene.hwd.cpu.clone());
     scene.bench.set_boot(boot);

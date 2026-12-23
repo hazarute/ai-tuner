@@ -343,12 +343,16 @@ impl Executor {
         self.publish(Stage::Testing, None);
     }
 
-    /// Notes that the user asked to test now, if a trial waits to be tested.
+    /// Notes that the user asked to test now. What is held may be tried again,
+    /// also where no trial waits to be tested.
     pub(super) fn note_test_now(&mut self) {
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
-        if !stopped && (self.deferred_waits() || self.limit_trial_waits()) {
+        if stopped {
+            return;
+        }
+        self.release_loads();
+        if self.deferred_waits() || self.limit_trial_waits() {
             self.test_now = true;
-            self.release_loads();
             // The speed at factory is measured anew for it.
             self.go_reference = None;
         }

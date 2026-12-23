@@ -6,13 +6,9 @@
 use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
 use aituner_schema::{KnobChange, Status};
 
-use super::trial::MAX_BROKEN_TRIALS;
 use super::{Executor, add_reason};
 use crate::bench::BenchRun;
-use crate::store::{LoadDeaths, LoadMark, Session};
-
-/// Tries that ended like that before a load is held.
-pub(super) const MAX_LOAD_DEATHS: u32 = MAX_BROKEN_TRIALS;
+use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, Session};
 
 /// Whether `a` and `b` are the same values, in whatever order.
 fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
