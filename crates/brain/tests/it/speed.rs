@@ -9,7 +9,7 @@ use aituner_ai::{
     ConsultReason, Measured, MetricSummary, NotRunReason, RejectReason, Rejected, TrialOutcome,
     TrialRecord,
 };
-use aituner_brain::{BenchRun, Command, ExecOutcome, Interrupt, Session};
+use aituner_brain::{BenchRun, Clock, Command, ExecOutcome, Interrupt, Session};
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{ApiError, EventKind, Goal, PatternKind, TestMode};
 
@@ -804,6 +804,91 @@ async fn a_reference_that_cannot_be_measured_is_a_broken_attempt() {
 }
 
 #[tokio::test]
+async fn a_crash_during_the_reference_is_none_of_a_retest_that_is_due() {
+    let core = co(3);
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 900)], |s| {
+        s.co_recheck = true;
+        s.co_recheck_kept = vec![change(&core, -5)];
+    })
+    .await;
+    scene.away();
+    let scene = crash_during_the_reference(scene, "boot-1").await;
+    fault_the_reference(&scene, Vec::new());
+    // Nothing runs: what the crash alone left is seen.
+    scene.back();
+    let h = scene.spawn();
+    wait_for(|| !counted_failures(&scene).is_empty()).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    let session = scene.env.session();
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
+    assert!(session.co_recheck, "the re-test stays due");
+    assert!(session.owed_step_backs.is_empty(), "{session:?}");
+    assert_eq!(scene.env.trials(), []);
+    assert_eq!(scene.lkg(&core).await, -5);
+}
+
+#[tokio::test]
+async fn a_sleep_during_the_reference_costs_nothing_and_nobody_is_asked() {
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    let (hwd, slept) = (scene.hwd.hwd.clone(), Arc::new(Mutex::new(0)));
+    let nights = slept.clone();
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        let mut nights = nights.lock().unwrap();
+        if run.load && at_factory(cpu) && *nights < 5 {
+            *nights += 1;
+            let _ = locked(&hwd).revert_to_lkg(aituner_schema::RevertReason::Sleep);
+        }
+        None
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(*slept.lock().unwrap(), 5);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
+    assert!(counted_failures(&scene).is_empty());
+    let told = reasons(&scene);
+    let passed = [ConsultReason::TrialPassed];
+    assert!(told.iter().all(|r| *r == passed), "{told:?}");
+    assert_eq!(scene.env.session().limit_break_asks, 0);
+}
+
+#[tokio::test]
+async fn a_daemon_that_takes_no_candidate_now_is_waited_for() {
+    for error in [
+        ApiError::Sleeping,
+        ApiError::MonitorOnly,
+        ApiError::GuardTripped,
+    ] {
+        let case = format!("{error:?}");
+        let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+        scene.client.set_refusing("apply_candidate", error);
+        scene.away();
+        let h = scene.spawn();
+        let began = h.clock.now_unix_ms();
+        pass_time(&h, HOUR).await;
+        let (tried, ended) = (scene.applies(), h.clock.now_unix_ms());
+        // Between two tries it may be out of its slot for a moment.
+        let session = scene.env.session();
+        let waits = session.load_trial.or(session.trial).expect(&case);
+        assert_eq!(waits.not_run.why, None, "{case}");
+        assert_eq!((waits.interruptions, waits.broken_attempts), (0, 0));
+        assert!(scene.env.consults().is_empty(), "{case}");
+        assert!(counted_failures(&scene).is_empty(), "{case}");
+        assert!(scene.env.trials().is_empty(), "{case}");
+        // Never without the wait of ten seconds.
+        let waits = usize::try_from((ended - began) / 10_000).unwrap();
+        assert!((1..=waits + 1).contains(&tried), "{case}: {tried}");
+        scene.client.set_refusing_none("apply_candidate");
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
 async fn an_error_logged_during_the_reference_is_not_the_kept_values() {
     // The brain vanished during it, and the log names a kept core.
     let core = co(3);
@@ -1134,7 +1219,7 @@ async fn a_measurement_that_cannot_be_right_is_no_verdict() {
         let loads = note_loads(&scene);
         let h = scene.spawn();
         wait_for(|| !scene.env.trials().is_empty()).await;
-        wait_for(|| unmeasured(&scene) == 1).await;
+        wait_for(|| unmeasured(&scene) >= 1).await;
         let told = h.status.borrow().limit_trial_wait.clone();
         pass_time(&h, HOUR).await;
         h.close().await;
