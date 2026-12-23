@@ -1031,3 +1031,26 @@ async fn the_time_that_a_cut_reference_had_is_counted_from_its_own_start() {
     assert!(returns.own && returns.in_a_row >= 3, "{returns:?}");
     assert!((1..=MINUTE).contains(&returns.longest_ms), "{returns:?}");
 }
+#[tokio::test]
+async fn shorter_tests_for_the_waiting_trial_bring_no_second_question() {
+    let short = r#"{"kind":"cpu_all_core_heavy","minutes":3}"#;
+    let plan = plan_with(Goal::PushLimits, TestMode::IdleOnly, &[REAL_PPT], short);
+    let plan = serde_json::to_string(&plan).unwrap();
+    let answer = decision_json(&[], &[], "revise").replace(
+        r#""explain""#,
+        &format!(r#""plan_revision":{plan},"explain""#),
+    );
+    let mut scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], vec![answer]).await;
+    let long = r#"{"kind":"cpu_all_core_heavy","minutes":10}"#;
+    let mut session = scene.session(&[REAL_PPT], long).await;
+    session.speed.reference = None;
+    session.load_trial = Some(waiting_ppt_trial());
+    scene.save(&session);
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 12).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+    let asked = scene.env.consults();
+    let reasons: Vec<_> = asked.iter().map(|c| c.reasons.clone()).collect();
+    assert_eq!(reasons[0], [ConsultReason::Interrupted]);
+    assert_eq!(reasons[1], [ConsultReason::TrialPassed], "{reasons:?}");
+}

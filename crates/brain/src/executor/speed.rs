@@ -662,7 +662,6 @@ impl Executor {
             slept: false,
             unread: false,
         };
-        self.undisturbed_from = self.clock.awake_ms();
         if let Some(session) = &mut self.session {
             session.limit_attempt_after = None;
             session.candidate_cleanup = Some(CandidateCleanup {

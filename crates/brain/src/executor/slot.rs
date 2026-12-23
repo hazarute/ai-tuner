@@ -370,20 +370,13 @@ impl Executor {
         let Some(session) = &self.session else {
             return false;
         };
-        let (Some(plan), Some(trial)) = (&session.plan, &session.load_trial) else {
+        let Some(trial) = &session.load_trial else {
             return false;
         };
-        if trial.not_run.asks_for_a_consultation() || trial.returns.tell {
+        if session.plan.is_none() || trial.not_run.asks_for_a_consultation() || trial.returns.tell {
             return false;
         }
-        session.test_mode == TestMode::IdleOnly
-            || plan.phases.get(session.phase_index).is_some_and(|phase| {
-                phase
-                    .knobs
-                    .iter()
-                    .filter(|k| !session.done_knobs.contains(k))
-                    .all(|k| value_of(trial, k).is_some())
-            })
+        session.test_mode == TestMode::IdleOnly || phase_waits_in_slot(session)
     }
 
     /// What the status says of the waiting limit trial: whether it could not be
@@ -461,6 +454,21 @@ impl Executor {
             .as_ref()
             .is_some_and(|s| !s.user_stopped && s.load_trial.is_some())
     }
+}
+
+/// Whether the waiting limit trial holds every knob of the current phase that
+/// is not finished: until it is judged there is nothing to decide there.
+pub(super) fn phase_waits_in_slot(session: &Session) -> bool {
+    let phase = session.plan.as_ref();
+    let phase = phase.and_then(|plan| plan.phases.get(session.phase_index));
+    let (Some(phase), Some(trial)) = (phase, &session.load_trial) else {
+        return false;
+    };
+    phase
+        .knobs
+        .iter()
+        .filter(|k| !session.done_knobs.contains(k))
+        .all(|k| value_of(trial, k).is_some())
 }
 
 /// The value that `trial` has for `knob`.

@@ -247,7 +247,8 @@ pub struct Executor {
     half_read: Option<f64>,
     /// A run was finished and stored since the user last left.
     run_kept: bool,
-    /// When the last attempt began, on the clock that stands still while the
+    /// When the last attempt of a trial, or the measurement of the reference
+    /// that it began with, was begun, on the clock that stands still while the
     /// computer sleeps.
     undisturbed_from: u64,
 }

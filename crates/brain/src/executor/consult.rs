@@ -15,7 +15,7 @@ use aituner_schema::{
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::recheck::PHASE_ID as RETEST_PHASE;
-use super::slot::{Proposal, judge_waiting, plan_keeps_waiting, trial_waits};
+use super::slot::{Proposal, judge_waiting, phase_waits_in_slot, plan_keeps_waiting, trial_waits};
 use super::speed::measured_factory;
 use super::trial::{trial_phase, untestable};
 use super::{
@@ -544,7 +544,10 @@ impl Executor {
         // Once it happened too often in a row, the next consultation waits
         // for its time, and the ones after it count as idle.
         let waits = only_revised && session.revision_only_consults >= MAX_REVISION_ONLY;
-        if moved && !waits {
+        // Other tests for the waiting limit trial are what it is run with: they
+        // leave nothing to ask about before its verdict.
+        let settled = only_revised && phase_waits_in_slot(session);
+        if moved && !waits && !settled {
             add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
         }
         let refused = !rejected.is_empty();
