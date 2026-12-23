@@ -365,6 +365,9 @@ impl Executor {
             }
             if self.inbox.is_closed() {
                 self.revert_trial_candidate().await;
+                if let Some(session) = &mut self.session {
+                    session.running_in = None;
+                }
                 self.save();
                 return ExecOutcome::Stopped;
             }

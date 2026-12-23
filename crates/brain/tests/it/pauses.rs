@@ -260,6 +260,37 @@ async fn an_unclean_restart_begins_the_trial_again() {
     assert_eq!(finished.patterns(900), again);
 }
 
+/// The daemon was stopped in an orderly way and says nothing of the crash that
+/// followed. The brain, which went down with the computer, can tell.
+#[tokio::test]
+async fn a_crash_after_the_daemon_was_stopped_begins_the_trial_again() {
+    for (case, boot, ends_well, again) in [
+        ("the computer crashes", "boot-1", false, true),
+        ("only the brain is killed", "boot-0", false, false),
+        ("both are stopped", "boot-1", true, false),
+    ] {
+        let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+        let finished = hourly(&mut scene, NINE_MINUTES);
+        let before = half_done(&scene, &finished).await;
+        let h = scene.spawn();
+        pass_time(&h, Duration::from_secs(60)).await;
+        scene.hwd.hwd.lock().await.shutdown();
+        if ends_well {
+            h.close().await;
+        } else {
+            h.task.abort();
+            let _ = h.task.await;
+        }
+        assert_eq!(finished.patterns(900), before, "{case}");
+        let scene = reboot(scene, false, boot).await;
+        hours(&scene, 8).await;
+        assert!(scene.passed(REAL_PPT, 900), "{case}");
+        let runs: Vec<usize> = before.iter().map(|n| n + 1).collect();
+        let runs = if again { runs } else { vec![1; 6] };
+        assert_eq!(finished.patterns(900), runs, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_core_value_kept_between_two_pauses_voids_the_finished_runs() {
     let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;

@@ -173,6 +173,11 @@ pub struct Session {
     /// taken up by the finished runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unclean_start_id: Option<String>,
+    /// The boot in which the brain works with this session. It is taken away
+    /// when the brain ends in an orderly way: found in another boot, the
+    /// computer went down under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_in: Option<String>,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -338,6 +343,7 @@ impl Session {
             done_knobs: Vec::new(),
             last_event_seq: None,
             unclean_start_id: None,
+            running_in: None,
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -1892,6 +1898,7 @@ mod tests {
             done_knobs: vec![knob(1)],
             last_event_seq: Some(7),
             unclean_start_id: Some("start".into()),
+            running_in: Some("boot-1".into()),
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
             last_check_ms: DEC_8_NOON,
@@ -3354,6 +3361,7 @@ mod tests {
             "co_recheck_hold",
             "returns_asked",
             "unclean_start_id",
+            "running_in",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3368,6 +3376,7 @@ mod tests {
         assert_eq!(old.co_recheck_runs, FinishedRuns::default());
         assert!(!old.returns_asked);
         assert_eq!(old.unclean_start_id, None);
+        assert_eq!(old.running_in, None);
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {

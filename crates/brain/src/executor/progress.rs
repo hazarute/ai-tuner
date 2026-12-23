@@ -68,7 +68,8 @@ impl Executor {
     /// not the one known before. The daemon does not log every unclean
     /// restart, but its status tells of each. One of the previous version
     /// does not: of the restarts it is known to keep quiet about, none can be
-    /// told from a clean one.
+    /// told from a clean one. Nor does one that was stopped in an orderly way
+    /// before the computer went down, but then the brain itself did not end.
     pub(super) fn carry_progress_over(&mut self, status: &Status, lost_log: bool) {
         let boot = self.bench.boot_id();
         let Some(session) = &mut self.session else {
@@ -77,6 +78,10 @@ impl Executor {
         let told = &status.unclean_start_id;
         let mut void = lost_log || boot.is_none() || session.unclean_start_id != *told;
         session.unclean_start_id.clone_from(told);
+        if self.real_hardware {
+            void |= session.running_in.is_some() && session.running_in != boot;
+            session.running_in.clone_from(&boot);
+        }
         for done in finished_runs(session).filter(|done| done.boot.is_some()) {
             if done.boot != boot {
                 void |= status.monitor_only && told.is_none();
