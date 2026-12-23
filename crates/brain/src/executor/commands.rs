@@ -47,6 +47,13 @@ impl Executor {
         self.lock_given_up = false;
         self.missing_knobs.clear();
         self.deferred_missing.clear();
+        self.slot_missing.clear();
+        self.trial_missing.clear();
+        self.slot_held = false;
+        // What was set aside was pending like the trial the stop ends.
+        if let Some(session) = &mut self.session {
+            session.held_trials.clear();
+        }
         // The stop must hold even if the brain ends while the daemon is
         // being asked.
         self.revert_trial_candidate().await;
@@ -71,6 +78,9 @@ impl Executor {
         self.lock_given_up = false;
         self.missing_knobs.clear();
         self.deferred_missing.clear();
+        self.slot_missing.clear();
+        self.trial_missing.clear();
+        self.slot_held = false;
         self.use_meter.forget();
         let previous = self.session.take();
         // Unreadable knobs leave the plan to be checked by the reconciliation.

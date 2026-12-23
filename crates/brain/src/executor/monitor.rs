@@ -190,11 +190,11 @@ impl Executor {
         if !self.take_up_errors(started, &errors, None).await {
             return Look::Unread;
         }
-        let slot = self.return_to_slot();
+        // A trial still waiting is not applied over an error before the model
+        // has heard of it.
+        let ended = self.return_to_slot() || self.end_parked_by_error();
         if let Some(session) = &mut self.session {
-            // A trial still waiting is not applied over an error before the
-            // model has heard of it.
-            if !slot {
+            if !ended {
                 session.take_trial();
             }
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);

@@ -231,7 +231,14 @@ impl Executor {
             });
         let revision = revision.filter(|plan| {
             self.session.as_mut().is_none_or(|session| {
-                plan_keeps_waiting(session, plan, &proposed, &context.knobs, &mut told)
+                plan_keeps_waiting(
+                    session,
+                    plan,
+                    &proposed,
+                    &context.knobs,
+                    context.real_hardware,
+                    &mut told,
+                )
             })
         });
         if let Some(plan) = &revision
@@ -415,6 +422,20 @@ impl Executor {
         } else {
             self.use_meter.forget();
         }
+        // What waits beside the pending trial goes where this decided about
+        // one of its knobs.
+        let finished = marked.iter().filter(|k| session.done_knobs.contains(k));
+        let decided: Vec<KnobId> = changes
+            .iter()
+            .map(|c| &c.knob)
+            .chain(&stayed)
+            .chain(finished)
+            .cloned()
+            .collect();
+        told.extend(self.drop_decided_trials(&decided, revised_the_plan, &changes));
+        let Some(session) = &mut self.session else {
+            return;
+        };
         let made_trial = !changes.is_empty();
         if made_trial {
             let base = changes
@@ -443,15 +464,8 @@ impl Executor {
             // A limit trial on real hardware waits for the program's loads.
             if limit_trial {
                 session.load_trial = Some(trial);
-            } else if let Some(parked) = session.trial.replace(trial)
-                // A trial that waits for a knob is kept, unless the new one
-                // is of a knob of it.
-                && !session.trial.as_ref().is_some_and(|new| {
-                    new.changes
-                        .iter()
-                        .any(|c| parked.changes.iter().any(|p| p.knob == c.knob))
-                })
-            {
+            } else if let Some(parked) = session.trial.replace(trial) {
+                // A trial that waits for a knob is kept.
                 session.held_trials.push(parked);
             }
         }

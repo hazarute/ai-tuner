@@ -12,6 +12,7 @@ mod hwd_client;
 mod idle_gate;
 mod limit_blame;
 mod limit_slot;
+mod limit_slot_ends;
 mod missing_knobs;
 mod monitor;
 mod nothing_tried;

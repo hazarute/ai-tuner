@@ -91,7 +91,7 @@ impl Scene {
         Self::on(env, hwd, mode, knobs).await
     }
 
-    async fn on(env: RealEnv, hwd: RealHwd, mode: TestMode, knobs: &[&str]) -> Self {
+    pub(crate) async fn on(env: RealEnv, hwd: RealHwd, mode: TestMode, knobs: &[&str]) -> Self {
         let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
             &hwd.socket,
         ))));
@@ -270,7 +270,7 @@ async fn the_waiting_trial_keeps_what_the_decision_accepts_as_slowdown() {
 
 // A trial saved by the previous version.
 
-fn saved_limit_trial() -> PendingTrial {
+pub(crate) fn saved_limit_trial() -> PendingTrial {
     make_trial_session(
         Goal::PushLimits,
         TestMode::IdleOnly,
@@ -375,7 +375,7 @@ async fn an_error_is_told_at_once_while_a_limit_trial_waits_and_it_then_starts()
 // phase keeps consultations coming.
 
 /// A scene in normal use over `knobs`, after `answers` have all been given.
-async fn answered(knobs: &[&str], answers: Vec<String>) -> (Scene, ExecHarness) {
+pub(crate) async fn answered(knobs: &[&str], answers: Vec<String>) -> (Scene, ExecHarness) {
     let asked = answers.len();
     let scene = Scene::new(TestMode::NormalUse, knobs, answers).await;
     let h = scene.spawn();
@@ -384,7 +384,7 @@ async fn answered(knobs: &[&str], answers: Vec<String>) -> (Scene, ExecHarness) 
     (scene, h)
 }
 
-fn refused_as(context: &ConsultContext, knob: &str, value: i32) -> Option<RejectReason> {
+pub(crate) fn refused_as(context: &ConsultContext, knob: &str, value: i32) -> Option<RejectReason> {
     context.rejections.iter().find_map(|r| match r {
         Rejected::Action {
             knob: k,
@@ -502,7 +502,7 @@ async fn a_trial_that_is_no_limit_trial_runs_past_the_waiting_one() {
 
 // A new plan while a limit trial waits.
 
-fn revision(mode: TestMode, phases: &[&str]) -> String {
+pub(crate) fn revision(mode: TestMode, phases: &[&str]) -> String {
     let one = plan_with(Goal::PushLimits, mode, &[REAL_PPT], ALL_CORE);
     let mut plan = one.clone();
     plan.phases = phases
@@ -522,7 +522,7 @@ fn revision(mode: TestMode, phases: &[&str]) -> String {
     )
 }
 
-fn phase_knobs(scene: &Scene) -> Vec<Vec<KnobId>> {
+pub(crate) fn phase_knobs(scene: &Scene) -> Vec<Vec<KnobId>> {
     let plan = scene.env.session().plan.unwrap();
     plan.phases.into_iter().map(|p| p.knobs).collect()
 }
@@ -590,7 +590,7 @@ async fn a_plan_without_a_knob_that_is_not_offered_drops_the_waiting_trial() {
 const AWAY_AT_ONCE: Duration = Duration::from_secs(60);
 
 /// A scene with `PPT 900` waiting for the user to leave.
-async fn waiting_ppt(mode: TestMode) -> (Scene, ExecHarness) {
+pub(crate) async fn waiting_ppt(mode: TestMode) -> (Scene, ExecHarness) {
     let scene = Scene::new(mode, &[REAL_PPT], vec![propose(&[(REAL_PPT, 900)])]).await;
     let h = scene.spawn();
     wait_for(|| scene.waiting().is_some()).await;
@@ -598,7 +598,11 @@ async fn waiting_ppt(mode: TestMode) -> (Scene, ExecHarness) {
 }
 
 /// The first run under load is cut as `fault` says, after `act`.
-fn cut_first_load(scene: &Scene, fault: RunFault, mut act: impl FnMut() + Send + 'static) {
+pub(crate) fn cut_first_load(
+    scene: &Scene,
+    fault: RunFault,
+    mut act: impl FnMut() + Send + 'static,
+) {
     let mut fault = Some(fault);
     scene.bench.on_fault(Box::new(move |_, run, _| {
         let fault = fault.take_if(|_| run.load);
@@ -931,7 +935,7 @@ async fn monitoring_scene(knobs: &[&str], edit: impl FnOnce(&mut Session)) -> Sc
     scene
 }
 
-fn waiting_ppt_trial() -> PendingTrial {
+pub(crate) fn waiting_ppt_trial() -> PendingTrial {
     PendingTrial {
         limit_trial: true,
         ..saved_limit_trial()
@@ -1362,7 +1366,7 @@ async fn a_model_that_failed_the_exam_drops_the_waiting_trial() {
 
 /// A model that answers its exam and nothing after it, with the trial waiting
 /// and `reason` still to be told.
-async fn unreachable_model(reason: ConsultReason) -> Scene {
+pub(crate) async fn unreachable_model(reason: ConsultReason) -> Scene {
     let env = RealEnv::new(EN, |req: &CompletionRequest| {
         if req.purpose == Purpose::Decision {
             return Err(AiError::Unreachable("down".into()));

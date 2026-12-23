@@ -181,6 +181,11 @@ pub struct Session {
     /// run is cut by something that says nothing about its values.
     #[serde(default)]
     pub load_trial: Option<PendingTrial>,
+    /// The daemon's event cursor before the last attempt of a limit trial was
+    /// applied, as long as the log has not shown that attempt to be over. A
+    /// temperature trip logged later is the trial's own.
+    #[serde(default)]
+    pub limit_attempt_after: Option<u64>,
     /// Trials that were pending, not on the hardware, when `trial` was needed
     /// for another one. Each is taken up again when `trial` is free.
     #[serde(default)]
@@ -302,6 +307,7 @@ impl Session {
             trial: None,
             deferred_trial: None,
             load_trial: None,
+            limit_attempt_after: None,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: Vec::new(),
@@ -395,6 +401,7 @@ impl Session {
         // It was a trial of the plan that is gone.
         self.deferred_trial = None;
         self.load_trial = None;
+        self.limit_attempt_after = None;
         self.held_trials.clear();
         self.next_consult_minutes = None;
         self.idle_consults = 0;
@@ -1293,6 +1300,7 @@ mod tests {
                 retests_co: false,
             }),
             load_trial: None,
+            limit_attempt_after: None,
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: vec![OwedStepBack {

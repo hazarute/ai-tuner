@@ -3,12 +3,13 @@
 //! While it runs it is the pending trial like any other; what cuts it without
 //! saying anything about its values puts it back.
 
-use aituner_ai::{ConsultReason, Lang, RejectReason, Rejected, TrialOutcome, is_boost_knob};
+use aituner_ai::{ConsultReason, Lang, RejectReason, Rejected, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
+use super::slot_ends::is_unsorted_limit_trial;
 use super::trial_use::base_of;
-use super::{Executor, add_reason, has_urgent_reason, is_ceiling, is_limit_trial};
+use super::{Executor, add_reason, brake_refusal, has_urgent_reason, is_ceiling, is_limit_trial};
 use crate::store::{PendingTrial, Session};
 
 /// What stands between a waiting limit trial and its start.
@@ -68,37 +69,20 @@ impl Executor {
         waits.then(|| self.may_start())
     }
 
-    /// A trial of a version that had no slot, or one that was not told as a
-    /// limit trial when it was made, goes there before anything is applied.
+    /// Sorts what a version without a slot left, before anything is applied.
     pub(super) fn adopt_limit_trials(&mut self, knobs: &[KnobState]) {
-        // Without the boost knob a raise cannot be told from a lowering.
-        let limit = |trial: &PendingTrial| {
-            trial
-                .changes
-                .iter()
-                .all(|c| !is_boost_knob(&c.knob) || knobs.iter().any(|k| k.spec.id == c.knob))
-                && is_limit_trial(&trial.changes, knobs)
-        };
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        if session.load_trial.is_some() {
-            return;
-        }
-        if let Some(mut trial) = session.deferred_trial.take_if(|t| limit(t)) {
+        if let Some(session) = &mut self.session
+            && session.load_trial.is_none()
+            && let Some(mut trial) = session
+                .deferred_trial
+                .take_if(|t| is_unsorted_limit_trial(t, knobs))
+        {
             trial.limit_trial = true;
             trial.lacking_cores = None;
             trial.lacking_whole = None;
             session.load_trial = Some(trial);
-        } else if let Some(trial) = &mut session.trial
-            && !trial.limit_trial
-            && trial.applied_ms.is_none()
-            && trial.candidate_id.is_none()
-            && limit(trial)
-        {
-            trial.limit_trial = true;
-            self.return_to_slot();
         }
+        self.sort_pending_limit_trial(knobs);
     }
 
     /// Takes the running limit trial off and lets it wait again. Its values
@@ -228,24 +212,23 @@ impl Executor {
         !missing.is_empty() && !(others && missing.iter().all(waits))
     }
 
-    /// What was set aside for another trial: an error that the model has yet
-    /// to hear of ends it, as it ends any trial that is not on the hardware;
-    /// otherwise it is taken up again once the pending trial is free.
+    /// What waits beside the pending trial: an error that the model has yet to
+    /// hear of ends what waits for a knob; what was set aside is taken up
+    /// again once the pending trial is free and the error told.
     pub(super) fn settle_set_aside(&mut self, knobs: Option<&[KnobState]>) {
-        let parked = !self.trial_missing.is_empty();
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| has_urgent_reason(&s.pending_reasons))
+        {
+            self.end_parked_trials(knobs);
+            return;
+        }
         let real = self.real_hardware;
         let Some(session) = &mut self.session else {
             return;
         };
-        if has_urgent_reason(&session.pending_reasons) {
-            if parked {
-                session.take_trial();
-                self.trial_missing.clear();
-            }
-            if let Some(session) = &mut self.session {
-                session.held_trials.clear();
-            }
-        } else if session.trial.is_none()
+        if session.trial.is_none()
             && let Some(at) = session.held_trials.iter().position(|t| {
                 !real
                     || knobs.is_some_and(|knobs| {
@@ -316,14 +299,6 @@ impl Executor {
         let Some(mut trial) = session.load_trial.take() else {
             return;
         };
-        let done = trial
-            .changes
-            .iter()
-            .any(|c| session.done_knobs.contains(&c.knob));
-        // A knob that is finished has nothing left to try.
-        if done {
-            return;
-        }
         trial.base = base_of(&trial, knobs, self.real_hardware);
         let Some(session) = &mut self.session else {
             return;
@@ -382,7 +357,12 @@ impl Executor {
         if start == Start::MissingKnob {
             return None;
         }
-        let (tr, en) = if self.gate.is_none() {
+        let (tr, en) = if start == Start::ErrorUntold {
+            (
+                "Bir sınır denemesi bekliyor: modele henüz bildirilmemiş bir hata var; model onu duyduktan sonra sıra denemeye gelir.",
+                "A limit trial waits: an error has yet to be reported to the model, and the trial runs after that.",
+            )
+        } else if self.gate.is_none() {
             (
                 "Bir sınır denemesi bekliyor. Bu bilgisayarda ne zaman uzakta olduğunuz anlaşılamadığı için onu yalnız \"şimdi test et\" dener.",
                 "A limit trial waits. This computer cannot tell when you are away, so only \"test now\" tests it.",
@@ -507,16 +487,34 @@ pub(super) fn trial_waits(knob: KnobId, value: i32, marked_done: bool) -> Reject
 
 /// Whether the revised `plan` may be taken up: it has a phase for every
 /// offered knob of the trial that waits once the decision is taken, which is
-/// the `proposed` limit trial where there is none yet or it replaces the one
-/// there is. A waiting trial with a knob that is not offered and that the plan
+/// the limit trial made of the `proposed` values where there is none yet or
+/// they replace the one there is. What is kept already and what the brake
+/// refuses is in no trial. A waiting trial with a knob that is not offered and that the plan
 /// leaves out is dropped. What is to be told goes into `told`.
 pub(super) fn plan_keeps_waiting(
     session: &mut Session,
     plan: &Plan,
     proposed: &[KnobChange],
     knobs: &[KnobState],
+    real_hardware: bool,
     told: &mut Vec<Rejected>,
 ) -> bool {
+    let braked = brake_refusal(session, real_hardware, proposed, knobs);
+    let proposed: Vec<KnobChange> = proposed
+        .iter()
+        .filter(|c| !braked.iter().any(|(refused, _)| refused == *c))
+        .cloned()
+        .collect();
+    let moving: Vec<KnobChange> = proposed
+        .iter()
+        .filter(|c| {
+            knobs
+                .iter()
+                .find(|k| k.spec.id == c.knob)
+                .is_none_or(|k| k.lkg != c.value)
+        })
+        .cloned()
+        .collect();
     let waiting = session.load_trial.as_ref().filter(|waiting| {
         !proposed.iter().any(|c| {
             is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
@@ -524,8 +522,8 @@ pub(super) fn plan_keeps_waiting(
     });
     let needed: Vec<KnobId> = match waiting {
         Some(waiting) => waiting.changes.iter().map(|c| c.knob.clone()).collect(),
-        None if is_limit_trial(proposed, knobs) => {
-            proposed.iter().map(|c| c.knob.clone()).collect()
+        None if real_hardware && is_limit_trial(&moving, knobs) => {
+            moving.iter().map(|c| c.knob.clone()).collect()
         }
         None => Vec::new(),
     };

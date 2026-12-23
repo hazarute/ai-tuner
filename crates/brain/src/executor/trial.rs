@@ -35,7 +35,7 @@ use crate::store::{PendingTrial, Session, co_core_of, co_cores_of, lacking_of};
 const MAX_INTERRUPTIONS: u32 = 3;
 /// Trials in a row that could not be carried out before the next
 /// consultation waits for its time.
-const MAX_BROKEN_TRIALS: u32 = 3;
+pub(super) const MAX_BROKEN_TRIALS: u32 = 3;
 
 /// Watches for the daemon taking the candidate back and then cancels the run
 /// with [`Interrupt::HwdReverted`]. Looks every `every`, which must not be
@@ -521,6 +521,11 @@ impl Executor {
             self.leave_for_knob().await;
             return Ok(());
         }
+        // The step's own look at old trials needed the knobs, and may not
+        // have got them.
+        if self.sort_pending_limit_trial(&knobs) {
+            return Ok(());
+        }
         // Also for a trial resumed after more failures became known.
         let failures = match self.store.failure_points() {
             Ok(failures) => failures,
@@ -723,6 +728,8 @@ impl Executor {
                 || (!idle_only && change.knob.as_str().starts_with("cpu.co.core"))
                 || change.knob.as_str() == GPU_POWER_LIMIT
         });
+        // Where the log stands before the apply.
+        let mut logged = None;
         if relevant {
             let status = match self.hwd.status().await {
                 Ok(status) => status,
@@ -733,6 +740,7 @@ impl Executor {
                 }
             };
             self.real_hardware = status.real_hardware;
+            logged = Some(status.last_event_seq);
             knobs = match self.hwd.knobs().await {
                 Ok(knobs) => knobs,
                 Err(e) => {
@@ -785,6 +793,10 @@ impl Executor {
             if !refused.is_empty() {
                 drop(hold);
                 self.refuse_trial(refused);
+                return Ok(());
+            }
+            if slot && self.end_if_kept(&trial, &knobs) {
+                drop(hold);
                 return Ok(());
             }
             // A step above factory starts from a kept value that counts as
@@ -873,6 +885,9 @@ impl Executor {
             retests_co,
             ..trial
         };
+        if let Some(session) = &mut self.session {
+            session.limit_attempt_after = logged.filter(|_| slot);
+        }
         if let Err(not_applied) = self.apply(&mut trial, &knobs).await {
             drop(hold);
             match not_applied {
@@ -1162,6 +1177,12 @@ impl Executor {
         // Move the reservation into cleanup even if the daemon rejected the
         // request: an ambiguous reply cannot prove that the write did not run.
         self.retire_attempt();
+        // A daemon that answered has not left the candidate on.
+        if matches!(error, HwdError::Api(_))
+            && let Some(session) = &mut self.session
+        {
+            session.limit_attempt_after = None;
+        }
         // The status may not show it, so the next try must not follow at
         // once.
         let unusable = |reason| {
@@ -1197,6 +1218,16 @@ impl Executor {
             // asked, the model having nothing to learn from it. Whether the
             // candidate reached the hardware is the cleanup's to find out.
             error @ HwdError::Unavailable(_) => NotApplied::Blocked(self.hwd_blocked(&error)),
+            HwdError::Api(ApiError::ReadbackMismatch { knob, .. })
+                if self.running_limit_trial() =>
+            {
+                self.end_unwritten(Some(&knob));
+                NotApplied::Settled
+            }
+            HwdError::Api(ApiError::Hardware { .. }) if self.running_limit_trial() => {
+                self.end_unwritten(None);
+                NotApplied::Settled
+            }
             HwdError::Api(_) | HwdError::Protocol(_) => {
                 self.break_trial(ConsultReason::ErrorEvent);
                 NotApplied::Settled

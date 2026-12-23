@@ -14,6 +14,7 @@ mod recheck;
 mod reconcile;
 mod schedule;
 mod slot;
+mod slot_ends;
 mod trial;
 mod trial_use;
 mod usage;

@@ -301,7 +301,7 @@ fn refusal(rejected: &Rejected) -> String {
             format!("The plan revision was refused: {}", issues.join(" "))
         }
         Rejected::WaitingTrialDropped { knobs } => format!(
-            "The waiting limit trial of {} was dropped.",
+            "The waiting trial of {} was dropped untested.",
             knobs
                 .iter()
                 .map(KnobId::as_str)
@@ -334,6 +334,11 @@ fn why(reason: &RejectReason) -> String {
         RejectReason::CannotLoadCore => "the brain cannot place a load on this core".to_string(),
         RejectReason::TrialWaits => {
             "a limit trial waits to be run; the phases may be reordered so that work on other knobs goes on"
+                .to_string()
+        }
+        RejectReason::AlreadyKept => "the value is what is kept already".to_string(),
+        RejectReason::NotWritten => {
+            "the value could not be written to the hardware or read back; it was not tested"
                 .to_string()
         }
         RejectReason::AnotherPhase => {

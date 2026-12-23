@@ -1,0 +1,323 @@
+//! What ends a limit trial, or a trial that waits beside it, from outside its
+//! own runs: an old session, the daemon's log, a write that does not take, a
+//! kept value and a decision about its knobs.
+
+use aituner_ai::{RejectReason, Rejected, TrialOutcome, is_boost_knob};
+use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState};
+
+use super::consult::count_rejected;
+use super::trial::MAX_BROKEN_TRIALS;
+use super::{Executor, is_limit_trial};
+use crate::store::{PendingTrial, Session};
+
+/// Whether `trial` is a limit trial as far as `knobs` can tell: without the
+/// boost knob a raise cannot be told from a lowering.
+pub(super) fn is_unsorted_limit_trial(trial: &PendingTrial, knobs: &[KnobState]) -> bool {
+    trial
+        .changes
+        .iter()
+        .all(|c| !is_boost_knob(&c.knob) || knobs.iter().any(|k| k.spec.id == c.knob))
+        && is_limit_trial(&trial.changes, knobs)
+}
+
+/// Whether `trial` changes `knob`.
+fn names(trial: &PendingTrial, knob: &KnobId) -> bool {
+    trial.changes.iter().any(|c| &c.knob == knob)
+}
+
+impl Executor {
+    /// A trial of a version that had no slot, or one that was not told as a
+    /// limit trial when it was made, is never applied as it is: it goes to the
+    /// slot, or where that is taken it is given up. `true` when the pending
+    /// trial went either way.
+    pub(super) fn sort_pending_limit_trial(&mut self, knobs: &[KnobState]) -> bool {
+        let real = self.real_hardware;
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let taken = session.load_trial.is_some();
+        let Some(trial) = session.trial.as_mut() else {
+            return false;
+        };
+        if !real || trial.limit_trial || !is_unsorted_limit_trial(trial, knobs) {
+            return false;
+        }
+        if taken {
+            let trial = session.take_trial();
+            let carried = session.load_trial.as_ref().map(|t| t.changes.clone());
+            if let (Some(trial), Some(carried)) = (trial, carried) {
+                let told = self.give_up(&trial, &carried);
+                if let Some(session) = &mut self.session {
+                    session.pending_rejections.extend(told);
+                }
+            }
+        } else {
+            trial.limit_trial = true;
+            trial.idle_test = false;
+            trial.lacking_cores = None;
+            trial.lacking_whole = None;
+            self.return_to_slot();
+        }
+        true
+    }
+
+    /// Records as untested what `trial` would have tried and `carried` does
+    /// not try with the same value, and returns what the model is to be told.
+    /// The caller has taken the trial out of the session.
+    pub(super) fn give_up(
+        &mut self,
+        trial: &PendingTrial,
+        carried: &[KnobChange],
+    ) -> Option<Rejected> {
+        let lost: Vec<KnobChange> = trial
+            .changes
+            .iter()
+            .filter(|c| !carried.contains(c))
+            .cloned()
+            .collect();
+        if lost.is_empty() {
+            return None;
+        }
+        self.record_trials(&lost, TrialOutcome::Untested);
+        Some(Rejected::WaitingTrialDropped {
+            knobs: lost.into_iter().map(|c| c.knob).collect(),
+        })
+    }
+
+    /// Gives up the trials that wait beside the pending one, and a pending
+    /// one that waits for a knob, about whose knobs a decision has decided:
+    /// one of them is among `decided`, or a `revised` plan has no phase for
+    /// it. `carried` are the values of the trial the decision makes.
+    pub(super) fn drop_decided_trials(
+        &mut self,
+        decided: &[KnobId],
+        revised: bool,
+        carried: &[KnobChange],
+    ) -> Vec<Rejected> {
+        let Some(session) = &mut self.session else {
+            return Vec::new();
+        };
+        let plan = session.plan.as_ref().filter(|_| revised);
+        let is_decided = |trial: &PendingTrial| {
+            decided.iter().any(|knob| names(trial, knob))
+                || plan.is_some_and(|plan| {
+                    trial
+                        .changes
+                        .iter()
+                        .any(|c| !plan.phases.iter().any(|p| p.knobs.contains(&c.knob)))
+                })
+        };
+        let (mut gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut session.held_trials)
+            .into_iter()
+            .partition(|t| is_decided(t));
+        let pending = session.trial.as_ref().is_some_and(is_decided);
+        session.held_trials = kept;
+        if pending {
+            gone.extend(session.take_trial());
+        }
+        gone.iter()
+            .filter_map(|trial| self.give_up(trial, carried))
+            .collect()
+    }
+
+    /// The limit trial that was last put on the hardware, where the log has
+    /// not shown that attempt to be over before event `seq`: the running one,
+    /// or the one gone back to the slot.
+    fn attempted_at(&self, seq: u64) -> Option<&PendingTrial> {
+        let session = self.session.as_ref()?;
+        session.limit_attempt_after.filter(|&after| seq > after)?;
+        session
+            .trial
+            .as_ref()
+            .filter(|t| self.is_slot_trial(t))
+            .or(session.load_trial.as_ref())
+    }
+
+    /// Takes the limit trial of [`Executor::attempted_at`] out of the session.
+    fn take_attempted(&mut self) -> Option<PendingTrial> {
+        let running = self.running_limit_trial();
+        let session = self.session.as_mut()?;
+        session.limit_attempt_after = None;
+        if running {
+            session.take_trial()
+        } else {
+            session.load_trial.take()
+        }
+    }
+
+    /// A temperature limit tripped at event `seq`. A limit trial that was on
+    /// the hardware then is over, wherever it is by now. `true` if one was.
+    pub(super) fn end_tripped_limit_trial(&mut self, seq: u64) -> bool {
+        if self.attempted_at(seq).is_none() {
+            return false;
+        }
+        if let Some(trial) = self.take_attempted() {
+            self.record_trials(&trial.changes, TrialOutcome::Thermal);
+            self.note_verdict(trial.candidate_id.as_deref());
+        }
+        true
+    }
+
+    /// Notes what an event of the daemon says of the attempt itself, for
+    /// event `event`.
+    pub(super) fn note_attempt_over(&mut self, event: &Event) {
+        if matches!(
+            event.kind,
+            EventKind::CandidateReverted { .. }
+                | EventKind::CandidatePromoted { .. }
+                | EventKind::CandidateCrashed { .. }
+        ) && let Some(session) = &mut self.session
+            && session
+                .limit_attempt_after
+                .is_some_and(|after| event.seq > after)
+        {
+            session.limit_attempt_after = None;
+        }
+    }
+
+    /// The knob of the attempted limit trial that `event` says could not be
+    /// written. The same event is logged when a kept value cannot be put
+    /// back, which says nothing of the trial.
+    pub(super) fn unwritten_knob(&self, event: &Event) -> Option<KnobId> {
+        let EventKind::ReadbackMismatch { knob, wrote, .. } = &event.kind else {
+            return None;
+        };
+        let trial = self.attempted_at(event.seq)?;
+        trial
+            .changes
+            .iter()
+            .any(|c| &c.knob == knob && c.value == *wrote)
+            .then(|| knob.clone())
+    }
+
+    /// Whether the model is still to be told that `value` of `knob` could not
+    /// be written.
+    pub(super) fn told_unwritten(&self, knob: &KnobId, value: i32) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.pending_rejections.iter().any(|r| {
+                matches!(r, Rejected::Action { knob: k, value: v, reason: RejectReason::NotWritten }
+                    if k == knob && *v == value)
+            })
+        })
+    }
+
+    /// Ends the limit trial because the daemon could not write or verify the
+    /// value of `knob`, or of one of them where that cannot be told. It is no
+    /// failure of the values. A few in a row no longer ask at once.
+    pub(super) fn end_unwritten(&mut self, knob: Option<&KnobId>) {
+        let trial = if self.running_limit_trial() {
+            self.session.as_mut().and_then(Session::take_trial)
+        } else {
+            self.session.as_mut().and_then(|s| s.load_trial.take())
+        };
+        let Some(trial) = trial else {
+            return;
+        };
+        // The daemon writes the kept values with it, so the knob that failed
+        // may be none of the trial's: then none of them was tried.
+        let named = knob.filter(|knob| names(&trial, knob));
+        let judged: Vec<KnobChange> = trial
+            .changes
+            .into_iter()
+            .filter(|c| named.is_none_or(|knob| &c.knob == knob))
+            .collect();
+        self.record_trials(&judged, TrialOutcome::Rejected);
+        self.test_now = false;
+        self.broken_trials = self.broken_trials.saturating_add(1);
+        let ask = self.broken_trials < MAX_BROKEN_TRIALS;
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.limit_attempt_after = None;
+        session
+            .pending_rejections
+            .extend(judged.into_iter().map(|c| Rejected::Action {
+                knob: c.knob,
+                value: c.value,
+                reason: RejectReason::NotWritten,
+            }));
+        if ask {
+            count_rejected(session);
+        }
+    }
+
+    /// Ends the running limit trial where its values are what is kept and on
+    /// already: the promote of an earlier attempt went through unseen, or
+    /// somebody kept them by hand. No run of ours judged them, so it has not
+    /// passed, and a re-test that is due stays due. `true` if it was ended.
+    pub(super) fn end_if_kept(&mut self, trial: &PendingTrial, knobs: &[KnobState]) -> bool {
+        let kept = |change: &KnobChange| {
+            knobs
+                .iter()
+                .find(|k| k.spec.id == change.knob)
+                .is_some_and(|k| k.lkg == change.value && k.current == change.value)
+        };
+        if !trial.changes.iter().all(kept) {
+            return false;
+        }
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        session.take_trial();
+        session
+            .pending_rejections
+            .extend(trial.changes.iter().map(|c| Rejected::Action {
+                knob: c.knob.clone(),
+                value: c.value,
+                reason: RejectReason::AlreadyKept,
+            }));
+        count_rejected(session);
+        self.test_now = false;
+        true
+    }
+
+    /// Ends the pending trial that waits for a knob, over an error the model
+    /// has yet to hear of: it is recorded as untested and the model told.
+    /// `false` where no pending trial waits for one.
+    pub(super) fn end_parked_by_error(&mut self) -> bool {
+        if self.trial_missing.is_empty() {
+            return false;
+        }
+        let trial = self.session.as_mut().and_then(Session::take_trial);
+        let Some(trial) = trial else {
+            return false;
+        };
+        self.trial_missing.clear();
+        self.tell_given_up(&[trial]);
+        true
+    }
+
+    fn tell_given_up(&mut self, gone: &[PendingTrial]) {
+        let told: Vec<_> = gone
+            .iter()
+            .filter_map(|trial| self.give_up(trial, &[]))
+            .collect();
+        if let Some(session) = &mut self.session {
+            session.pending_rejections.extend(told);
+        }
+    }
+
+    /// An error the model has yet to hear of ends a trial that waits for a
+    /// knob, as it ends any trial that is not on the hardware. A trial that
+    /// was only set aside for another is kept.
+    pub(super) fn end_parked_trials(&mut self, knobs: Option<&[KnobState]>) {
+        self.end_parked_by_error();
+        let real = self.real_hardware;
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let misses = |trial: &PendingTrial| {
+            real && knobs.is_some_and(|knobs| {
+                trial
+                    .changes
+                    .iter()
+                    .any(|c| !knobs.iter().any(|k| k.spec.id == c.knob))
+            })
+        };
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut session.held_trials)
+            .into_iter()
+            .partition(|t| misses(t));
+        session.held_trials = kept;
+        self.tell_given_up(&gone);
+    }
+}

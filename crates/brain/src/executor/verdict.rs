@@ -96,7 +96,18 @@ impl Executor {
                 return false;
             }
         };
+        // Asked first: taking up the events ends the attempt they speak of.
+        let unwritten = events.iter().find_map(|e| self.unwritten_knob(e));
         if !self.note_events_of_trial(trial, on.knobs, &events) {
+            return false;
+        }
+
+        if let Some(knob) = unwritten {
+            if self.clear_of_errors(on).await {
+                self.note_verdict(trial.candidate_id.as_deref());
+                self.end_unwritten(Some(&knob));
+                self.revert_trial_candidate().await;
+            }
             return false;
         }
 

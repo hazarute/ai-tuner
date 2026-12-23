@@ -80,6 +80,13 @@ impl Executor {
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
+        // With no candidate on the hardware every attempt is over, and the
+        // status was read before the events.
+        if !status.candidate_active
+            && let Some(session) = &mut self.session
+        {
+            session.limit_attempt_after = None;
+        }
         if events.is_empty()
             && let Some(session) = &mut self.session
         {
@@ -264,6 +271,11 @@ impl Executor {
     ) -> Result<(), Blocked> {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
         let knobs = self.knobs_for_events(events, blame_recheck).await?;
+        // Whether the pending trial waits for a knob decides what an error
+        // among the events does to it; after a restart nothing says so yet.
+        if !knobs.is_empty() {
+            self.note_parked_trial(Some(&knobs));
+        }
         for event in events {
             self.take_event(event, &knobs, trial.as_ref(), blame_recheck);
         }
@@ -289,7 +301,15 @@ impl Executor {
             && events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
-        let needed = unclean_needs_knobs
+        let parked_may_end = self.real_hardware
+            && self.session.as_ref().is_some_and(|s| {
+                s.trial
+                    .as_ref()
+                    .is_some_and(|t| t.applied_ms.is_none() && !self.is_slot_trial(t))
+            })
+            && events.iter().any(|e| e.kind.is_mandatory_consult());
+        let needed = parked_may_end
+            || unclean_needs_knobs
             || events.iter().any(|e| changes_ceiling(&e.kind))
             || events.iter().any(|e| match &e.kind {
                 EventKind::CandidateCrashed { .. } => true,
@@ -324,6 +344,7 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
         }
+        self.note_attempt_over(event);
         // A ceiling changed or was set aside: what is kept was tested under
         // the old one.
         let tested = match (&event.kind, &mut self.session) {
@@ -455,7 +476,9 @@ impl Executor {
             // Our own doing.
             EventKind::GoalChanged { .. } => return,
             EventKind::ThermalTrip { cooling, .. } => {
-                self.drop_trial(TrialOutcome::Thermal);
+                if !self.end_tripped_limit_trial(event.seq) {
+                    self.drop_trial(TrialOutcome::Thermal);
+                }
                 // Fan values that were on while it overheated are failures,
                 // whether or not a trial had set them.
                 let overheated: Vec<_> = cooling
@@ -476,6 +499,16 @@ impl Executor {
                 CoolingEmergency::Overheat => ConsultReason::Thermal,
                 CoolingEmergency::TemperatureUnreadable => ConsultReason::ErrorEvent,
             }),
+            // A limit trial whose value could not be written ends with that;
+            // the model is told so, which is the consultation this asks for.
+            EventKind::ReadbackMismatch { knob, wrote, .. }
+                if self.unwritten_knob(event).is_some() || self.told_unwritten(knob, *wrote) =>
+            {
+                if let Some(knob) = self.unwritten_knob(event) {
+                    self.end_unwritten(Some(&knob));
+                }
+                None
+            }
             kind if kind.is_mandatory_consult() => {
                 self.drop_trial(TrialOutcome::Interrupted);
                 Some(ConsultReason::ErrorEvent)
@@ -556,6 +589,9 @@ impl Executor {
     /// trial of the slot waits again instead, unless it was on the hardware
     /// for what ends it: an interruption is not its own doing.
     fn drop_trial(&mut self, outcome: TrialOutcome) {
+        if self.end_parked_by_error() {
+            return;
+        }
         let cut = self
             .session
             .as_ref()

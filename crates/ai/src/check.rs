@@ -173,7 +173,8 @@ pub enum Rejected {
     PlanRevision {
         issues: Vec<String>,
     },
-    /// The waiting limit trial was given up for what was decided now.
+    /// A trial that waited was given up untested; the knobs it would have
+    /// changed and that are not tried with the value it had.
     WaitingTrialDropped {
         knobs: Vec<KnobId>,
     },
@@ -221,6 +222,12 @@ pub enum RejectReason {
     /// A limit trial waits to be run and stands in the way. The phases of
     /// the plan may be reordered so that work on other knobs goes on.
     TrialWaits,
+    /// On real hardware: the values are what is kept already, so there is
+    /// nothing to try.
+    AlreadyKept,
+    /// On real hardware: the service could not write the value of a limit
+    /// trial, or read it back. It is no failure of the value.
+    NotWritten,
     Limit {
         rejection: Rejection,
     },
