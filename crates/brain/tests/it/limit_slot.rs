@@ -72,6 +72,8 @@ pub(crate) struct Scene {
     pub(crate) time: Option<Arc<dyn Clock>>,
     /// Length of each run of the re-test, where not a minute.
     pub(crate) retest: Option<Duration>,
+    /// The time between two looks for errors, where not that of [`cfg_for`].
+    pub(crate) looks: Option<Duration>,
     /// The cores that the brain knows of.
     pub(crate) layout: Vec<aituner_platform::PhysicalCore>,
 }
@@ -120,6 +122,7 @@ impl Scene {
             cpu_use: None,
             time: None,
             retest: None,
+            looks: None,
             layout: cores(),
         };
         let mut session = scene.session(knobs, ALL_CORE).await;
@@ -152,6 +155,7 @@ impl Scene {
             .then(|| IdleGate::new(self.user.clone(), self.awake.clone()));
         let mut cfg = cfg_for(self.env.lang);
         cfg.co_recheck = self.retest.unwrap_or(cfg.co_recheck);
+        cfg.monitor_interval = self.looks.unwrap_or(cfg.monitor_interval);
         let clock: Arc<dyn Clock> = match &self.time {
             Some(clock) => clock.clone(),
             None => self.env.clock.clone(),

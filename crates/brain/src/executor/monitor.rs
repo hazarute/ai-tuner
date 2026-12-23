@@ -19,6 +19,10 @@ use super::model::{Blocked, Hold};
 use super::recheck::note_kept_co;
 use super::{Executor, add_reason};
 
+/// The longest pause between two readings of the knob list for a step back
+/// that waits for its knob: a core that comes back has the value on.
+const MAX_ABSENT_PAUSE: Duration = Duration::from_secs(5 * 60);
+
 impl Executor {
     /// Whether every phase of the plan has been gone through.
     pub(super) fn is_monitoring(&self) -> bool {
@@ -80,7 +84,7 @@ impl Executor {
             && *pause < left
         {
             let now = *pause;
-            *pause = (now * 2).min(self.cfg.monitor_interval);
+            *pause = (now * 2).min(MAX_ABSENT_PAUSE);
             left -= now;
             let woke = self.sleep_held(now).await;
             if woke || self.inbox.is_pending() {

@@ -871,3 +871,35 @@ async fn a_core_seen_again_has_its_value_stepped_back_at_once() {
         assert_eq!(scene.lkg(&co(0)).await, -4);
     }
 }
+
+/// However seldom the looks for errors are, a value that is to go is not left
+/// on a core that came back for longer than five minutes.
+#[tokio::test]
+async fn a_core_that_comes_back_unannounced_is_seen_within_five_minutes() {
+    let mut scene = a_core_away(true, |_| ()).await;
+    scene.looks = Some(HOUR);
+    let looks = Arc::new(Mutex::new(0));
+    let count = looks.clone();
+    scene.bench.on_log(Box::new(move |_| {
+        *count.lock().unwrap() += 1;
+        false
+    }));
+    let clock = scene.env.clock.clone();
+    let taken = Arc::new(Mutex::new(None));
+    let first = taken.clone();
+    let apply = move || {
+        let now = clock.now_unix_ms();
+        first.lock().unwrap().get_or_insert(now);
+    };
+    scene.client.on_call("apply_candidate", Box::new(apply));
+    let h = scene.spawn();
+    pass_time(&h, 6 * HOUR + HOUR / 4).await;
+    let back = scene.env.clock.now_unix_ms();
+    scene.client.show_hidden_knob();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    let after = taken.lock().unwrap().expect("stepped back") - back;
+    assert!(after <= 5 * 60_000, "{after} ms");
+    let looks = *looks.lock().unwrap();
+    assert!((1..=10).contains(&looks), "{looks}");
+}
