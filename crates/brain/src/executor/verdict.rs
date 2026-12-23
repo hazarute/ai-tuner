@@ -278,6 +278,7 @@ impl Executor {
         errors: &[KernelError],
         look_began_ms: u64,
     ) {
+        self.void_progress();
         let kind = |wanted: fn(&KernelErrorKind) -> bool| errors.iter().any(|e| wanted(&e.kind));
         let (outcome, note) = if mismatches > 0 {
             (TrialOutcome::ComputeMismatch, "wrong computation")

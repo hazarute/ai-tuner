@@ -534,9 +534,11 @@ async fn an_unclean_restart_that_no_event_tells_of_voids_the_finished_runs() {
 async fn a_measurement_that_is_no_verdict_is_made_again_and_not_judged_again() {
     let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
     let finished = hourly(&mut scene, NINE_MINUTES);
-    let mut wrong = 2;
+    // Warm-up and cut run of the first pause, warm-up and counted run of the
+    // second.
+    let mut wrong = 4;
     scene.bench.on_window(Box::new(move |cpu, window| {
-        // The warm-up and the counted run: twice as fast as at factory.
+        // Twice as fast as at factory.
         if cpu.value_of(REAL_PPT) == 900 && wrong > 0 {
             wrong -= 1;
             window.iterations_per_s *= 2.0;
@@ -546,6 +548,8 @@ async fn a_measurement_that_is_no_verdict_is_made_again_and_not_judged_again() {
     let outcomes = scene.outcomes(REAL_PPT, 900);
     assert!(!outcomes.contains(&TrialOutcome::Untested), "{outcomes:?}");
     assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+    // It was unclear once: the speed at factory was measured again too.
+    assert_eq!(finished.at(FACTORY).len(), 6);
 }
 
 // Pauses that are too short.
@@ -665,6 +669,44 @@ async fn an_error_between_two_pauses_begins_the_retest_again() {
     let after = loaded(&finished.at(FACTORY));
     let again: Vec<Duration> = before.iter().map(|ran| *ran + RETEST).collect();
     assert_eq!(after, again);
+}
+
+#[tokio::test]
+async fn a_limit_trial_that_fails_begins_the_retest_again() {
+    let mut scene = due_retest().await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 5).await;
+    let mut session = scene.env.session();
+    assert!(!session.co_recheck_runs.runs.is_empty());
+    session.plan = Some(plan_with(
+        Goal::PushLimits,
+        TestMode::IdleOnly,
+        &[REAL_PPT],
+        ALL_CORE,
+    ));
+    let mut trial = waiting_ppt_trial();
+    trial.base.clear();
+    session.load_trial = Some(trial);
+    scene.save(&session);
+    scene.bench.on_fault(Box::new(|_, run, cpu| {
+        let on = run.load && cpu.value_of(REAL_PPT) == 900;
+        on.then(|| RunFault::Mismatch {
+            count: 1,
+            cpus: Vec::new(),
+        })
+    }));
+    scene.time = None;
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| {
+        scene
+            .outcomes(REAL_PPT, 900)
+            .contains(&TrialOutcome::ComputeMismatch)
+    })
+    .await;
+    let runs = scene.env.session().co_recheck_runs.runs;
+    h.close().await;
+    assert!(runs.is_empty(), "{runs:?} {:?}", finished.at(900));
 }
 
 #[tokio::test]
