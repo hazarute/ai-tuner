@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aituner_ai::{AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, TrialOutcome};
 use aituner_brain::{Clock, Command, Interrupt, PendingTrial};
-use aituner_schema::{ApiError, EventKind, Goal, TestMode, WaitReason};
+use aituner_schema::{ApiError, EventKind, Goal, RevertReason, TestMode, WaitReason};
 
 use crate::executor::good_model;
 use crate::limit_blame::*;
@@ -205,12 +205,15 @@ async fn a_thermal_trip_while_the_trial_only_waits_is_not_blamed_on_it() {
 #[tokio::test]
 async fn a_thermal_trip_outweighs_a_write_that_failed_in_the_same_run() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
-    let client = scene.client.clone();
+    let (client, core) = (scene.client.clone(), scene.hwd.hwd.clone());
     let mut once = Some(());
     scene.bench.on_run(Box::new(move |_, run| {
         if run.load && once.take().is_some() {
             client.inject_event(mismatch_event());
             client.inject_event(trip());
+            // As the daemon does over a trip.
+            let mut core = core.try_lock().unwrap();
+            core.revert_to_lkg(RevertReason::Thermal).unwrap();
         }
     }));
     scene.away();
