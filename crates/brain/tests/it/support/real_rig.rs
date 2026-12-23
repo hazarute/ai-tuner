@@ -455,6 +455,12 @@ pub enum RunFault {
     Cut(Interrupt),
     /// The user comes back this long after the run began.
     ReturnedAfter(Duration),
+    /// The computer is suspended for `slept` after the run went on for `ran`,
+    /// and it is the user who wakes it.
+    WokenByTheUser {
+        ran: Duration,
+        slept: Duration,
+    },
     Error(String),
 }
 
@@ -599,6 +605,10 @@ impl TestBench for RealBench {
             if let Some(clock) = clock {
                 clock.advance(match &fault {
                     Some(RunFault::ReturnedAfter(ran)) => *ran,
+                    Some(RunFault::WokenByTheUser { ran, slept }) => {
+                        clock.suspend(*slept);
+                        *ran
+                    }
                     _ => run.duration,
                 });
             }
@@ -659,7 +669,7 @@ impl TestBench for RealBench {
                     obs.interrupted = Some(reason);
                     Ok(obs)
                 }
-                Some(RunFault::ReturnedAfter(_)) => {
+                Some(RunFault::ReturnedAfter(_) | RunFault::WokenByTheUser { .. }) => {
                     obs.interrupted = Some(Interrupt::UserReturned);
                     Ok(obs)
                 }

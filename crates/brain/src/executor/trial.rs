@@ -875,6 +875,7 @@ impl Executor {
         };
         // Taken before the look at the log, so that no time falls between.
         let applied_ms = self.clock.now_unix_ms();
+        self.undisturbed_from = self.clock.awake_ms();
         if !self.clear_to_apply().await {
             return Ok(());
         }
@@ -1511,7 +1512,7 @@ impl Executor {
         pending.interruptions = pending.interruptions.saturating_add(1);
         let too_often = pending.interruptions >= MAX_INTERRUPTIONS;
         if self.return_to_slot() {
-            self.note_return(on.applied_ms, on.needs);
+            self.note_return(on.needs);
         } else if too_often {
             self.end_trial(ConsultReason::Interrupted);
         } else {

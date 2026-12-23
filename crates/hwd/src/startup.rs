@@ -1079,11 +1079,12 @@ mod tests {
             state(dir).write_json(store::CANDIDATE, &marker).unwrap();
         };
         let nothing = |_: &TempDir| {};
-        let cases: [(&str, &dyn Fn(&TempDir)); 4] = [
-            ("the log tells of it", &nothing),
-            ("factory unreadable", &unreadable),
-            ("factory gone", &gone),
-            ("candidate of other hardware", &other_marker),
+        type Damage = fn(&TempDir);
+        let cases: [(&str, Damage); 4] = [
+            ("the log tells of it", nothing),
+            ("factory unreadable", unreadable),
+            ("factory gone", gone),
+            ("candidate of other hardware", other_marker),
         ];
         for (case, damage) in cases {
             let dir = tempfile::tempdir().unwrap();

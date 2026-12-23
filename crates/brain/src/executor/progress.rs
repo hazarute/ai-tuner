@@ -121,18 +121,18 @@ impl Executor {
     }
 
     /// The user came back and cut a run of the trial in the slot that `needs`
-    /// more time than there was since `began_ms`. The trial stays, however
+    /// more time than there was since the attempt began. The trial stays, however
     /// often that happens. The model can only help with a run of its plan: it
     /// is asked at once the first time, and from then on when the pace has a
     /// question due.
-    pub(super) fn note_return(&mut self, began_ms: u64, needs: Needs) {
+    pub(super) fn note_return(&mut self, needs: Needs) {
         // Each try waits, or a broken activity source would keep the loop busy.
         self.hold_slot_back();
         // A pause that a run was finished in was long enough.
         if std::mem::take(&mut self.run_kept) {
             return;
         }
-        let lasted = self.clock.now_unix_ms().saturating_sub(began_ms);
+        let lasted = self.clock.awake_ms().saturating_sub(self.undisturbed_from);
         let Some(session) = &mut self.session else {
             return;
         };

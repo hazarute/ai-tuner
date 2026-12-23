@@ -613,6 +613,10 @@ mod tests {
             u64::try_from(self.now.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
         }
 
+        fn awake_ms(&self) -> u64 {
+            self.now_unix_ms()
+        }
+
         fn sleep(&self, d: Duration) -> aituner_ai::BoxFuture<'_, ()> {
             Box::pin(async move {
                 *self.slept.lock().unwrap() += d;

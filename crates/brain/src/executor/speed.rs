@@ -662,6 +662,7 @@ impl Executor {
             slept: false,
             unread: false,
         };
+        self.undisturbed_from = self.clock.awake_ms();
         if let Some(session) = &mut self.session {
             session.limit_attempt_after = None;
             session.candidate_cleanup = Some(CandidateCleanup {
@@ -773,7 +774,6 @@ impl Executor {
             return Some(NotApplied::Blocked(blocked));
         }
         let closed = self.closed_reference.take();
-        let closed_ms = closed.as_ref().map(|run| run.applied_ms);
         let failed = closed.as_ref().is_some_and(|run| run.failed);
         let sound = |run: &ReferenceRun| !run.failed && !run.unread && !run.slept;
         if closed.as_ref().is_some_and(sound) && self.keep_half_reference(knobs) {
@@ -819,8 +819,7 @@ impl Executor {
             // The next try does not follow at once: nothing counts these.
             ReferenceEnd::Cut => self.hold_slot_back(),
             ReferenceEnd::Returned => {
-                let began = closed_ms.unwrap_or_else(|| self.clock.now_unix_ms());
-                self.note_return(began, self.measuring_needs());
+                self.note_return(self.measuring_needs());
             }
             ReferenceEnd::NotApplied(waits) => return Some(waits),
             ReferenceEnd::Broken(why) => {

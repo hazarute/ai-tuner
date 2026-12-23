@@ -247,6 +247,9 @@ pub struct Executor {
     half_read: Option<f64>,
     /// A run was finished and stored since the user last left.
     run_kept: bool,
+    /// When the last attempt began, on the clock that stands still while the
+    /// computer sleeps.
+    undisturbed_from: u64,
 }
 
 impl Executor {
@@ -327,6 +330,7 @@ impl Executor {
             closed_reference: None,
             half_read: None,
             run_kept: false,
+            undisturbed_from: 0,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),

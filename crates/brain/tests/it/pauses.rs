@@ -81,6 +81,10 @@ impl Clock for Hourly {
         self.clock.now_unix_ms()
     }
 
+    fn awake_ms(&self) -> u64 {
+        self.clock.awake_ms()
+    }
+
     fn sleep(&self, d: Duration) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let mut left = u64::try_from(d.as_millis()).unwrap();
@@ -992,4 +996,38 @@ async fn a_trip_that_waits_to_be_told_does_not_leave_the_retest_done() {
     let mut again = loaded(&seen.at(FACTORY));
     again[seen.at(FACTORY)[0].cpu.unwrap() as usize] -= seen.at(FACTORY)[0].duration;
     assert_eq!(again, [RETEST; 9]);
+}
+
+#[tokio::test]
+async fn a_night_asleep_is_no_undisturbed_time() {
+    let long = r#"{"kind":"cpu_all_core_heavy","minutes":10}"#;
+    let mut scene = waiting_with(&[REAL_PPT], long, |_| ()).await;
+    let mut slept = false;
+    // The computer is suspended during one run and woken by the user.
+    hourly_with(&mut scene, NINE_MINUTES, move |hour, run, at| {
+        let now = hour == 2 && at == 900 && run.duration.as_secs() == 600;
+        (now && !std::mem::replace(&mut slept, true)).then(|| RunFault::WokenByTheUser {
+            ran: Duration::from_secs(60),
+            slept: Duration::from_secs(8 * 3600),
+        })
+    });
+    hours(&scene, 24).await;
+    let asked = scene.env.consults();
+    let told: Vec<_> = asked
+        .iter()
+        .filter_map(|c| c.waiting_trial_returns)
+        .collect();
+    let longest: Vec<u32> = told.iter().map(|r| r.longest_minutes).collect();
+    assert!(longest.contains(&4), "{told:?}");
+    assert_eq!(longest.iter().max(), Some(&4));
+}
+
+#[tokio::test]
+async fn the_time_that_a_cut_reference_had_is_counted_from_its_own_start() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    hourly(&mut scene, (25, 26));
+    hours(&scene, 4).await;
+    let returns = scene.waiting().unwrap().returns;
+    assert!(returns.own && returns.in_a_row >= 3, "{returns:?}");
+    assert!((1..=MINUTE).contains(&returns.longest_ms), "{returns:?}");
 }
