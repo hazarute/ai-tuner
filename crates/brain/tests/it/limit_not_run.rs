@@ -217,29 +217,26 @@ async fn being_told_waits_for_the_users_pace() {
 
 #[tokio::test]
 async fn a_restart_of_the_brain_neither_loses_nor_repeats_what_is_told() {
-    let scene = asked_out(TestMode::IdleOnly, &[REAL_PPT], Vec::new(), |s| {
-        s.next_consult_minutes = Some(120);
-    })
-    .await;
+    let (scene, model) = asked_out_and_unreachable().await;
     refuse_applies(&scene, not_yet(), None);
-    scene.away();
     let h = scene.spawn();
-    wait_for(|| not_run(&scene).why.is_some()).await;
+    absences(&scene, &h, 1).await;
     h.close().await;
-    assert_eq!(scene.env.consults().len(), 0);
-    let h = scene.spawn();
-    pass_time(&h, 3 * HOUR).await;
-    h.close().await;
-    assert_eq!(told_not_run(&scene).len(), 1);
-    for _ in 0..3 {
-        scene.back();
+    let untold = NotRun {
+        why: Some(NotRunReason::Refused),
+        told: false,
+    };
+    assert_eq!(not_run(&scene), untold);
+    model.down.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
         let h = scene.spawn();
         absences(&scene, &h, 2).await;
         h.close().await;
     }
-    assert_eq!(told_not_run(&scene).len(), 1, "{:?}", reasons(&scene));
-    assert_eq!(scene.env.consults().len(), 1);
-    assert!(scene.applies() >= 6, "{}", scene.applies());
+    let answered = model.answered.lock().unwrap();
+    assert_eq!(answered.len(), 1);
+    assert!(carries_it(&answered[0]));
+    assert!(scene.applies() >= 9, "{}", scene.applies());
 }
 
 #[tokio::test]

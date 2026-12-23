@@ -1436,7 +1436,9 @@ async fn a_phase_held_by_a_missing_knob_does_not_hold_the_waiting_trial() {
     scene.client.hide_knob(&co0);
     scene.away();
     let h = scene.spawn();
-    wait_for(|| scene.applies() == 1).await;
+    // The daemon stand-in refuses an apply while it lists a knob fewer than
+    // the daemon has, so it is tried again as simulated time runs on.
+    wait_for(|| scene.applies() >= 1).await;
     h.close().await;
 }
 
