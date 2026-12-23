@@ -766,10 +766,10 @@ impl Progress {
     /// Starts anew unless it was made in `boot`, which must be known, and with
     /// the values of `state`.
     pub(crate) fn hold_to(&mut self, boot: Option<&str>, state: &KnobValues) {
-        if !self.done.holds_for(boot, state) {
+        if !self.done.hold_to(boot, state) {
+            let done = std::mem::take(&mut self.done);
             self.void();
-            self.done.boot = boot.map(str::to_owned);
-            self.done.state = state.clone();
+            self.done = done;
         }
     }
 }
@@ -790,9 +790,37 @@ pub struct FinishedRuns {
 
 impl FinishedRuns {
     /// Whether the runs count in `boot` with the values of `state`. A boot that
-    /// cannot be told may be any other.
+    /// cannot be told may be any other. A GPU knob that one of the two does not
+    /// have is passed over: its driver comes and goes, and none of these runs
+    /// loads the GPU.
     pub(crate) fn holds_for(&self, boot: Option<&str>, state: &KnobValues) -> bool {
-        boot.is_some() && self.boot.as_deref() == boot && &self.state == state
+        let same = |a: &KnobValues, b: &KnobValues| {
+            a.iter().all(|(id, value)| match b.get(id) {
+                Some(other) => other == value,
+                None => id.as_str().starts_with("gpu."),
+            })
+        };
+        boot.is_some()
+            && self.boot.as_deref() == boot
+            && same(&self.state, state)
+            && same(state, &self.state)
+    }
+
+    /// Keeps the runs if they hold for `boot` and `state`, and starts anew if
+    /// not. A knob that is away now is held to its last value once it is back.
+    /// `true` if they were kept.
+    pub(crate) fn hold_to(&mut self, boot: Option<&str>, state: &KnobValues) -> bool {
+        let holds = self.holds_for(boot, state);
+        if holds {
+            self.state.extend(state.clone());
+        } else {
+            *self = Self {
+                boot: boot.map(str::to_owned),
+                state: state.clone(),
+                runs: Vec::new(),
+            };
+        }
+        holds
     }
 
     pub(crate) fn add(&mut self, run: &BenchRun, iterations_per_s: f64) {
@@ -3072,6 +3100,45 @@ mod tests {
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {
             assert_eq!(trial.progress, Progress::default());
             assert_eq!(trial.returns, Returns::default());
+        }
+    }
+
+    /// Progress over a trial with one finished run, in boot `a`.
+    fn progress_in(state: &KnobValues) -> Progress {
+        let mut progress = Progress::default();
+        progress.hold_to(Some("a"), state);
+        progress.done.add(&a_run(1), 5.0);
+        progress
+    }
+
+    fn knob_state(values: &[(&str, i32)]) -> KnobValues {
+        let entry = |&(id, lkg): &(&str, i32)| (id.parse().unwrap(), (300, lkg));
+        values.iter().map(entry).collect()
+    }
+
+    #[test]
+    fn a_gpu_knob_that_comes_and_goes_leaves_the_finished_runs() {
+        let with = |gpu| knob_state(&[("cpu.ppt_w", 200), ("gpu.power_limit_w", gpu)]);
+        let without = knob_state(&[("cpu.ppt_w", 200)]);
+        for first in [with(250), without.clone()] {
+            let mut progress = progress_in(&first);
+            for now in [&without, &with(250), &without, &with(250)] {
+                progress.hold_to(Some("a"), now);
+                assert_eq!(progress.done.runs.len(), 1, "{first:?} {now:?}");
+            }
+            // It is another value of it that voids them, also after a while.
+            progress.hold_to(Some("a"), &without);
+            progress.hold_to(Some("a"), &with(240));
+            assert!(progress.done.runs.is_empty(), "{first:?}");
+        }
+    }
+
+    #[test]
+    fn a_cpu_or_fan_knob_that_goes_away_voids_the_finished_runs() {
+        for gone in ["cpu.tdc_a", "fan.cpu.point1"] {
+            let mut progress = progress_in(&knob_state(&[("cpu.ppt_w", 200), (gone, 100)]));
+            progress.hold_to(Some("a"), &knob_state(&[("cpu.ppt_w", 200)]));
+            assert!(progress.done.runs.is_empty(), "{gone}");
         }
     }
 

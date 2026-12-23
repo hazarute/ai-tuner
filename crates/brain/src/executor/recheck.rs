@@ -26,7 +26,7 @@ use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
-use crate::store::{FinishedRuns, PendingTrial};
+use crate::store::PendingTrial;
 
 /// The phase the runs of this test are recorded under.
 pub(super) const PHASE_ID: &str = "co_recheck";
@@ -406,13 +406,7 @@ impl Executor {
         };
         let state = knob_values(knobs);
         let done = &mut session.co_recheck_runs;
-        if !done.holds_for(boot.as_deref(), &state) {
-            *done = FinishedRuns {
-                boot,
-                state,
-                runs: Vec::new(),
-            };
-        }
+        done.hold_to(boot.as_deref(), &state);
         done.left_of(steps, |step| &step.run)
     }
 
