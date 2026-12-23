@@ -236,6 +236,26 @@ impl Executor {
         Ok(())
     }
 
+    /// Whether the model cannot be asked for as long as the user does nothing
+    /// about it: what it is to be told first would wait for ever.
+    pub(super) fn model_is_shut(&self) -> bool {
+        let refused = matches!(
+            self.model_wait,
+            Some((
+                Blocked {
+                    hold: Hold::UntilCommand,
+                    ..
+                },
+                _
+            ))
+        );
+        refused
+            || self.session.as_ref().is_some_and(|s| {
+                s.invalid_answers >= self.cfg.max_invalid_answers
+                    || (s.test_mode == TestMode::IdleOnly && self.gate.is_none())
+            })
+    }
+
     pub(super) fn record_calls(&mut self, provider: &str, calls: &[CallRecord]) {
         let now = self.clock.now_unix_ms();
         for call in calls {

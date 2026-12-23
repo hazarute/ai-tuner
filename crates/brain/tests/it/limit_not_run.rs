@@ -646,8 +646,8 @@ async fn the_status_still_says_so_once_the_user_is_back_where_nobody_is_asked() 
 #[tokio::test]
 async fn the_status_says_so_where_nobody_can_tell_who_is_away() {
     use aituner_ai::Lang;
-    // The model is asked nothing there, so an attempt it was to be asked about
-    // at once keeps the trial from being run at all.
+    // The model is asked nothing there, also not over an attempt it was to be
+    // asked about at once.
     let left = ["normal-use mode", "Normal kullanım modunda"];
     let spent = ["only \"test now\"", "yalnız \"şimdi test et\""];
     for (asked, goes_on) in [(0, left), (ASKED_OUT, spent)] {
@@ -673,11 +673,14 @@ async fn the_status_says_so_where_nobody_can_tell_who_is_away() {
             assert!(note.contains(goes_on), "asked {asked}: {note}");
             // What it says is so.
             h.send(Command::TestNow).await;
-            if asked == ASKED_OUT {
-                wait_for(|| scene.applies() >= 2).await;
-            } else {
+            wait_for(|| scene.applies() >= 2).await;
+            if asked != ASKED_OUT {
                 pass_time(&h, 8 * HOUR).await;
-                assert_eq!(scene.applies(), 1);
+                assert_eq!(scene.applies(), 2);
+                assert!(
+                    note.contains(spent[usize::from(lang == Lang::Tr)]),
+                    "{note}"
+                );
                 h.send(Command::Stop).await;
                 h.send(Command::Start {
                     goal: Goal::PushLimits,

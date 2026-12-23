@@ -18,7 +18,8 @@ use crate::store::{PendingTrial, Session};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
     MissingKnob,
-    /// The model has yet to hear of an error.
+    /// The model has yet to hear of an error. Where it cannot, a request of
+    /// the user to test now goes on without it.
     ErrorUntold,
     /// Its attempts could not be carried out: it waits until the user has been
     /// seen again, or asks for the test.
@@ -50,7 +51,7 @@ impl Executor {
             .is_some_and(|s| has_urgent_reason(&s.pending_reasons));
         if !self.slot_missing.is_empty() {
             Start::MissingKnob
-        } else if untold {
+        } else if untold && !(self.test_now && self.model_is_shut()) {
             Start::ErrorUntold
         } else if self.test_now {
             Start::Now
@@ -403,8 +404,13 @@ impl Executor {
             if session.test_mode == TestMode::IdleOnly && self.gate.is_none() {
                 // The model is asked nothing there.
                 (
-                    "Modele henüz bildirilmemiş bir hata var; yalnız boştayken test etme modunda bu bilgisayarda modele sorulamadığı için deneme yapılmıyor. Normal kullanım modunda başlatırsanız yeni bir plan yapılır.",
-                    "An error has yet to be reported to the model, which cannot be asked on this computer in idle-only mode, so the trial is not run. A start in normal-use mode makes a new plan.",
+                    "Modele henüz bildirilmemiş bir hata var; yalnız boştayken test etme modunda bu bilgisayarda modele sorulamadığı için denemeyi yalnız \"şimdi test et\" çalıştırır. Normal kullanım modunda başlatırsanız yeni bir plan yapılır.",
+                    "An error has yet to be reported to the model, which cannot be asked on this computer in idle-only mode, so only \"test now\" runs the trial. A start in normal-use mode makes a new plan.",
+                )
+            } else if self.model_is_shut() {
+                (
+                    "Modele henüz bildirilmemiş bir hata var ve model şu anda soruları yanıtlamıyor; o zamana kadar denemeyi yalnız \"şimdi test et\" çalıştırır.",
+                    "An error has yet to be reported to the model, which cannot be asked now; until it can, only \"test now\" runs the trial.",
                 )
             } else {
                 (

@@ -1,14 +1,16 @@
 //! Rare chains: a crash, a restart, a missing knob or a lost answer at a time
 //! at which something else had just happened.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aituner_ai::TrialOutcome;
-use aituner_brain::{ExecOutcome, Interrupt, Session};
-use aituner_schema::{EventKind, KnobId, TestMode};
+use aituner_ai::{AiError, ConsultReason, TrialOutcome};
+use aituner_brain::{Command, ExecOutcome, Interrupt, PendingTrial, Session};
+use aituner_schema::{EventKind, Goal, KnobId, TestMode};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
+use crate::limit_slot_ends::{not_yet, refuse_applies};
 use crate::support::{REAL_PPT, REAL_TDC, RealHwd, RealHwdOptions, RunFault, restart_real_hwd};
 
 /// Every phase is done and the user is away; `kept` is what the cores hold.
@@ -305,4 +307,102 @@ async fn an_acknowledged_guard_ends_the_retest_of_a_core_that_is_away() {
     scene.client.inject_event(EventKind::GuardAcknowledged);
     hours(&scene, 1).await;
     assert!(!scene.env.session().co_recheck);
+}
+
+// A request to test now while the model cannot be asked.
+
+/// The API key is refused from the first question on.
+fn refuse_the_key(scene: &mut Scene) {
+    let refused = (0..500).map(|_| Err(AiError::Auth)).collect();
+    scene.env.provider = Arc::new(crate::trial::consulting(refused));
+}
+
+/// The re-test is due for core 0 alone, which is away, and a trial that was
+/// put off waits.
+#[tokio::test]
+async fn test_now_goes_before_a_due_retest_that_cannot_run() {
+    let core = co(2);
+    let mut scene = monitoring(&[(0, -5), (2, -5)], |s| {
+        s.test_mode = TestMode::NormalUse;
+        s.plan = Some(plan_with(
+            Goal::PushLimits,
+            s.test_mode,
+            &[&co(2)],
+            ALL_CORE,
+        ));
+        s.co_recheck = true;
+        s.co_recheck_done = vec![id(&co(2))];
+        s.co_recheck_kept = vec![change(&co(0), -5)];
+        s.pending_reasons = vec![ConsultReason::ErrorEvent];
+        s.deferred_trial = Some(PendingTrial {
+            changes: vec![change(&co(2), -3)],
+            base: [(id(&co(2)), -5)].into(),
+            limit_trial: false,
+            ..waiting_ppt_trial()
+        });
+    })
+    .await;
+    scene.back();
+    refuse_the_key(&mut scene);
+    let scene = boots_without(scene, true, "boot-1", Some(0)).await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(scene.applies(), 0);
+    h.send(Command::TestNow).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.lkg(&core).await, -3);
+    assert!(scene.env.session().co_recheck);
+}
+
+#[tokio::test]
+async fn test_now_runs_a_limit_trial_before_a_due_retest_that_waits_for_the_user() {
+    for reason in [ConsultReason::Scheduled, ConsultReason::ErrorEvent] {
+        let mut scene = monitoring(&[(0, -5)], |s| {
+            s.plan = Some(plan_with(
+                Goal::PushLimits,
+                s.test_mode,
+                &[REAL_PPT],
+                ALL_CORE,
+            ));
+            s.co_recheck = true;
+            s.pending_reasons = vec![reason];
+            s.load_trial = Some(waiting_ppt_trial());
+        })
+        .await;
+        scene.back();
+        refuse_the_key(&mut scene);
+        let h = scene.spawn();
+        pass_time(&h, HOUR).await;
+        assert_eq!(scene.applies(), 0);
+        h.send(Command::TestNow).await;
+        pass_time(&h, HOUR).await;
+        h.close().await;
+        assert!(scene.passed(REAL_PPT, 900), "{reason:?}");
+    }
+}
+
+/// Nobody can tell there who is away, so in idle-only mode the model is never
+/// asked: an error it was to hear of must not end what the user asks for.
+#[tokio::test]
+async fn each_request_to_test_now_is_tried_where_the_model_is_never_asked() {
+    for mode in BOTH_MODES {
+        let mut scene = Scene::new(mode, &[REAL_PPT], Vec::new()).await;
+        scene.gate = false;
+        let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+        session.load_trial = Some(waiting_ppt_trial());
+        scene.save(&session);
+        refuse_applies(&scene, not_yet(), None);
+        let h = scene.spawn();
+        for request in 1..=4 {
+            h.send(Command::TestNow).await;
+            pass_time(&h, 8 * HOUR).await;
+            // One attempt for each, and none on its own.
+            assert_eq!(scene.applies(), request, "{mode:?}");
+        }
+        scene.client.set_refusing_none("apply_candidate");
+        h.send(Command::TestNow).await;
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
 }

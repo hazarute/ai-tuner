@@ -529,17 +529,18 @@ impl Executor {
         }
         if planless || reasons {
             if !planless && let Some(blocked) = self.model_still_blocked() {
-                // The test of the kept values needs no model.
-                if monitoring && self.recheck_wanted(candidate_active, true) {
-                    return self.recheck_or_monitor(candidate_active).await;
-                }
-                // Nor does a test the user asked for, or a limit trial that
-                // may start.
+                // A limit trial that may start needs no model, nor does a test
+                // the user asked for.
                 if self.start_limit_trial(true).await {
                     return Ok(());
                 }
                 if self.test_now_goes_on() {
                     return self.restart_deferred().await;
+                }
+                // Nor does the test of the kept values. It comes last, as it
+                // may be due and not be able to run.
+                if monitoring && self.recheck_wanted(candidate_active, true) {
+                    return self.recheck_or_monitor(candidate_active).await;
                 }
                 self.hold_for_model(blocked).await;
                 return Ok(());
