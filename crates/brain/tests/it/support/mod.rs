@@ -376,11 +376,19 @@ impl ActivitySource for FakeActivity {
 pub struct FakeAwake {
     taken: AtomicUsize,
     held: Arc<AtomicUsize>,
+    on_release: Arc<std::sync::Mutex<Option<ReleaseHook>>>,
 }
+
+type ReleaseHook = Box<dyn Fn() + Send>;
 
 impl FakeAwake {
     pub fn taken(&self) -> usize {
         self.taken.load(Ordering::SeqCst)
+    }
+
+    /// Calls `hook` each time the computer may sleep again.
+    pub fn on_release(&self, hook: ReleaseHook) {
+        *self.on_release.lock().unwrap() = Some(hook);
     }
 
     pub fn held(&self) -> usize {
@@ -388,11 +396,14 @@ impl FakeAwake {
     }
 }
 
-struct Held(Arc<AtomicUsize>);
+struct Held(Arc<AtomicUsize>, Arc<std::sync::Mutex<Option<ReleaseHook>>>);
 
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        if let Some(hook) = &*self.1.lock().unwrap() {
+            hook();
+        }
     }
 }
 
@@ -401,7 +412,7 @@ impl AwakeLock for FakeAwake {
         Box::pin(async move {
             self.taken.fetch_add(1, Ordering::SeqCst);
             self.held.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(Held(self.held.clone())) as Box<dyn Send>)
+            Ok(Box::new(Held(self.held.clone(), self.on_release.clone())) as Box<dyn Send>)
         })
     }
 }

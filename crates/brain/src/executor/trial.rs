@@ -846,7 +846,7 @@ impl Executor {
         self.publish(Stage::Testing, None);
         // A test the user asked for keeps the computer awake like one in
         // idle-only mode, without waiting for the user to be away.
-        let _awake = if self.test_now {
+        let awake = if self.test_now {
             self.keep_awake_for_test().await
         } else {
             None
@@ -863,9 +863,16 @@ impl Executor {
         };
         if slot && reference.is_none() {
             let token = hold.as_ref().map(IdleHold::cancel_token);
-            return self
+            let waits = self
                 .measure_reference(&knobs, &token.unwrap_or_default())
-                .await;
+                .await?;
+            // The computer may sleep while a daemon is waited for.
+            drop(hold);
+            drop(awake);
+            if let Some(waits) = waits {
+                self.wait_to_apply(waits).await;
+            }
+            return Ok(());
         }
         let limit_trial = is_limit_trial(&trial.changes, &knobs);
         let limit_kept = if limit_trial {

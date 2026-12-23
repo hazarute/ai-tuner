@@ -1149,6 +1149,36 @@ async fn an_older_candidate_does_not_hide_the_crash_of_the_reference() {
     assert_eq!(scene.env.trials(), []);
 }
 
+#[tokio::test]
+async fn the_computer_may_sleep_while_the_reference_waits_for_the_daemon() {
+    for test_now in [false, true] {
+        let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+        scene
+            .client
+            .set_refusing("apply_candidate", ApiError::MonitorOnly);
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let (log, clock) = (refused.clone(), scene.env.clock.clone());
+        let note = move || log.lock().unwrap().push(clock.now_unix_ms());
+        scene.client.on_call("apply_candidate", Box::new(note));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let (log, clock) = (released.clone(), scene.env.clock.clone());
+        let note = move || log.lock().unwrap().push(clock.now_unix_ms());
+        scene.awake.on_release(Box::new(note));
+        let h = scene.spawn();
+        if test_now {
+            wait_for(|| h.status.borrow().trial_waits).await;
+            h.send(Command::TestNow).await;
+        } else {
+            scene.away();
+        }
+        wait_for(|| released.lock().unwrap().len() >= 2).await;
+        h.close().await;
+        let (refused, released) = (refused.lock().unwrap(), released.lock().unwrap());
+        assert_eq!(refused[0], released[0], "test now {test_now}");
+        assert_eq!(refused[1], released[1], "test now {test_now}");
+    }
+}
+
 // Fans during the reference.
 
 /// `kept` is kept and `values` wait on a computer with a fan curve point,
@@ -1604,8 +1634,33 @@ async fn a_measurement_that_cannot_be_right_is_no_verdict() {
         assert_eq!(unmeasured(&scene), 1, "{case}");
         let told = told.unwrap_or_default();
         assert!(told.contains("could not be measured"), "{case}: {told}");
+        assert!(told.contains("was not kept"), "{case}: {told}");
         assert!(!scene.env.session().limit_trials_stopped, "{case}");
         assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+    }
+}
+
+#[tokio::test]
+async fn values_that_were_never_on_are_not_said_to_be_taken_back() {
+    use aituner_ai::Lang;
+    for (lang, says, not) in [
+        (Lang::En, "was not kept", "taken back"),
+        (Lang::Tr, "kalıcı yapılmadı", "geri alındı"),
+    ] {
+        let env = RealEnv::new(lang, scripted(Vec::new()));
+        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
+        save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+        show(&scene, 0.0, |ppt, _| ppt == FACTORY);
+        let loads = note_loads(&scene);
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().limit_trial_wait.is_some() && !scene.env.trials().is_empty())
+            .await;
+        let told = h.status.borrow().limit_trial_wait.clone().unwrap();
+        h.close().await;
+        assert_eq!(runs_at(&loads, 900), []);
+        assert!(told.contains(says) && !told.contains(not), "{told}");
     }
 }
 

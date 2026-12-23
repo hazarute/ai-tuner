@@ -373,10 +373,10 @@ impl Executor {
             session.speed.tell_unmeasured && !session.limit_trials_stopped && !session.user_stopped;
         let text = match self.cfg.lang {
             Lang::Tr => {
-                "Bir sınır denemesi sonuçsuz bitti: hız üç kez ölçülemedi. Denenen ayar geri alındı; modele bildirilir."
+                "Bir sınır denemesi sonuçsuz bitti: hız üç kez ölçülemedi. Ayar kalıcı yapılmadı; modele bildirilir."
             }
             Lang::En => {
-                "A limit trial ended without a verdict: its speed could not be measured three times in a row. The setting was taken back, and the model is told."
+                "A limit trial ended without a verdict: its speed could not be measured three times in a row. The setting was not kept, and the model is told."
             }
         };
         tells.then(|| text.to_owned())
@@ -409,20 +409,20 @@ impl Executor {
     /// own, which is taken back whatever comes of it. The limit trial that is
     /// to be compared with it waits in its slot meanwhile, so that nothing
     /// that happens is taken for its doing, and is the pending one again
-    /// after a good measurement. The caller holds the computer idle.
+    /// after a good measurement. The caller holds the computer idle, and lets
+    /// go of it before it waits for what is returned.
     pub(super) async fn measure_reference(
         &mut self,
         knobs: &[KnobState],
         token: &CancelToken,
-    ) -> Result<(), MachineCrashed> {
+    ) -> Result<Option<NotApplied>, MachineCrashed> {
         self.return_to_slot();
         self.closed_reference = None;
         let end = match self.apply_factory(knobs).await {
             Ok(()) => self.run_reference(token).await?,
             Err(end) => end,
         };
-        self.close_reference(end, knobs).await;
-        Ok(())
+        Ok(self.close_reference(end, knobs).await)
     }
 
     /// Puts every CPU knob and every cooling one to factory, as a candidate
@@ -605,8 +605,13 @@ impl Executor {
 
     /// Takes the reference off the hardware and makes of the measurement what
     /// its runs and the logs say. Where the daemon cannot be asked the mark
-    /// stays, and the next reconciliation closes it.
-    async fn close_reference(&mut self, end: ReferenceEnd, knobs: &[KnobState]) {
+    /// stays, and the next reconciliation closes it. Returns what is to be
+    /// waited for before the next try, if that is not in the slot.
+    async fn close_reference(
+        &mut self,
+        end: ReferenceEnd,
+        knobs: &[KnobState],
+    ) -> Option<NotApplied> {
         // A stop that is waiting must be stored before the daemon is asked.
         let stopping = self.inbox.stop_queued();
         if let Some(session) = &mut self.session {
@@ -615,13 +620,13 @@ impl Executor {
         if self.reference_is_open()
             && let Reconciled::Blocked(blocked) = self.reconcile().await
         {
-            return self.wait(blocked).await;
+            return Some(NotApplied::Blocked(blocked));
         }
         let closed = self.closed_reference.take();
         let failed = closed.as_ref().is_some_and(|run| run.failed);
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
         if failed || stopped {
-            return;
+            return None;
         }
         let end = match end {
             ReferenceEnd::Measured(..) if closed.as_ref().is_none_or(|run| run.unread) => {
@@ -655,7 +660,7 @@ impl Executor {
             }
             // The next try does not follow at once: nothing counts these.
             ReferenceEnd::Cut => self.slot_backoff = true,
-            ReferenceEnd::NotApplied(waits) => self.wait_to_apply(waits).await,
+            ReferenceEnd::NotApplied(waits) => return Some(waits),
             ReferenceEnd::Broken(why) => {
                 self.take_out_of_slot();
                 if self.running_limit_trial() {
@@ -663,6 +668,7 @@ impl Executor {
                 }
             }
         }
+        None
     }
 
     /// Reads the log of hardware errors for a measurement of the reference
