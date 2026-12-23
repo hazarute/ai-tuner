@@ -693,7 +693,7 @@ async fn proposing_the_value_of_a_trial_set_aside_again_carries_it_on() {
 }
 
 #[tokio::test]
-async fn an_error_seen_while_the_model_cannot_be_asked_ends_the_parked_trial_openly() {
+async fn an_error_seen_while_monitoring_ends_the_parked_trial_openly() {
     let (co0, co1) = (co(0), co(1));
     let knobs = [co0.as_str(), co1.as_str()];
     let env = RealEnv::new(EN, |req: &CompletionRequest| {
@@ -705,7 +705,8 @@ async fn an_error_seen_while_the_model_cannot_be_asked_ends_the_parked_trial_ope
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
     let mut session = scene.session(&knobs, ALL_CORE).await;
-    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    // Every phase is done, so the brain is monitoring.
+    session.phase_index = 1;
     session.trial = Some(co_trial(TestMode::IdleOnly, &[(&co0, -5), (&co1, -5)]));
     scene.save(&session);
     scene.client.hide_knob(&co1);
