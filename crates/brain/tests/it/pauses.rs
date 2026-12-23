@@ -10,7 +10,9 @@ use aituner_brain::{
     wait_minutes,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{ConsultPace, Goal, PatternKind, TestMode};
+use aituner_schema::{
+    ConsultPace, Event, EventKind, Goal, PatternKind, RISK_TEXT_VERSION, TestMode,
+};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -470,6 +472,80 @@ async fn half_a_reference_does_not_outlive_its_boot() {
         let made = if restart { 6 } else { 4 };
         assert_eq!(finished.at(FACTORY).len(), made);
     }
+}
+
+#[tokio::test]
+async fn a_speed_under_the_trial_is_not_compared_across_a_restart() {
+    for restart in [false, true] {
+        let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
+        let finished = hourly(&mut scene, (25, 27));
+        hours(&scene, 3).await;
+        // The reference is whole; of the trial only all cores were measured.
+        assert_eq!(finished.at(FACTORY).len(), 4);
+        assert_eq!(finished.at(900).len(), 2);
+        if restart {
+            scene = reboot(scene, true, "boot-1").await;
+        }
+        hours(&scene, 12).await;
+        assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+        // All cores, one core, each with a warm-up, and the pattern.
+        let made = if restart { (8, 7) } else { (4, 5) };
+        let runs = (finished.at(FACTORY).len(), finished.at(900).len());
+        assert_eq!(runs, made);
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_that_lost_its_event_log_voids_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    // The daemon counts from the beginning again.
+    let mut session = scene.env.session();
+    session.last_event_seq = session.last_event_seq.map(|seq| seq + 1000);
+    scene.save(&session);
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), once_more(&before));
+}
+
+#[tokio::test]
+async fn an_unclean_restart_that_no_event_tells_of_voids_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    // Without the consent the daemon only monitors, and logs no such restart.
+    std::fs::remove_file(scene.env.dir.path().join("state/consent.json")).unwrap();
+    let scene = reboot(scene, false, "boot-1").await;
+    let told = scene.hwd.hwd.lock().await.events_since(0);
+    let unclean = |e: &Event| matches!(e.kind, EventKind::UncleanBootAtLkg { .. });
+    assert!(!told.iter().any(unclean), "{told:?}");
+    hours(&scene, 1).await;
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        core.accept_risk(RISK_TEXT_VERSION, Instant::now()).unwrap();
+    }
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), once_more(&before));
+}
+
+#[tokio::test]
+async fn a_measurement_that_is_no_verdict_is_made_again_and_not_judged_again() {
+    let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let mut wrong = 2;
+    scene.bench.on_window(Box::new(move |cpu, window| {
+        // The warm-up and the counted run: twice as fast as at factory.
+        if cpu.value_of(REAL_PPT) == 900 && wrong > 0 {
+            wrong -= 1;
+            window.iterations_per_s *= 2.0;
+        }
+    }));
+    hours(&scene, 8).await;
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert!(!outcomes.contains(&TrialOutcome::Untested), "{outcomes:?}");
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
 }
 
 // Pauses that are too short.
