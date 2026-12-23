@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome, WaitingTrialReturns};
+use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome, WaitingTrialReturns, WindowBrief};
 use aituner_brain::{
     ActivitySource, BenchRun, Clock, Command, FinishedRun, ManualClock, Returns, Session,
     wait_minutes,
@@ -730,4 +730,16 @@ async fn a_raise_finishes_the_retest_it_makes_over_short_absences() {
     assert_eq!(loaded(&runs), wanted);
     // Nothing is left to test again.
     assert!(!scene.env.session().co_recheck);
+    // The model sees each load of the re-test once, whatever its pieces, and
+    // they leave room for the test of the plan.
+    let asked = scene.env.consults();
+    assert_eq!(asked[0].reasons, [ConsultReason::TrialPassed]);
+    let loads = asked[0].windows.iter().filter_map(|w| match w {
+        WindowBrief::Load(window) => Some(window),
+        WindowBrief::Observation(_) => None,
+    });
+    let (retest, plan): (Vec<_>, Vec<_>) = loads.partition(|w| w.phase_id == "co_recheck");
+    let minutes: Vec<u32> = retest.iter().map(|w| w.minutes).collect();
+    assert_eq!(minutes, [6, 6]);
+    assert!(!plan.is_empty());
 }

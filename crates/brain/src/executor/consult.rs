@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, PlanIssue, Provider,
-    Purpose, Rejected, WaitingTrialReturns, WindowBrief, ask, check_decision,
+    Purpose, Rejected, WaitingTrialReturns, WindowBrief, WindowSummary, ask, check_decision,
     check_plan_with_cores, consult_messages, core_count, cores_of, parse_decision,
 };
 use aituner_schema::{
@@ -14,6 +14,7 @@ use aituner_schema::{
 
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
+use super::recheck::PHASE_ID as RETEST_PHASE;
 use super::slot::{Proposal, judge_waiting, plan_keeps_waiting, trial_waits};
 use super::speed::measured_factory;
 use super::trial::{trial_phase, untestable};
@@ -25,6 +26,8 @@ use crate::store::{PendingTrial, Returns, Session};
 
 /// Most measurement windows sent with one consultation.
 const WINDOW_LIMIT: usize = 20;
+/// Most windows read for that: the re-test records one for each of its pieces.
+const WINDOWS_READ: usize = 1000;
 /// Most consultations in a row that may end in nothing but refusals before
 /// the next one waits for its time.
 const MAX_REJECTED_ONLY: u32 = 3;
@@ -128,7 +131,11 @@ impl Executor {
         allowed_knobs.retain(|id| knobs.iter().any(|k| &k.spec.id == id));
         let windows = self
             .store
-            .windows_since(session.last_consult_ms, WINDOW_LIMIT);
+            .windows_since(session.last_consult_ms, WINDOWS_READ)
+            .map(|windows| match self.real_hardware {
+                true => join_pieces(windows),
+                false => windows,
+            });
         let history = self
             .store
             .history_for_prompt(HISTORY_LIMIT, &measured_factory(&knobs));
@@ -152,6 +159,9 @@ impl Executor {
                     Vec::new()
                 })
                 .iter()
+                .rev()
+                .take(WINDOW_LIMIT)
+                .rev()
                 .map(WindowBrief::from)
                 .collect(),
             events: session.pending_events.clone(),
@@ -591,6 +601,35 @@ fn proposed_values(review: &DecisionReview, context: &ConsultContext) -> Vec<Kno
     });
     let finals = finals.filter(|c| !kept(c));
     review.accepted.iter().cloned().chain(finals).collect()
+}
+
+/// Makes one window of the clean pieces of each load of the re-test, in the
+/// place of the last one: the pieces are the program's own affair, and would
+/// leave no room for the runs of the plan.
+fn join_pieces(windows: Vec<WindowSummary>) -> Vec<WindowSummary> {
+    let is_piece = |w: &WindowSummary| {
+        w.phase_id == RETEST_PHASE && w.load && w.mismatches == 0 && w.kernel_errors.is_empty()
+    };
+    let mut joined: Vec<WindowSummary> = Vec::new();
+    for mut window in windows {
+        let same =
+            |w: &WindowSummary| is_piece(w) && w.pattern == window.pattern && w.cpu == window.cpu;
+        if is_piece(&window)
+            && let Some(at) = joined.iter().position(same)
+        {
+            let before = joined.remove(at);
+            window.minutes = window.minutes.saturating_add(before.minutes);
+            for metric in &mut window.metrics {
+                // The extremes of all pieces; the rest is of the last one.
+                if let Some(old) = before.metrics.iter().find(|m| m.metric == metric.metric) {
+                    metric.min = metric.min.min(old.min);
+                    metric.max = metric.max.max(old.max);
+                }
+            }
+        }
+        joined.push(window);
+    }
+    joined
 }
 
 fn whole_minutes(ms: u64) -> u32 {
