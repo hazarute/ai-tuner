@@ -129,11 +129,12 @@ impl Executor {
             }
         };
         allowed_knobs.retain(|id| knobs.iter().any(|k| &k.spec.id == id));
+        let whole = u32::try_from(self.cfg.co_recheck.as_secs() / 60).unwrap_or(u32::MAX);
         let windows = self
             .store
             .windows_since(session.last_consult_ms, WINDOWS_READ)
             .map(|windows| match self.real_hardware {
-                true => join_pieces(windows),
+                true => join_pieces(windows, whole),
                 false => windows,
             });
         let history = self
@@ -608,30 +609,36 @@ fn proposed_values(review: &DecisionReview, context: &ConsultContext) -> Vec<Kno
 
 /// Makes one window of the clean pieces of each load of the re-test, in the
 /// place of the last one: the pieces are the program's own affair, and would
-/// leave no room for the runs of the plan.
-fn join_pieces(windows: Vec<WindowSummary>) -> Vec<WindowSummary> {
+/// leave no room for the runs of the plan. Only pieces that follow each other
+/// belong to one test, and no more of them than the `whole` minutes it has.
+fn join_pieces(windows: Vec<WindowSummary>, whole: u32) -> Vec<WindowSummary> {
     let is_piece = |w: &WindowSummary| {
         w.phase_id == RETEST_PHASE && w.load && w.mismatches == 0 && w.kernel_errors.is_empty()
     };
     let mut joined: Vec<WindowSummary> = Vec::new();
-    for mut window in windows {
-        let same =
-            |w: &WindowSummary| is_piece(w) && w.pattern == window.pattern && w.cpu == window.cpu;
-        if is_piece(&window)
-            && let Some(at) = joined.iter().position(same)
-        {
-            let before = joined.remove(at);
-            window.minutes = window.minutes.saturating_add(before.minutes);
-            for metric in &mut window.metrics {
-                // The extremes of all pieces; the rest is of the last one.
-                if let Some(old) = before.metrics.iter().find(|m| m.metric == metric.metric) {
-                    metric.min = metric.min.min(old.min);
-                    metric.max = metric.max.max(old.max);
-                }
+    // From the newest one, so that the last test is the one told whole.
+    for window in windows.into_iter().rev() {
+        let next = joined.iter_mut().rfind(|w| w.load).filter(|next| {
+            is_piece(next)
+                && is_piece(&window)
+                && next.pattern == window.pattern
+                && next.cpu == window.cpu
+                && next.minutes.saturating_add(window.minutes) <= whole
+        });
+        let Some(next) = next else {
+            joined.push(window);
+            continue;
+        };
+        next.minutes += window.minutes;
+        for metric in &mut next.metrics {
+            // The extremes of all pieces; the rest is of the last one.
+            if let Some(old) = window.metrics.iter().find(|m| m.metric == metric.metric) {
+                metric.min = metric.min.min(old.min);
+                metric.max = metric.max.max(old.max);
             }
         }
-        joined.push(window);
     }
+    joined.reverse();
     joined
 }
 
@@ -706,5 +713,92 @@ fn advance_phase(session: &mut Session) {
         .is_some_and(|phase| is_finished(phase, &session.done_knobs))
     {
         session.phase_index += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aituner_ai::MetricSummary;
+    use aituner_schema::PatternKind;
+
+    use super::*;
+
+    /// A window of `minutes` with a load on `cpu`, during which the
+    /// temperature was `temp` at most.
+    fn window(phase: &str, cpu: u32, minutes: u32, temp: f64) -> WindowSummary {
+        WindowSummary {
+            phase_id: phase.into(),
+            pattern: PatternKind::CpuSingleCoreLight,
+            cpu: Some(cpu),
+            minutes,
+            load: true,
+            busy_minutes: None,
+            core_busy_minutes: Vec::new(),
+            metrics: vec![MetricSummary {
+                metric: "cpu.temp_c".parse().unwrap(),
+                min: temp - 20.0,
+                avg: temp - 10.0,
+                max: temp,
+                p95: temp,
+            }],
+            iterations_per_s: 1.0,
+            mismatches: 0,
+            kernel_errors: Vec::new(),
+        }
+    }
+
+    /// The phase, the CPU, the minutes and the highest temperature of each.
+    fn told(windows: Vec<WindowSummary>) -> Vec<(String, u32, u32, f64)> {
+        let joined = join_pieces(windows, 3).into_iter();
+        joined
+            .map(|w| (w.phase_id, w.cpu.unwrap(), w.minutes, w.metrics[0].max))
+            .collect()
+    }
+
+    fn piece(cpu: u32, temp: f64) -> WindowSummary {
+        window(RETEST_PHASE, cpu, 1, temp)
+    }
+
+    #[test]
+    fn the_pieces_of_a_load_are_told_as_one_window() {
+        let mut used = window("p1", 0, 5, 40.0);
+        used.load = false;
+        let windows = vec![
+            window("p1", 0, 2, 60.0),
+            piece(0, 70.0),
+            // The computer in use between two pauses.
+            used,
+            piece(0, 80.0),
+            piece(0, 75.0),
+            piece(1, 71.0),
+        ];
+        let pieces = |cpu, minutes, temp| (RETEST_PHASE.to_owned(), cpu, minutes, temp);
+        assert_eq!(
+            told(windows),
+            [
+                ("p1".to_owned(), 0, 2, 60.0),
+                ("p1".to_owned(), 0, 5, 40.0),
+                pieces(0, 3, 80.0),
+                pieces(1, 1, 71.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_pieces_of_two_retests_are_not_told_as_one() {
+        let pieces = |cpu, minutes, temp| (RETEST_PHASE.to_owned(), cpu, minutes, temp);
+        // The second one began after the first piece of the first one.
+        let temps = [90.0, 70.0, 71.0, 72.0];
+        assert_eq!(
+            told(temps.map(|t| piece(0, t)).to_vec()),
+            [pieces(0, 1, 90.0), pieces(0, 3, 72.0)]
+        );
+        // Another load was tested since, or the trial had other runs.
+        for between in [piece(1, 60.0), window("p1", 0, 1, 60.0)] {
+            let windows = vec![piece(0, 90.0), between, piece(0, 70.0)];
+            let all = told(windows);
+            assert_eq!(all[0], pieces(0, 1, 90.0));
+            assert_eq!(all[2], pieces(0, 1, 70.0));
+        }
     }
 }
