@@ -613,7 +613,7 @@ fn ryzen_echo_read_is_an_error() {
     r.handle.echo_reads(true);
     let error = r.apply("cpu.co.core1", -5).unwrap_err();
     assert!(
-        matches!(error, ApiError::Hardware { ref message } if message.contains("echoed")),
+        matches!(error, ApiError::Hardware { ref message, .. } if message.contains("echoed")),
         "{error:?}"
     );
     assert!(!r.h.status().candidate_active);

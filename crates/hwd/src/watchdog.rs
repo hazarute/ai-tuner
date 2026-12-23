@@ -616,7 +616,7 @@ mod tests {
         fs::write(marker.join("x"), "").unwrap();
         let s = seq(&h);
         let result = h.promote_candidate(t0);
-        let Err(ApiError::Hardware { message }) = result else {
+        let Err(ApiError::Hardware { message, .. }) = result else {
             panic!("expected a hardware error, got {result:?}");
         };
         assert!(message.contains(store::LKG_STABLE), "{message}");

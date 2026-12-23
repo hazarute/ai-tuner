@@ -630,6 +630,11 @@ impl Executor {
                 session.factory_reset_seen = true;
                 return Err(ReferenceEnd::Cut);
             }
+            // Counts as with a trial: an answer that is lost each time would
+            // have the measurement repeated without end.
+            if matches!(error, HwdError::Unavailable(_)) {
+                return Err(ReferenceEnd::Broken(NotRunReason::NoAnswer));
+            }
             return Err(match self.unusable_daemon(&error) {
                 Some(waits) => ReferenceEnd::NotApplied(waits),
                 None => ReferenceEnd::Broken(NotRunReason::Refused),

@@ -61,7 +61,14 @@ pub enum ApiError {
     #[error("knob {knob} read back {read} after writing {wrote}")]
     ReadbackMismatch { knob: KnobId, wrote: i32, read: i32 },
     #[error("hardware error: {message}")]
-    Hardware { message: String },
+    Hardware {
+        message: String,
+        /// In the answer to an apply: whether writing had begun when it
+        /// failed. `None` in any other answer, and from a daemon that does
+        /// not tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrote: Option<bool>,
+    },
     #[error("malformed request: {message}")]
     Malformed { message: String },
     #[error("protocol version mismatch, expected {expected}")]
@@ -74,4 +81,41 @@ pub enum ApiError {
     Sleeping,
     #[error("risk consent required before writing to real hardware")]
     ConsentRequired,
+}
+
+impl ApiError {
+    /// A hardware error that says nothing of a write.
+    pub fn hardware(message: impl Into<String>) -> Self {
+        Self::Hardware {
+            message: message.into(),
+            wrote: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a daemon that does not tell sent, and what a client that does not
+    /// know the field reads.
+    #[test]
+    fn whether_an_apply_wrote_is_left_out_where_it_is_not_known() {
+        let old = r#"{"code":"hardware","message":"m"}"#;
+        let error: ApiError = serde_json::from_str(old).unwrap();
+        assert_eq!(error, ApiError::hardware("m"));
+        assert_eq!(serde_json::to_string(&error).unwrap(), old);
+
+        #[derive(Deserialize)]
+        #[serde(tag = "code", rename_all = "snake_case")]
+        enum Before {
+            Hardware { message: String },
+        }
+        let told = serde_json::to_string(&ApiError::Hardware {
+            message: "m".into(),
+            wrote: Some(true),
+        });
+        let Before::Hardware { message } = serde_json::from_str(&told.unwrap()).unwrap();
+        assert_eq!(message, "m");
+    }
 }

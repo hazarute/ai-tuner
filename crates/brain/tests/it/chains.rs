@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aituner_ai::{AiError, ConsultReason, TrialOutcome};
+use aituner_ai::{AiError, ConsultReason, NotRunReason, TrialOutcome};
 use aituner_brain::{Command, ExecOutcome, Interrupt, PendingTrial, Session};
 use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode};
 
@@ -612,4 +612,92 @@ async fn a_trip_as_the_user_returns_is_what_the_history_says_of_the_values() {
         let left = (&session.trial, &session.load_trial, &session.deferred_trial);
         assert_eq!(left, (&None, &None, &None), "{case} silent={silent}");
     }
+}
+
+// An apply whose answer does not say what became of it.
+
+/// The daemon carries out every apply, and none of its answers arrives.
+fn lose_every_answer_to_an_apply(scene: &Scene) {
+    let client = Arc::downgrade(&scene.client);
+    scene.client.on_call(
+        "apply_candidate",
+        Box::new(move || {
+            if let Some(client) = client.upgrade() {
+                client.lose_next_reply("apply_candidate");
+            }
+        }),
+    );
+}
+
+#[tokio::test]
+async fn an_apply_whose_answer_is_lost_each_time_is_not_repeated_for_ever() {
+    // Of the trial itself and of the measurement of the reference before it.
+    for measured in [true, false] {
+        let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+        let h = match measured {
+            true => h,
+            false => {
+                h.close().await;
+                let mut session = scene.env.session();
+                session.speed.reference = None;
+                scene.save(&session);
+                scene.spawn()
+            }
+        };
+        lose_every_answer_to_an_apply(&scene);
+        scene.away();
+        pass_time(&h, 12 * HOUR).await;
+        // As with any other attempt that could not be carried out.
+        assert_eq!(scene.applies(), 3, "measured={measured}");
+        assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+        assert_eq!(scene.outcomes(REAL_PPT, 900), []);
+        let told = scene.env.consults();
+        let mut told = told.iter().filter_map(|c| c.waiting_trial_not_run);
+        assert_eq!(told.next_back(), Some(NotRunReason::NoAnswer));
+        // The next absence, with a daemon that answers.
+        scene.client.on_call("apply_candidate", Box::new(|| ()));
+        scene.back();
+        pass_time(&h, HOUR).await;
+        scene.away();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_trial_without_a_slot_ends_when_every_answer_to_its_apply_is_lost() {
+    let core = co(2);
+    let scene = Scene::new(TestMode::IdleOnly, &[&core], Vec::new()).await;
+    let mut session = scene.session(&[&core], ALL_CORE).await;
+    session.trial = Some(PendingTrial {
+        changes: vec![change(&core, -5)],
+        base: [(id(&core), 0)].into(),
+        limit_trial: false,
+        ..waiting_ppt_trial()
+    });
+    scene.save(&session);
+    lose_every_answer_to_an_apply(&scene);
+    scene.away();
+    let h = scene.spawn();
+    pass_time(&h, 6 * HOUR).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 3);
+    assert!(scene.env.session().trial.is_none());
+    assert_eq!(scene.lkg(&core).await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_write_is_no_refusal_for_a_daemon_that_can_log_nothing() {
+    let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    scene.client.lose_events(|_| true);
+    let cpu = scene.hwd.cpu.clone();
+    scene
+        .client
+        .on_call("apply_candidate", Box::new(move || cpu.fail_next_write()));
+    scene.away();
+    wait_for(|| scene.waiting().is_none() && scene.env.session().trial.is_none()).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 1);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Rejected]);
 }

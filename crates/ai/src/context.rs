@@ -513,6 +513,8 @@ pub enum NotRunReason {
     /// The computer failed at factory values, while the speed the values are
     /// compared with was measured. Nothing of the trial was on then.
     FailedAtFactory,
+    /// The service was asked to take the values and did not answer.
+    NoAnswer,
 }
 
 /// Whether a waiting deferred trial will be tested automatically while idle.
@@ -628,9 +630,7 @@ mod tests {
         );
         assert_eq!(
             brief(EventKind::ChangeRejected {
-                error: ApiError::Hardware {
-                    message: "m".into()
-                },
+                error: ApiError::hardware("m"),
             }),
             json!({"type": "change_rejected", "code": "hardware"})
         );
@@ -748,9 +748,7 @@ mod tests {
                 wrote: 1,
                 read: 0,
             },
-            ApiError::Hardware {
-                message: "m".into(),
-            },
+            ApiError::hardware("m"),
             ApiError::Malformed {
                 message: "m".into(),
             },

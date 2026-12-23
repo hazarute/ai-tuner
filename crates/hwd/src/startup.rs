@@ -4726,7 +4726,7 @@ mod tests {
             keep_co(&dir);
             let mut h = boot_without_co(&dir);
             let first = h.factory_reset();
-            let Err(ApiError::Hardware { message }) = first else {
+            let Err(ApiError::Hardware { message, .. }) = first else {
                 panic!("expected an error naming the knob: {first:?}");
             };
             assert!(message.contains(C3), "{message}");

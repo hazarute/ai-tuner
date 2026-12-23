@@ -200,7 +200,8 @@ impl CountingHwd {
             .unwrap_or(0)
     }
 
-    /// Leaves out of the status what the daemon has told only of late.
+    /// Leaves out of the status and of an error what the daemon has told only
+    /// of late.
     pub fn pretend_previous_version(&self) {
         *self.previous_version.lock().unwrap() = true;
     }
@@ -295,7 +296,13 @@ impl CountingHwd {
             if let Some(error) = refusal {
                 return Err(HwdError::Api(error));
             }
-            let result = inner.await?;
+            let mut result = inner.await;
+            if let Err(HwdError::Api(ApiError::Hardware { wrote, .. })) = &mut result
+                && *self.previous_version.lock().unwrap()
+            {
+                *wrote = None;
+            }
+            let result = result?;
             if self.losing_reply.lock().unwrap().remove(method) {
                 return Err(HwdError::Unavailable("reply was lost".into()));
             }

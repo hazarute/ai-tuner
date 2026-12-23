@@ -455,9 +455,7 @@ fn fail_the_write(scene: &Scene) {
 
 /// As the daemon refuses before it writes anything: no event is logged.
 pub(crate) fn not_yet() -> ApiError {
-    ApiError::Hardware {
-        message: "boot/resume reapply pending".into(),
-    }
+    ApiError::hardware("boot/resume reapply pending")
 }
 
 #[tokio::test]
@@ -497,6 +495,8 @@ async fn a_refusal_before_any_write_keeps_the_limit_trial() {
 #[tokio::test]
 async fn a_failed_write_with_an_unread_log_is_decided_at_the_next_attempt() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;
+    // A newer daemon says it in the answer itself.
+    scene.client.pretend_previous_version();
     let (cpu, client) = (scene.hwd.cpu.clone(), Arc::downgrade(&scene.client));
     let first = Mutex::new(Some(()));
     scene.client.on_call(
@@ -675,6 +675,11 @@ async fn a_daemon_that_cannot_be_reached_leaves_the_trial_waiting() {
     pass_time(&h, HOUR).await;
     assert!(scene.waiting().is_some() || scene.env.session().trial.is_some());
     scene.client.set_failing("apply_candidate", false);
+    // An answer that never came was counted like any broken attempt, and
+    // after a few the trial is held for the next absence.
+    scene.back();
+    pass_time(&h, HOUR).await;
+    scene.away();
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
     h.close().await;
 }

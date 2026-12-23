@@ -726,9 +726,7 @@ async fn a_reference_that_cannot_be_measured_is_a_broken_attempt() {
         (
             "refused",
             |scene| {
-                let error = ApiError::Hardware {
-                    message: "not yet".into(),
-                };
+                let error = ApiError::hardware("not yet");
                 scene.client.set_refusing("apply_candidate", error);
             },
             NotRunReason::Refused,

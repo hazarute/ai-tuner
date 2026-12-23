@@ -118,7 +118,7 @@ impl WriteFailure {
                 ApiError::ReadbackMismatch { knob, wrote, read }
             }
             WriteFailure::Hardware(message) | WriteFailure::NotReady(message) => {
-                ApiError::Hardware { message }
+                ApiError::hardware(message)
             }
         }
     }
@@ -140,16 +140,14 @@ impl fmt::Display for WriteFailure {
 /// A state file could not be saved. The socket protocol has no storage
 /// error, so this is reported as a hardware error naming the file.
 pub(crate) fn save_error(file: &str, e: io::Error) -> ApiError {
-    ApiError::Hardware {
-        message: format!("cannot save {file}: {e}"),
-    }
+    ApiError::hardware(format!("cannot save {file}: {e}"))
 }
 
 /// The text of an error, without the "hardware error" prefix that
 /// [`ApiError::Hardware`] adds when displayed.
 pub(crate) fn error_text(e: &ApiError) -> String {
     match e {
-        ApiError::Hardware { message } => message.clone(),
+        ApiError::Hardware { message, .. } => message.clone(),
         other => other.to_string(),
     }
 }
@@ -161,9 +159,11 @@ fn both(first: Result<(), ApiError>, second: Result<(), ApiError>) -> Result<(),
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-        (Err(a), Err(b)) => Err(ApiError::Hardware {
-            message: format!("{}; {}", error_text(&a), error_text(&b)),
-        }),
+        (Err(a), Err(b)) => Err(ApiError::hardware(format!(
+            "{}; {}",
+            error_text(&a),
+            error_text(&b)
+        ))),
     }
 }
 
@@ -647,9 +647,7 @@ impl Hwd {
         }
         self.store
             .remove(store::STOPPED)
-            .map_err(|e| ApiError::Hardware {
-                message: format!("cannot remove {}: {e}", store::STOPPED),
-            })?;
+            .map_err(|e| ApiError::hardware(format!("cannot remove {}: {e}", store::STOPPED)))?;
         self.stopped = false;
         Ok(())
     }
@@ -672,6 +670,25 @@ impl Hwd {
         now: Instant,
         candidate_id: Option<String>,
     ) -> Result<(), ApiError> {
+        let mut writing = false;
+        self.put_candidate_on(changes, now, candidate_id, &mut writing)
+            .map_err(|error| match error {
+                ApiError::Hardware { message, .. } => ApiError::Hardware {
+                    message,
+                    wrote: Some(writing),
+                },
+                error => error,
+            })
+    }
+
+    /// [`Hwd::apply_candidate`]. `writing` is set before the first write.
+    fn put_candidate_on(
+        &mut self,
+        changes: &[KnobChange],
+        now: Instant,
+        candidate_id: Option<String>,
+        writing: &mut bool,
+    ) -> Result<(), ApiError> {
         if self.consent_required {
             return Err(ApiError::ConsentRequired);
         }
@@ -682,14 +699,10 @@ impl Hwd {
             return Err(ApiError::Sleeping);
         }
         if self.reapply_pending {
-            return Err(ApiError::Hardware {
-                message: "boot/resume reapply pending".into(),
-            });
+            return Err(ApiError::hardware("boot/resume reapply pending"));
         }
         if self.cooling_owed.is_some() {
-            return Err(ApiError::Hardware {
-                message: "cooling restore pending".into(),
-            });
+            return Err(ApiError::hardware("cooling restore pending"));
         }
         if self.guard_tripped {
             return Err(ApiError::GuardTripped);
@@ -725,6 +738,7 @@ impl Hwd {
         // From here LKG is no longer what the hardware holds, so time under
         // the candidate never counts toward LKG's stability.
         self.clear_lkg_window();
+        *writing = true;
         if let Err(failure) = self.write_verified(&changed) {
             return Err(self.recover(failure));
         }
@@ -769,9 +783,7 @@ impl Hwd {
 
         self.store
             .remove(store::LKG_STABLE)
-            .map_err(|e| ApiError::Hardware {
-                message: format!("cannot remove {}: {e}", store::LKG_STABLE),
-            })?;
+            .map_err(|e| ApiError::hardware(format!("cannot remove {}: {e}", store::LKG_STABLE)))?;
         self.save_candidate_marker(&candidate, &candidate, self.candidate_id.as_deref())?;
         self.save_lkg(&candidate)
             .map_err(|e| save_error(store::LKG, e))?;
@@ -1151,18 +1163,16 @@ impl Hwd {
             self.log(EventKind::RevertFailed {
                 message: message.clone(),
             });
-            Err(ApiError::Hardware { message })
+            Err(ApiError::hardware(message))
         };
         let notice = if unreached.is_empty() {
             Ok(())
         } else {
             let names: Vec<String> = unreached.iter().map(ToString::to_string).collect();
-            Err(ApiError::Hardware {
-                message: format!(
-                    "factory reset done for every knob offered in this run; these knobs are not offered and keep their saved values until the computer is restarted: {}; restart the computer to return them to factory",
-                    names.join(", ")
-                ),
-            })
+            Err(ApiError::hardware(format!(
+                "factory reset done for every knob offered in this run; these knobs are not offered and keep their saved values until the computer is restarted: {}; restart the computer to return them to factory",
+                names.join(", ")
+            )))
         };
         both(both(both(both(saved, marked), written), removed), notice)
     }
@@ -1299,9 +1309,7 @@ impl Hwd {
                     CheckError::Refused { knob, rejection } => {
                         ApiError::KnobRejected { knob, rejection }
                     }
-                    CheckError::Hardware(e) => ApiError::Hardware {
-                        message: e.to_string(),
-                    },
+                    CheckError::Hardware(e) => ApiError::hardware(e.to_string()),
                 })?;
         }
         Ok(next)
@@ -1601,9 +1609,7 @@ impl Hwd {
         }
         match fell_back {
             Ok(()) => failure.into_api(),
-            Err(e) => ApiError::Hardware {
-                message: format!("{failure}; {e}"),
-            },
+            Err(e) => ApiError::hardware(format!("{failure}; {e}")),
         }
     }
 
@@ -1670,7 +1676,7 @@ impl Hwd {
         self.log(EventKind::RevertFailed {
             message: message.clone(),
         });
-        ApiError::Hardware { message }
+        ApiError::hardware(message)
     }
 
     /// Second step of [`Hwd::fall_back`], after restoring LKG failed.
@@ -1691,7 +1697,7 @@ impl Hwd {
             if let Err(e) = self.save_lkg(&self.lkg) {
                 message.push_str(&format!("; cannot save {}: {e}", store::LKG));
             }
-            return Err(ApiError::Hardware { message });
+            return Err(ApiError::hardware(message));
         }
 
         self.log_mismatches(&to_factory);
@@ -1707,7 +1713,7 @@ impl Hwd {
         self.log(EventKind::RevertFailed {
             message: message.clone(),
         });
-        Err(ApiError::Hardware { message })
+        Err(ApiError::hardware(message))
     }
 
     /// Records a `ReadbackMismatch` event for every mismatch in `failures`.
@@ -1731,9 +1737,7 @@ impl Hwd {
         self.candidate = None;
         self.store
             .remove(store::CANDIDATE)
-            .map_err(|e| ApiError::Hardware {
-                message: format!("cannot remove {}: {e}", store::CANDIDATE),
-            })
+            .map_err(|e| ApiError::hardware(format!("cannot remove {}: {e}", store::CANDIDATE)))
     }
 
     /// Appends an event. A failure to record it never stops the operation.
@@ -2755,6 +2759,23 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_failed_apply_says_whether_anything_was_written() {
+        let wrote = |error: ApiError| serde_json::to_value(error).unwrap()["wrote"].clone();
+        let (mut h, sim, dir) = ready();
+        // The marker cannot be saved, so nothing is written.
+        let marker = state_dir(&dir).join(store::CANDIDATE);
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("x"), "").unwrap();
+        let refused = h.apply_candidate(&[ch(C3, -5)], Instant::now());
+        assert_eq!(wrote(refused.unwrap_err()), false);
+        fs::remove_dir_all(&marker).unwrap();
+        // Also where putting the kept values back fails as well.
+        sim.set_fail_writes(true);
+        let failed = h.apply_candidate(&[ch(C3, -5)], Instant::now());
+        assert_eq!(wrote(failed.unwrap_err()), true);
+    }
+
+    #[test]
     fn revert_reports_restore_and_marker_errors_together() {
         let (mut h, sim, dir) = ready();
         h.apply_candidate(&[ch(C3, -5)], Instant::now()).unwrap();
@@ -3022,7 +3043,7 @@ mod tests {
 
     fn hardware_message(result: Result<(), ApiError>) -> String {
         match result {
-            Err(ApiError::Hardware { message }) => message,
+            Err(ApiError::Hardware { message, .. }) => message,
             other => panic!("expected a hardware error, got {other:?}"),
         }
     }

@@ -441,7 +441,7 @@ fn a_kept_point_hidden_as_out_of_range_is_named_by_the_factory_reset() {
         "{kinds:?}"
     );
     let first = h.factory_reset();
-    let Err(ApiError::Hardware { message }) = first else {
+    let Err(ApiError::Hardware { message, .. }) = first else {
         panic!("expected an error naming the point: {first:?}");
     };
     assert!(message.contains(POINT), "{message}");
@@ -1040,7 +1040,7 @@ fn an_unreadable_fan_curve_on_a_revert_is_reported_and_keeps_the_saved_file() {
     let mut h = trying_the_cpu(&board, &cpu);
     board.break_the_curve();
     let result = h.revert_to_lkg(RevertReason::Requested);
-    let Err(ApiError::Hardware { message }) = result else {
+    let Err(ApiError::Hardware { message, .. }) = result else {
         panic!("expected a hardware error: {result:?}");
     };
     assert!(message.contains("saved values not written: "), "{message}");

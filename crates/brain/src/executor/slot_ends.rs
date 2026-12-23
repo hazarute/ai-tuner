@@ -227,8 +227,9 @@ impl Executor {
     }
 
     /// Whether the daemon logged after event `mark` that it took a candidate
-    /// back over a write. A hardware error without that is a refusal before
-    /// anything was written; a log that cannot be read says nothing.
+    /// back over a write, for a daemon whose answer does not say so. A hardware
+    /// error without that is a refusal before anything was written; a log that
+    /// cannot be read says nothing.
     pub(super) async fn took_back_a_write(&mut self, mark: u64) -> bool {
         match self.hwd.events_since(mark).await {
             Ok(events) => events.iter().any(|e| {

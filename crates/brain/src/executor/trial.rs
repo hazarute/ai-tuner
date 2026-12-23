@@ -1269,6 +1269,9 @@ impl Executor {
                 // What kept its values off the hardware is over.
                 trial.not_run.why = None;
                 trial.not_run.held = false;
+                if !trial.limit_trial {
+                    trial.broken_attempts = 0;
+                }
                 if let Some(session) = &mut self.session {
                     session.rejected_only_consults = 0;
                     session.trial = Some(trial.clone());
@@ -1286,9 +1289,10 @@ impl Executor {
         eprintln!("brain: the candidate was not applied: {error}");
         // Only a limit trial of the slot has a mark to look from.
         let write_failed = match (&error, logged) {
-            (HwdError::Api(ApiError::Hardware { .. }), Some(mark)) => {
-                self.took_back_a_write(mark).await
-            }
+            (HwdError::Api(ApiError::Hardware { wrote, .. }), Some(mark)) => match wrote {
+                Some(wrote) => *wrote,
+                None => self.took_back_a_write(mark).await,
+            },
             _ => false,
         };
         // Move the reservation into cleanup even if the daemon rejected the
@@ -1299,6 +1303,9 @@ impl Executor {
             && let Some(session) = &mut self.session
         {
             session.end_attempts();
+        }
+        if matches!(error, HwdError::Unavailable(_)) {
+            self.count_unanswered();
         }
         if let Some(blocked) = self.unusable_daemon(&error) {
             return Err(blocked);
@@ -1335,6 +1342,26 @@ impl Executor {
                 NotApplied::Settled
             }
         })
+    }
+
+    /// The daemon gave an identity for the attempt and then no answer to the
+    /// apply. That may pass; an answer that is lost each time would have the
+    /// attempt repeated without end, so it counts as one that could not be
+    /// carried out.
+    fn count_unanswered(&mut self) {
+        if !self.real_hardware {
+            return;
+        }
+        if !self.running_limit_trial() {
+            let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
+                return;
+            };
+            trial.broken_attempts = trial.broken_attempts.saturating_add(1);
+            if trial.broken_attempts < MAX_BROKEN_TRIALS {
+                return;
+            }
+        }
+        self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NoAnswer);
     }
 
     /// What to wait for where `error` says that the daemon takes no candidate
