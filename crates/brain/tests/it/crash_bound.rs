@@ -159,6 +159,7 @@ async fn crashes_in_a_day(row: Row) -> u32 {
     let end_ms = START_MS + 24 * 3_600_000;
     while env.clock.now_unix_ms() < end_ms && crashed.load(Ordering::SeqCst) < 20 {
         let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+        bench.set_boot(&format!("boot-{}", crashed.load(Ordering::SeqCst)));
         bench.on_fault(Box::new(|_, _, cpu| {
             (cpu.value_of(REAL_PPT) > 90).then_some(RunFault::Crash)
         }));

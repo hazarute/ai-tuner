@@ -161,8 +161,11 @@ fn time_on(run: &ReferenceRun, events: &[Event], newest_seq: u64, now: u64) -> T
         match event.kind {
             EventKind::CandidateApplied { .. } => on = TimeOn::Unknown,
             // A time before the apply or after now is that of a clock that
-            // was set.
-            EventKind::CandidateReverted { .. } => {
+            // was set. A crash is looked at here only where it was that of
+            // the daemon alone, which puts back what is kept as it starts.
+            EventKind::CandidateReverted { .. }
+            | EventKind::CandidatePromoted { .. }
+            | EventKind::CandidateCrashed { .. } => {
                 let sound = (run.applied_ms..=now).contains(&event.at_unix_ms);
                 return match sound {
                     true => TimeOn::Until(event.at_unix_ms),
@@ -492,6 +495,16 @@ impl Executor {
             .is_some_and(|s| s.speed.reference_run.is_some())
     }
 
+    /// Whether the open reference was applied in this boot, as far as both can
+    /// be told: the computer has not crashed since then.
+    pub(super) fn reference_is_of_this_boot(&self) -> bool {
+        let run = self.session.as_ref();
+        let run = run.and_then(|s| s.speed.reference_run.as_ref());
+        run.is_some_and(|run| {
+            run.applied_boot.is_some() && run.applied_boot == self.bench.boot_id()
+        })
+    }
+
     /// The reference to compare a trial over `knobs` with, if one is valid.
     /// One measured just now serves the attempt that follows it; a test the
     /// user asks for takes no other.
@@ -666,6 +679,7 @@ impl Executor {
             over: false,
             slept: false,
             unread: false,
+            killed: false,
         };
         if let Some(session) = &mut self.session {
             session.end_attempts();
@@ -778,13 +792,15 @@ impl Executor {
             return Some(NotApplied::Blocked(blocked));
         }
         let closed = self.closed_reference.take();
+        // Counted with the event already.
+        let killed = closed.as_ref().is_some_and(|run| run.killed);
         let failed = closed.as_ref().is_some_and(|run| run.failed);
         let sound = |run: &ReferenceRun| !run.failed && !run.unread && !run.slept;
         if closed.as_ref().is_some_and(sound) && self.keep_half_reference(knobs) {
             self.note_run_kept(true);
         }
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
-        if failed || stopped {
+        if killed || failed || stopped {
             return None;
         }
         let end = match end {
@@ -826,14 +842,32 @@ impl Executor {
                 self.note_return(self.measuring_needs());
             }
             ReferenceEnd::NotApplied(waits) => return Some(waits),
-            ReferenceEnd::Broken(why) => {
-                self.take_out_of_slot();
-                if self.running_limit_trial() {
-                    self.break_trial(ConsultReason::ErrorEvent, why);
-                }
-            }
+            ReferenceEnd::Broken(why) => self.break_for_reference(why),
         }
         None
+    }
+
+    /// The limit trial that waits for a reference could not be given one: an
+    /// attempt of it that could not be carried out.
+    fn break_for_reference(&mut self, why: NotRunReason) {
+        self.take_out_of_slot();
+        if self.running_limit_trial() {
+            self.break_trial(ConsultReason::ErrorEvent, why);
+        }
+    }
+
+    /// Closes the mark of the reference, which is off the hardware. One that
+    /// the daemon died under may be what kills it, so that counts, whoever is
+    /// there to see it.
+    pub(super) fn end_reference(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let run = session.speed.reference_run.take();
+        if run.as_ref().is_some_and(|run| run.killed && !run.failed) {
+            self.break_for_reference(NotRunReason::TakenBack);
+        }
+        self.closed_reference = run;
     }
 
     /// Reads the log of hardware errors for a measurement of the reference
@@ -879,11 +913,20 @@ impl Executor {
             .into_iter()
             .partition(|e| e.at_unix_ms < run.applied_ms);
         later.retain(|e| end.is_none_or(|end| e.at_unix_ms <= end));
+        // Those of the kept values go first: the mark can only be moved past
+        // all of them. Where that fails every error stays for the next look.
+        if end.is_some() && !earlier.is_empty() {
+            if !self.take_up_errors(since, &earlier, None).await {
+                return;
+            }
+            if let Some(session) = &mut self.session {
+                add_reason(&mut session.pending_reasons, ConsultReason::ErrorEvent);
+            }
+        }
         if !later.is_empty() {
             self.note_factory_failure(hardware_failure(&later), ConsultReason::ErrorEvent);
         }
         if let Some(end) = end
-            && earlier.is_empty()
             && let Some(session) = &mut self.session
         {
             session.last_check_ms = since.max(end.saturating_add(1));
@@ -894,6 +937,7 @@ impl Executor {
     /// yet to be closed. `true` where that is all there is to it: the
     /// candidate was no trial, and the model is not to take it for one.
     pub(super) fn take_reference_event(&mut self, event: &Event) -> bool {
+        let same_boot = self.reference_is_of_this_boot();
         let Some(run) = self
             .session
             .as_mut()
@@ -911,6 +955,12 @@ impl Executor {
             return false;
         }
         match &event.kind {
+            // The daemon was killed, not the computer: nothing failed.
+            EventKind::CandidateCrashed { .. } if same_boot => {
+                run.over = true;
+                run.killed = true;
+                true
+            }
             EventKind::CandidateCrashed { .. } => {
                 run.over = true;
                 self.note_factory_failure(TrialOutcome::Crashed, ConsultReason::Crash);
@@ -925,6 +975,12 @@ impl Executor {
             EventKind::CandidateDiscardedOnShutdown => {
                 run.over = true;
                 true
+            }
+            // Kept by hand: what that means for what is kept is still to be
+            // made of the event.
+            EventKind::CandidatePromoted { .. } => {
+                run.over = true;
+                false
             }
             // A write that did not take: the attempt counts as a broken one,
             // and that says when the model is told.
@@ -1010,6 +1066,12 @@ mod tests {
     #[test]
     fn the_time_of_the_reference_is_told_by_its_own_events_alone() {
         use EventKind::{CandidateDiscardedOnShutdown, CandidateReverted};
+        let promoted = || EventKind::CandidatePromoted {
+            values: BTreeMap::new(),
+        };
+        let killed = || EventKind::CandidateCrashed {
+            values: BTreeMap::new(),
+        };
         let applied = || EventKind::CandidateApplied {
             values: BTreeMap::new(),
         };
@@ -1025,6 +1087,7 @@ mod tests {
             over: false,
             slept: false,
             unread: false,
+            killed: false,
         };
         let cases = [
             (vec![], 5, TimeOn::Never),
@@ -1034,6 +1097,9 @@ mod tests {
                 7,
                 TimeOn::Until(200),
             ),
+            // Kept by hand, or the daemon was killed under it.
+            (vec![(7, 200, promoted())], 7, TimeOn::Until(200)),
+            (vec![(7, 200, killed())], 7, TimeOn::Until(200)),
             // One that was taken back earlier.
             (
                 vec![(4, 100, applied()), (5, 150, reverted())],

@@ -657,6 +657,9 @@ pub struct ReferenceRun {
     /// The log of hardware errors could not be read for it.
     #[serde(default)]
     pub unread: bool,
+    /// The daemon was killed under it, and not the computer.
+    #[serde(default)]
+    pub killed: bool,
 }
 
 /// Why limit trials are stopped although no value of theirs failed.
@@ -1945,6 +1948,7 @@ mod tests {
                     over: true,
                     slept: true,
                     unread: true,
+                    killed: false,
                 }),
                 factory_failures: vec![TrialOutcome::Crashed, TrialOutcome::Mce],
                 stop: Some(SpeedStop::FactoryFailure),

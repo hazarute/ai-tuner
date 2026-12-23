@@ -68,13 +68,15 @@ impl Executor {
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
         // After a crash the candidate was not on the hardware of this boot,
-        // and the daemon's event says what there is to say.
-        let rebooted = events.iter().any(|e| {
-            matches!(
-                e.kind,
-                EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
-            )
-        });
+        // and the daemon's event says what there is to say. A daemon that was
+        // killed alone logs the same.
+        let rebooted = !self.reference_is_of_this_boot()
+            && events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
+                )
+            });
         let candidate_id = session
             .trial
             .as_ref()
@@ -95,8 +97,8 @@ impl Executor {
             return Reconciled::Blocked(blocked);
         }
         self.carry_progress_over(&status, lost_log);
-        if reference && let Some(session) = &mut self.session {
-            self.closed_reference = session.speed.reference_run.take();
+        if reference {
+            self.end_reference();
         }
         // With no candidate on the hardware every attempt is over, and the
         // status was read before the events.

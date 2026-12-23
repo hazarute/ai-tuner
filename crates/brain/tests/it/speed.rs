@@ -1002,6 +1002,145 @@ async fn an_error_after_a_restart_of_the_daemon_is_the_kept_values() {
     assert_eq!(scene.lkg(&core).await, -4);
 }
 
+/// Only the daemon is killed, and starts again in the same boot.
+async fn daemon_killed(mut scene: Scene) -> Scene {
+    let opts = RealHwdOptions::default();
+    scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
+    scene.bench.set_cpu(scene.hwd.cpu.clone());
+    scene.client.date_events().await;
+    scene
+}
+
+#[tokio::test]
+async fn a_daemon_killed_alone_during_the_reference_is_no_crash_of_the_computer() {
+    let core = co(3);
+    for (during, after) in [(false, false), (true, false), (false, true)] {
+        let case = format!("error during it {during}, after it {after}");
+        let mut scene = silent_at_factory(&core).await;
+        // As often as limit trials would be stopped over crashes.
+        for _ in 0..2 {
+            scene = daemon_killed(scene).await;
+            vanish_at(&scene, |ppt| ppt == FACTORY);
+            scene.away();
+            run_until_crash(scene.spawn()).await;
+            assert_eq!(counted_failures(&scene), [], "{case}");
+        }
+        if during {
+            log_mce(&scene);
+            scene.env.clock.advance(std::time::Duration::from_secs(60));
+        }
+        let scene = daemon_killed(scene).await;
+        hours_pass(&scene);
+        if after {
+            log_mce(&scene);
+            hours_pass(&scene);
+        }
+        errors_taken_up(&scene).await;
+        let counted: &[TrialOutcome] = if during { &[TrialOutcome::Mce] } else { &[] };
+        assert_eq!(counted_failures(&scene), counted, "{case}");
+        let kept: &[TrialOutcome] = if after { &[TrialOutcome::Mce] } else { &[] };
+        assert_eq!(scene.outcomes(&core, -5), kept, "{case}");
+        assert_eq!(
+            scene.lkg(&core).await,
+            if after { -4 } else { -5 },
+            "{case}"
+        );
+        let crash = [ConsultReason::Crash];
+        assert!(!reasons(&scene).iter().any(|r| r == &crash), "{case}");
+        assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_that_is_killed_in_each_reference_is_not_given_it_for_ever() {
+    let mut scene = silent_at_factory(&co(3)).await;
+    for kills in 1..=3 {
+        scene = daemon_killed(scene).await;
+        assert_eq!(scene.applies(), kills);
+        if kills < 3 {
+            vanish_at(&scene, |ppt| ppt == FACTORY);
+            scene.away();
+            run_until_crash(scene.spawn()).await;
+        }
+    }
+    let h = scene.spawn();
+    pass_time(&h, 12 * HOUR).await;
+    // Like any attempt that could not be carried out: held until the user has
+    // been back.
+    assert_eq!(scene.applies(), 3);
+    let waits = scene.waiting().unwrap();
+    assert_eq!(waits.not_run.why, Some(NotRunReason::TakenBack));
+    assert_eq!(counted_failures(&scene), []);
+    scene.back();
+    pass_time(&h, HOUR).await;
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_crash_during_the_reference_counts_where_the_boot_cannot_be_told() {
+    let scene = silent_at_factory(&co(3)).await;
+    let scene = daemon_killed(scene).await;
+    scene.bench.forget_boot();
+    errors_taken_up(&scene).await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
+}
+
+#[tokio::test]
+async fn errors_before_and_during_the_reference_are_told_apart() {
+    let (before, during) = (co(2), co(3));
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(&before, -5), (&during, -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    // Logged too late for the look before the apply.
+    let mut session = scene.env.session();
+    let applied_ms = session.speed.reference_run.as_ref().unwrap().applied_ms;
+    session.last_check_ms = applied_ms - 10;
+    scene.save(&session);
+    scene.bench.push_error(KernelError {
+        at_unix_ms: applied_ms - 1,
+        ..mce(Some(2))
+    });
+    log_mce(&scene);
+    scene.env.clock.advance(std::time::Duration::from_secs(60));
+    taken_back(&scene).await;
+    errors_taken_up(&scene).await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Mce]);
+    assert_eq!(scene.outcomes(&before, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&before).await, -4);
+    assert_eq!(scene.outcomes(&during, -5), []);
+    assert_eq!(scene.lkg(&during).await, -5);
+}
+
+#[tokio::test]
+async fn a_reference_kept_by_hand_is_over_and_a_changed_limit_like_any_other() {
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(REAL_PPT, 45)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    let now = std::time::Instant::now();
+    scene.hwd.hwd.lock().await.promote_candidate(now).unwrap();
+    scene.client.date_events().await;
+    scene.client.inject_event(crate::limit_slot_ends::trip());
+    hours_pass(&scene);
+    log_mce(&scene);
+    hours_pass(&scene);
+    errors_taken_up(&scene).await;
+    assert_eq!(counted_failures(&scene), []);
+    assert_eq!(scene.lkg(REAL_PPT).await, FACTORY);
+    assert!(scene.env.session().co_recheck);
+}
+
 /// The calls that a daemon out of reach does not answer.
 const CALLS: [&str; 7] = [
     "status",
