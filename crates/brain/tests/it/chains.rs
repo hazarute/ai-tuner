@@ -895,8 +895,20 @@ async fn a_core_that_comes_back_unannounced_is_seen_within_five_minutes() {
             first.lock().unwrap().get_or_insert(now);
         };
         scene.client.on_call("apply_candidate", Box::new(apply));
+        // A wait passes at once here, so what counts is how far apart the
+        // readings of the list are.
+        let clock = scene.env.clock.clone();
+        let gaps = Arc::new(Mutex::new((clock.now_unix_ms(), 0)));
+        let seen = gaps.clone();
+        let read = move || {
+            let (now, mut seen) = (clock.now_unix_ms(), seen.lock().unwrap());
+            *seen = (now, seen.1.max(now - seen.0));
+        };
+        scene.client.on_call("knobs", Box::new(read));
         let h = scene.spawn();
         pass_time(&h, 6 * HOUR + HOUR / 4).await;
+        let longest = gaps.lock().unwrap().1;
+        assert!(longest <= 5 * 60_000, "waits {waits}: {longest} ms");
         let back = scene.env.clock.now_unix_ms();
         scene.client.show_hidden_knob();
         pass_time(&h, HOUR).await;
