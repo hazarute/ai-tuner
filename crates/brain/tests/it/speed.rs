@@ -1122,6 +1122,34 @@ async fn errors_that_could_not_be_read_behind_the_reference_are_not_lost() {
 }
 
 #[tokio::test]
+async fn an_error_just_before_the_reference_is_the_kept_values() {
+    let core = co(3);
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    // Logged between the last look at the log and the apply.
+    let (bench, clock) = (scene.bench.clone(), scene.env.clock.clone());
+    let once = AtomicBool::new(false);
+    let log = Box::new(move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            bench.push_error(KernelError {
+                at_unix_ms: clock.now_unix_ms(),
+                ..mce(Some(3))
+            });
+            clock.advance(std::time::Duration::from_millis(1));
+        }
+    });
+    scene.client.on_call("reserve_candidate", log);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), []);
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+#[tokio::test]
 async fn an_older_candidate_does_not_hide_the_crash_of_the_reference() {
     let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
     keep_real_step(&scene.hwd, &[(REAL_PPT, 45)]).await;
