@@ -49,7 +49,7 @@ impl Executor {
         self.deferred_missing.clear();
         self.slot_missing.clear();
         self.trial_missing.clear();
-        self.slot_held = false;
+        self.release_slot();
         // What was set aside was pending like the trial the stop ends.
         let held = self
             .session
@@ -82,7 +82,7 @@ impl Executor {
         self.deferred_missing.clear();
         self.slot_missing.clear();
         self.trial_missing.clear();
-        self.slot_held = false;
+        self.release_slot();
         self.use_meter.forget();
         let previous = self.session.take();
         // Unreadable knobs leave the plan to be checked by the reconciliation.

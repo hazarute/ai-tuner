@@ -231,7 +231,7 @@ impl Executor {
     /// error without that is a refusal before anything was written; a log that
     /// cannot be read says nothing.
     pub(super) async fn took_back_a_write(&mut self, mark: u64) -> bool {
-        match self.hwd.events_since(mark).await {
+        match self.heard_since(mark).await {
             Ok(events) => events.iter().any(|e| {
                 matches!(
                     e.kind,

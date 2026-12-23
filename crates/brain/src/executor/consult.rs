@@ -509,6 +509,7 @@ impl Executor {
                 max_slowdown_pct: decision.max_slowdown_pct,
                 retests_co: false,
                 broken_attempts: 0,
+                daemon_deaths: 0,
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),

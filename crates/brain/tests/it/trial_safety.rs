@@ -337,7 +337,9 @@ async fn stored_values_are_blamed_after(trigger: EventKind) {
     let client = self::client(&hwd);
     client.hide_co_knobs(true);
     client.inject_event(unclean());
-    let h = env.spawn(client, self::bench(&hwd, &env));
+    let bench = self::bench(&hwd, &env);
+    bench.set_boot("boot-1");
+    let h = env.spawn(client, bench);
     wait_for(|| !env.session().co_recheck).await;
     h.close().await;
     assert!(crashed_at(&env, -10), "{:?}", env.trials());
@@ -2004,7 +2006,9 @@ async fn a_step_back_of_an_absent_core_does_not_hold_up_the_retest() {
     // An unclean boot blames the stored value of the absent core.
     let second = without_core_0(&hwd);
     second.inject_event(unclean());
-    let h = env.spawn(second, bench(&hwd, &env));
+    let crashed = bench(&hwd, &env);
+    crashed.set_boot("boot-1");
+    let h = env.spawn(second, crashed);
     wait_for(owed_core_0).await;
     h.close().await;
 

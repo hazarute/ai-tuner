@@ -402,6 +402,7 @@ fn session_with_trial(last_event_seq: u64) -> Session {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
+            daemon_deaths: 0,
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),

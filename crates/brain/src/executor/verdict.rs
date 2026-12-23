@@ -10,6 +10,7 @@ use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, R
 use super::consult::finish;
 use super::progress::casts_doubt;
 use super::recheck::note_kept_co;
+use super::reconcile::is_crash;
 use super::slot_ends::ends_attempt;
 use super::trial::Attempt;
 use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
@@ -84,9 +85,7 @@ impl Executor {
         // The status first: the events behind what it shows are logged then.
         let looked = match self.hwd.status().await {
             Ok(status) => {
-                let events = self
-                    .hwd
-                    .events_since(since.unwrap_or(status.last_event_seq));
+                let events = self.heard_since(since.unwrap_or(status.last_event_seq));
                 events.await.map(|events| (status, events))
             }
             Err(e) => Err(e),
@@ -177,6 +176,8 @@ impl Executor {
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
                 // and nobody is asked.
+            } else if self.daemon_died_under(trial.candidate_id.as_deref(), &events, &status) {
+                self.repeat_after_death();
             } else {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
                 // A daemon that keeps taking the candidate back would have
@@ -232,7 +233,7 @@ impl Executor {
             return Some(false);
         }
         let since = self.session.as_ref()?.last_event_seq?;
-        let events = match self.hwd.events_since(since).await {
+        let events = match self.heard_since(since).await {
             Ok(events) => events,
             Err(e) => {
                 eprintln!("brain: {e}");
@@ -267,12 +268,7 @@ impl Executor {
         for event in events {
             self.take_event(event, knobs, Some(trial), false);
         }
-        let crashed = events.iter().any(|e| {
-            matches!(
-                e.kind,
-                EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
-            )
-        });
+        let crashed = events.iter().any(is_crash);
         let Some(session) = &mut self.session else {
             return false;
         };

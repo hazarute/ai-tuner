@@ -1007,6 +1007,7 @@ async fn daemon_killed(mut scene: Scene) -> Scene {
     let opts = RealHwdOptions::default();
     scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), opts).await;
     scene.bench.set_cpu(scene.hwd.cpu.clone());
+    scene.bench.set_boot("boot-0");
     scene.client.date_events().await;
     scene
 }

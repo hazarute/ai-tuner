@@ -162,11 +162,8 @@ fn time_on(run: &ReferenceRun, events: &[Event], newest_seq: u64, now: u64) -> T
         match event.kind {
             EventKind::CandidateApplied { .. } => on = TimeOn::Unknown,
             // A time before the apply or after now is that of a clock that
-            // was set. A crash is looked at here only where it was that of
-            // the daemon alone, which puts back what is kept as it starts.
-            EventKind::CandidateReverted { .. }
-            | EventKind::CandidatePromoted { .. }
-            | EventKind::CandidateCrashed { .. } => {
+            // was set.
+            EventKind::CandidateReverted { .. } | EventKind::CandidatePromoted { .. } => {
                 let sound = (run.applied_ms..=now).contains(&event.at_unix_ms);
                 return match sound {
                     true => TimeOn::Until(event.at_unix_ms),
@@ -494,16 +491,6 @@ impl Executor {
         self.session
             .as_ref()
             .is_some_and(|s| s.speed.reference_run.is_some())
-    }
-
-    /// Whether the open reference was applied in this boot, as far as both can
-    /// be told: the computer has not crashed since then.
-    pub(super) fn reference_is_of_this_boot(&self) -> bool {
-        let run = self.session.as_ref();
-        let run = run.and_then(|s| s.speed.reference_run.as_ref());
-        run.is_some_and(|run| {
-            run.applied_boot.is_some() && run.applied_boot == self.bench.boot_id()
-        })
     }
 
     /// The reference to compare a trial over `knobs` with, if one is valid.
@@ -946,7 +933,7 @@ impl Executor {
     /// yet to be closed. `true` where that is all there is to it: the
     /// candidate was no trial, and the model is not to take it for one.
     pub(super) fn take_reference_event(&mut self, event: &Event) -> bool {
-        let same_boot = self.reference_is_of_this_boot();
+        let same_boot = self.heard_in_this_boot();
         let Some(run) = self
             .session
             .as_mut()
@@ -964,12 +951,6 @@ impl Executor {
             return false;
         }
         match &event.kind {
-            // The daemon was killed, not the computer: nothing failed.
-            EventKind::CandidateCrashed { .. } if same_boot => {
-                run.over = true;
-                run.killed = true;
-                true
-            }
             EventKind::CandidateCrashed { .. } => {
                 run.over = true;
                 self.note_factory_failure(TrialOutcome::Crashed, ConsultReason::Crash);
@@ -979,6 +960,8 @@ impl Executor {
             EventKind::CandidateReverted { reason } => {
                 run.over = true;
                 run.slept = *reason == RevertReason::Sleep;
+                // The daemon ended, not the computer: nothing failed.
+                run.killed = same_boot && *reason == RevertReason::Shutdown;
                 true
             }
             EventKind::CandidateDiscardedOnShutdown => {
@@ -1078,9 +1061,6 @@ mod tests {
         let promoted = || EventKind::CandidatePromoted {
             values: BTreeMap::new(),
         };
-        let killed = || EventKind::CandidateCrashed {
-            values: BTreeMap::new(),
-        };
         let applied = || EventKind::CandidateApplied {
             values: BTreeMap::new(),
         };
@@ -1106,9 +1086,8 @@ mod tests {
                 7,
                 TimeOn::Until(200),
             ),
-            // Kept by hand, or the daemon was killed under it.
+            // Kept by hand.
             (vec![(7, 200, promoted())], 7, TimeOn::Until(200)),
-            (vec![(7, 200, killed())], 7, TimeOn::Until(200)),
             // One that was taken back earlier.
             (
                 vec![(4, 100, applied()), (5, 150, reverted())],

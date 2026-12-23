@@ -19,7 +19,7 @@ use aituner_hw_api::{HwError, HwModule};
 use aituner_hwd::config::HwdConfig;
 use aituner_hwd::core::Hwd;
 use aituner_hwd::server::{Shared, bind, run_watchdog, serve};
-use aituner_platform::{KernelError, NoKernelLog, PlatformError};
+use aituner_platform::{BootScan, KernelError, KernelLog, PlatformError};
 use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
 use tokio::task::JoinHandle;
 
@@ -160,6 +160,8 @@ struct RealCpuState {
     hide_knob: Option<String>,
     fail_writes: bool,
     fail_next_write: bool,
+    /// How often the computer has started again.
+    boots: u32,
 }
 
 fn lock_state<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -243,6 +245,7 @@ impl RealCpu {
             hide_boost: false,
             hide_knob: None,
             fail_writes: false,
+            boots: 0,
             fail_next_write: false,
         }));
         (Self(Arc::clone(&inner)), RealCpuHandle(inner))
@@ -342,6 +345,26 @@ pub struct RealHwdOptions {
     pub hide_knob: Option<String>,
     /// A fan curve point next to the CPU.
     pub cooling: Option<Cooling>,
+    /// The boot as this daemon can tell it. `None` is also the daemon of the
+    /// previous version: each start that follows no shutdown is a crash to it.
+    pub boot: Option<String>,
+}
+
+/// The kernel's log as a daemon of this boot sees it, without errors.
+struct BootLog(Option<String>);
+
+impl KernelLog for BootLog {
+    fn scan_previous_boot(&self) -> Result<Option<BootScan>, PlatformError> {
+        Ok(None)
+    }
+
+    fn errors_since(&self, _since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        self.0.clone()
+    }
 }
 
 impl Default for RealHwdOptions {
@@ -355,6 +378,7 @@ impl Default for RealHwdOptions {
             hide_boost: false,
             hide_knob: None,
             cooling: None,
+            boot: None,
         }
     }
 }
@@ -385,7 +409,8 @@ pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
     if let Some(cooling) = opts.cooling {
         modules.push(Box::new(cooling));
     }
-    let hwd = Hwd::start(&cfg, modules, &NoKernelLog, Instant::now()).expect("real hwd starts");
+    let log = BootLog(opts.boot);
+    let hwd = Hwd::start(&cfg, modules, &log, Instant::now()).expect("real hwd starts");
     let hwd: Shared = Arc::new(tokio::sync::Mutex::new(hwd));
     let listener = bind(&cfg.socket_path, cfg.socket_mode).expect("socket binds");
 
@@ -406,8 +431,9 @@ pub async fn start_real_hwd(dir: &Path, opts: RealHwdOptions) -> RealHwd {
 }
 
 /// Stops `old` abruptly and starts a new daemon on the same state directory,
-/// as after a crash reboot.
+/// as after a crash reboot: a [`RealBench`] on its CPU is in the next boot.
 pub async fn restart_real_hwd(old: RealHwd, dir: &Path, opts: RealHwdOptions) -> RealHwd {
+    let boots = lock_state(&old.cpu.0).boots + 1;
     for task in &old.tasks {
         task.abort();
     }
@@ -427,7 +453,9 @@ pub async fn restart_real_hwd(old: RealHwd, dir: &Path, opts: RealHwdOptions) ->
         .await
         .expect("the old core is released");
     drop(old.hwd);
-    start_real_hwd(dir, opts).await
+    let new = start_real_hwd(dir, opts).await;
+    lock_state(&new.cpu.0).boots = boots;
+    new
 }
 
 /// Speed percentage as a function of PPT (watts):
@@ -476,6 +504,14 @@ type RunHook = Box<dyn FnMut(usize, &BenchRun) + Send>;
 type LogHook = Box<dyn FnMut(&RealCpuHandle) -> bool + Send>;
 type WindowHook = Box<dyn FnMut(&RealCpuHandle, &mut WindowSummary) + Send>;
 
+/// What a [`RealBench`] says of the boot.
+enum Boot {
+    /// That of its CPU, which starts again with [`restart_real_hwd`].
+    OfTheCpu,
+    Known(String),
+    Unknown,
+}
+
 struct RealBenchState {
     cpu: RealCpuHandle,
     clock: Option<Arc<ManualClock>>,
@@ -486,7 +522,7 @@ struct RealBenchState {
     run_hook: Option<RunHook>,
     log_hook: Option<LogHook>,
     window_hook: Option<WindowHook>,
-    boot: Option<String>,
+    boot: Boot,
     clock_mhz: Option<f64>,
 }
 
@@ -507,7 +543,7 @@ impl RealBench {
             run_hook: None,
             log_hook: None,
             window_hook: None,
-            boot: Some("boot-0".into()),
+            boot: Boot::OfTheCpu,
             clock_mhz: None,
         })))
     }
@@ -517,12 +553,12 @@ impl RealBench {
     }
 
     pub fn set_boot(&self, id: &str) {
-        lock_state(&self.0).boot = Some(id.into());
+        lock_state(&self.0).boot = Boot::Known(id.into());
     }
 
     /// The boot cannot be told any more.
     pub fn forget_boot(&self) {
-        lock_state(&self.0).boot = None;
+        lock_state(&self.0).boot = Boot::Unknown;
     }
 
     pub fn set_clock_mhz(&self, mhz: Option<f64>) {
@@ -707,6 +743,11 @@ impl TestBench for RealBench {
     }
 
     fn boot_id(&self) -> Option<String> {
-        lock_state(&self.0).boot.clone()
+        let st = lock_state(&self.0);
+        match &st.boot {
+            Boot::OfTheCpu => Some(format!("boot-{}", lock_state(&st.cpu.0).boots)),
+            Boot::Known(id) => Some(id.clone()),
+            Boot::Unknown => None,
+        }
     }
 }

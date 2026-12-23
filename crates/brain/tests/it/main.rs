@@ -11,6 +11,7 @@ mod e2e;
 mod executor;
 mod hwd_client;
 mod idle_gate;
+mod killed;
 mod limit_blame;
 mod limit_not_run;
 mod limit_slot;

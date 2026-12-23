@@ -759,6 +759,7 @@ async fn a_crash_of_a_limit_trial_gives_the_questions_back() {
     scene.client.inject_event(EventKind::CandidateCrashed {
         values: Default::default(),
     });
+    scene.bench.set_boot("boot-1");
     scene.back();
     let h = scene.spawn();
     assert_judged(&scene, TrialOutcome::Crashed).await;

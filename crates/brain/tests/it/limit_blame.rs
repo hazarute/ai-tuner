@@ -299,6 +299,7 @@ pub(crate) fn make_trial_session(
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        daemon_deaths: 0,
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
@@ -887,6 +888,8 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
         ))
         .unwrap();
     let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    // The one the saved reference is of, so that the trial runs at once.
+    bench.set_boot("boot-0");
     bench.fault_at(0, RunFault::Crash);
     let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
     assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
@@ -913,6 +916,7 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     s.limit_crash_streak = env.session().limit_crash_streak;
     env.store().save_session(&s).unwrap();
     let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
+    bench.set_boot("boot-0");
     bench.fault_at(0, RunFault::Crash);
     let h = env.spawn(Arc::new(SocketHwdClient::new(&hwd.socket)), bench);
     assert_eq!(run_until_crash(h).await, ExecOutcome::MachineCrashed);
@@ -1776,6 +1780,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        daemon_deaths: 0,
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),
@@ -1860,6 +1865,7 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
         max_slowdown_pct: None,
         retests_co: false,
         broken_attempts: 0,
+        daemon_deaths: 0,
         not_run: Default::default(),
         progress: Default::default(),
         returns: Default::default(),

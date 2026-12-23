@@ -178,6 +178,16 @@ pub struct Session {
     /// computer went down under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_in: Option<String>,
+    /// The boot in which the daemon's log was last taken up, to
+    /// `last_event_seq`: what it logged since is of the same boot if that is
+    /// still the present one. Unlike `running_in` it stays when the brain ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_in: Option<String>,
+    /// The limit trial in the slot took the daemon down again and again: none
+    /// is tried until the user has been seen or asks for the test, also by a
+    /// brain that starts anew.
+    #[serde(default)]
+    pub slot_held: bool,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -344,6 +354,8 @@ impl Session {
             last_event_seq: None,
             unclean_start_id: None,
             running_in: None,
+            heard_in: None,
+            slot_held: false,
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -774,6 +786,10 @@ pub struct PendingTrial {
     /// are its own: no other trial's verdict says anything about them.
     #[serde(default)]
     pub broken_attempts: u32,
+    /// How many attempts of this trial, if it is no limit trial, ended with
+    /// the daemon while the computer went on.
+    #[serde(default)]
+    pub daemon_deaths: u32,
     /// What kept this limit trial from being run, and what follows from it.
     #[serde(default)]
     pub not_run: NotRun,
@@ -1899,6 +1915,8 @@ mod tests {
             last_event_seq: Some(7),
             unclean_start_id: Some("start".into()),
             running_in: Some("boot-1".into()),
+            heard_in: Some("boot-1".into()),
+            slot_held: true,
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
             last_check_ms: DEC_8_NOON,
@@ -1935,6 +1953,7 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
+                daemon_deaths: 0,
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
@@ -1961,6 +1980,7 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
+                daemon_deaths: 0,
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
@@ -3362,6 +3382,8 @@ mod tests {
             "returns_asked",
             "unclean_start_id",
             "running_in",
+            "heard_in",
+            "slot_held",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3377,6 +3399,8 @@ mod tests {
         assert!(!old.returns_asked);
         assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.running_in, None);
+        assert_eq!(old.heard_in, None);
+        assert!(!old.slot_held);
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {

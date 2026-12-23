@@ -15,7 +15,7 @@ use crate::support::{REAL_PPT, REAL_TDC, RealHwd, RealHwdOptions, RunFault, rest
 use crate::usage::{FakeUse, Reading};
 
 /// Every phase is done and the user is away; `kept` is what the cores hold.
-async fn monitoring(kept: &[(u8, i32)], edit: impl FnOnce(&mut Session)) -> Scene {
+pub(crate) async fn monitoring(kept: &[(u8, i32)], edit: impl FnOnce(&mut Session)) -> Scene {
     let scene = Scene::new(TestMode::IdleOnly, &[REAL_TDC], Vec::new()).await;
     let kept: Vec<(String, i32)> = kept.iter().map(|(n, v)| (co(*n), *v)).collect();
     let kept: Vec<(&str, i32)> = kept.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -49,7 +49,7 @@ async fn boots_without(mut scene: Scene, clean: bool, boot: &str, core: Option<u
     scene
 }
 
-async fn hours(scene: &Scene, count: u32) {
+pub(crate) async fn hours(scene: &Scene, count: u32) {
     let h = scene.spawn();
     pass_time(&h, count * HOUR).await;
     h.close().await;
@@ -411,7 +411,7 @@ async fn each_request_to_test_now_is_tried_where_the_model_is_never_asked() {
 // The end of an attempt that the daemon has not heard of yet.
 
 /// `PPT 900` waits next to a tuned core.
-async fn waiting_beside_a_core(answers: Vec<String>) -> Scene {
+pub(crate) async fn waiting_beside_a_core(answers: Vec<String>) -> Scene {
     let core = co(0);
     let knobs = [REAL_PPT, core.as_str()];
     let scene = Scene::new(TestMode::NormalUse, &knobs, answers).await;
@@ -424,7 +424,7 @@ async fn waiting_beside_a_core(answers: Vec<String>) -> Scene {
 
 /// The brain ends as it asks for the candidate to be taken back, which the
 /// daemon never hears of.
-async fn ends_before_the_revert(scene: &Scene) {
+pub(crate) async fn ends_before_the_revert(scene: &Scene) {
     let h = scene.spawn();
     let brain = h.task.abort_handle();
     scene.client.set_failing("revert", true);

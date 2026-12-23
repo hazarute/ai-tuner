@@ -291,6 +291,7 @@ impl Executor {
             .as_ref()
             .filter(|s| s.limit_trials_stopped)
             .map(|s| limit_stop_message(cfg.lang, s.speed.stop).to_owned());
+        let slot_held = session.as_ref().is_some_and(|s| s.slot_held);
         let mut executor = Executor {
             hwd,
             providers,
@@ -324,7 +325,7 @@ impl Executor {
             seen_noted: false,
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
-            slot_held: false,
+            slot_held,
             slot_not_before: None,
             go_reference: None,
             closed_reference: None,
@@ -446,7 +447,7 @@ impl Executor {
         }
         if self.gate.as_ref().is_some_and(|g| !g.is_idle()) {
             self.idle_rearm = false;
-            self.slot_held = false;
+            self.release_slot();
         }
         if self.is_idle_test()
             && self

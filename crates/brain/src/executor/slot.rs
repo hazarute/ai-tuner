@@ -152,8 +152,20 @@ impl Executor {
         }
         if held {
             self.slot_held = true;
+            // A load that takes the daemon down each time may end the brain
+            // with it. Other faults may be gone after a restart.
+            session.slot_held = why == NotRunReason::TakenBack;
         } else {
             add_reason(&mut session.pending_reasons, reason);
+        }
+    }
+
+    /// The user was seen or asks for the test: a limit trial that is held
+    /// back over broken attempts may be tried again.
+    pub(super) fn release_slot(&mut self) {
+        self.slot_held = false;
+        if let Some(session) = &mut self.session {
+            session.slot_held = false;
         }
     }
 

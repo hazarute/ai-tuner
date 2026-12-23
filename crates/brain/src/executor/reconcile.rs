@@ -1,9 +1,12 @@
 //! Bringing the session in line with what the daemon says before any work.
 
-use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob, raises_boost};
+use aituner_ai::{
+    ConsultReason, EventBrief, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
+};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
-    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, WaitReason,
+    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, RevertReason, Status,
+    WaitReason,
 };
 
 use crate::store::PendingTrial;
@@ -11,6 +14,7 @@ use crate::store::PendingTrial;
 use super::model::{Blocked, Hold};
 use super::progress::casts_doubt;
 use super::recheck::{note_kept_co, tuned_changes};
+use super::trial::MAX_BROKEN_TRIALS;
 use super::{Executor, add_reason, is_ceiling, missing_plan_knobs};
 use crate::hwd_client::HwdError;
 
@@ -38,7 +42,86 @@ fn changes_ceiling(event: &EventKind) -> bool {
     }
 }
 
+/// Whether `event` says that the computer crashed.
+pub(super) fn is_crash(event: &Event) -> bool {
+    matches!(
+        event.kind,
+        EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
+    )
+}
+
 impl Executor {
+    /// Whether the daemon's log was last taken up in the present boot, as far
+    /// as both can be told: then the computer has not crashed since. The
+    /// simulated one crashes without that of the brain.
+    pub(super) fn heard_in_this_boot(&self) -> bool {
+        let heard = self.session.as_ref().and_then(|s| s.heard_in.as_ref());
+        self.real_hardware && heard.is_some() && heard == self.bench.boot_id().as_ref()
+    }
+
+    /// What the daemon logged after event `seq`, the last one taken up. This
+    /// is the one place that tells a crash of the computer from the death of
+    /// the daemon alone, which a daemon that cannot tell its boot, or one of
+    /// the previous version, logs the same: that only ended what was on.
+    pub(super) async fn heard_since(&mut self, seq: u64) -> Result<Vec<Event>, HwdError> {
+        let mut events = self.hwd.events_since(seq).await?;
+        if self.heard_in_this_boot() {
+            for event in events.iter_mut().filter(|e| is_crash(e)) {
+                let reason = RevertReason::Shutdown;
+                event.kind = EventKind::CandidateReverted { reason };
+            }
+        }
+        Ok(events)
+    }
+
+    /// Whether the daemon ended while the candidate `id` was on and the
+    /// computer went on: `events` say so, or its `status` tells of a start
+    /// that followed no shutdown.
+    pub(super) fn daemon_died_under(
+        &self,
+        id: Option<&str>,
+        events: &[Event],
+        status: &Status,
+    ) -> bool {
+        let ended = events.iter().any(|e| {
+            let its = e.candidate_id.is_none() || e.candidate_id.as_deref() == id;
+            let reason = RevertReason::Shutdown;
+            its && e.kind == EventKind::CandidateReverted { reason }
+        });
+        let known = self.session.as_ref().map(|s| &s.unclean_start_id);
+        let killed = known.is_some_and(|known| {
+            known.is_some()
+                && status.unclean_start_id.is_some()
+                && *known != status.unclean_start_id
+        });
+        id.is_some() && self.heard_in_this_boot() && (ended || killed)
+    }
+
+    /// The daemon died under the pending trial, which failed nothing: it is
+    /// begun again. Its load may be what kills the daemon, so that ends after
+    /// a few times. A limit trial counts it like any attempt that could not
+    /// be carried out.
+    pub(super) fn repeat_after_death(&mut self) {
+        let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
+            return;
+        };
+        let deaths = trial.daemon_deaths.saturating_add(1);
+        let again = !self.running_limit_trial() && deaths < MAX_BROKEN_TRIALS;
+        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
+            trial.daemon_deaths = deaths;
+        }
+        if again && trial.idle_test {
+            return self.defer_unfinished_idle_trial();
+        }
+        self.record_trials(&trial.changes, TrialOutcome::Interrupted);
+        self.note_verdict(trial.candidate_id.as_deref());
+        if again {
+            self.retire_attempt();
+        } else {
+            self.break_trial(ConsultReason::Interrupted, NotRunReason::TakenBack);
+        }
+    }
+
     pub(super) async fn reconcile(&mut self) -> Reconciled {
         // The reference is taken back wherever it was left, before anything
         // else is made of the state of the hardware.
@@ -63,25 +146,20 @@ impl Executor {
         let since = session
             .last_event_seq
             .map_or(status.last_event_seq, |seq| seq.min(status.last_event_seq));
-        let events = match self.hwd.events_since(since).await {
+        let events = match self.heard_since(since).await {
             Ok(events) => events,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
         // After a crash the candidate was not on the hardware of this boot,
-        // and the daemon's event says what there is to say. A daemon that was
-        // killed alone logs the same.
-        let rebooted = !self.reference_is_of_this_boot()
-            && events.iter().any(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::CandidateCrashed { .. } | EventKind::UncleanBootAtLkg { .. }
-                )
-            });
-        let candidate_id = session
-            .trial
+        // and the daemon's event says what there is to say.
+        let rebooted = events.iter().any(is_crash);
+        let candidate_id = self
+            .session
             .as_ref()
-            .and_then(|t| t.candidate_id.as_deref());
+            .and_then(|s| s.trial.as_ref()?.candidate_id.as_deref());
         let owned_trial = candidate_id.is_some();
+        let died =
+            !status.candidate_active && self.daemon_died_under(candidate_id, &events, &status);
         if !rebooted
             && (!status.candidate_active
                 || (owned_trial && candidate_id == status.candidate_id.as_deref()))
@@ -131,7 +209,9 @@ impl Executor {
                     .and_then(|s| s.trial.as_ref())
                     .is_some_and(|t| t.applied_ms.is_some()))
         {
-            if self.is_idle_test() {
+            if died {
+                self.repeat_after_death();
+            } else if self.is_idle_test() {
                 self.defer_unfinished_idle_trial();
             } else {
                 // It might have been applied or promoted before the response was

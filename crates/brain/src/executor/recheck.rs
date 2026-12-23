@@ -778,7 +778,7 @@ impl Executor {
         let Some(since) = self.session.as_ref().and_then(|s| s.last_event_seq) else {
             return false;
         };
-        let events = match self.hwd.events_since(since).await {
+        let events = match self.heard_since(since).await {
             Ok(events) => events,
             // The check before the next run finds a daemon that is gone.
             Err(e) => {

@@ -1410,7 +1410,7 @@ impl Executor {
     }
 
     /// Cancels the current attempt while retaining its proposal for retry.
-    fn retire_attempt(&mut self) {
+    pub(super) fn retire_attempt(&mut self) {
         if let Some(session) = &mut self.session
             && let Some(mut pending) = session.take_trial()
         {
@@ -1624,6 +1624,7 @@ mod tests {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
+            daemon_deaths: 0,
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),
