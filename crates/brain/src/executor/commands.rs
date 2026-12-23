@@ -107,11 +107,12 @@ impl Executor {
         session.user_stopped = false;
         for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
             trial.broken_attempts = 0;
-            trial.daemon_deaths = 0;
             trial.not_run = NotRun::default();
             trial.returns = Returns::default();
         }
         session.co_recheck_hold = RetestHold::default();
+        session.loading = None;
+        session.load_deaths.clear();
         session.limit_break_asks = 0;
         session.returns_asked = false;
         session.invalid_answers = 0;

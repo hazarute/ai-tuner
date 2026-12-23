@@ -532,6 +532,7 @@ impl Executor {
         {
             session.co_recheck_runs.add(&step.run, iterations_per_s);
             session.co_recheck_hold.load_works(&step.run);
+            session.co_recheck_hold.deaths = 0;
             self.cut_sweeps = 0;
             self.save();
         }
@@ -558,6 +559,7 @@ impl Executor {
                 if let Some(cut) = self.cut_by_change(before).await {
                     return Ok(Sweep::Cut(cut));
                 }
+                self.end_load();
                 self.keep_step(&step, iterations_per_s);
             }
         }
@@ -628,6 +630,9 @@ impl Executor {
         step: &Step,
         told: &[ConsultReason],
     ) -> Result<Result<f64, Sweep>, MachineCrashed> {
+        if !self.begin_load(&step.run, true) {
+            return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
+        }
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
         let result = self
@@ -639,6 +644,11 @@ impl Executor {
         if interrupted == Some(Interrupt::Crashed) {
             return Err(MachineCrashed);
         }
+        // One that nothing cut may have ended the daemon.
+        match &result {
+            Ok(seen) if seen.interrupted.is_none() => self.end_retest_load(),
+            _ => self.end_load(),
+        }
         let seen = match result {
             Ok(seen) => seen,
             // Says nothing about the values.
@@ -647,7 +657,9 @@ impl Executor {
                 if self.real_hardware
                     && let Some(session) = &mut self.session
                 {
-                    session.co_recheck_hold.load_failed(&step.run);
+                    session
+                        .co_recheck_hold
+                        .load_failed(step.run.kind, step.run.cpu);
                 }
                 return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
             }
@@ -829,7 +841,9 @@ impl Executor {
     /// Whether no candidate is on the hardware and the kept values are those
     /// of `before`, with the tuned ones on the hardware.
     async fn kept_as_tested(&mut self, before: &[KnobState]) -> Result<bool, HwdError> {
-        if self.hwd.status().await?.candidate_active {
+        let status = self.hwd.status().await?;
+        // One that was killed and is back may have ended in the load.
+        if status.candidate_active || self.daemon_was_killed(&status) {
             return Ok(false);
         }
         let now = self.hwd.knobs().await?;

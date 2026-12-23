@@ -348,7 +348,7 @@ impl Executor {
         let stopped = self.session.as_ref().is_none_or(|s| s.user_stopped);
         if !stopped && (self.deferred_waits() || self.limit_trial_waits()) {
             self.test_now = true;
-            self.release_slot();
+            self.release_loads();
             // The speed at factory is measured anew for it.
             self.go_reference = None;
         }
@@ -856,7 +856,6 @@ mod tests {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
-            daemon_deaths: 0,
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),

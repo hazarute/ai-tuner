@@ -17,7 +17,7 @@ use crate::usage::{FakeUse, Reading};
 /// which takes its own death for a crash of the computer.
 const DAEMONS: [bool; 2] = [true, false];
 
-async fn starts_again(mut scene: Scene, boot: &str, knows: bool) -> Scene {
+pub(crate) async fn starts_again(mut scene: Scene, boot: &str, knows: bool) -> Scene {
     let opts = RealHwdOptions {
         boot: knows.then(|| boot.into()),
         ..RealHwdOptions::default()
@@ -29,13 +29,13 @@ async fn starts_again(mut scene: Scene, boot: &str, knows: bool) -> Scene {
 }
 
 /// The daemon is of this version from here on, if it `knows` its boot.
-async fn with_daemon(scene: Scene, knows: bool) -> Scene {
+pub(crate) async fn with_daemon(scene: Scene, knows: bool) -> Scene {
     scene.hwd.hwd.lock().await.shutdown();
     starts_again(scene, "boot-0", knows).await
 }
 
 /// The daemon alone is killed.
-async fn killed(scene: Scene, knows: bool) -> Scene {
+pub(crate) async fn killed(scene: Scene, knows: bool) -> Scene {
     let scene = starts_again(scene, "boot-0", knows).await;
     scene.bench.on_fault(Box::new(|_, _, _| None));
     scene
@@ -113,7 +113,7 @@ async fn a_daemon_killed_under_a_running_limit_trial_is_no_crash() {
 
 /// What [`core_trial`] tries: in normal use only a step toward stability is
 /// tried without a load of the plan.
-fn tried(mode: TestMode) -> i32 {
+pub(crate) fn tried(mode: TestMode) -> i32 {
     match mode {
         TestMode::IdleOnly => -5,
         TestMode::NormalUse => -3,
@@ -121,7 +121,7 @@ fn tried(mode: TestMode) -> i32 {
 }
 
 /// A core trial, which in normal use waits to be tested while the user is away.
-async fn core_trial(mode: TestMode) -> Scene {
+pub(crate) async fn core_trial(mode: TestMode) -> Scene {
     let core = co(2);
     let mut scene = Scene::new(mode, &[&core], Vec::new()).await;
     scene.cpu_use = Some(FakeUse::new(&scene.env.clock, |_| Reading::Idle));
@@ -181,7 +181,7 @@ async fn a_core_trial_is_no_crash_where_the_daemon_takes_it_for_one() {
     }
 }
 
-fn due(hold: bool) -> impl FnOnce(&mut Session) {
+pub(crate) fn due(hold: bool) -> impl FnOnce(&mut Session) {
     move |session| {
         session.co_recheck = true;
         if hold {
@@ -213,7 +213,7 @@ async fn a_daemon_killed_while_a_retest_is_due_blames_no_kept_value() {
     }
 }
 
-fn retest_loads(scene: &Scene) -> usize {
+pub(crate) fn retest_loads(scene: &Scene) -> usize {
     let runs = scene.bench.runs();
     runs.iter().filter(|r| r.phase_id == "co_recheck").count()
 }

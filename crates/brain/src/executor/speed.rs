@@ -845,15 +845,21 @@ impl Executor {
     }
 
     /// Closes the mark of the reference, which is off the hardware. One that
-    /// the daemon died under may be what kills it, so that counts, whoever is
-    /// there to see it.
-    pub(super) fn end_reference(&mut self) {
+    /// the daemon died under, or in whose load the program `died`, may be what
+    /// ends them, so that counts for the trial it was made for.
+    pub(super) fn end_reference(&mut self, died: bool) {
         let Some(session) = &mut self.session else {
             return;
         };
-        let run = session.speed.reference_run.take();
+        let mut run = session.speed.reference_run.take();
+        if let Some(run) = &mut run {
+            run.killed |= died;
+        }
         if run.as_ref().is_some_and(|run| run.killed && !run.failed) {
-            self.break_for_reference(NotRunReason::TakenBack);
+            self.take_out_of_slot();
+            if self.running_limit_trial() {
+                self.repeat_after_death();
+            }
         }
         self.closed_reference = run;
     }

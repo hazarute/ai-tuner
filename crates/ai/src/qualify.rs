@@ -361,6 +361,10 @@ fn why(reason: &RejectReason) -> String {
             "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them"
                 .to_string()
         }
+        RejectReason::LoadEndsProgram => {
+            "the program or its hardware service ended during the loads of exactly these values, three times; they are not tried again until the user has been away and back"
+                .to_string()
+        }
         RejectReason::GpuPowerLimitRaiseStopped => {
             "raising gpu.power_limit_w failed twice; further raises are stopped until you start again"
                 .to_string()

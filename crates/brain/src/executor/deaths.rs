@@ -1,0 +1,207 @@
+//! Loads that end the program or the hardware daemon while the computer goes
+//! on. That is no failure of a value, and nothing is blamed for it, but the
+//! next try may end the same way: the tries are counted in the stored session,
+//! and after a few the load is not started again by itself.
+
+use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_schema::{KnobChange, Status};
+
+use super::trial::MAX_BROKEN_TRIALS;
+use super::{Executor, add_reason};
+use crate::bench::BenchRun;
+use crate::store::{LoadDeaths, LoadMark, Session};
+
+/// Tries that ended like that before a load is held.
+pub(super) const MAX_LOAD_DEATHS: u32 = MAX_BROKEN_TRIALS;
+
+/// Whether `a` and `b` are the same values, in whatever order.
+fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
+    a.len() == b.len() && a.iter().all(|change| b.contains(change))
+}
+
+/// Whether a trial of `changes` is held because its loads ended the program.
+/// One that waits in the slot is kept there, and is not refused.
+pub(super) fn held_after_deaths(session: &Session, changes: &[KnobChange]) -> bool {
+    let waits = session
+        .load_trial
+        .as_ref()
+        .is_some_and(|t| same_changes(&t.changes, changes));
+    let mut held = session.load_deaths.iter().filter(|d| d.held);
+    !waits && held.any(|d| same_changes(&d.changes, changes))
+}
+
+impl Executor {
+    /// Stores that `run` begins. `false` if it cannot be stored: the load is
+    /// not made then, as nothing would tell that the program ended in it.
+    pub(super) fn begin_load(&mut self, run: &BenchRun, retest: bool) -> bool {
+        if !self.real_hardware || !run.load {
+            return true;
+        }
+        let boot = self.bench.boot_id();
+        if let Some(session) = &mut self.session {
+            session.loading = Some(LoadMark {
+                retest,
+                kind: run.kind,
+                cpu: run.cpu,
+                boot,
+                over: false,
+            });
+        }
+        let saved = self.save();
+        if !saved && let Some(session) = &mut self.session {
+            session.loading = None;
+        }
+        saved
+    }
+
+    /// The run is over and the program is there to see it, whatever cut it.
+    pub(super) fn end_load(&mut self) {
+        if let Some(session) = &mut self.session
+            && session.loading.take().is_some()
+        {
+            self.save();
+        }
+    }
+
+    /// The run of the re-test is over: whether the daemon ended in it is told
+    /// by its next answer, or by the next reconciliation.
+    pub(super) fn end_retest_load(&mut self) {
+        let mark = self.session.as_mut().and_then(|s| s.loading.as_mut());
+        if let Some(mark) = mark {
+            mark.over = true;
+        }
+    }
+
+    /// Whether `status` tells of a start of the daemon in this boot that
+    /// followed no shutdown and was not known before.
+    pub(super) fn daemon_was_killed(&self, status: &Status) -> bool {
+        let known = self.session.as_ref().map(|s| &s.unclean_start_id);
+        self.heard_in_this_boot()
+            && known.is_some_and(|known| {
+                known.is_some()
+                    && status.unclean_start_id.is_some()
+                    && *known != status.unclean_start_id
+            })
+    }
+
+    /// Takes the mark of a load that the program or the daemon ended in, if
+    /// there is one. It is none where the computer `crashed`, or was started
+    /// again since: what that means is told by the daemon.
+    pub(super) fn take_deadly_load(&mut self, crashed: bool, killed: bool) -> Option<LoadMark> {
+        let mark = self.session.as_mut()?.loading.take()?;
+        let boot = self.bench.boot_id();
+        let other_boot = mark.boot.is_some() && boot.is_some() && mark.boot != boot;
+        (self.real_hardware && !crashed && !other_boot && (killed || !mark.over)).then_some(mark)
+    }
+
+    /// Counts a try of `changes` that ended with the program or the daemon,
+    /// and holds them after a few. Returns whether they are held.
+    fn count_death(&mut self, changes: &[KnobChange]) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let known = session.load_deaths.iter_mut();
+        let known = known
+            .into_iter()
+            .position(|d| same_changes(&d.changes, changes));
+        let at = known.unwrap_or_else(|| {
+            session.load_deaths.push(LoadDeaths {
+                changes: changes.to_vec(),
+                deaths: 0,
+                held: false,
+            });
+            session.load_deaths.len() - 1
+        });
+        let counted = &mut session.load_deaths[at];
+        counted.deaths = counted.deaths.saturating_add(1);
+        counted.held = counted.deaths >= MAX_LOAD_DEATHS;
+        counted.held
+    }
+
+    /// The loads of `changes` led to something: their count begins anew.
+    pub(super) fn forget_deaths(&mut self, changes: &[KnobChange]) {
+        if let Some(session) = &mut self.session {
+            session
+                .load_deaths
+                .retain(|d| !same_changes(&d.changes, changes));
+        }
+    }
+
+    /// The program or the daemon ended under the pending trial, which failed
+    /// nothing: it is begun again, with nobody asked. Its load may be what ends
+    /// them, so after a few times a limit trial is held and any other ends.
+    pub(super) fn repeat_after_death(&mut self) {
+        let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
+            return;
+        };
+        let held = self.count_death(&trial.changes);
+        if !held && trial.idle_test {
+            return self.defer_unfinished_idle_trial();
+        }
+        // The reference is measured before the trial has a candidate.
+        if trial.candidate_id.is_some() {
+            self.record_trials(&trial.changes, TrialOutcome::Interrupted);
+            self.note_verdict(trial.candidate_id.as_deref());
+        }
+        let (reason, why) = (ConsultReason::Interrupted, NotRunReason::TakenBack);
+        match (self.running_limit_trial(), held) {
+            (true, true) => self.break_limit_trial(reason, why, true),
+            (true, false) => {
+                self.return_to_slot();
+                self.hold_slot_back();
+            }
+            (false, true) => self.break_trial(reason, why),
+            (false, false) => self.retire_attempt(),
+        }
+    }
+
+    /// The program or the daemon ended in the load `mark` of the re-test. It
+    /// stays due, and after a few times it waits like one whose loads cannot
+    /// be run.
+    pub(super) fn count_retest_death(&mut self, mark: &LoadMark) {
+        let now = self.clock.now_unix_ms();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let hold = &mut session.co_recheck_hold;
+        hold.load_failed(mark.kind, mark.cpu);
+        hold.deaths = hold.deaths.saturating_add(1);
+        if hold.deaths < MAX_LOAD_DEATHS {
+            return;
+        }
+        eprintln!("brain: the program or the daemon ended {MAX_LOAD_DEATHS} times in the re-test");
+        hold.since_ms = Some(now);
+        if hold.note_not_run() {
+            add_reason(&mut session.pending_reasons, ConsultReason::ErrorEvent);
+        }
+    }
+
+    /// What was held may be tried again: the user was seen, or asks for it.
+    pub(super) fn release_loads(&mut self) {
+        self.release_slot();
+        if let Some(session) = &mut self.session {
+            for held in &mut session.load_deaths {
+                held.held = false;
+            }
+        }
+    }
+
+    /// Takes note of whether the user is there. The desktop calls them there
+    /// for the first minutes of each start of the program, so what is held
+    /// over ends of the program is released only by a user who was away before.
+    pub(super) fn note_presence(&mut self) {
+        let Some(gate) = self.gate.clone() else {
+            return;
+        };
+        if gate.is_idle() {
+            self.seen_away = true;
+            return;
+        }
+        self.idle_rearm = false;
+        if self.seen_away && gate.is_active() {
+            self.release_loads();
+        } else if !self.session.as_ref().is_some_and(|s| s.slot_held) {
+            self.release_slot();
+        }
+    }
+}

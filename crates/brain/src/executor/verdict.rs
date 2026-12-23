@@ -540,6 +540,7 @@ impl Executor {
         measured: Option<&Measured>,
     ) {
         self.record_measured(&trial.changes, TrialOutcome::Passed, measured);
+        self.forget_deaths(&trial.changes);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
         self.note_limit_verdict(trial);

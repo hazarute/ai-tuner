@@ -1013,6 +1013,7 @@ impl Executor {
                     if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
                         pending.lacking_cores = Some(remaining);
                     }
+                    self.forget_deaths(&trial.changes);
                     self.save();
                 }
             }
@@ -1113,6 +1114,9 @@ impl Executor {
         co_cores: &[u32],
         waiting_for_use: bool,
     ) -> Result<Observation, BenchError> {
+        if !self.begin_load(run, false) {
+            return Err(BenchError::Task("the session cannot be saved".into()));
+        }
         let watched = {
             let watcher = watch_revert(self.hwd.clone(), run.sampling, token.clone());
             let bench = &mut self.bench;
@@ -1135,6 +1139,11 @@ impl Executor {
         } else {
             self.inbox.during_run(token, timed).await
         };
+        // A crash of the computer writes nothing.
+        let crashed = |seen: &Observation| seen.interrupted == Some(Interrupt::Crashed);
+        if !result.as_ref().is_ok_and(crashed) {
+            self.end_load();
+        }
         result.map(|mut seen| {
             seen.window.busy_minutes = spent.busy_minutes;
             seen.window.core_busy_minutes = spent
@@ -1624,7 +1633,6 @@ mod tests {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
-            daemon_deaths: 0,
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),

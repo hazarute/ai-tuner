@@ -7,6 +7,7 @@ mod chains;
 mod consult;
 mod core_use;
 mod crash_bound;
+mod deaths;
 mod e2e;
 mod executor;
 mod hwd_client;

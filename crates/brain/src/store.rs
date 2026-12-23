@@ -188,6 +188,15 @@ pub struct Session {
     /// brain that starts anew.
     #[serde(default)]
     pub slot_held: bool,
+    /// The run under load that is being made, stored before it begins and
+    /// taken away when it is over: found by a brain that starts, the program
+    /// ended in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading: Option<LoadMark>,
+    /// The values whose tries under load ended with the program, or with the
+    /// daemon alone, while the computer went on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub load_deaths: Vec<LoadDeaths>,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -356,6 +365,8 @@ impl Session {
             running_in: None,
             heard_in: None,
             slot_held: false,
+            loading: None,
+            load_deaths: Vec::new(),
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -580,6 +591,33 @@ impl Session {
     }
 }
 
+/// A run under load that is being made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadMark {
+    /// Whether it tests what is kept, and is none of the pending trial.
+    #[serde(default)]
+    pub retest: bool,
+    pub kind: PatternKind,
+    pub cpu: Option<u32>,
+    /// The boot it began in, where it can be told.
+    #[serde(default)]
+    pub boot: Option<String>,
+    /// It is over, and only whether the daemon ended in it is yet to be asked.
+    #[serde(default)]
+    pub over: bool,
+}
+
+/// How often a try of `changes` ended with the program. A finished run that is
+/// stored, or a passed trial, takes it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadDeaths {
+    pub changes: Vec<KnobChange>,
+    pub deaths: u32,
+    /// They are not tried until the user was seen to come back, or asks.
+    #[serde(default)]
+    pub held: bool,
+}
+
 /// The kept value of a tuned core as it was last seen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenCo {
@@ -786,10 +824,6 @@ pub struct PendingTrial {
     /// are its own: no other trial's verdict says anything about them.
     #[serde(default)]
     pub broken_attempts: u32,
-    /// How many attempts of this trial, if it is no limit trial, ended with
-    /// the daemon while the computer went on.
-    #[serde(default)]
-    pub daemon_deaths: u32,
     /// What kept this limit trial from being run, and what follows from it.
     #[serde(default)]
     pub not_run: NotRun,
@@ -1048,6 +1082,9 @@ pub struct RetestHold {
     /// Those that worked again after the model was told: that one of them
     /// cannot be run is news once more.
     pub mended_loads: Vec<(PatternKind, Option<u32>)>,
+    /// How many of its loads in a row ended with the program, or with the
+    /// daemon alone, while the computer went on.
+    pub deaths: u32,
 }
 
 impl RetestHold {
@@ -1069,6 +1106,7 @@ impl RetestHold {
         } else {
             *self = Self {
                 since_ms: self.since_ms,
+                deaths: self.deaths,
                 failed_loads: std::mem::take(&mut self.failed_loads),
                 state: state.clone(),
                 ..Self::default()
@@ -1102,8 +1140,8 @@ impl RetestHold {
     }
 
     /// Puts a load that cannot be run behind all others.
-    pub(crate) fn load_failed(&mut self, run: &BenchRun) {
-        let load = (run.kind, run.cpu);
+    pub(crate) fn load_failed(&mut self, kind: PatternKind, cpu: Option<u32>) {
+        let load = (kind, cpu);
         self.failed_loads.retain(|failed| *failed != load);
         self.failed_loads.push(load);
     }
@@ -1967,6 +2005,18 @@ mod tests {
             running_in: Some("boot-1".into()),
             heard_in: Some("boot-1".into()),
             slot_held: true,
+            loading: Some(LoadMark {
+                retest: true,
+                kind: PatternKind::CpuAllCoreHeavy,
+                cpu: None,
+                boot: Some("boot-1".into()),
+                over: false,
+            }),
+            load_deaths: vec![LoadDeaths {
+                changes: Vec::new(),
+                deaths: 3,
+                held: true,
+            }],
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
             last_check_ms: DEC_8_NOON,
@@ -2003,7 +2053,6 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
-                daemon_deaths: 0,
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
@@ -2030,7 +2079,6 @@ mod tests {
                 max_slowdown_pct: None,
                 retests_co: false,
                 broken_attempts: 0,
-                daemon_deaths: 0,
                 not_run: Default::default(),
                 progress: Default::default(),
                 returns: Default::default(),
@@ -3434,6 +3482,8 @@ mod tests {
             "running_in",
             "heard_in",
             "slot_held",
+            "loading",
+            "load_deaths",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3451,6 +3501,8 @@ mod tests {
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);
         assert!(!old.slot_held);
+        assert_eq!(old.loading, None);
+        assert!(old.load_deaths.is_empty());
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {

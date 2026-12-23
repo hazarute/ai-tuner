@@ -1049,8 +1049,13 @@ async fn a_daemon_killed_alone_during_the_reference_is_no_crash_of_the_computer(
         let crash = [ConsultReason::Crash];
         assert!(!reasons(&scene).iter().any(|r| r == &crash), "{case}");
         assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 900)]));
+        // It was the third time: the user has to be seen to come back.
         scene.away();
         let h = scene.spawn();
+        pass_time(&h, HOUR).await;
+        scene.back();
+        pass_time(&h, HOUR).await;
+        scene.away();
         wait_for(|| scene.passed(REAL_PPT, 900)).await;
         h.close().await;
     }

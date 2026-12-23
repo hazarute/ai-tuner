@@ -119,13 +119,20 @@ impl Executor {
     }
 
     /// A run was finished and, if `kept`, stored: the count of the user's
-    /// returns begins anew.
+    /// returns begins anew, and so does that of the ends of the program.
     pub(super) fn note_run_kept(&mut self, kept: bool) {
         if kept && let Some(session) = &mut self.session {
+            let mut led_to_something = Vec::new();
             for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
                 trial.returns = Returns::default();
+                if trial.limit_trial {
+                    led_to_something.push(trial.changes.clone());
+                }
             }
             self.run_kept = true;
+            for changes in led_to_something {
+                self.forget_deaths(&changes);
+            }
         }
     }
 

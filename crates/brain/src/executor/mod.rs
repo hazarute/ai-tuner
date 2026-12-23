@@ -6,6 +6,7 @@
 
 mod commands;
 mod consult;
+mod deaths;
 mod inbox;
 mod model;
 mod monitor;
@@ -238,6 +239,8 @@ pub struct Executor {
     /// Attempts of the limit trial could not be carried out again and again:
     /// none is made until the user has been seen or asks for the test.
     slot_held: bool,
+    /// The user was seen to be away since this brain started.
+    seen_away: bool,
     /// An attempt of the limit trial was broken off: the next one does not
     /// begin before this time.
     slot_not_before: Option<u64>,
@@ -331,6 +334,7 @@ impl Executor {
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
             slot_held,
+            seen_away: false,
             slot_not_before: None,
             go_reference: None,
             closed_reference: None,
@@ -450,10 +454,7 @@ impl Executor {
         if !trial {
             self.idle_proven.clear();
         }
-        if self.gate.as_ref().is_some_and(|g| !g.is_idle()) {
-            self.idle_rearm = false;
-            self.release_slot();
-        }
+        self.note_presence();
         if self.is_idle_test()
             && self
                 .session
@@ -1066,7 +1067,7 @@ fn is_off_factory(trial: &PendingTrial, change: &KnobChange) -> bool {
 }
 
 /// Shared decision-time and apply-time brake checks for stopped limit trials
-/// (real hardware only) and `gpu.power_limit_w` raises (all hardware, including
+/// and values whose loads ended the program (both real hardware only) and `gpu.power_limit_w` raises (all hardware, including
 /// the simulator).
 pub(super) fn brake_refusal(
     session: &Session,
@@ -1076,9 +1077,12 @@ pub(super) fn brake_refusal(
 ) -> Vec<(KnobChange, RejectReason)> {
     let limit_stopped =
         real_hardware && session.limit_trials_stopped && is_limit_trial(changes, knobs);
+    let held = real_hardware && deaths::held_after_deaths(session, changes);
     let mut out = Vec::new();
     for change in changes {
-        if limit_stopped && is_ceiling(&change.knob) && !is_boost_raise(change, knobs) {
+        if held {
+            out.push((change.clone(), RejectReason::LoadEndsProgram));
+        } else if limit_stopped && is_ceiling(&change.knob) && !is_boost_raise(change, knobs) {
             out.push((change.clone(), RejectReason::LimitTrialsStopped));
         } else if session.gpu_power_return_failures >= 2
             && change.knob.as_str() == GPU_POWER_LIMIT
@@ -1096,7 +1100,9 @@ pub(super) fn brake_refusal(
 pub(super) fn is_brake_reason(reason: &RejectReason) -> bool {
     matches!(
         reason,
-        RejectReason::LimitTrialsStopped | RejectReason::GpuPowerLimitRaiseStopped
+        RejectReason::LimitTrialsStopped
+            | RejectReason::GpuPowerLimitRaiseStopped
+            | RejectReason::LoadEndsProgram
     )
 }
 

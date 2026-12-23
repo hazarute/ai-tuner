@@ -1454,6 +1454,19 @@ fn keep_saved_sessions(rig: &Rig) {
         .unwrap();
 }
 
+/// Only on real hardware is a load noted before it begins.
+#[tokio::test]
+async fn in_the_simulator_a_load_leaves_no_mark() {
+    let k = Kept::new(&[(C3, -10)]).await;
+    k.rig.store().save_session(&k.session).unwrap();
+    keep_saved_sessions(&k.rig);
+    let mut h = k.rig.spawn(k.parts(ScriptedBench::new(Vec::new())));
+    k.until_cleared(&mut h).await;
+    let saved = saved_sessions(&k.rig);
+    assert!(saved.iter().any(|(session, _)| session.co_recheck_running));
+    assert!(saved.iter().all(|(session, _)| session.loading.is_none()));
+}
+
 #[tokio::test]
 async fn the_flags_cleared_by_a_crash_are_saved_with_the_debts_and_records() {
     let mut k = crash_reboot(Kept::new(&[(C3, -10), (C5, -6)]).await).await;

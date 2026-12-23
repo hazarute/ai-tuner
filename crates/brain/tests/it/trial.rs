@@ -133,7 +133,6 @@ pub(crate) fn with_trial(seq: u64, values: &[(&str, i32)]) -> Session {
             max_slowdown_pct: None,
             retests_co: false,
             broken_attempts: 0,
-            daemon_deaths: 0,
             not_run: Default::default(),
             progress: Default::default(),
             returns: Default::default(),

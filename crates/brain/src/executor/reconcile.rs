@@ -1,8 +1,6 @@
 //! Bringing the session in line with what the daemon says before any work.
 
-use aituner_ai::{
-    ConsultReason, EventBrief, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
-};
+use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
     ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, RevertReason, Status,
@@ -14,7 +12,6 @@ use crate::store::{PendingTrial, co_core_of};
 use super::model::{Blocked, Hold};
 use super::progress::casts_doubt;
 use super::recheck::{note_kept_co, tuned_changes};
-use super::trial::MAX_BROKEN_TRIALS;
 use super::{Executor, add_reason, is_ceiling, missing_plan_knobs};
 use crate::hwd_client::HwdError;
 
@@ -88,38 +85,7 @@ impl Executor {
             let reason = RevertReason::Shutdown;
             its && e.kind == EventKind::CandidateReverted { reason }
         });
-        let known = self.session.as_ref().map(|s| &s.unclean_start_id);
-        let killed = known.is_some_and(|known| {
-            known.is_some()
-                && status.unclean_start_id.is_some()
-                && *known != status.unclean_start_id
-        });
-        id.is_some() && self.heard_in_this_boot() && (ended || killed)
-    }
-
-    /// The daemon died under the pending trial, which failed nothing: it is
-    /// begun again. Its load may be what kills the daemon, so that ends after
-    /// a few times. A limit trial counts it like any attempt that could not
-    /// be carried out.
-    pub(super) fn repeat_after_death(&mut self) {
-        let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
-            return;
-        };
-        let deaths = trial.daemon_deaths.saturating_add(1);
-        let again = !self.running_limit_trial() && deaths < MAX_BROKEN_TRIALS;
-        if let Some(trial) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
-            trial.daemon_deaths = deaths;
-        }
-        if again && trial.idle_test {
-            return self.defer_unfinished_idle_trial();
-        }
-        self.record_trials(&trial.changes, TrialOutcome::Interrupted);
-        self.note_verdict(trial.candidate_id.as_deref());
-        if again {
-            self.retire_attempt();
-        } else {
-            self.break_trial(ConsultReason::Interrupted, NotRunReason::TakenBack);
-        }
+        id.is_some() && self.heard_in_this_boot() && (ended || self.daemon_was_killed(status))
     }
 
     pub(super) async fn reconcile(&mut self) -> Reconciled {
@@ -178,9 +144,15 @@ impl Executor {
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
+        let killed = self.daemon_was_killed(&status);
+        let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
+        let died = died || deadly.as_ref().is_some_and(|mark| !mark.retest);
         if reference {
-            self.end_reference();
+            self.end_reference(died);
+        }
+        if let Some(mark) = deadly.filter(|mark| mark.retest) {
+            self.count_retest_death(&mark);
         }
         // With no candidate on the hardware every attempt is over, and the
         // status was read before the events.

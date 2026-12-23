@@ -47,6 +47,11 @@ impl ExecHarness {
             .expect("the executor runs");
     }
 
+    /// What closes the command channel when it is dropped, and the executor.
+    pub fn into_parts(self) -> (mpsc::Sender<Command>, tokio::task::JoinHandle<ExecOutcome>) {
+        (self.commands, self.task)
+    }
+
     /// Closes the command channel and waits for the executor to return.
     pub async fn close(self) -> ExecOutcome {
         drop(self.commands);
@@ -106,6 +111,7 @@ pub struct CountingHwd {
     hidden_knob: Mutex<Option<String>>,
     lkg_stable_in: Mutex<Option<u64>>,
     previous_version: Mutex<bool>,
+    restarted: Mutex<Option<String>>,
     injected_events: Mutex<Vec<EventKind>>,
     /// The clock of the test and the time on it at which each event of the
     /// daemon was first seen, by sequence number.
@@ -130,6 +136,7 @@ impl CountingHwd {
             hidden_knob: Mutex::default(),
             lkg_stable_in: Mutex::default(),
             previous_version: Mutex::default(),
+            restarted: Mutex::default(),
             injected_events: Mutex::default(),
             clock: Mutex::default(),
             event_times: Mutex::default(),
@@ -204,6 +211,11 @@ impl CountingHwd {
     /// of late.
     pub fn pretend_previous_version(&self) {
         *self.previous_version.lock().unwrap() = true;
+    }
+
+    /// The status tells of a start of the daemon that followed no shutdown.
+    pub fn pretend_restarted(&self, id: &str) {
+        *self.restarted.lock().unwrap() = Some(id.to_owned());
     }
 
     pub fn pretend_real_hardware(&self) {
@@ -323,6 +335,9 @@ impl HwdClient for CountingHwd {
             }
             if let Some(secs) = *self.lkg_stable_in.lock().unwrap() {
                 status.lkg_stable_in_s = Some(secs);
+            }
+            if let Some(id) = &*self.restarted.lock().unwrap() {
+                status.unclean_start_id = Some(id.clone());
             }
             if *self.previous_version.lock().unwrap() {
                 status.unclean_start_id = None;

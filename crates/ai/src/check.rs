@@ -205,6 +205,10 @@ pub enum RejectReason {
     /// again, because they failed repeatedly, the computer failed at the CPU's
     /// factory voltage settings, or the speed could not be measured.
     LimitTrialsStopped,
+    /// On real hardware: the program or the hardware service ended during the
+    /// loads of these values, a few times in a row. It is no failure of the
+    /// values; they are not tried until the user was seen again.
+    LoadEndsProgram,
     /// Raising `gpu.power_limit_w` failed twice without a passed trial of
     /// that knob in between; further raises are stopped until the user starts
     /// again.
