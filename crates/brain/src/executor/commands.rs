@@ -118,6 +118,8 @@ impl Executor {
         session.limit_trials_stopped = false;
         session.limit_failures = 0;
         session.gpu_power_return_failures = 0;
+        session.speed.factory_failures.clear();
+        session.speed.stop = None;
         session.waiting = None;
         if was_limit_stopped {
             self.last_explain = None;

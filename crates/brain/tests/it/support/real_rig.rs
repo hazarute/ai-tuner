@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{BoxFuture, MetricSummary, WindowSummary};
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Interrupt, ManualClock, Observation, TestBench,
+    BenchError, BenchRun, CancelToken, Interrupt, ManualClock, Observation, SpeedReference,
+    TestBench,
 };
 use aituner_hw_api::{HwError, HwModule};
 use aituner_hwd::config::HwdConfig;
@@ -122,6 +123,18 @@ fn real_specs() -> Vec<(KnobSpec, i32)> {
         ));
     }
     out
+}
+
+/// The speed of this computer at factory values as measured in the boot the
+/// bench starts in, with runs of a minute: for a test that is not about it.
+pub fn known_reference() -> SpeedReference {
+    SpeedReference {
+        boot: Some("boot-0".into()),
+        factory: real_specs().into_iter().map(|(s, f)| (s.id, f)).collect(),
+        duration_s: 60,
+        all_core: ppt_speed_pct(REAL_PPT_FACTORY),
+        single_core: ppt_speed_pct(REAL_PPT_FACTORY),
+    }
 }
 
 struct RealCpuState {
@@ -472,6 +485,11 @@ impl RealBench {
 
     pub fn set_boot(&self, id: &str) {
         lock_state(&self.0).boot = Some(id.into());
+    }
+
+    /// The boot cannot be told any more.
+    pub fn forget_boot(&self) {
+        lock_state(&self.0).boot = None;
     }
 
     pub fn set_clock_mhz(&self, mhz: Option<f64>) {

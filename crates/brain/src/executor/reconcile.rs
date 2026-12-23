@@ -39,6 +39,12 @@ fn changes_ceiling(event: &EventKind) -> bool {
 
 impl Executor {
     pub(super) async fn reconcile(&mut self) -> Reconciled {
+        // The reference is taken back wherever it was left, before anything
+        // else is made of the state of the hardware.
+        let reference = self.reference_is_open();
+        if reference && let Err(blocked) = self.cleanup_candidate().await {
+            return Reconciled::Blocked(blocked);
+        }
         let mut status = match self.hwd.status().await {
             Ok(status) => status,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
@@ -77,8 +83,14 @@ impl Executor {
         {
             return Reconciled::Blocked(blocked);
         }
+        if reference && !rebooted {
+            self.look_behind_reference().await;
+        }
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
+        }
+        if reference && let Some(session) = &mut self.session {
+            self.closed_reference = session.speed.reference_run.take();
         }
         // With no candidate on the hardware every attempt is over, and the
         // status was read before the events.
@@ -343,6 +355,9 @@ impl Executor {
     ) {
         if let Some(session) = &mut self.session {
             session.last_event_seq = Some(event.seq);
+        }
+        if self.take_reference_event(event) {
+            return;
         }
         self.note_attempt_over(event);
         // A ceiling changed or was set aside: what is kept was tested under

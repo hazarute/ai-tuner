@@ -596,7 +596,12 @@ fn target_rank(target: StepBackTarget) -> u8 {
 /// Computes the target value for an owed step back. For `Margin` and
 /// `Factory`, if `factory` itself is barred by a known failure point, returns
 /// the nearest allowed safer value within safe bounds.
-fn desired_target(knob: &KnobState, failed: i32, target: StepBackTarget, failures: &[i32]) -> i32 {
+pub(super) fn desired_target(
+    knob: &KnobState,
+    failed: i32,
+    target: StepBackTarget,
+    failures: &[i32],
+) -> i32 {
     let spec = &knob.spec;
     let step = i64::from(spec.step);
     let base = match target {
@@ -673,7 +678,7 @@ fn margin_edge(knob: &KnobState, failed_at: i32, min_margin_steps: u32) -> Optio
     margin_edge_for(knob, failed_at, min_margin_steps, false)
 }
 
-fn margin_edge_for(
+pub(super) fn margin_edge_for(
     knob: &KnobState,
     failed_at: i32,
     min_margin_steps: u32,

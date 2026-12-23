@@ -24,7 +24,8 @@ use crate::limit_blame::*;
 use crate::support::{
     Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, REAL_BOOST, REAL_PPT,
     RealBench, RealHwd, RealHwdOptions, RunFault, ScriptedBench, SimHwd, SimHwdOptions,
-    clean_observation, real_co_id, restart_real_hwd, start_real_hwd, start_sim_hwd,
+    clean_observation, known_reference, real_co_id, restart_real_hwd, start_real_hwd,
+    start_sim_hwd,
 };
 
 const GPU_PWR: &str = "gpu.power_limit_w";
@@ -83,6 +84,7 @@ async fn open_session(hwd: &RealHwd, mode: TestMode, knobs: &[&str], pattern: &s
     s.last_check_ms = START_MS;
     s.last_look_ms = START_MS;
     s.last_consult_ms = START_MS;
+    s.speed.reference = Some(known_reference());
     s
 }
 

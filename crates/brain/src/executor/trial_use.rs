@@ -347,6 +347,8 @@ impl Executor {
         if !stopped && (self.deferred_waits() || self.limit_trial_waits()) {
             self.test_now = true;
             self.slot_held = false;
+            // The speed at factory is measured anew for it.
+            self.go_reference = None;
         }
     }
 

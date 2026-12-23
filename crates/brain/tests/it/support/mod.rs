@@ -8,9 +8,9 @@ mod strategy;
 
 pub use exec::{CountingHwd, ExecHarness, run_until, spawn_executor};
 pub use real_rig::{
-    REAL_BOOST, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_PPT_FACTORY, REAL_TDC, REAL_TEMP,
-    RealBench, RealCpu, RealHwd, RealHwdOptions, RunFault, ppt_speed_pct, real_co_id,
-    restart_real_hwd, start_real_hwd,
+    REAL_BOOST, REAL_BOOST_FACTORY, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_PPT_FACTORY, REAL_TDC,
+    REAL_TEMP, RealBench, RealCpu, RealCpuHandle, RealHwd, RealHwdOptions, RunFault,
+    known_reference, ppt_speed_pct, real_co_id, restart_real_hwd, start_real_hwd,
 };
 pub use sim_bench::SimBench;
 pub use strategy::strategy_bot;

@@ -112,6 +112,7 @@ impl Executor {
         trial.retests_co = false;
         // The slot is empty for as long as its trial runs.
         session.load_trial.get_or_insert(trial);
+        self.go_reference = None;
         true
     }
 
@@ -314,7 +315,7 @@ impl Executor {
     }
 
     /// Makes the waiting trial the pending one.
-    fn take_out_of_slot(&mut self) {
+    pub(super) fn take_out_of_slot(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };

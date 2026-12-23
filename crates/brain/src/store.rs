@@ -262,6 +262,9 @@ pub struct Session {
     /// GPU error) without a passed trial of that knob in between.
     #[serde(default)]
     pub gpu_power_return_failures: u32,
+    /// What is known of the speed at factory values, and how measuring it went.
+    #[serde(default)]
+    pub speed: SpeedState,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     /// Consultations in a row that led to nothing but another phase, reached
@@ -332,6 +335,7 @@ impl Session {
             limit_trials_stopped: false,
             limit_failures: 0,
             gpu_power_return_failures: 0,
+            speed: SpeedState::default(),
             invalid_answers: 0,
             rejected_only_consults: 0,
             revision_only_consults: 0,
@@ -451,6 +455,68 @@ impl Session {
         }
         Some(trial)
     }
+}
+
+/// What is known of the speed at factory values, which limit trials are
+/// compared with, and what came of measuring it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeedState {
+    /// The last reference measured while the user was away.
+    pub reference: Option<SpeedReference>,
+    /// A measurement of the reference that has yet to be closed. Set from
+    /// before its values go on until they are off and the logs were read, so
+    /// that what happens meanwhile is told from anything else.
+    pub reference_run: Option<ReferenceRun>,
+    /// How the measurements since the user started failed at factory values;
+    /// the second one stops limit trials.
+    pub factory_failures: Vec<TrialOutcome>,
+    /// Why limit trials are stopped, where it was not over their values.
+    pub stop: Option<SpeedStop>,
+}
+
+/// The speed at factory values. Raw readings: they hold for one boot, the
+/// factory values they were taken at and runs of one length only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedReference {
+    /// `None` where the boot cannot be told; it is then used once, at once.
+    pub boot: Option<String>,
+    /// The factory value of every CPU knob offered then.
+    pub factory: BTreeMap<KnobId, i32>,
+    pub duration_s: u64,
+    pub all_core: f64,
+    pub single_core: f64,
+}
+
+/// A measurement of the reference: a candidate of the program's own with
+/// every CPU knob at factory. It is no trial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceRun {
+    pub candidate_id: String,
+    pub applied_ms: u64,
+    pub applied_boot: Option<String>,
+    /// It is counted as failed already.
+    #[serde(default)]
+    pub failed: bool,
+    /// The daemon's log showed its candidate to be off again.
+    #[serde(default)]
+    pub over: bool,
+    /// It went off because the computer slept.
+    #[serde(default)]
+    pub slept: bool,
+    /// The log of hardware errors could not be read for it.
+    #[serde(default)]
+    pub unread: bool,
+}
+
+/// Why limit trials are stopped although no value of theirs failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedStop {
+    /// The computer crashed twice at factory values.
+    FactoryCrash,
+    /// It failed twice at factory values, not by a crash each time.
+    FactoryFailure,
 }
 
 /// How far an owed step back moves a kept value toward stability.
@@ -1370,6 +1436,26 @@ mod tests {
             limit_trials_stopped: false,
             limit_failures: 0,
             gpu_power_return_failures: 0,
+            speed: SpeedState {
+                reference: Some(SpeedReference {
+                    boot: Some("boot-1".into()),
+                    factory: BTreeMap::from([(knob(0), 0)]),
+                    duration_s: 300,
+                    all_core: 1234.5678901234567,
+                    single_core: 0.1 + 0.2,
+                }),
+                reference_run: Some(ReferenceRun {
+                    candidate_id: "reference-1".into(),
+                    applied_ms: DEC_8,
+                    applied_boot: Some("boot-1".into()),
+                    failed: true,
+                    over: true,
+                    slept: true,
+                    unread: true,
+                }),
+                factory_failures: vec![TrialOutcome::Crashed, TrialOutcome::Mce],
+                stop: Some(SpeedStop::FactoryFailure),
+            },
             invalid_answers: 2,
             rejected_only_consults: 1,
             revision_only_consults: 2,
@@ -2504,6 +2590,7 @@ mod tests {
             "limit_trials_stopped",
             "limit_failures",
             "gpu_power_return_failures",
+            "speed",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -2522,6 +2609,7 @@ mod tests {
         assert!(!old.limit_trials_stopped);
         assert_eq!(old.limit_failures, 0);
         assert_eq!(old.gpu_power_return_failures, 0);
+        assert_eq!(old.speed, SpeedState::default());
         assert_eq!(old.owed_step_backs[0].target, StepBackTarget::OneStep);
         let t = old.trial.unwrap();
         assert!(!t.limit_trial);

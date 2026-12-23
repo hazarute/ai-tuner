@@ -26,8 +26,8 @@ use crate::executor::{START_MS, cores, good_model, until};
 use crate::support::{
     CountingHwd, ExecHarness, FakeActivity, FakeAwake, REAL_BOOST, REAL_CO_CORES, REAL_EDC,
     REAL_PPT, REAL_PPT_FACTORY, REAL_TDC, REAL_TEMP, RealBench, RealHwd, RealHwdOptions, RunFault,
-    ScriptedBench, SimHwdOptions, clean_observation, ppt_speed_pct, real_co_id, restart_real_hwd,
-    run_until, spawn_executor, start_real_hwd, start_sim_hwd,
+    ScriptedBench, SimHwdOptions, clean_observation, known_reference, ppt_speed_pct, real_co_id,
+    restart_real_hwd, run_until, spawn_executor, start_real_hwd, start_sim_hwd,
 };
 
 pub(crate) fn id(s: &str) -> KnobId {
@@ -274,6 +274,7 @@ pub(crate) fn make_trial_session(
     ));
     session.last_event_seq = Some(seq);
     session.last_check_ms = START_MS;
+    session.speed.reference = Some(known_reference());
     session.trial = Some(PendingTrial {
         changes: changes
             .iter()
@@ -1201,6 +1202,7 @@ async fn at_most_three_crashes_in_24_simulated_hours() {
     s.last_event_seq = Some(seq);
     s.last_check_ms = START_MS;
     s.pending_reasons = vec![ConsultReason::PhaseStart];
+    s.speed.reference = Some(known_reference());
     env.store().save_session(&s).unwrap();
 
     let end_ms = START_MS + 24 * 3_600_000;

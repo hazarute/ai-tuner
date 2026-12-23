@@ -26,7 +26,7 @@ use super::{
     Executor, GPU_POWER_LIMIT, MachineCrashed, add_reason, blameable_kept, brake_refusal,
     is_brake_reason, is_ceiling, is_limit_trial,
 };
-use crate::bench::{BenchRun, CancelToken, Interrupt};
+use crate::bench::{BenchError, BenchRun, CancelToken, Interrupt, Observation};
 use crate::hwd_client::{HwdClient, HwdError};
 use crate::idle_gate::IdleHold;
 use crate::pace::USE_TABLE;
@@ -311,7 +311,7 @@ pub(super) struct Attempt<'a> {
 
 /// Why the changes are not on the hardware, as far as there is something
 /// left to wait for.
-enum NotApplied {
+pub(super) enum NotApplied {
     /// The answer of the daemon has been dealt with.
     Settled,
     /// The computer is on its way to sleep.
@@ -856,6 +856,12 @@ impl Executor {
         if !self.clear_to_apply().await {
             return Ok(());
         }
+        if slot && self.take_reference(&knobs).is_none() {
+            let token = hold.as_ref().map(IdleHold::cancel_token);
+            return self
+                .measure_reference(&knobs, &token.unwrap_or_default())
+                .await;
+        }
         let limit_trial = is_limit_trial(&trial.changes, &knobs);
         let limit_kept = if limit_trial {
             blameable_kept(&knobs)
@@ -898,11 +904,7 @@ impl Executor {
         let logged = logged.filter(|_| slot);
         if let Err(not_applied) = self.apply(&mut trial, &knobs, logged).await {
             drop(hold);
-            match not_applied {
-                NotApplied::Settled => {}
-                NotApplied::Sleeping => self.sleep(self.cfg.sleeping_retry).await,
-                NotApplied::Blocked(blocked) => self.wait(blocked).await,
-            }
+            self.wait_to_apply(not_applied).await;
             return Ok(());
         }
 
@@ -1057,16 +1059,15 @@ impl Executor {
         }
     }
 
-    /// One run on the candidate. `false` means the trial does not go on, and
-    /// what the run showed has been dealt with.
-    pub(super) async fn run_pattern(
+    /// One run while a candidate is on, cut short where the daemon takes that
+    /// back or a stop comes.
+    pub(super) async fn watched_run(
         &mut self,
-        on: Attempt<'_>,
         run: &BenchRun,
         token: &CancelToken,
-        reached: &mut Option<i32>,
+        co_cores: &[u32],
         waiting_for_use: bool,
-    ) -> Result<bool, MachineCrashed> {
+    ) -> Result<Observation, BenchError> {
         let watched = {
             let watcher = watch_revert(self.hwd.clone(), run.sampling, token.clone());
             let bench = &mut self.bench;
@@ -1079,20 +1080,17 @@ impl Executor {
                 }
             }
         };
-        // The bench reads the log during the run, so after this.
-        let began = self.clock.now_unix_ms();
         // Without a load of ours the use of the computer is counted, and
         // goes with the window.
         let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
-        let co_cores = co_cores_of(&on.trial.changes);
-        let timed = meter.during(clock.as_ref(), run.load, run.duration, &co_cores, watched);
+        let timed = meter.during(clock.as_ref(), run.load, run.duration, co_cores, watched);
         // A wait for use is cut short by the request to test now.
         let (result, spent) = if waiting_for_use {
             self.inbox.during_wait(token, timed).await
         } else {
             self.inbox.during_run(token, timed).await
         };
-        let result = result.map(|mut seen| {
+        result.map(|mut seen| {
             seen.window.busy_minutes = spent.busy_minutes;
             seen.window.core_busy_minutes = spent
                 .core_minutes
@@ -1100,7 +1098,25 @@ impl Executor {
                 .map(|(core, minutes)| aituner_ai::CoreBusy { core, minutes })
                 .collect();
             seen
-        });
+        })
+    }
+
+    /// One run on the candidate. `false` means the trial does not go on, and
+    /// what the run showed has been dealt with.
+    pub(super) async fn run_pattern(
+        &mut self,
+        on: Attempt<'_>,
+        run: &BenchRun,
+        token: &CancelToken,
+        reached: &mut Option<i32>,
+        waiting_for_use: bool,
+    ) -> Result<bool, MachineCrashed> {
+        // The bench reads the log during the run, so after this.
+        let began = self.clock.now_unix_ms();
+        let co_cores = co_cores_of(&on.trial.changes);
+        let result = self
+            .watched_run(run, token, &co_cores, waiting_for_use)
+            .await;
 
         let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
         // Nothing is written: the daemon sees the crash at the next boot,
@@ -1211,14 +1227,9 @@ impl Executor {
         {
             session.limit_attempt_after = None;
         }
-        // The status may not show it, so the next try must not follow at
-        // once.
-        let unusable = |reason| {
-            NotApplied::Blocked(Blocked {
-                reason,
-                hold: Hold::For(self.cfg.hwd_retry),
-            })
-        };
+        if let Some(blocked) = self.unusable_daemon(&error) {
+            return Err(blocked);
+        }
         Err(match error {
             HwdError::Api(ApiError::KnobRejected { knob, rejection }) => {
                 self.refuse_by_daemon(trial, &knob, rejection);
@@ -1236,16 +1247,6 @@ impl Executor {
                 }
                 NotApplied::Settled
             }
-            HwdError::Api(ApiError::Sleeping) => NotApplied::Sleeping,
-            HwdError::Api(ApiError::MonitorOnly) => unusable(WaitReason::HwdMonitorOnly),
-            HwdError::Api(ApiError::GuardTripped) => unusable(WaitReason::HwdGuardTripped),
-            HwdError::Api(ApiError::StateChanged) => unusable(WaitReason::HwdUnavailable),
-            HwdError::Api(ApiError::Malformed { .. }) => unusable(WaitReason::HwdUnavailable),
-            // Like the other answers of a daemon that cannot be used: the
-            // trial is kept and tried again after the wait, and nobody is
-            // asked, the model having nothing to learn from it. Whether the
-            // candidate reached the hardware is the cleanup's to find out.
-            error @ HwdError::Unavailable(_) => NotApplied::Blocked(self.hwd_blocked(&error)),
             HwdError::Api(ApiError::ReadbackMismatch { knob, .. })
                 if self.running_limit_trial() =>
             {
@@ -1256,11 +1257,44 @@ impl Executor {
                 self.end_unwritten(None);
                 NotApplied::Settled
             }
-            HwdError::Api(_) | HwdError::Protocol(_) => {
+            _ => {
                 self.break_trial(ConsultReason::ErrorEvent, NotRunReason::Refused);
                 NotApplied::Settled
             }
         })
+    }
+
+    /// What to wait for where `error` says that the daemon takes no candidate
+    /// now, whatever its values. The status may not show it, so the next try
+    /// must not follow at once. The trial is kept and nobody is asked, the
+    /// model having nothing to learn from it; whether the candidate reached
+    /// the hardware is the cleanup's to find out.
+    pub(super) fn unusable_daemon(&self, error: &HwdError) -> Option<NotApplied> {
+        let reason = match error {
+            HwdError::Api(ApiError::Sleeping) => return Some(NotApplied::Sleeping),
+            HwdError::Api(ApiError::MonitorOnly) => WaitReason::HwdMonitorOnly,
+            HwdError::Api(ApiError::GuardTripped) => WaitReason::HwdGuardTripped,
+            HwdError::Api(ApiError::StateChanged | ApiError::Malformed { .. }) => {
+                WaitReason::HwdUnavailable
+            }
+            HwdError::Unavailable(_) => {
+                return Some(NotApplied::Blocked(self.hwd_blocked(error)));
+            }
+            _ => return None,
+        };
+        Some(NotApplied::Blocked(Blocked {
+            reason,
+            hold: Hold::For(self.cfg.hwd_retry),
+        }))
+    }
+
+    /// Waits for what keeps the changes from the hardware.
+    pub(super) async fn wait_to_apply(&mut self, not_applied: NotApplied) {
+        match not_applied {
+            NotApplied::Settled => {}
+            NotApplied::Sleeping => self.sleep(self.cfg.sleeping_retry).await,
+            NotApplied::Blocked(blocked) => self.wait(blocked).await,
+        }
     }
 
     /// [`Executor::retire_attempt`] for one whose apply was never sent.

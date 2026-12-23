@@ -483,6 +483,9 @@ pub enum NotRunReason {
     NotKept,
     /// The plan has no test for the values.
     NoTest,
+    /// The computer failed at factory values, while the speed the values are
+    /// compared with was measured. Nothing of the trial was on then.
+    FailedAtFactory,
 }
 
 /// Whether a waiting deferred trial will be tested automatically while idle.

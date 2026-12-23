@@ -42,7 +42,10 @@ use crate::hwd_client::HwdClient;
 use crate::idle_gate::IdleGate;
 use crate::pace::PaceSetting;
 use crate::provider_registry::account;
-use crate::store::{HistoryStore, MonthCost, PendingTrial, Session, StepBackTarget};
+use crate::store::{
+    HistoryStore, MonthCost, PendingTrial, ReferenceRun, Session, SpeedReference, SpeedStop,
+    StepBackTarget,
+};
 use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
@@ -232,6 +235,11 @@ pub struct Executor {
     slot_held: bool,
     /// An attempt of the limit trial was just broken off: the next waits.
     slot_backoff: bool,
+    /// The reference that was just measured, for the attempt that follows it.
+    go_reference: Option<SpeedReference>,
+    /// The measurement of the reference that was closed last, for whoever
+    /// made it.
+    closed_reference: Option<ReferenceRun>,
 }
 
 impl Executor {
@@ -272,7 +280,7 @@ impl Executor {
         let last_explain = session
             .as_ref()
             .filter(|s| s.limit_trials_stopped)
-            .map(|_| limit_stop_message(cfg.lang).to_owned());
+            .map(|s| limit_stop_message(cfg.lang, s.speed.stop).to_owned());
         let mut executor = Executor {
             hwd,
             providers,
@@ -308,6 +316,8 @@ impl Executor {
             trial_missing: Vec::new(),
             slot_held: false,
             slot_backoff: false,
+            go_reference: None,
+            closed_reference: None,
         };
         let (stage, waiting) = match &executor.session {
             Some(s) if !s.user_stopped => (s.stage, s.waiting),
@@ -810,7 +820,7 @@ impl Executor {
             if let Some(session) = &mut self.session {
                 session.limit_trials_stopped = true;
             }
-            self.last_explain = Some(limit_stop_message(self.cfg.lang).to_owned());
+            self.last_explain = Some(limit_stop_message(self.cfg.lang, None).to_owned());
         }
         if nothing_to_step_back {
             return;
@@ -895,12 +905,26 @@ pub(super) const GPU_POWER_LIMIT: &str = "gpu.power_limit_w";
 /// How many failed limit trials stop further ones, whatever each of them held.
 const MAX_LIMIT_FAILURES: u32 = 3;
 
-pub(super) fn limit_stop_message(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Tr => {
+/// What the user is told while limit trials are stopped; `stop` is why, where
+/// it was not over the values of the trials.
+pub(super) fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>) -> &'static str {
+    match (lang, stop) {
+        (Lang::Tr, Some(SpeedStop::FactoryCrash)) => {
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken bilgisayar fabrika ayarlarında iki kez çöktü; yani sorun denenen ayarlardan değil. Yeniden başlatana kadar izin verilmez"
+        }
+        (Lang::En, Some(SpeedStop::FactoryCrash)) => {
+            "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause; start again to allow them"
+        }
+        (Lang::Tr, Some(SpeedStop::FactoryFailure)) => {
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil. Yeniden başlatana kadar izin verilmez"
+        }
+        (Lang::En, Some(SpeedStop::FactoryFailure)) => {
+            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause; start again to allow them"
+        }
+        (Lang::Tr, None) => {
             "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı); yeniden başlatana kadar izin verilmez"
         }
-        Lang::En => {
+        (Lang::En, None) => {
             "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly); start again to allow them"
         }
     }

@@ -561,7 +561,8 @@ async fn real_boost_lowered_by_hand_is_not_overwritten_by_a_deferred_trial() {
 async fn real_boost_below_the_hand_lowered_one_is_still_tried() {
     let real = lowered_by_hand_and_kept(50, 0, 25).await;
     real.run().await;
-    assert_eq!(real.client.count("apply_candidate"), 1);
+    // The measurement at factory values, then the trial.
+    assert_eq!(real.client.count("apply_candidate"), 2);
     assert_eq!(real.hwd.sim.value(&id(SIM)), 0);
     assert!(!told(&real.rig).iter().any(|r| matches!(
         r,

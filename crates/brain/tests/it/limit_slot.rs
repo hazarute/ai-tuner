@@ -21,7 +21,7 @@ use crate::executor::{START_MS, cores, good_model};
 use crate::limit_blame::*;
 use crate::support::{
     Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, REAL_PPT, REAL_TDC, RealBench,
-    RealHwd, RealHwdOptions, RunFault, start_real_hwd,
+    RealHwd, RealHwdOptions, RunFault, known_reference, start_real_hwd,
 };
 
 pub(crate) const EN: aituner_ai::Lang = aituner_ai::Lang::En;
@@ -123,6 +123,7 @@ impl Scene {
         s.last_check_ms = START_MS;
         s.last_look_ms = START_MS;
         s.last_consult_ms = START_MS;
+        s.speed.reference = Some(known_reference());
         s
     }
 
@@ -1216,7 +1217,8 @@ async fn test_now_runs_the_waiting_trial_with_the_user_at_the_computer() {
         h.send(Command::TestNow).await;
         wait_for(|| scene.passed(REAL_PPT, 900)).await;
         h.close().await;
-        assert_eq!(scene.applies(), 1, "{mode:?}");
+        // The measurement at factory values, then the trial.
+        assert_eq!(scene.applies(), 2, "{mode:?}");
     }
 }
 

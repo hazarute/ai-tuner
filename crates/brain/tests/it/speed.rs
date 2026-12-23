@@ -1,14 +1,24 @@
 //! What a limit trial costs in speed: the measuring runs, the reference at
 //! factory values and the verdict against the loss the model accepted.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aituner_ai::ConsultReason;
-use aituner_brain::BenchRun;
-use aituner_schema::PatternKind;
+use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_brain::{BenchRun, Command, ExecOutcome, Interrupt, Session};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{ApiError, EventKind, Goal, PatternKind, TestMode};
 
+use crate::executor::START_MS;
+use crate::limit_blame::*;
 use crate::limit_slot::*;
-use crate::support::REAL_PPT;
+use crate::support::{
+    ExecHarness, REAL_BOOST, REAL_BOOST_FACTORY, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_TDC,
+    REAL_TEMP, RealCpuHandle, RealHwdOptions, RunFault, restart_real_hwd,
+};
+
+const FACTORY: i32 = 1000;
 
 /// Every run with a load and the power limit it was made at.
 type Loads = Arc<Mutex<Vec<(i32, BenchRun)>>>;
@@ -78,4 +88,731 @@ async fn a_phase_without_a_load_is_tested_with_the_measuring_runs_alone() {
         h.close().await;
         assert_eq!(runs_at(&loads, 900), MEASURING, "{mode:?}");
     }
+}
+
+// The reference at factory values.
+
+/// `values` wait as a limit trial in a session that has measured nothing.
+async fn waiting(mode: TestMode, values: &[(&str, i32)], answers: Vec<String>) -> Scene {
+    let knobs: Vec<&str> = values.iter().map(|(knob, _)| *knob).collect();
+    let scene = Scene::new(mode, &knobs, answers).await;
+    save_waiting(&scene, values, |_| ()).await;
+    scene
+}
+
+async fn save_waiting(scene: &Scene, values: &[(&str, i32)], edit: impl FnOnce(&mut Session)) {
+    let knobs: Vec<&str> = values.iter().map(|(knob, _)| *knob).collect();
+    let mut session = scene.session(&knobs, ALL_CORE).await;
+    session.speed.reference = None;
+    let mut trial = waiting_ppt_trial();
+    trial.changes = values.iter().map(|(k, v)| change(k, *v)).collect();
+    trial.base.clear();
+    for (knob, _) in values {
+        trial.base.insert(id(knob), scene.lkg(knob).await);
+    }
+    session.load_trial = Some(trial);
+    edit(&mut session);
+    scene.save(&session);
+}
+
+/// Every CPU value on the hardware is at factory.
+fn at_factory(cpu: &RealCpuHandle) -> bool {
+    (0..REAL_CO_CORES).all(|n| cpu.value_of(&co(n)) == 0)
+        && cpu.value_of(REAL_BOOST) == REAL_BOOST_FACTORY
+        && [REAL_PPT, REAL_TDC, REAL_EDC]
+            .iter()
+            .all(|knob| cpu.value_of(knob) == FACTORY)
+        && cpu.value_of(REAL_TEMP) == 95
+}
+
+/// Injects `faults` in turn into the first loads that run at factory values.
+fn fault_the_reference(scene: &Scene, faults: Vec<RunFault>) {
+    let faults = Mutex::new(VecDeque::from(faults));
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        (run.load && at_factory(cpu))
+            .then(|| faults.lock().unwrap().pop_front())
+            .flatten()
+    }));
+}
+
+/// The core of the daemon, from within a hook of the bench.
+fn locked(
+    hwd: &aituner_hwd::server::Shared,
+) -> tokio::sync::MutexGuard<'_, aituner_hwd::core::Hwd> {
+    loop {
+        if let Ok(core) = hwd.try_lock() {
+            return core;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn counted_failures(scene: &Scene) -> Vec<TrialOutcome> {
+    scene.env.session().speed.factory_failures
+}
+
+fn reasons(scene: &Scene) -> Vec<Vec<ConsultReason>> {
+    let consults = scene.env.consults();
+    consults.into_iter().map(|c| c.reasons).collect()
+}
+
+fn mce(cpu: Option<u32>) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms: START_MS + 1000,
+        line: "mce".into(),
+        cpu,
+    }
+}
+
+#[tokio::test]
+async fn the_speed_is_first_measured_at_factory_values() {
+    for mode in BOTH_MODES {
+        let scene = waiting(mode, &[(REAL_PPT, 900)], Vec::new()).await;
+        let loads = note_loads(&scene);
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        let made: Vec<i32> = loads.lock().unwrap().iter().map(|(at, _)| *at).collect();
+        assert_eq!(made, [1000, 1000, 1000, 900, 900, 900, 900], "{mode:?}");
+        assert_eq!(runs_at(&loads, FACTORY), MEASURING, "{mode:?}");
+        // It is no trial: only the values of the trial are on record.
+        let tried: Vec<_> = scene.env.trials().iter().map(|t| t.value).collect();
+        assert_eq!(tried, [900], "{mode:?}");
+        // The promote is the trial's, and nothing of the measurement is told.
+        assert_eq!(scene.client.count("promote"), 1, "{mode:?}");
+        for consult in scene.env.consults() {
+            let told = format!("{:?}", consult.events);
+            assert!(!told.contains("CandidateReverted"), "{mode:?}: {told}");
+        }
+        assert_eq!(scene.env.session().speed.reference_run, None, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn kept_values_give_way_to_factory_and_come_back() {
+    let core = co(3);
+    let kept = [(REAL_PPT, 45), (REAL_BOOST, 5000), (core.as_str(), -5)];
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &kept).await;
+    save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+    // Whether every run before the trial's was made at factory values.
+    let seen: Arc<Mutex<Vec<(bool, i32, i32)>>> = Arc::default();
+    let (log, cpu) = (seen.clone(), scene.hwd.cpu.clone());
+    scene.bench.on_run(Box::new(move |_, _| {
+        let now = (
+            at_factory(&cpu),
+            cpu.value_of(REAL_PPT),
+            cpu.value_of("cpu.co.core3"),
+        );
+        log.lock().unwrap().push(now);
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 50)).await;
+    h.close().await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen[..4],
+        [
+            (true, 1000, 0),
+            (true, 1000, 0),
+            (true, 1000, 0),
+            (false, 50, -5)
+        ]
+    );
+    assert_eq!(scene.lkg(REAL_BOOST).await, 5000);
+    assert_eq!(scene.lkg(&core).await, -5);
+}
+
+#[tokio::test]
+async fn a_curve_optimizer_value_barred_at_factory_gets_the_nearest_allowed_one() {
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    // A failure at -1 bars everything below 2 on this core.
+    let core = co(2);
+    {
+        let mut hwd = scene.hwd.hwd.lock().await;
+        hwd.apply_candidate(&[change(&core, -1)], std::time::Instant::now())
+            .unwrap();
+        hwd.mark_candidate_failed("test".into()).unwrap();
+        hwd.apply_candidate(&[change(&core, 4)], std::time::Instant::now())
+            .unwrap();
+        hwd.promote_candidate(std::time::Instant::now()).unwrap();
+    }
+    let low = co(5);
+    {
+        let mut hwd = scene.hwd.hwd.lock().await;
+        hwd.apply_candidate(&[change(&low, -1)], std::time::Instant::now())
+            .unwrap();
+        hwd.mark_candidate_failed("test".into()).unwrap();
+    }
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    let seen: Arc<Mutex<Vec<(i32, i32, i32)>>> = Arc::default();
+    let (log, cpu) = (seen.clone(), scene.hwd.cpu.clone());
+    scene.bench.on_run(Box::new(move |_, _| {
+        let now = (
+            cpu.value_of(REAL_PPT),
+            cpu.value_of("cpu.co.core2"),
+            cpu.value_of("cpu.co.core5"),
+        );
+        log.lock().unwrap().push(now);
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    // A kept value on the safe side stays; a barred factory value gives way.
+    assert_eq!(seen.lock().unwrap()[0], (1000, 4, 2));
+}
+
+#[tokio::test]
+async fn one_reference_serves_the_trials_of_a_boot() {
+    let answers = vec![propose(&[(REAL_PPT, 880)])];
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], answers).await;
+    let loads = note_loads(&scene);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 880)).await;
+    h.close().await;
+    assert!(scene.passed(REAL_PPT, 900));
+    assert_eq!(runs_at(&loads, FACTORY).len(), 3);
+}
+
+#[tokio::test]
+async fn a_reference_holds_for_its_boot_its_factory_values_and_its_run_length() {
+    type Edit = fn(&Scene, &mut Session);
+    let cases: [(&str, Edit, usize); 5] = [
+        ("still valid", |_, _| (), 0),
+        ("another boot", |scene, _| scene.bench.set_boot("boot-1"), 3),
+        (
+            "another factory value",
+            |_, s| {
+                let reference = s.speed.reference.as_mut().unwrap();
+                reference.factory.insert(id(REAL_PPT), 142);
+            },
+            3,
+        ),
+        (
+            "a knob that was not offered then",
+            |_, s| {
+                let reference = s.speed.reference.as_mut().unwrap();
+                reference.factory.remove(&id(REAL_BOOST));
+            },
+            3,
+        ),
+        (
+            "runs of another length",
+            |_, s| s.speed.reference.as_mut().unwrap().duration_s = 300,
+            3,
+        ),
+    ];
+    for (case, edit, measured) in cases {
+        let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        let known = scene.env.session().speed;
+        assert!(known.reference.is_some(), "{case}");
+        save_waiting(&scene, &[(REAL_PPT, 880)], |s| {
+            s.speed = known;
+            edit(&scene, s);
+        })
+        .await;
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 880)).await;
+        h.close().await;
+        assert_eq!(runs_at(&loads, FACTORY).len(), measured, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_boot_that_cannot_be_told_has_its_reference_measured_for_each_trial() {
+    let answers = vec![propose(&[(REAL_PPT, 880)])];
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], answers).await;
+    scene.bench.forget_boot();
+    let loads = note_loads(&scene);
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 880)).await;
+    h.close().await;
+    assert_eq!(runs_at(&loads, FACTORY).len(), 6);
+}
+
+#[tokio::test]
+async fn test_now_measures_the_reference_again() {
+    for mode in BOTH_MODES {
+        let scene = waiting(mode, &[(REAL_PPT, 900)], Vec::new()).await;
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        scene.back();
+        let known = scene.env.session().speed;
+        save_waiting(&scene, &[(REAL_PPT, 880)], |s| s.speed = known.clone()).await;
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().trial_waits).await;
+        h.send(Command::TestNow).await;
+        wait_for(|| scene.passed(REAL_PPT, 880)).await;
+        h.close().await;
+        let made: Vec<i32> = loads.lock().unwrap().iter().map(|(at, _)| *at).collect();
+        assert_eq!(made, [1000, 1000, 1000, 880, 880, 880, 880], "{mode:?}");
+        // Measured with the user at the computer, it serves no other trial.
+        assert_eq!(scene.env.session().speed.reference, known.reference);
+    }
+}
+
+// Restarts around the reference.
+
+/// Ends the brain without a word at the first run for which `at` holds.
+fn vanish_at(scene: &Scene, at: impl Fn(i32) -> bool + Send + 'static) {
+    let gone = AtomicBool::new(false);
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        (run.load && at(cpu.value_of(REAL_PPT)) && !gone.swap(true, Ordering::SeqCst))
+            .then_some(RunFault::Crash)
+    }));
+}
+
+#[tokio::test]
+async fn a_brain_that_ends_during_the_reference_takes_it_back_and_measures_again() {
+    let core = co(3);
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(REAL_PPT, 45), (core.as_str(), -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+    let loads = note_loads(&scene);
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    let ended = run_until_crash(scene.spawn()).await;
+    assert_eq!(ended, ExecOutcome::MachineCrashed);
+    assert!(scene.hwd.hwd.lock().await.status().candidate_active);
+    let left = scene.env.session();
+    assert!(left.speed.reference_run.is_some());
+    assert!(left.trial.is_none() && left.load_trial.is_some());
+
+    // The user is there when it is started again: nothing runs, and the
+    // kept values are back.
+    scene.back();
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(scene.hwd.cpu.value_of(REAL_PPT), 45);
+    assert_eq!(scene.hwd.cpu.value_of(&core), -5);
+    assert!(scene.env.trials().is_empty());
+    assert_eq!(scene.env.session().speed.reference_run, None);
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 50)).await;
+    h.close().await;
+    assert_eq!(runs_at(&loads, FACTORY).len(), 1 + 3);
+    assert_eq!(scene.lkg(&core).await, -5);
+    assert!(counted_failures(&scene).is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_between_the_reference_and_the_trial_measures_nothing_twice() {
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    let loads = note_loads(&scene);
+    // The user comes back as the first run of the trial begins.
+    let (user, once) = (scene.user.clone(), AtomicBool::new(false));
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        (run.load && cpu.value_of(REAL_PPT) == 900 && !once.swap(true, Ordering::SeqCst)).then(
+            || {
+                user.set(Activity::Active);
+                RunFault::Cut(Interrupt::UserReturned)
+            },
+        )
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !scene.outcomes(REAL_PPT, 900).is_empty()).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.waiting().map(|t| t.interruptions), Some(1));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(runs_at(&loads, FACTORY).len(), 3);
+}
+
+// What fails during the reference.
+
+async fn crash_during_the_reference(mut scene: Scene, boot: &str) -> Scene {
+    fault_the_reference(&scene, vec![RunFault::Crash]);
+    let ended = run_until_crash(scene.spawn()).await;
+    assert_eq!(ended, ExecOutcome::MachineCrashed);
+    scene.hwd = restart_real_hwd(scene.hwd, scene.env.dir.path(), RealHwdOptions::default()).await;
+    scene.bench.set_cpu(scene.hwd.cpu.clone());
+    scene.bench.set_boot(boot);
+    scene
+}
+
+#[tokio::test]
+async fn a_crash_during_the_reference_blames_nothing_and_the_second_stops_limit_trials() {
+    for lang in [aituner_ai::Lang::En, aituner_ai::Lang::Tr] {
+        let core = co(3);
+        let env = RealEnv::new(lang, scripted(Vec::new()));
+        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let kept = [(REAL_PPT, 45), (REAL_BOOST, 5000), (core.as_str(), -5)];
+        keep_real_step(&hwd, &kept).await;
+        let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
+        save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+        scene.away();
+
+        let scene = crash_during_the_reference(scene, "boot-1").await;
+        fault_the_reference(&scene, Vec::new());
+        scene.back();
+        let h = scene.spawn();
+        wait_for(|| reasons(&scene).contains(&vec![ConsultReason::Crash])).await;
+        pass_time(&h, HOUR).await;
+        h.close().await;
+        assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
+        assert_eq!(scene.env.trials(), []);
+        let session = scene.env.session();
+        assert!(!session.limit_trials_stopped);
+        assert_eq!(session.limit_failures, 0);
+        assert_eq!(session.limit_crash_streak, 0);
+        assert!(session.owed_step_backs.is_empty());
+        let waits = scene.waiting().unwrap();
+        assert_eq!(waits.changes, [change(REAL_PPT, 50)]);
+        assert_eq!(waits.not_run.why, Some(NotRunReason::FailedAtFactory));
+        assert_eq!((waits.interruptions, waits.broken_attempts), (0, 0));
+        let told = &scene.env.consults()[0];
+        assert_eq!(
+            told.waiting_trial_not_run,
+            Some(NotRunReason::FailedAtFactory)
+        );
+
+        scene.away();
+        let scene = crash_during_the_reference(scene, "boot-2").await;
+        fault_the_reference(&scene, Vec::new());
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().limit_trials_stopped).await;
+        pass_time(&h, 8 * HOUR).await;
+        let text = h.status.borrow().last_explain.clone().unwrap();
+        assert!(
+            text.contains(match lang {
+                aituner_ai::Lang::En => "crashed twice at factory settings",
+                aituner_ai::Lang::Tr => "fabrika ayarlarında iki kez çöktü",
+            }),
+            "{text}"
+        );
+        h.close().await;
+        assert!(loads.lock().unwrap().is_empty());
+        assert_eq!(scene.waiting(), None);
+        assert_eq!(scene.outcomes(REAL_PPT, 50), [TrialOutcome::Untested]);
+        assert_eq!(scene.env.trials().len(), 1);
+        // One consultation for each crash, and one on the schedule at most.
+        let crashes = reasons(&scene)
+            .into_iter()
+            .filter(|r| r.contains(&ConsultReason::Crash))
+            .count();
+        assert_eq!(crashes, 2, "{:?}", reasons(&scene));
+        for (knob, value) in kept {
+            assert_eq!(scene.lkg(knob).await, value, "{knob}");
+            assert_eq!(scene.hwd.cpu.value_of(knob), value, "{knob}");
+        }
+
+        // A restart of the brain keeps the stop and its reason; the user's
+        // start ends both.
+        let h = scene.spawn();
+        assert_eq!(h.status.borrow().last_explain.as_ref(), Some(&text));
+        h.send(Command::Start {
+            goal: Goal::PushLimits,
+            test_mode: TestMode::IdleOnly,
+        })
+        .await;
+        wait_for(|| !h.status.borrow().limit_trials_stopped).await;
+        h.close().await;
+        assert!(counted_failures(&scene).is_empty());
+        assert_eq!(scene.env.session().speed.stop, None);
+    }
+}
+
+#[tokio::test]
+async fn a_crash_at_factory_is_told_from_one_of_a_stock_computer_too() {
+    // Everything is kept at factory: the event of the crash names no value.
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    scene.away();
+    let scene = crash_during_the_reference(scene, "boot-1").await;
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
+}
+
+#[tokio::test]
+async fn an_unclean_boot_after_the_reference_was_taken_back_is_no_crash_of_it() {
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    // The daemon took it back when the brain fell silent; then the power went.
+    scene
+        .hwd
+        .hwd
+        .lock()
+        .await
+        .revert_to_lkg(aituner_schema::RevertReason::HeartbeatLost)
+        .unwrap();
+    scene.bench.set_boot("boot-1");
+    scene.client.inject_event(EventKind::UncleanBootAtLkg {
+        lkg_is_factory: true,
+    });
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert!(counted_failures(&scene).is_empty());
+}
+
+#[tokio::test]
+async fn other_failures_at_factory_count_like_a_crash_and_blame_nothing() {
+    let core = co(3);
+    for (case, fault, outcome, reason) in [
+        (
+            "wrong computation",
+            RunFault::Mismatch {
+                count: 2,
+                cpus: vec![3],
+            },
+            TrialOutcome::ComputeMismatch,
+            ConsultReason::ErrorEvent,
+        ),
+        (
+            "machine check",
+            RunFault::Kernel(mce(Some(3))),
+            TrialOutcome::Mce,
+            ConsultReason::ErrorEvent,
+        ),
+    ] {
+        for twice in [false, true] {
+            let case = format!("{case}, twice {twice}");
+            let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+            keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+            save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+            let faults = vec![fault.clone(); if twice { 2 } else { 1 }];
+            fault_the_reference(&scene, faults);
+            scene.away();
+            let h = scene.spawn();
+            let mut text = None;
+            if twice {
+                wait_for(|| h.status.borrow().limit_trials_stopped).await;
+                pass_time(&h, 8 * HOUR).await;
+                text = h.status.borrow().last_explain.clone();
+            } else {
+                wait_for(|| scene.passed(REAL_PPT, 900)).await;
+            }
+            h.close().await;
+            let count = if twice { 2 } else { 1 };
+            assert_eq!(counted_failures(&scene), vec![outcome; count], "{case}");
+            let said = reasons(&scene);
+            let errors = said.iter().filter(|r| r.contains(&reason)).count();
+            assert_eq!(errors, count, "{case}: {said:?}");
+            assert_eq!(scene.lkg(&core).await, -5, "{case}");
+            assert_eq!(scene.outcomes(&core, -5), [], "{case}");
+            let ended = if twice {
+                TrialOutcome::Untested
+            } else {
+                TrialOutcome::Passed
+            };
+            assert_eq!(scene.outcomes(REAL_PPT, 900), [ended], "{case}");
+            if let Some(text) = text {
+                assert!(text.contains("at factory settings"), "{case}: {text}");
+                assert!(!text.contains("crashed twice"), "{case}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_thermal_trip_at_factory_is_none_of_the_waiting_trials() {
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], Vec::new()).await;
+    let (hwd, once) = (scene.hwd.hwd.clone(), AtomicBool::new(false));
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if run.load && at_factory(cpu) && !once.swap(true, Ordering::SeqCst) {
+            // The daemon looks at the temperature.
+            cpu.set_metric("cpu.temp_c", 99.0);
+            locked(&hwd).tick(std::time::Instant::now());
+            cpu.set_metric("cpu.temp_c", 55.0);
+        }
+        None
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Thermal]);
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Passed]);
+    let thermal = reasons(&scene)
+        .into_iter()
+        .filter(|r| r.contains(&ConsultReason::Thermal))
+        .count();
+    assert_eq!(thermal, 1);
+}
+
+/// Lets `h` run through ten pauses of the user.
+async fn pauses(scene: &Scene, h: &ExecHarness) {
+    crate::limit_slot_ends::absences(scene, h, 10).await;
+}
+
+#[tokio::test]
+async fn a_return_of_the_user_during_the_reference_costs_the_trial_nothing() {
+    for mode in BOTH_MODES {
+        let scene = waiting(mode, &[(REAL_PPT, 900)], Vec::new()).await;
+        let cut = Arc::new(AtomicBool::new(true));
+        let (user, on) = (scene.user.clone(), cut.clone());
+        scene.bench.on_fault(Box::new(move |_, run, cpu| {
+            (run.load && at_factory(cpu) && on.load(Ordering::SeqCst)).then(|| {
+                user.set(Activity::Active);
+                RunFault::Cut(Interrupt::UserReturned)
+            })
+        }));
+        let h = scene.spawn();
+        pauses(&scene, &h).await;
+        assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+        assert_eq!(scene.applies(), 10, "{mode:?}");
+        let waits = scene.waiting().unwrap();
+        assert_eq!((waits.interruptions, waits.broken_attempts), (0, 0));
+        assert!(scene.env.trials().is_empty(), "{mode:?}");
+        assert!(scene.env.consults().is_empty(), "{mode:?}");
+        cut.store(false, Ordering::SeqCst);
+        scene.away();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_the_reference_takes_it_back_and_the_trial_waits() {
+    let core = co(3);
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(REAL_PPT, 45), (core.as_str(), -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 50)], |_| ()).await;
+    scene.away();
+    let h = scene.spawn();
+    let (commands, once) = (h.commands.clone(), AtomicBool::new(false));
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load && !once.swap(true, Ordering::SeqCst) {
+            commands.try_send(Command::Stop).unwrap();
+        }
+    }));
+    wait_for(|| scene.env.session().user_stopped && !h.status.borrow().trial_waits).await;
+    wait_for(|| scene.hwd.cpu.value_of(REAL_PPT) == 45).await;
+    scene.bench.on_run(Box::new(|_, _| ()));
+    h.close().await;
+    assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
+    assert_eq!(scene.hwd.cpu.value_of(&core), -5);
+    assert_eq!(scene.waiting_changes(), Some(vec![change(REAL_PPT, 50)]));
+    assert_eq!(scene.env.session().speed.reference_run, None);
+    assert!(scene.env.trials().is_empty());
+}
+
+#[tokio::test]
+async fn a_reference_that_cannot_be_measured_is_a_broken_attempt() {
+    type Break = fn(&Scene);
+    let cases: [(&str, Break, NotRunReason); 4] = [
+        (
+            "refused",
+            |scene| {
+                let error = ApiError::Hardware {
+                    message: "not yet".into(),
+                };
+                scene.client.set_refusing("apply_candidate", error);
+            },
+            NotRunReason::Refused,
+        ),
+        (
+            "no load",
+            |scene| {
+                scene.bench.on_fault(Box::new(|_, run, _| {
+                    run.load.then(|| RunFault::Error("no bench".into()))
+                }));
+            },
+            NotRunReason::LoadFailed,
+        ),
+        (
+            "no log",
+            |scene| {
+                // Readable until the reference has run.
+                let runs = scene.bench.clone();
+                let ran = Arc::new(AtomicBool::new(false));
+                let seen = ran.clone();
+                runs.on_run(Box::new(move |_, _| seen.store(true, Ordering::SeqCst)));
+                scene
+                    .bench
+                    .on_log(Box::new(move |_| ran.load(Ordering::SeqCst)));
+            },
+            NotRunReason::LogUnreadable,
+        ),
+        (
+            "taken back",
+            |scene| {
+                let hwd = scene.hwd.hwd.clone();
+                scene.bench.on_fault(Box::new(move |_, run, _| {
+                    if run.load {
+                        let _ =
+                            locked(&hwd).revert_to_lkg(aituner_schema::RevertReason::HeartbeatLost);
+                    }
+                    None
+                }));
+            },
+            NotRunReason::TakenBack,
+        ),
+    ];
+    for (case, broken, why) in cases {
+        let core = co(3);
+        let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+        keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+        save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+        broken(&scene);
+        let h = scene.spawn();
+        pauses(&scene, &h).await;
+        h.close().await;
+        let waits = scene.waiting().expect(case);
+        assert_eq!(waits.not_run.why, Some(why), "{case}");
+        assert!(waits.not_run.held, "{case}");
+        // Three in a row, then one a pause, unless the log stops them before
+        // the apply. Two of them ask at once, and one more consultation is
+        // made on the schedule.
+        assert!(
+            (1..=13).contains(&scene.applies()),
+            "{case}: {}",
+            scene.applies()
+        );
+        assert!(
+            scene.env.consults().len() <= 4,
+            "{case}: {:?}",
+            reasons(&scene)
+        );
+        assert!(scene.env.trials().is_empty(), "{case}");
+        assert!(counted_failures(&scene).is_empty(), "{case}");
+        assert_eq!(scene.lkg(&core).await, -5, "{case}");
+        assert_eq!(scene.env.session().speed.reference, None, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_logged_during_the_reference_is_not_the_kept_values() {
+    // The brain vanished during it, and the log names a kept core.
+    let core = co(3);
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(core.as_str(), -5)]).await;
+    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+    vanish_at(&scene, |ppt| ppt == FACTORY);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    scene.bench.push_error(KernelError {
+        at_unix_ms: START_MS + 20_000,
+        ..mce(Some(3))
+    });
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(counted_failures(&scene), [TrialOutcome::Mce]);
+    assert_eq!(scene.outcomes(&core, -5), []);
+    assert_eq!(scene.lkg(&core).await, -5);
 }
