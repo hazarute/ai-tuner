@@ -5,9 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome, WaitingTrialReturns};
-use aituner_brain::{BenchRun, Clock, ManualClock, Session, wait_minutes};
-use aituner_platform::Activity;
-use aituner_schema::{ConsultPace, PatternKind, TestMode};
+use aituner_brain::{
+    ActivitySource, BenchRun, Clock, Command, FinishedRun, ManualClock, Returns, Session,
+    wait_minutes,
+};
+use aituner_platform::{Activity, KernelError, KernelErrorKind};
+use aituner_schema::{ConsultPace, Goal, PatternKind, TestMode};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -265,6 +268,210 @@ async fn a_few_idle_minutes_at_a_time_are_enough_for_the_reference_too() {
     assert_eq!(finished.at(FACTORY).len(), 4);
 }
 
+// What becomes of the finished runs.
+
+/// Three hours into the trial of [`SIX`]: some patterns are finished, some are
+/// not.
+async fn half_done(scene: &Scene, finished: &Finished) -> Vec<usize> {
+    hours(scene, 3).await;
+    let done = finished.patterns(900);
+    assert!(done.contains(&1) && done.contains(&0), "{done:?}");
+    done
+}
+
+/// Each run that was finished is made once more.
+fn once_more(before: &[usize]) -> Vec<usize> {
+    before.iter().map(|n| n + 1).collect()
+}
+
+fn mce(at_unix_ms: u64) -> KernelError {
+    KernelError {
+        kind: KernelErrorKind::Mce,
+        at_unix_ms,
+        line: "mce".into(),
+        cpu: None,
+    }
+}
+
+#[tokio::test]
+async fn an_error_between_two_pauses_voids_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    // Half an hour after the values went off the hardware.
+    scene
+        .bench
+        .push_error(mce(scene.env.clock.now_unix_ms() + 1));
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), once_more(&before));
+}
+
+#[tokio::test]
+async fn an_error_from_under_the_trial_that_is_logged_later_still_fails_it() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    let on = scene.waiting().unwrap().progress.on_hardware;
+    let last = *on.last().unwrap();
+    assert!(last.to_ms.unwrap() > last.from_ms, "{on:?}");
+    // The log was not looked at since that attempt began.
+    let mut session = scene.env.session();
+    session.last_check_ms = last.from_ms;
+    scene.save(&session);
+    scene.bench.push_error(mce(last.from_ms + MINUTE));
+    hours(&scene, 8).await;
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert!(outcomes.contains(&TrialOutcome::Mce), "{outcomes:?}");
+    assert!(!scene.passed(REAL_PPT, 900));
+    assert_eq!(finished.patterns(900), before);
+    assert_eq!(scene.lkg(REAL_PPT).await, FACTORY);
+    assert_eq!(scene.waiting(), None);
+}
+
+#[tokio::test]
+async fn an_unreadable_log_before_the_next_attempt_voids_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    let mut reads = 0;
+    let user = scene.user.clone();
+    scene.bench.on_log(Box::new(move |_| {
+        // One of an attempt, not of a round of monitoring.
+        let idle = matches!(*user.subscribe().borrow(), Activity::Idle { .. });
+        reads += u32::from(idle);
+        idle && reads == 1
+    }));
+    hours(&scene, 8).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), once_more(&before));
+}
+
+#[tokio::test]
+async fn in_a_boot_that_cannot_be_told_nothing_is_kept_over_a_pause() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    half_done(&scene, &finished).await;
+    scene.bench.forget_boot();
+    hours(&scene, 8).await;
+    assert!(!scene.passed(REAL_PPT, 900));
+    let done = scene.waiting().unwrap().progress.done;
+    assert!(done.runs.is_empty(), "{done:?}");
+}
+
+#[tokio::test]
+async fn a_stop_and_a_start_keep_the_finished_runs() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    half_done(&scene, &finished).await;
+    let h = scene.spawn();
+    h.send(Command::Stop).await;
+    wait_for(|| scene.env.session().user_stopped).await;
+    h.send(Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    pass_time(&h, 8 * HOUR).await;
+    h.close().await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.patterns(900));
+    assert_eq!(finished.patterns(900), [1; 6]);
+}
+
+#[tokio::test]
+async fn with_every_run_finished_the_log_decides_whether_the_values_are_kept() {
+    for unread in [false, true] {
+        let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+        let finished = hourly(&mut scene, NINE_MINUTES);
+        half_done(&scene, &finished).await;
+        let mut session = scene.env.session();
+        let done = &mut session.load_trial.as_mut().unwrap().progress.done;
+        let left = SIX_KINDS.len() - done.runs.len();
+        for (kind, cpu) in SIX_KINDS.into_iter().rev().take(left) {
+            done.runs.push(FinishedRun {
+                kind,
+                cpu: Some(cpu),
+                period_ms: None,
+                duration_ms: MINUTE,
+                iterations_per_s: 1.0,
+            });
+        }
+        scene.save(&session);
+        let (runs, applies) = (finished.at(900).len(), scene.applies());
+        if unread {
+            let mut failed = false;
+            scene.bench.on_log(Box::new(move |cpu| {
+                let on = cpu.value_of(REAL_PPT) == 900;
+                on && !std::mem::replace(&mut failed, true)
+            }));
+        }
+        hours(&scene, 2).await;
+        if unread {
+            assert!(!scene.passed(REAL_PPT, 900));
+            hours(&scene, 8).await;
+            assert!(scene.passed(REAL_PPT, 900));
+            assert!(finished.at(900).len() > runs + SIX_KINDS.len());
+        } else {
+            assert!(scene.passed(REAL_PPT, 900));
+            assert_eq!(finished.at(900).len(), runs);
+            assert_eq!(scene.applies(), applies + 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_accepted_loss_judges_the_finished_measurement_again() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    let before = half_done(&scene, &finished).await;
+    let mut session = scene.env.session();
+    let progress = &mut session.load_trial.as_mut().unwrap().progress;
+    // It passed because a loss of 60 percent was accepted.
+    progress.measured.as_mut().unwrap().accepted_pct = 60;
+    let readings = progress.readings.as_mut().unwrap();
+    readings.single_core = Some(readings.reference.single_core * 0.5);
+    scene.save(&session);
+    let runs = finished.at(900).len();
+    hours(&scene, 2).await;
+    assert_eq!(finished.at(900).len(), runs);
+    assert_eq!(finished.patterns(900), before);
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert!(outcomes.contains(&TrialOutcome::TooSlow), "{outcomes:?}");
+    assert_eq!(scene.lkg(REAL_PPT).await, FACTORY);
+}
+
+#[tokio::test]
+async fn a_source_of_activity_that_flaps_does_not_keep_the_loop_busy() {
+    let scene = waiting_with(&[REAL_PPT], SIX, |_| ()).await;
+    scene.away();
+    // The user is back at once, and away again just as soon.
+    scene.bench.on_fault(Box::new(|_, run, _| {
+        run.load.then_some(RunFault::ReturnedAfter(Duration::ZERO))
+    }));
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    // At most one try in ten seconds.
+    assert!(scene.applies() <= 360, "{}", scene.applies());
+}
+
+#[tokio::test]
+async fn half_a_reference_does_not_outlive_its_boot() {
+    for restart in [false, true] {
+        let mut scene = waiting_with(&[REAL_PPT], ALL_CORE, |_| ()).await;
+        let finished = hourly(&mut scene, (25, 27));
+        hours(&scene, 1).await;
+        assert_eq!(finished.at(FACTORY).len(), 2);
+        if restart {
+            scene = reboot(scene, true, "boot-1").await;
+        }
+        hours(&scene, 12).await;
+        assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+        let made = if restart { 6 } else { 4 };
+        assert_eq!(finished.at(FACTORY).len(), made);
+    }
+}
+
 // Pauses that are too short.
 
 #[tokio::test]
@@ -307,10 +514,26 @@ async fn pauses_too_short_for_the_test_of_the_plan_are_told_once_and_then_at_the
     );
 }
 
+#[tokio::test]
+async fn a_finished_run_begins_the_count_of_returns_anew() {
+    let mut scene = waiting_with(&[REAL_PPT], SIX, |s| {
+        let returns = &mut s.load_trial.as_mut().unwrap().returns;
+        returns.in_a_row = 2;
+        returns.longest_ms = MINUTE;
+    })
+    .await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 1).await;
+    assert!(!finished.at(FACTORY).is_empty());
+    assert_eq!(scene.waiting().unwrap().returns, Returns::default());
+    assert!(scene.env.consults().is_empty());
+}
+
 // The re-test of the kept values.
 
-#[tokio::test]
-async fn the_retest_of_eight_cores_is_finished_over_short_absences() {
+/// Eight tuned cores are due for the re-test, each load for six minutes, which
+/// is longer than an absence leaves the computer idle.
+async fn due_retest() -> Scene {
     let mut scene = Scene::new(TestMode::IdleOnly, &[REAL_TDC], Vec::new()).await;
     let cores: Vec<String> = (0..REAL_CO_CORES).map(co).collect();
     let kept: Vec<(&str, i32)> = cores.iter().map(|c| (c.as_str(), -5)).collect();
@@ -320,20 +543,73 @@ async fn the_retest_of_eight_cores_is_finished_over_short_absences() {
     session.done_knobs = vec![id(REAL_TDC)];
     session.co_recheck = true;
     scene.save(&session);
-    // Longer than an absence leaves idle.
-    scene.retest = Some(Duration::from_secs(6 * 60));
-    let finished = hourly(&mut scene, NINE_MINUTES);
-    let h = scene.spawn();
-    pass_time(&h, 20 * HOUR).await;
-    h.close().await;
-    let session = scene.env.session();
-    assert!(!session.co_recheck, "{}", finished.at(FACTORY).len());
-    // Each core and all of them together for its six minutes, and no more.
-    let runs = finished.at(FACTORY);
-    for cpu in (0..u32::from(REAL_CO_CORES)).map(Some).chain([None]) {
-        let of_cpu = runs.iter().filter(|r| r.cpu == cpu);
-        let ran: Duration = of_cpu.map(|r| r.duration).sum();
-        assert_eq!(ran, Duration::from_secs(6 * 60), "{cpu:?}");
+    scene.retest = Some(RETEST);
+    scene
+}
+
+const RETEST: Duration = Duration::from_secs(6 * 60);
+
+/// How long each core on its own, and at last all of them, were loaded.
+fn loaded(runs: &[BenchRun]) -> Vec<Duration> {
+    let cpus = (0..u32::from(REAL_CO_CORES)).map(Some).chain([None]);
+    let of = |cpu| runs.iter().filter(move |r| r.cpu == cpu);
+    cpus.map(|cpu| of(cpu).map(|r| r.duration).sum()).collect()
+}
+
+#[tokio::test]
+async fn the_retest_of_eight_cores_is_finished_over_short_absences() {
+    for restart in [false, true] {
+        let mut scene = due_retest().await;
+        let finished = hourly(&mut scene, NINE_MINUTES);
+        hours(&scene, 5).await;
+        assert!(scene.env.session().co_recheck);
+        assert!(!finished.at(FACTORY).is_empty());
+        if restart {
+            scene = reboot(scene, true, "boot-1").await;
+        }
+        hours(&scene, 15).await;
+        assert!(!scene.env.session().co_recheck, "{restart}");
+        // Each load for its six minutes, and no more.
+        assert_eq!(loaded(&finished.at(FACTORY)), [RETEST; 9], "{restart}");
+        assert_eq!(scene.lkg(&co(3)).await, -5);
     }
-    assert_eq!(scene.lkg(&cores[3]).await, -5);
+}
+
+#[tokio::test]
+async fn an_error_between_two_pauses_begins_the_retest_again() {
+    let mut scene = due_retest().await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 5).await;
+    let before = loaded(&finished.at(FACTORY));
+    assert_eq!(before[0], RETEST);
+    let at = scene.env.clock.now_unix_ms() + 1;
+    scene.bench.push_error(mce(at));
+    hours(&scene, 20).await;
+    assert!(!scene.env.session().co_recheck);
+    let after = loaded(&finished.at(FACTORY));
+    let again: Vec<Duration> = before.iter().map(|ran| *ran + RETEST).collect();
+    assert_eq!(after, again);
+}
+
+#[tokio::test]
+async fn a_raise_finishes_the_retest_it_makes_over_short_absences() {
+    let mut scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+    let core = co(0);
+    keep_real_step(&scene.hwd, &[(&core, -5), (REAL_PPT, 800)]).await;
+    let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+    let mut trial = waiting_ppt_trial();
+    trial.base.insert(id(REAL_PPT), 800);
+    session.load_trial = Some(trial);
+    scene.save(&session);
+    scene.retest = Some(RETEST);
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 12).await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", finished.at(900));
+    let mut runs = finished.at(900);
+    runs.retain(|r| r.phase_id == "co_recheck");
+    let mut wanted = [Duration::ZERO; 9];
+    (wanted[0], wanted[8]) = (RETEST, RETEST);
+    assert_eq!(loaded(&runs), wanted);
+    // Nothing is left to test again.
+    assert!(!scene.env.session().co_recheck);
 }

@@ -892,9 +892,6 @@ impl Executor {
             // The attempt after a measurement of the reference is of its go.
             self.run_kept &= self.go_reference.is_some();
         }
-        let relies = trial.progress.measured.is_some()
-            || trial.progress.readings.is_some()
-            || !trial.progress.done.runs.is_empty();
         let mut measured = self.known_cost(&trial);
         let measures = slot && measured.is_none();
         let reference = if measures {
@@ -1042,13 +1039,6 @@ impl Executor {
                 .wait_for_use(on, &runs, &used_before, &mut reached)
                 .await?
         {
-            return Ok(());
-        }
-        // Nothing is kept on runs that something spoke against meanwhile.
-        if slot && relies && self.lost_progress() {
-            self.hold_slot_back();
-            self.return_to_slot();
-            self.revert_trial_candidate().await;
             return Ok(());
         }
         self.keep(trial, &knobs, reached, measured.as_ref()).await;

@@ -194,13 +194,6 @@ impl Executor {
         others
     }
 
-    /// Whether what `trial` was found to show before this attempt was voided
-    /// while it ran.
-    pub(super) fn lost_progress(&self) -> bool {
-        let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
-        trial.is_none_or(|trial| trial.progress.done.boot.is_none())
-    }
-
     /// Stores the progress of the running `trial`. In a boot that cannot be
     /// told it is good for this attempt only.
     pub(super) fn store_progress(&mut self, trial: &mut PendingTrial) {

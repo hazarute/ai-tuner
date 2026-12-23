@@ -2994,4 +2994,84 @@ mod tests {
         let not_run: NotRun = serde_json::from_str(r#"{"why":"refused"}"#).unwrap();
         assert!(!not_run.held && !not_run.told);
     }
+
+    #[test]
+    fn old_session_without_finished_runs_loads() {
+        let mut full = session();
+        full.load_trial = full.trial.clone();
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for name in ["co_recheck_runs", "returns_asked"] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        let speed = fields["speed"].as_object_mut().unwrap();
+        assert!(speed.remove("half_reference").is_some());
+        for trial in ["trial", "load_trial"] {
+            let trial = fields[trial].as_object_mut().unwrap();
+            assert!(trial.remove("progress").is_some());
+            assert!(trial.remove("returns").is_some());
+        }
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(old.co_recheck_runs, FinishedRuns::default());
+        assert!(!old.returns_asked);
+        assert_eq!(old.speed.half_reference, None);
+        for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {
+            assert_eq!(trial.progress, Progress::default());
+            assert_eq!(trial.returns, Returns::default());
+        }
+    }
+
+    fn a_run(cpu: u32) -> BenchRun {
+        BenchRun {
+            phase_id: "p1".into(),
+            kind: PatternKind::CpuTransitions,
+            cpu: Some(cpu),
+            period_ms: Some(500),
+            duration: Duration::from_secs(60),
+            sampling: Duration::from_secs(1),
+            metrics: Vec::new(),
+            load: true,
+        }
+    }
+
+    #[test]
+    fn a_finished_run_stands_for_one_identical_run() {
+        let mut done = FinishedRuns::default();
+        done.add(&a_run(1), 5.0);
+        let other = |change: fn(&mut BenchRun)| {
+            let mut run = a_run(1);
+            change(&mut run);
+            run
+        };
+        let others = vec![
+            a_run(2),
+            other(|r| r.kind = PatternKind::CpuSingleCoreLight),
+            other(|r| r.period_ms = Some(400)),
+            other(|r| r.duration = Duration::from_secs(61)),
+            // The plan has the same run twice.
+            a_run(1),
+        ];
+        let all = [vec![a_run(1)], others.clone()].concat();
+        assert_eq!(done.left_of(all, |run| run), others);
+    }
+
+    #[test]
+    fn finished_runs_hold_for_their_boot_and_values_only() {
+        let state = |factory, kept| KnobValues::from([(knob(0), (factory, kept))]);
+        let done = FinishedRuns {
+            boot: Some("a".into()),
+            state: state(0, -5),
+            runs: Vec::new(),
+        };
+        assert!(done.holds_for(Some("a"), &state(0, -5)));
+        assert!(!done.holds_for(Some("b"), &state(0, -5)));
+        assert!(!done.holds_for(None, &state(0, -5)));
+        assert!(!done.holds_for(Some("a"), &state(1, -5)));
+        assert!(!done.holds_for(Some("a"), &state(0, -6)));
+        let mut offered = state(0, -5);
+        offered.insert(knob(1), (0, 0));
+        assert!(!done.holds_for(Some("a"), &offered));
+        let unknown = FinishedRuns::default();
+        assert!(!unknown.holds_for(None, &KnobValues::new()));
+    }
 }
