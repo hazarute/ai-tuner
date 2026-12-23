@@ -205,12 +205,21 @@ impl Hwd {
 
     /// Takes an active candidate back to LKG, then marks the shutdown as
     /// clean. Best effort: the marker is written even if the revert fails,
-    /// and failures are only logged.
+    /// and failures are only logged. Only where the values that a killed
+    /// daemon left on the hardware cannot be written over is it left out: if
+    /// the computer goes down with them on, that is a crash of theirs.
     pub fn shutdown(&mut self) {
         if self.candidate.is_some()
             && let Err(e) = self.revert_to_lkg(RevertReason::Shutdown)
         {
             eprintln!("hwd: taking the candidate back at shutdown failed: {e}");
+        }
+        if self.left_candidate.is_some() {
+            self.reapply(Instant::now(), false);
+        }
+        if self.left_candidate.is_some() {
+            eprintln!("hwd: values of a trial are still on: this is no clean shutdown");
+            return;
         }
         if let Err(e) = self.store.touch(store::CLEAN) {
             eprintln!("hwd: cannot write {}: {e}", store::CLEAN);

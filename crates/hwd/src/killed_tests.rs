@@ -400,3 +400,48 @@ fn left_values_end_when_the_device_takes_the_kept_ones() {
     assert!(!computer.state().exists(store::CANDIDATE));
     assert_eq!(crashes(&h), []);
 }
+
+/// The device takes nothing at the next start, and the daemon is stopped in an
+/// orderly way with the values of the trial still on.
+fn stopped_with_values_left(ready_by_then: bool) -> Computer {
+    let computer = Computer::new(true);
+    computer.killed_on_trial();
+    computer.board.set_not_ready(true);
+    let mut h = computer.start();
+    assert_eq!(computer.board.value(C4), Some(-5));
+    computer.board.set_not_ready(!ready_by_then);
+    h.shutdown();
+    computer.board.set_not_ready(false);
+    computer
+}
+
+#[test]
+fn an_orderly_stop_with_the_values_still_on_is_not_clean() {
+    let mut computer = stopped_with_values_left(false);
+    assert_eq!(computer.board.value(C4), Some(-5));
+    assert!(!computer.state().exists(store::CLEAN));
+    computer.restarts();
+    let h = computer.start();
+    assert_eq!(crashes(&h).len(), 1);
+    assert_eq!(computer.failures(), BTreeMap::from([(k(C4), vec![-5])]));
+}
+
+#[test]
+fn a_start_in_the_same_boot_after_such_a_stop_blames_nothing() {
+    let computer = stopped_with_values_left(false);
+    let h = computer.start();
+    assert_eq!(crashes(&h), []);
+    assert_eq!(ends(&h).len(), 1);
+    assert_eq!(computer.board.value(C4), Some(0));
+}
+
+#[test]
+fn an_orderly_stop_takes_the_values_left_behind_off_if_it_can() {
+    let mut computer = stopped_with_values_left(true);
+    assert_eq!(computer.board.value(C4), Some(0));
+    assert_eq!(computer.board.value(C3), Some(-5));
+    assert!(computer.state().exists(store::CLEAN));
+    computer.restarts();
+    assert_eq!(crashes(&computer.start()), []);
+    assert!(computer.failures().is_empty());
+}
