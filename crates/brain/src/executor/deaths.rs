@@ -188,7 +188,7 @@ impl Executor {
 
     /// Takes note of whether the user is there. The desktop calls them there
     /// for the first minutes of each start of the program, so what is held
-    /// over ends of the program is released only by a user who was away before.
+    /// over ends of the program is released only by a user who comes back.
     pub(super) fn note_presence(&mut self) {
         let Some(gate) = self.gate.clone() else {
             return;
@@ -198,7 +198,7 @@ impl Executor {
             return;
         }
         self.idle_rearm = false;
-        if self.seen_away && gate.is_active() {
+        if gate.is_active() && std::mem::take(&mut self.seen_away) {
             self.release_loads();
         } else if !self.session.as_ref().is_some_and(|s| s.slot_held) {
             self.release_slot();

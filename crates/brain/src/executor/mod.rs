@@ -239,7 +239,7 @@ pub struct Executor {
     /// Attempts of the limit trial could not be carried out again and again:
     /// none is made until the user has been seen or asks for the test.
     slot_held: bool,
-    /// The user was seen to be away since this brain started.
+    /// The user was seen to be away, and not to be back since.
     seen_away: bool,
     /// An attempt of the limit trial was broken off: the next one does not
     /// begin before this time.

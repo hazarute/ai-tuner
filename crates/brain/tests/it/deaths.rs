@@ -165,6 +165,39 @@ async fn test_now_runs_a_limit_trial_that_ended_the_program() {
     h.close().await;
 }
 
+/// The user was away before, but not since the test they asked for was held.
+#[tokio::test]
+async fn an_absence_before_the_hold_does_not_release_it() {
+    let scene = due_limit_trial().await;
+    // Its knob is not offered while the user is away.
+    scene.client.hide_knob(REAL_PPT);
+    let (client, hwd) = (scene.client.clone(), scene.hwd.hwd.clone());
+    let mut starts = 0;
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        if run.load
+            && let Ok(mut core) = hwd.try_lock()
+        {
+            starts += 1;
+            client.pretend_restarted(&format!("start-{starts}"));
+            core.revert_to_lkg(RevertReason::Shutdown).unwrap();
+        }
+        None
+    }));
+    scene.away();
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(scene.applies(), 0);
+    scene.back();
+    scene.client.show_hidden_knob();
+    h.send(Command::TestNow).await;
+    pass_time(&h, 3 * HOUR).await;
+    assert_eq!(scene.applies(), 3);
+    assert!(scene.env.session().slot_held);
+    h.close().await;
+    // The hook holds the daemon.
+    scene.bench.on_fault(Box::new(|_, _, _| None));
+}
+
 /// The reference is measured for the limit trial, which waits meanwhile.
 #[tokio::test]
 async fn a_reference_that_ends_the_program_each_time_is_not_measured_for_ever() {
