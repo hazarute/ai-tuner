@@ -358,7 +358,7 @@ fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::LimitTrialsStopped => {
-            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly); start again to allow them"
+            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them"
                 .to_string()
         }
         RejectReason::GpuPowerLimitRaiseStopped => {
@@ -897,6 +897,7 @@ mod tests {
         let stopped = why(&RejectReason::LimitTrialsStopped);
         assert!(stopped.contains("computed wrongly"), "{stopped}");
         assert!(stopped.contains("repeated failures"), "{stopped}");
+        assert!(stopped.contains("speed could not be measured"), "{stopped}");
         let gpu = why(&RejectReason::GpuPowerLimitRaiseStopped);
         assert!(gpu.contains("raising gpu.power_limit_w"), "{gpu}");
     }

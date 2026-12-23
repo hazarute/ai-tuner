@@ -155,11 +155,15 @@ pub struct Measured {
     /// Loss against the reference in percent; negative if faster.
     pub slowdown_pct: i32,
     pub accepted_pct: u32,
-    /// All limit knobs during the measurement.
+    /// All limit knobs during the measurement. What goes to the model has
+    /// only those off factory, of these and of `co`, and no `factory`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<KnobId, i32>,
     /// All curve optimizer knobs during the measurement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub co: BTreeMap<KnobId, i32>,
     /// The factory values of both.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub factory: BTreeMap<KnobId, i32>,
     pub package_w: Option<i32>,
     pub max_temp_c: Option<i32>,
@@ -170,6 +174,16 @@ impl Measured {
     /// still those the measurement was taken with.
     pub fn is_valid_for(&self, factory: &BTreeMap<KnobId, i32>) -> bool {
         self.factory == *factory
+    }
+
+    /// What the model needs of it: the values that were off factory. The
+    /// factory values themselves are in the knobs.
+    pub fn brief(mut self) -> Self {
+        let factory = std::mem::take(&mut self.factory);
+        for values in [&mut self.limits, &mut self.co] {
+            values.retain(|knob, value| factory.get(knob) != Some(value));
+        }
+        self
     }
 }
 

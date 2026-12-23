@@ -15,6 +15,7 @@ use aituner_schema::{
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::slot::{Proposal, judge_waiting, plan_keeps_waiting, trial_waits};
+use super::speed::measured_factory;
 use super::trial::{trial_phase, untestable};
 use super::{
     Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
@@ -128,7 +129,9 @@ impl Executor {
         let windows = self
             .store
             .windows_since(session.last_consult_ms, WINDOW_LIMIT);
-        let history = self.store.history_for_prompt(HISTORY_LIMIT);
+        let history = self
+            .store
+            .history_for_prompt(HISTORY_LIMIT, &measured_factory(&knobs));
         let since = match session.last_consult_ms {
             0 => 0,
             last => self.clock.now_unix_ms().saturating_sub(last) / 60_000,

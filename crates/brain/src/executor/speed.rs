@@ -123,6 +123,14 @@ fn is_co(id: &KnobId) -> bool {
     id.as_str().starts_with("cpu.co.")
 }
 
+/// The factory values that a measurement is valid for.
+pub(super) fn measured_factory(knobs: &[KnobState]) -> BTreeMap<KnobId, i32> {
+    let measured = knobs
+        .iter()
+        .filter(|k| is_ceiling(&k.spec.id) || is_co(&k.spec.id));
+    measured.map(|k| (k.spec.id.clone(), k.factory)).collect()
+}
+
 /// Whether nothing on the hardware could make the CPU faster than at factory:
 /// no limit is above it, a boost value included, and no curve-optimizer value
 /// below it.
@@ -168,12 +176,7 @@ fn measured(
         accepted_pct,
         limits: values(is_ceiling),
         co: values(is_co),
-        factory: on
-            .knobs
-            .iter()
-            .filter(|k| is_ceiling(&k.spec.id) || is_co(&k.spec.id))
-            .map(|k| (k.spec.id.clone(), k.factory))
-            .collect(),
+        factory: measured_factory(on.knobs),
         package_w: shown(PACKAGE_W).and_then(|m| whole(m.avg)),
         max_temp_c: shown(TEMP_C).and_then(|m| whole(m.max)),
     }
@@ -733,14 +736,14 @@ mod tests {
         let whole = [1000.0, 10.0];
         for (trial, accepted, expected) in [
             ([790.0, 10.0], 21, Pace::Fine),
-            ([789.999_999_999_9, 10.0], 21, Pace::Fine),
+            ([790.0 - 1e-10, 10.0], 21, Pace::Fine),
             ([789.999, 10.0], 21, Pace::TooSlow),
             ([1000.0, 7.9], 21, Pace::Fine),
             ([1000.0, 7.899], 21, Pace::TooSlow),
             // 3.4 percent shows as 3 and is more than 3 all the same.
             ([966.0, 10.0], 3, Pace::TooSlow),
             ([1030.0, 10.3], 3, Pace::Fine),
-            ([1030.000_000_000_1, 10.3], 3, Pace::Fine),
+            ([1030.0 + 1e-10, 10.3], 3, Pace::Fine),
             ([1030.001, 10.0], 3, Pace::TooFast),
             // What is allowed downward is not allowed upward.
             ([1040.0, 10.0], 50, Pace::TooFast),

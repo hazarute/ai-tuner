@@ -1019,8 +1019,20 @@ impl HistoryStore {
     /// The trials to show of each knob value, newest first, at most `limit`
     /// rows. Which of a value's rows are shown, one or two, is said at
     /// [`rows_to_show`].
-    pub fn history_for_prompt(&self, limit: usize) -> Result<Vec<TrialRecord>, StoreError> {
-        let trials = self.trials()?;
+    ///
+    /// A measurement holds under the factory values it was taken with: where
+    /// `factory` has others, a value that was too slow then is as if it had
+    /// not been tried, and a pass is shown without its figures.
+    pub fn history_for_prompt(
+        &self,
+        limit: usize,
+        factory: &BTreeMap<KnobId, i32>,
+    ) -> Result<Vec<TrialRecord>, StoreError> {
+        let mut trials = self.trials()?;
+        trials.retain_mut(|trial| {
+            let stale = trial.measured.take_if(|m| !m.is_valid_for(factory));
+            stale.is_none() || trial.outcome != TrialOutcome::TooSlow
+        });
         // The position in `trials` orders the rows in time.
         let mut values: BTreeMap<(&KnobId, i32), Vec<usize>> = BTreeMap::new();
         for (position, trial) in trials.iter().enumerate() {
@@ -1029,14 +1041,35 @@ impl HistoryStore {
                 .or_default()
                 .push(position);
         }
+        let mut groups: Vec<Vec<usize>> = values
+            .into_values()
+            .map(|positions| {
+                let rows: Vec<_> = positions.iter().map(|&at| &trials[at]).collect();
+                rows_to_show(&rows)
+                    .into_iter()
+                    .map(|at| positions[at])
+                    .collect()
+            })
+            .collect();
+        // The rows of one value stay together: one of them alone would say
+        // something else.
+        groups.sort_by_key(|group| Reverse(group.iter().max().copied()));
         let mut shown = Vec::new();
-        for positions in values.into_values() {
-            let rows: Vec<_> = positions.iter().map(|&at| &trials[at]).collect();
-            shown.extend(rows_to_show(&rows).into_iter().map(|at| positions[at]));
+        for group in groups {
+            if shown.len() + group.len() > limit {
+                break;
+            }
+            shown.extend(group);
         }
         shown.sort_by_key(|&position| Reverse(position));
-        shown.truncate(limit);
-        Ok(shown.into_iter().map(|at| trials[at].clone()).collect())
+        Ok(shown
+            .into_iter()
+            .map(|at| {
+                let mut row = trials[at].clone();
+                row.measured = row.measured.map(Measured::brief);
+                row
+            })
+            .collect())
     }
 
     /// The values at which each knob failed, in ascending order.
@@ -1194,7 +1227,7 @@ fn is_failure(outcome: TrialOutcome) -> bool {
 /// Without a failure the measured result is shown, with a `thermal` or
 /// `stepped_back` row beside it if one is newer. With neither, the newest
 /// row is shown, but rows without evidence do not hide a `thermal` or
-/// `stepped_back` row, or a pass that outlived a crash.
+/// `stepped_back` row, or a pass that outlived one of these or a crash.
 fn rows_to_show(rows: &[&TrialRecord]) -> Vec<usize> {
     use TrialOutcome::*;
     let Some(newest) = rows.len().checked_sub(1) else {
@@ -1224,7 +1257,11 @@ fn rows_to_show(rows: &[&TrialRecord]) -> Vec<usize> {
                 newest_where(&|_, row| !matches!(row.outcome, Untested | Interrupted | Rejected));
             let lasting = evidence.filter(|&at| match rows[at].outcome {
                 Thermal | SteppedBack => true,
-                Passed => limit && rows[..at].iter().any(|row| row.outcome == Crashed),
+                Passed => rows[..at].iter().any(|row| match row.outcome {
+                    Thermal | SteppedBack => true,
+                    Crashed => limit,
+                    _ => false,
+                }),
                 _ => false,
             });
             vec![lasting.unwrap_or(newest)]
@@ -1778,12 +1815,22 @@ mod tests {
             trial(1, -10, Interrupted, 50),
             trial(0, -20, ComputeMismatch, 30),
         ];
-        assert_eq!(store.history_for_prompt(200).unwrap(), all);
-        assert_eq!(store.history_for_prompt(2).unwrap(), all[..2]);
+        assert_eq!(
+            store.history_for_prompt(200, &present_factory()).unwrap(),
+            all
+        );
+        assert_eq!(
+            store.history_for_prompt(2, &present_factory()).unwrap(),
+            all[..2]
+        );
     }
 
     fn ppt() -> KnobId {
         KnobId::try_from("cpu.ppt_w").unwrap()
+    }
+
+    fn present_factory() -> BTreeMap<KnobId, i32> {
+        BTreeMap::from([(ppt(), 162), (knob(0), 0)])
     }
 
     fn measurement(slowdown_pct: i32) -> Measured {
@@ -1792,7 +1839,7 @@ mod tests {
             accepted_pct: 8,
             limits: BTreeMap::from([(ppt(), 90)]),
             co: BTreeMap::from([(knob(0), -10)]),
-            factory: BTreeMap::from([(ppt(), 162), (knob(0), 0)]),
+            factory: present_factory(),
             package_w: Some(88),
             max_temp_c: None,
         }
@@ -1812,7 +1859,7 @@ mod tests {
                 .unwrap();
         }
         // Each row was written at its position.
-        let history = store.history_for_prompt(10).unwrap();
+        let history = store.history_for_prompt(10, &present_factory()).unwrap();
         history
             .iter()
             .map(|row| usize::try_from(row.at_unix_ms).unwrap())
@@ -1982,7 +2029,9 @@ mod tests {
             (vec![thermal, untested], &[0], &[0]),
             (vec![back, refused, cut], &[0], &[0]),
             (vec![pass, thermal, untested, refused], &[1], &[1]),
-            (vec![thermal, pass, untested], &[2], &[2]),
+            (vec![thermal, pass, untested], &[1], &[1]),
+            (vec![back, pass, cut, untested], &[1], &[1]),
+            (vec![pass, thermal, pass, refused], &[2], &[2]),
             (vec![pass, untested], &[1], &[1]),
             (vec![untested, cut], &[1], &[1]),
             // Passes and crashes in turn.
@@ -2029,9 +2078,89 @@ mod tests {
         for row in &rows {
             store.record_trial(row).unwrap();
         }
-        let newest_first: Vec<_> = rows.into_iter().rev().collect();
-        assert_eq!(store.history_for_prompt(10).unwrap(), newest_first);
-        assert_eq!(store.history_for_prompt(2).unwrap(), newest_first[..2]);
+        let shown = |limit| {
+            let history = store.history_for_prompt(limit, &present_factory()).unwrap();
+            let at = history.iter().map(|row| row.at_unix_ms);
+            at.collect::<Vec<_>>()
+        };
+        assert_eq!(shown(10), [2, 1, 0]);
+        // Both rows of one value, and none of them where only one has room.
+        assert_eq!(shown(2), [2, 0]);
+        assert!(shown(1).is_empty());
+    }
+
+    #[test]
+    fn a_measurement_under_other_factory_values_is_not_shown_as_valid() {
+        use TrialOutcome::*;
+        let mut lowered = present_factory();
+        lowered.insert(ppt(), 142);
+        let mut fewer = present_factory();
+        fewer.remove(&knob(0));
+        for present in [lowered, fewer] {
+            let store = store();
+            for (at, (value, outcome, slowdown)) in [
+                (90, Passed, Some(2)),
+                (80, TooSlow, Some(12)),
+                (70, TooSlow, Some(30)),
+                (70, Untested, None),
+                (60, Mce, None),
+                (60, TooSlow, Some(40)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let row = TrialRecord {
+                    knob: ppt(),
+                    measured: slowdown.map(measurement),
+                    ..trial(0, value, outcome, at as u64)
+                };
+                store.record_trial(&row).unwrap();
+            }
+            let shown: Vec<_> = store
+                .history_for_prompt(10, &present)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.value, row.outcome, row.measured))
+                .collect();
+            let expected = [(60, Mce, None), (70, Untested, None), (90, Passed, None)];
+            assert_eq!(shown, expected);
+            // The record itself stays.
+            assert_eq!(store.trials().unwrap()[1].measured, Some(measurement(12)));
+        }
+    }
+
+    #[test]
+    fn a_shown_measurement_carries_only_what_was_off_factory() {
+        let store = store();
+        let tdc = KnobId::try_from("cpu.tdc_a").unwrap();
+        let mut present = present_factory();
+        present.insert(tdc.clone(), 110);
+        present.insert(knob(1), 0);
+        let mut full = measurement(5);
+        full.limits.insert(tdc, 110);
+        full.co.insert(knob(1), 0);
+        full.factory = present.clone();
+        let row = TrialRecord {
+            knob: ppt(),
+            measured: Some(full),
+            ..trial(0, 90, TrialOutcome::Passed, 1)
+        };
+        store.record_trial(&row).unwrap();
+        let shown = store.history_for_prompt(10, &present).unwrap();
+        let told = serde_json::to_value(&shown[0].measured).unwrap();
+        assert_eq!(
+            told,
+            serde_json::json!({
+                "slowdown_pct": 5,
+                "accepted_pct": 8,
+                "limits": {"cpu.ppt_w": 90},
+                "co": {"cpu.co.core0": -10},
+                "package_w": 88,
+                "max_temp_c": null
+            })
+        );
+        let back: Option<Measured> = serde_json::from_value(told).unwrap();
+        assert_eq!(back, shown[0].measured);
     }
 
     #[test]

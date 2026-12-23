@@ -1223,6 +1223,9 @@ impl Executor {
             .await;
         let error = match applied {
             Ok(()) => {
+                // What kept its values off the hardware is over.
+                trial.not_run.why = None;
+                trial.not_run.held = false;
                 if let Some(session) = &mut self.session {
                     session.rejected_only_consults = 0;
                     session.trial = Some(trial.clone());

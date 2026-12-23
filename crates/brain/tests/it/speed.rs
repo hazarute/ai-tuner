@@ -1212,3 +1212,92 @@ async fn a_second_trial_that_cannot_be_measured_stops_limit_trials() {
         assert_eq!((speed.unmeasured_trials, speed.stop), (0, None));
     }
 }
+
+// What the model and the user are told.
+
+#[tokio::test]
+async fn that_a_trial_could_not_be_run_is_not_told_once_its_values_are_on() {
+    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let mut session = scene.env.session();
+    session.speed.reference = Some(crate::support::known_reference());
+    session.load_trial.as_mut().unwrap().not_run.why = Some(NotRunReason::LoadFailed);
+    scene.save(&session);
+    vanish_at(&scene, |ppt| ppt == 900);
+    run_until_crash(scene.spawn()).await;
+    // As a restart during the run finds it.
+    let left = scene.env.session().trial.unwrap();
+    assert_eq!(left.not_run.why, None);
+    assert!(!left.not_run.held);
+    scene.back();
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    let note = h.status.borrow().limit_trial_wait.clone();
+    h.close().await;
+    assert_eq!(scene.waiting().unwrap().not_run.why, None);
+    let note = note.unwrap_or_default();
+    assert!(!note.contains("could not be run"), "{note}");
+}
+
+#[tokio::test]
+async fn the_model_is_told_what_a_limit_cost_only_under_the_present_factory_values() {
+    let scene = accepting(Goal::CoolQuiet, &[], &[(REAL_PPT, 65)], 20).await;
+    // A verdict from before the limits of the computer were set anew.
+    let ppt = id(REAL_PPT);
+    let old = TrialRecord {
+        goal: Goal::CoolQuiet,
+        knob: ppt.clone(),
+        value: 60,
+        outcome: TrialOutcome::TooSlow,
+        at_unix_ms: 1,
+        measured: Some(Measured {
+            slowdown_pct: 40,
+            accepted_pct: 20,
+            limits: [(ppt.clone(), 60)].into(),
+            co: Default::default(),
+            factory: [(ppt, 142)].into(),
+            package_w: None,
+            max_temp_c: None,
+        }),
+    };
+    scene.env.store().record_trial(&old).unwrap();
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    h.close().await;
+    let told = &scene.env.consults()[0].history;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        (told[0].value, told[0].outcome),
+        (65, TrialOutcome::TooSlow)
+    );
+    let cost = measured(&told[0]);
+    assert_eq!((cost.slowdown_pct, cost.accepted_pct), (36, 20));
+    // Only what was off factory, and not the factory values once more.
+    assert_eq!(cost.limits, [(id(REAL_PPT), 65)].into());
+    assert!(cost.co.is_empty() && cost.factory.is_empty());
+}
+
+#[tokio::test]
+async fn a_new_limit_trial_starts_a_new_row_of_measurements() {
+    // The first attempt at 900 shows nothing; then the model asks for 880.
+    let answers = vec![propose(&[(REAL_PPT, 880)])];
+    let scene = waiting(TestMode::IdleOnly, &[(REAL_PPT, 900)], answers).await;
+    let mut session = scene.env.session();
+    session.speed.unclear = 2;
+    session.pending_reasons = vec![ConsultReason::ErrorEvent];
+    scene.save(&session);
+    let made = Mutex::new(0);
+    scene.bench.on_window(Box::new(move |cpu, window| {
+        if window.load && cpu.value_of(REAL_PPT) == 880 {
+            let mut made = made.lock().unwrap();
+            *made += 1;
+            if *made <= 3 {
+                window.iterations_per_s = 0.0;
+            }
+        }
+    }));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !scene.outcomes(REAL_PPT, 880).is_empty()).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_PPT, 880), [TrialOutcome::Passed]);
+}

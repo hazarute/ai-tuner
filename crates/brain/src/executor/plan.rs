@@ -10,6 +10,7 @@ use aituner_ai::{
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
 
 use super::model::{Blocked, Hold};
+use super::speed::measured_factory;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, Interrupt};
 use crate::idle_gate::IdleHold;
@@ -207,7 +208,9 @@ impl Executor {
                 return;
             }
         };
-        let history = self.store.history_for_prompt(HISTORY_LIMIT);
+        let history = self
+            .store
+            .history_for_prompt(HISTORY_LIMIT, &measured_factory(&knobs));
         let history = history.unwrap_or_else(|e| {
             eprintln!("brain: {e}");
             Vec::new()
