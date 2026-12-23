@@ -64,7 +64,8 @@ impl Hwd {
     ///    kept aside and saved again with every `lkg.json`.
     /// 4. Notes whether the previous run ended without a clean shutdown.
     /// 5. Records a crashed candidate as failed, counts quick crashes of a
-    ///    new LKG and trips the boot-loop guard after two of them.
+    ///    new LKG and trips the boot-loop guard after two of them. A daemon
+    ///    that was killed in this same boot is no crash.
     ///    Then scans the previous boot's kernel log through `kernel_log`
     ///    and records its machine-check and GPU driver errors once per
     ///    previous boot. A failing scan is only logged.
@@ -169,6 +170,7 @@ impl Hwd {
         };
         let unclean = !first_start && !clean;
         h.check_boot(unclean, guard, &saved_factory, &plain_base)?;
+        h.note_run_boot();
         h.record_previous_boot_errors(kernel_log);
 
         h.store.remove(store::CLEAN)?;
@@ -710,7 +712,53 @@ impl Hwd {
         }
     }
 
+    /// Whether a run of hwd on this hardware began in the present boot, so
+    /// that the computer did not crash since. A boot that cannot be told may
+    /// be another one.
+    fn ran_in_this_boot(&self) -> bool {
+        let ReadOutcome::Ok(then) = self.store.read_json::<String>(store::RUN_BOOT) else {
+            return false;
+        };
+        self.boot_id.as_ref() == Some(&then)
+    }
+
+    /// Saves the present boot for [`Hwd::ran_in_this_boot`]. After the check
+    /// of the boot: a start killed before it must find the crash again. Where
+    /// this fails the file names an earlier boot, and a killed daemon counts
+    /// as a crash. Simulated hardware crashes with hwd, so nothing is saved.
+    fn note_run_boot(&self) {
+        let real = self.modules.iter().any(|module| module.real_hardware());
+        let Some(boot) = self.boot_id.as_ref().filter(|_| real) else {
+            return;
+        };
+        if let Err(e) = self.store.write_json(store::RUN_BOOT, boot) {
+            eprintln!("hwd: cannot write {}: {e}", store::RUN_BOOT);
+        }
+    }
+
+    /// The boot values are on the hardware, and with them the candidate that
+    /// a killed daemon left there is off it.
+    fn end_left_candidate(&mut self) {
+        let Some(candidate_id) = self.left_candidate.take() else {
+            return;
+        };
+        let reason = RevertReason::Shutdown;
+        if let Err(e) = self
+            .events
+            .push_with_candidate(EventKind::CandidateReverted { reason }, candidate_id)
+        {
+            eprintln!("hwd: cannot record event: {e}");
+        }
+        if let Err(e) = self.store.remove(store::CANDIDATE) {
+            eprintln!("hwd: cannot remove {}: {e}", store::CANDIDATE);
+        }
+    }
+
     /// Crash handling and boot-loop guard (step 5). Saves `guard.json`.
+    ///
+    /// Where only hwd died, in this boot, nothing is blamed or counted. A
+    /// candidate it left is still on the hardware, so its marker stays until
+    /// [`Hwd::reapply`] has written over it.
     ///
     /// While the factory values are unknown hwd writes nothing, so a crash
     /// cannot be blamed on its settings: no crash is counted and the guard
@@ -735,6 +783,7 @@ impl Hwd {
         // A marker that cannot be checked is not taken as absent: that would
         // hide a crashed candidate and blame the crash on LKG.
         let had_candidate = self.store.try_exists(store::CANDIDATE)?;
+        let only_hwd_died = unclean && self.ran_in_this_boot();
         if had_candidate {
             // A candidate was on the hardware. A damaged marker still means
             // that, with unknown values.
@@ -747,11 +796,10 @@ impl Hwd {
                 self.log(EventKind::StateForOtherHardware {
                     file: store::CANDIDATE.into(),
                 });
+            } else if only_hwd_died {
+                self.left_candidate = Some(marker.and_then(CandidateMarker::into_id));
             } else if unclean {
-                let candidate_id = match &marker {
-                    Some(CandidateMarker::Based(file)) => file.candidate_id.clone(),
-                    _ => None,
-                };
+                let candidate_id = marker.clone().and_then(CandidateMarker::into_id);
                 let changes = marker
                     .map(|m| m.own_changes(saved_factory, plain_base))
                     .unwrap_or_default();
@@ -778,14 +826,16 @@ impl Hwd {
             } else {
                 self.log(EventKind::CandidateDiscardedOnShutdown);
             }
-            self.store.remove(store::CANDIDATE)?;
+            if self.left_candidate.is_none() {
+                self.store.remove(store::CANDIDATE)?;
+            }
         }
 
         // Without valid consent hwd writes nothing, so the kept values were
         // not on the hardware in this or the earlier boots: an unclean boot
         // says nothing about them.
         let consent_missing = self.consent_required;
-        if unclean && !had_candidate && !consent_missing {
+        if unclean && !only_hwd_died && !had_candidate && !consent_missing {
             let lkg_is_factory = self.lkg_is_factory();
             self.log(EventKind::UncleanBootAtLkg { lkg_is_factory });
         }
@@ -805,7 +855,7 @@ impl Hwd {
             return Ok(());
         }
 
-        if had_candidate {
+        if had_candidate || only_hwd_died {
             // The count is left as it was.
         } else if unclean {
             if !self.lkg_is_factory() && !self.store.exists(store::LKG_STABLE) {
@@ -841,6 +891,14 @@ impl Hwd {
     ///   sets `reapply_pending = true`, and returns `RetryLater`; otherwise
     ///   falls back to factory (or monitor-only if factory also fails).
     pub fn reapply(&mut self, now: Instant, last_try: bool) -> ReapplyOutcome {
+        let outcome = self.write_boot_values(now, last_try);
+        if outcome == ReapplyOutcome::Done && !self.monitor_only() {
+            self.end_left_candidate();
+        }
+        outcome
+    }
+
+    fn write_boot_values(&mut self, now: Instant, last_try: bool) -> ReapplyOutcome {
         if self.monitor_only() {
             self.reapply_pending = false;
             self.reapply_gen = self.reapply_gen.wrapping_add(1);

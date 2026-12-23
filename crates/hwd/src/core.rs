@@ -285,6 +285,9 @@ pub struct Hwd {
     /// was not ready: the reads after it get a single try, so the wait is
     /// bounded once per start and not once per knob.
     start_wait_spent: bool,
+    /// The candidate, by its identity, that a daemon killed in this boot left
+    /// on the hardware. It ends as the boot values are written over it.
+    pub(crate) left_candidate: Option<Option<String>>,
 }
 
 impl Hwd {
@@ -378,6 +381,7 @@ impl Hwd {
             boot_values: Values::new(),
             boot_written_this_boot: false,
             start_wait_spent: false,
+            left_candidate: None,
         };
         if hwd.has_writable_real_hardware() {
             hwd.consent_required = !matches!(
@@ -1735,6 +1739,7 @@ impl Hwd {
     fn drop_candidate(&mut self) -> Result<(), ApiError> {
         self.candidate_id = None;
         self.candidate = None;
+        self.left_candidate = None;
         self.store
             .remove(store::CANDIDATE)
             .map_err(|e| ApiError::hardware(format!("cannot remove {}: {e}", store::CANDIDATE)))

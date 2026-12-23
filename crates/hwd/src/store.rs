@@ -30,6 +30,8 @@ pub const CANDIDATE: &str = "candidate.pending";
 pub const CLEAN: &str = "clean_shutdown";
 /// The identity of the last start that found no `CLEAN`.
 pub const UNCLEAN_START: &str = "unclean_start.json";
+/// The boot in which the last run on real hardware began: a JSON string.
+pub const RUN_BOOT: &str = "run_boot.json";
 /// Marker that the last-known-good values have proven stable.
 pub const LKG_STABLE: &str = "lkg_stable";
 /// The latest factory reset's identity while tuning is stopped.
@@ -132,6 +134,14 @@ pub enum CandidateMarker {
 }
 
 impl CandidateMarker {
+    /// The candidate's identity, where the marker holds one.
+    pub(crate) fn into_id(self) -> Option<String> {
+        match self {
+            Self::Based(file) => file.candidate_id,
+            Self::Plain(_) => None,
+        }
+    }
+
     /// The candidate's own changes: every value that differs from what the
     /// candidate was built on, with that earlier value, if one is known.
     ///
