@@ -253,7 +253,13 @@ async fn a_waiting_limit_trial_starts_when_the_computer_goes_idle() {
             .collect();
         assert_eq!(
             loaded,
-            [aituner_schema::PatternKind::CpuAllCoreHeavy],
+            // The runs that measure the speed, then the pattern of the phase.
+            [
+                PatternKind::CpuAllCoreHeavy,
+                PatternKind::CpuAllCoreHeavy,
+                PatternKind::CpuSingleCoreLight,
+                PatternKind::CpuAllCoreHeavy
+            ],
             "{mode:?}"
         );
     }
@@ -1158,30 +1164,6 @@ async fn the_slot_uses_the_phase_of_its_limit_knobs_wherever_the_session_stands(
                 "{mode:?} {phase_index}"
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn a_phase_without_a_working_pattern_gets_an_all_core_load_for_its_minutes() {
-    let idle = r#"{"kind":"idle","minutes":7}"#;
-    for mode in BOTH_MODES {
-        let scene = Scene::new(mode, &[REAL_PPT], Vec::new()).await;
-        let mut session = scene.session(&[REAL_PPT], idle).await;
-        session.load_trial = Some(waiting_ppt_trial());
-        scene.save(&session);
-        scene.away();
-        let h = scene.spawn();
-        wait_for(|| scene.passed(REAL_PPT, 900)).await;
-        h.close().await;
-        assert_eq!(
-            loaded(&scene),
-            [(
-                "p1".to_owned(),
-                PatternKind::CpuAllCoreHeavy,
-                Duration::from_secs(7 * 60)
-            )],
-            "{mode:?}"
-        );
     }
 }
 

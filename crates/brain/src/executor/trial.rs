@@ -322,7 +322,7 @@ enum NotApplied {
 impl Executor {
     /// The current phase. While monitoring it is the last one with one of
     /// `changes`' knobs.
-    fn phase_for(&self, changes: &[KnobChange]) -> Option<&Phase> {
+    pub(super) fn phase_for(&self, changes: &[KnobChange]) -> Option<&Phase> {
         let session = self.session.as_ref()?;
         let slot = self.running_limit_trial();
         trial_phase(session.plan.as_ref()?, session.phase_index, changes, slot)
@@ -428,11 +428,12 @@ impl Executor {
         );
         if slot || asked_for {
             // A load that does no work shows nothing: only the patterns that
-            // work are run, and a phase that has none is tested with the
-            // heaviest load for the minutes it asks for.
+            // work are run. A phase that has none is tested with the
+            // heaviest load for the minutes it asks for, or, for a limit
+            // trial, with the runs that measure its speed.
             let asked: Duration = runs.iter().map(|run| run.duration).sum();
             runs.retain(|run| run.kind != PatternKind::Idle);
-            if runs.is_empty() && !asked.is_zero() {
+            if runs.is_empty() && !slot && !asked.is_zero() {
                 runs.push(BenchRun {
                     phase_id: phase.id.clone(),
                     kind: PatternKind::CpuAllCoreHeavy,
@@ -594,7 +595,8 @@ impl Executor {
         let untested = self
             .phase_for(&trial.changes)
             .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &tested_changes));
-        if runs.is_empty() || untested {
+        let unrun = runs.is_empty() && !(slot && self.phase_only_watches(&trial.changes));
+        if unrun || untested {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
             self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NoTest);
@@ -910,6 +912,16 @@ impl Executor {
             .unwrap_or_default();
         // The highest clock a single core reached in these runs.
         let mut reached = None;
+        if slot {
+            let on = Attempt {
+                trial: &trial,
+                knobs: &knobs,
+                applied_ms,
+            };
+            if !self.measure_candidate(on, &token).await? {
+                return Ok(());
+            }
+        }
         // What use there was before these runs, to tell what use they had.
         let used_before = self.use_meter.counted();
         for (idx, run) in runs.iter().enumerate() {
@@ -973,9 +985,10 @@ impl Executor {
             self.give_way(on).await;
             return Ok(());
         }
-        // In normal use a trial passes only with use to judge it by.
+        // In normal use a trial passes only with use to judge it by. One of the
+        // slot is judged by the program's own loads.
         let need = self.use_need(&trial, &runs);
-        let waits = self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
+        let waits = !slot && self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
         if waits
             && !self
                 .wait_for_use(on, &runs, &used_before, &mut reached)
@@ -1385,7 +1398,7 @@ impl Executor {
     }
 
     /// The user came back: the trial is begun again later, a few times.
-    async fn interrupt_trial(&mut self, on: Attempt<'_>) {
+    pub(super) async fn interrupt_trial(&mut self, on: Attempt<'_>) {
         if !self.clear_of_errors(on).await {
             return;
         }

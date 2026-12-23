@@ -22,6 +22,7 @@ mod qualification;
 mod recheck;
 mod scripted_bench;
 mod server;
+mod speed;
 mod support;
 mod testnow;
 mod trial;

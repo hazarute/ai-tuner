@@ -15,6 +15,7 @@ mod reconcile;
 mod schedule;
 mod slot;
 mod slot_ends;
+mod speed;
 mod trial;
 mod trial_use;
 mod usage;
