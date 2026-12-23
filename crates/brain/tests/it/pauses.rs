@@ -451,10 +451,10 @@ async fn a_source_of_activity_that_flaps_does_not_keep_the_loop_busy() {
         run.load.then_some(RunFault::ReturnedAfter(Duration::ZERO))
     }));
     let h = scene.spawn();
-    pass_time(&h, HOUR).await;
+    pass_time(&h, HOUR / 6).await;
     h.close().await;
-    // At most one try in ten seconds.
-    assert!(scene.applies() <= 360, "{}", scene.applies());
+    // At most one try in ten seconds, and it goes on trying.
+    assert!((4..=62).contains(&scene.applies()), "{}", scene.applies());
 }
 
 #[tokio::test]
