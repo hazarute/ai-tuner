@@ -628,8 +628,6 @@ async fn a_plan_without_a_knob_that_is_not_offered_drops_the_waiting_trial() {
 // A running limit trial that is cut by something that says nothing about its
 // values waits again.
 
-const AWAY_AT_ONCE: Duration = Duration::from_secs(60);
-
 /// A scene with `PPT 900` waiting for the user to leave.
 pub(crate) async fn waiting_ppt(mode: TestMode) -> (Scene, ExecHarness) {
     let scene = Scene::new(mode, &[REAL_PPT], vec![propose(&[(REAL_PPT, 900)])]).await;
@@ -893,9 +891,10 @@ async fn a_bench_that_always_fails_is_not_tried_again_and_again() {
         assert_eq!(scene.applies(), 3, "{mode:?}");
         assert_asked_about_it(&scene, mode);
         assert!(scene.waiting().is_some(), "{mode:?}");
-        // The user was there: one more attempt.
+        // The user was there, for longer than one wait of the brain, which may
+        // pass in one jump: one more attempt.
         scene.back();
-        pass_time(&h, AWAY_AT_ONCE).await;
+        pass_time(&h, 3 * HOUR).await;
         scene.away();
         pass_time(&h, 8 * HOUR).await;
         assert_eq!(scene.applies(), 4, "{mode:?}");
