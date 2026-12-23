@@ -1093,31 +1093,37 @@ async fn a_crash_during_the_reference_counts_where_the_boot_cannot_be_told() {
 
 #[tokio::test]
 async fn errors_before_and_during_the_reference_are_told_apart() {
-    let (before, during) = (co(2), co(3));
-    let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
-    keep_real_step(&scene.hwd, &[(&before, -5), (&during, -5)]).await;
-    save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
-    vanish_at(&scene, |ppt| ppt == FACTORY);
-    scene.away();
-    run_until_crash(scene.spawn()).await;
-    // Logged too late for the look before the apply.
-    let mut session = scene.env.session();
-    let applied_ms = session.speed.reference_run.as_ref().unwrap().applied_ms;
-    session.last_check_ms = applied_ms - 10;
-    scene.save(&session);
-    scene.bench.push_error(KernelError {
-        at_unix_ms: applied_ms - 1,
-        ..mce(Some(2))
-    });
-    log_mce(&scene);
-    scene.env.clock.advance(std::time::Duration::from_secs(60));
-    taken_back(&scene).await;
-    errors_taken_up(&scene).await;
-    assert_eq!(counted_failures(&scene), [TrialOutcome::Mce]);
-    assert_eq!(scene.outcomes(&before, -5), [TrialOutcome::Mce]);
-    assert_eq!(scene.lkg(&before).await, -4);
-    assert_eq!(scene.outcomes(&during, -5), []);
-    assert_eq!(scene.lkg(&during).await, -5);
+    // Also where what is kept cannot be read at first.
+    for lost in [false, true] {
+        let (before, during) = (co(2), co(3));
+        let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+        keep_real_step(&scene.hwd, &[(&before, -5), (&during, -5)]).await;
+        save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
+        vanish_at(&scene, |ppt| ppt == FACTORY);
+        scene.away();
+        run_until_crash(scene.spawn()).await;
+        // Logged too late for the look before the apply.
+        let mut session = scene.env.session();
+        let applied_ms = session.speed.reference_run.as_ref().unwrap().applied_ms;
+        session.last_check_ms = applied_ms - 10;
+        scene.save(&session);
+        scene.bench.push_error(KernelError {
+            at_unix_ms: applied_ms - 1,
+            ..mce(Some(2))
+        });
+        log_mce(&scene);
+        scene.env.clock.advance(std::time::Duration::from_secs(60));
+        taken_back(&scene).await;
+        if lost {
+            scene.client.lose_next_reply("knobs");
+        }
+        errors_taken_up(&scene).await;
+        assert_eq!(counted_failures(&scene), [TrialOutcome::Mce]);
+        assert_eq!(scene.outcomes(&before, -5), [TrialOutcome::Mce]);
+        assert_eq!(scene.lkg(&before).await, -4);
+        assert_eq!(scene.outcomes(&during, -5), []);
+        assert_eq!(scene.lkg(&during).await, -5);
+    }
 }
 
 #[tokio::test]

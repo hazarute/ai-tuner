@@ -15,6 +15,7 @@ use aituner_schema::{
 };
 
 use super::consult::count_rejected;
+use super::model::Blocked;
 use super::monitor::{desired_target, margin_edge_for};
 use super::progress::Needs;
 use super::reconcile::Reconciled;
@@ -876,24 +877,28 @@ impl Executor {
     /// the kept values, which were not on then. Anything else in the log
     /// stays unread for the next look, which judges what is kept: later
     /// errors, and all of them where the end cannot be told or the log not
-    /// be read.
-    pub(super) async fn look_behind_reference(&mut self, events: &[Event], newest_seq: u64) {
+    /// be read. `Err` where the daemon has to be asked again first.
+    pub(super) async fn look_behind_reference(
+        &mut self,
+        events: &[Event],
+        newest_seq: u64,
+    ) -> Result<(), Blocked> {
         let Some((run, since)) = self
             .session
             .as_ref()
             .and_then(|s| Some((s.speed.reference_run.clone()?, s.last_check_ms)))
         else {
-            return;
+            return Ok(());
         };
         // The log only has this boot's errors, and the reference was not on
         // in it.
         if let (Some(then), Some(now)) = (&run.applied_boot, &self.bench.boot_id())
             && then != now
         {
-            return;
+            return Ok(());
         }
         let end = match time_on(&run, events, newest_seq, self.clock.now_unix_ms()) {
-            TimeOn::Never => return,
+            TimeOn::Never => return Ok(()),
             TimeOn::Until(end) => Some(end),
             TimeOn::Unknown => None,
         };
@@ -906,7 +911,7 @@ impl Executor {
                 {
                     run.unread = true;
                 }
-                return;
+                return Ok(());
             }
         };
         let (earlier, mut later): (Vec<_>, Vec<_>) = errors
@@ -914,11 +919,14 @@ impl Executor {
             .partition(|e| e.at_unix_ms < run.applied_ms);
         later.retain(|e| end.is_none_or(|end| e.at_unix_ms <= end));
         // Those of the kept values go first: the mark can only be moved past
-        // all of them. Where that fails every error stays for the next look.
+        // all of them. Where what is kept cannot be read the reference stays
+        // open, or the later ones would be blamed on it at the next look.
         if end.is_some() && !earlier.is_empty() {
-            if !self.take_up_errors(since, &earlier, None).await {
-                return;
-            }
+            let knobs = match self.hwd.knobs().await {
+                Ok(knobs) => knobs,
+                Err(e) => return Err(self.hwd_blocked(&e)),
+            };
+            self.take_up_errors(since, &earlier, Some(&knobs)).await;
             if let Some(session) = &mut self.session {
                 add_reason(&mut session.pending_reasons, ConsultReason::ErrorEvent);
             }
@@ -931,6 +939,7 @@ impl Executor {
         {
             session.last_check_ms = since.max(end.saturating_add(1));
         }
+        Ok(())
     }
 
     /// Takes up `event` of the daemon where it is about a reference that has

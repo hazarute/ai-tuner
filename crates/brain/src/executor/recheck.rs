@@ -222,6 +222,10 @@ impl Executor {
             .unwrap_or_default();
         let mut ended = self.sweep(&token, knobs, steps, &told).await?;
         drop(hold);
+        // What the daemon logged beside an error is of the same sweep.
+        if self.real_hardware && matches!(ended, Sweep::Unattributed(_)) {
+            let _ = self.consultation_demanded(&told).await;
+        }
         // What keeps failing is not tried on and on. A sweep cut by the user
         // or by a command says nothing about that.
         let mut cannot_run = untestable && matches!(ended, Sweep::Clean);
@@ -262,18 +266,21 @@ impl Executor {
             hold.since_ms = Some(self.clock.now_unix_ms());
             let news = match &ended {
                 _ if cannot_run => !std::mem::replace(&mut hold.told, true),
-                Sweep::Unattributed(troubles) => hold.note(troubles),
                 _ => {
-                    let new = |r: &&ConsultReason| !told.contains(*r);
-                    let only_heat = session
-                        .pending_reasons
-                        .iter()
-                        .filter(new)
-                        .eq([&ConsultReason::Thermal]);
-                    let heat = only_heat.then_some(RetestTrouble::Overheated);
-                    let news = hold.note(heat.as_slice());
+                    let mut troubles = match &ended {
+                        Sweep::Unattributed(troubles) => troubles.clone(),
+                        _ => Vec::new(),
+                    };
+                    let reasons = &mut session.pending_reasons;
+                    let mut new = reasons.iter().filter(|r| !told.contains(r));
+                    if new.clone().any(|r| *r == ConsultReason::Thermal) {
+                        troubles.push(RetestTrouble::Overheated);
+                    }
+                    // Whatever else the daemon reports is always told.
+                    let other = new.any(|r| *r != ConsultReason::Thermal);
+                    let news = hold.note(&troubles) || other;
                     if !news {
-                        session.pending_reasons.retain(|r| told.contains(r));
+                        reasons.retain(|r| told.contains(r));
                     }
                     news
                 }
@@ -634,9 +641,17 @@ impl Executor {
             // Lines logged since the sweep began, which the mark that follows
             // the errors of this run must not skip.
             let errors = self.logged_with(&seen.kernel_errors).await;
-            return Ok(Err(self
+            let ended = self
                 .take_up_run_errors(&errors, &wrong, before, began)
-                .await));
+                .await;
+            return Ok(Err(match ended {
+                // Also where it is not known which core made it.
+                Sweep::Unattributed(mut troubles) if seen.mismatches > 0 => {
+                    troubles.push(RetestTrouble::ComputeMismatch);
+                    Sweep::Unattributed(troubles)
+                }
+                ended => ended,
+            }));
         }
         match interrupted {
             Some(Interrupt::UserReturned) => return Ok(Err(Sweep::Cut(Pause::UserReturned))),
@@ -730,9 +745,8 @@ impl Executor {
         if self.owed_step_backs() > owed_before {
             return Sweep::SteppedBack;
         }
-        let mismatch = (!wrong.is_empty()).then_some(RetestTrouble::ComputeMismatch);
         let logged = errors.iter().map(|e| RetestTrouble::Logged(e.kind.clone()));
-        Sweep::Unattributed(logged.chain(mismatch).collect())
+        Sweep::Unattributed(logged.collect())
     }
 
     /// Records the kept value of `core` as one that computed wrongly and
