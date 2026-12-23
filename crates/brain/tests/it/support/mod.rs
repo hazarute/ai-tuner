@@ -10,7 +10,8 @@ pub use exec::{CountingHwd, ExecHarness, run_until, spawn_executor};
 pub use real_rig::{
     REAL_BOOST, REAL_BOOST_FACTORY, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_PPT_FACTORY, REAL_TDC,
     REAL_TEMP, RealBench, RealCpu, RealCpuHandle, RealHwd, RealHwdOptions, RunFault,
-    known_reference, ppt_speed_pct, real_co_id, restart_real_hwd, start_real_hwd,
+    known_reference, known_reference_of, ppt_speed_pct, real_co_id, restart_real_hwd,
+    start_real_hwd,
 };
 pub use sim_bench::SimBench;
 pub use strategy::strategy_bot;
@@ -127,6 +128,7 @@ pub async fn restart_sim_hwd(old: SimHwd, dir: &Path, opts: SimHwdOptions) -> Si
 
 /// The id of the knob of [`Cooling`].
 pub const FAN: &str = "fan.test.pwm2_point1";
+pub const FAN_FACTORY: i32 = 150;
 /// The sensor of [`Cooling`], limited to 97 degrees.
 const FAN_TEMP: &str = "fan.test.temp_c";
 
@@ -145,7 +147,7 @@ pub struct Cooling(Arc<std::sync::Mutex<CoolingState>>);
 impl Default for Cooling {
     fn default() -> Self {
         Self(Arc::new(std::sync::Mutex::new(CoolingState {
-            value: 150,
+            value: FAN_FACTORY,
             temp_c: 50.0,
             readable: true,
         })))

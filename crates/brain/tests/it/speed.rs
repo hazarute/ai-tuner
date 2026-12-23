@@ -17,7 +17,7 @@ use crate::executor::START_MS;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::support::{
-    ExecHarness, REAL_BOOST, REAL_BOOST_FACTORY, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_TDC,
+    ExecHarness, FAN, REAL_BOOST, REAL_BOOST_FACTORY, REAL_CO_CORES, REAL_EDC, REAL_PPT, REAL_TDC,
     REAL_TEMP, RealCpuHandle, RealHwdOptions, RunFault, restart_real_hwd,
 };
 
@@ -1147,6 +1147,137 @@ async fn an_older_candidate_does_not_hide_the_crash_of_the_reference() {
     h.close().await;
     assert_eq!(counted_failures(&scene), [TrialOutcome::Crashed]);
     assert_eq!(scene.env.trials(), []);
+}
+
+// Fans during the reference.
+
+/// `kept` is kept and `values` wait on a computer with a fan curve point,
+/// 150 from the factory.
+async fn with_fan(kept: &[(&str, i32)], values: &[(&str, i32)]) -> Scene {
+    let scene = Scene::with_fan(TestMode::IdleOnly, &[REAL_PPT, FAN], Vec::new()).await;
+    for step in kept {
+        keep_real_step(&scene.hwd, &[*step]).await;
+    }
+    save_waiting(&scene, values, |_| ()).await;
+    scene.away();
+    scene
+}
+
+/// The fan value at each run with a load, next to whether the CPU was at
+/// factory. With `hot` a slow fan does not cool the CPU at factory values.
+fn note_fan(scene: &Scene, hot: bool) -> Arc<Mutex<Vec<(bool, i32)>>> {
+    let seen: Arc<Mutex<Vec<(bool, i32)>>> = Arc::default();
+    let (log, hwd) = (seen.clone(), scene.hwd.hwd.clone());
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        if run.load {
+            let mut core = locked(&hwd);
+            let knobs = core.knobs();
+            let fan = knobs.iter().find(|k| k.spec.id == id(FAN)).unwrap().current;
+            log.lock().unwrap().push((at_factory(cpu), fan));
+            if hot && at_factory(cpu) && fan < 150 {
+                cpu.set_metric("cpu.temp_c", 99.0);
+                core.tick(std::time::Instant::now());
+                cpu.set_metric("cpu.temp_c", 55.0);
+            }
+        }
+        None
+    }));
+    seen
+}
+
+#[tokio::test]
+async fn fans_are_at_factory_during_the_reference_and_kept_ones_survive_it() {
+    for fan in [100, 200] {
+        let scene = with_fan(&[(REAL_PPT, 65), (FAN, fan)], &[(REAL_PPT, 70)]).await;
+        let seen = note_fan(&scene, true);
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 70)).await;
+        h.close().await;
+        let seen = seen.lock().unwrap().clone();
+        let (reference, trial): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(at, _)| *at);
+        assert_eq!(reference, [(true, 150); 3], "{fan}");
+        assert_eq!(trial, [(false, fan); 4], "{fan}");
+        assert_eq!(scene.lkg(FAN).await, fan);
+        assert_eq!(scene.outcomes(FAN, fan), [], "{fan}");
+        assert_eq!(counted_failures(&scene), [], "{fan}");
+    }
+}
+
+#[tokio::test]
+async fn a_reference_holds_for_the_factory_values_of_the_fans_too() {
+    for (factory, measured) in [(Some(150), 0), (Some(140), 3), (None, 3)] {
+        let scene = with_fan(&[], &[(REAL_PPT, 900)]).await;
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 900)).await;
+        h.close().await;
+        let mut speed = scene.env.session().speed;
+        let known = &mut speed.reference.as_mut().unwrap().factory;
+        assert_eq!(known.get(&id(FAN)), Some(&150));
+        match factory {
+            Some(value) => known.insert(id(FAN), value),
+            None => known.remove(&id(FAN)),
+        };
+        save_waiting(&scene, &[(REAL_PPT, 880)], |s| s.speed = speed).await;
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| scene.passed(REAL_PPT, 880)).await;
+        h.close().await;
+        assert_eq!(runs_at(&loads, FACTORY).len(), measured, "{factory:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_fan_the_daemon_does_not_put_to_factory_breaks_the_attempt_and_no_more() {
+    // Further from factory than one change may slow a fan down.
+    let kept = [(FAN, 210), (FAN, 220)];
+    let scene = with_fan(&kept, &[(REAL_PPT, 900)]).await;
+    let h = scene.spawn();
+    pauses(&scene, &h).await;
+    h.close().await;
+    let waits = scene.waiting().unwrap();
+    assert_eq!(waits.not_run.why, Some(NotRunReason::Refused));
+    assert!(waits.not_run.held);
+    // Three in a row, then one a pause.
+    let tried = scene.applies();
+    assert!((3..=13).contains(&tried), "{tried}");
+    assert!(scene.env.consults().len() <= 4, "{:?}", reasons(&scene));
+    assert_eq!(scene.lkg(FAN).await, 220);
+    assert_eq!(scene.env.trials(), []);
+    assert_eq!(counted_failures(&scene), []);
+}
+
+#[tokio::test]
+async fn only_a_fan_faster_than_factory_explains_a_higher_speed() {
+    type Values = &'static [(&'static str, i32)];
+    let cases: [(Values, Values, TrialOutcome); 5] = [
+        (&[], &[(REAL_PPT, 900), (FAN, 200)], TrialOutcome::Passed),
+        (&[(FAN, 200)], &[(REAL_PPT, 900)], TrialOutcome::Passed),
+        // Faster than what is kept, and not than factory.
+        (
+            &[(FAN, 100)],
+            &[(REAL_PPT, 900), (FAN, 140)],
+            TrialOutcome::Untested,
+        ),
+        // The trial takes the reason away.
+        (
+            &[(FAN, 200)],
+            &[(REAL_PPT, 900), (FAN, 150)],
+            TrialOutcome::Untested,
+        ),
+        (&[(FAN, 100)], &[(REAL_PPT, 900)], TrialOutcome::Untested),
+    ];
+    for (kept, values, outcome) in cases {
+        let scene = with_fan(kept, values).await;
+        show(&scene, 106.0, |ppt, _| ppt == 900);
+        let tried = judged(&scene).await;
+        assert!(!tried.is_empty());
+        let as_expected = tried.iter().all(|t| t.outcome == outcome);
+        assert!(as_expected, "{kept:?} {values:?}: {tried:?}");
+        if outcome == TrialOutcome::Passed {
+            let ppt = tried.iter().find(|t| t.knob == id(REAL_PPT)).unwrap();
+            assert_eq!(measured(ppt).slowdown_pct, -6);
+        }
+    }
 }
 
 // The verdict.

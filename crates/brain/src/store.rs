@@ -488,7 +488,7 @@ pub struct SpeedState {
 pub struct SpeedReference {
     /// `None` where the boot cannot be told; it is then used once, at once.
     pub boot: Option<String>,
-    /// The factory value of every CPU knob offered then.
+    /// The factory value of every CPU and cooling knob offered then.
     pub factory: BTreeMap<KnobId, i32>,
     pub duration_s: u64,
     pub all_core: f64,
@@ -496,7 +496,7 @@ pub struct SpeedReference {
 }
 
 /// A measurement of the reference: a candidate of the program's own with
-/// every CPU knob at factory. It is no trial.
+/// every CPU and cooling knob at factory. It is no trial.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceRun {
     pub candidate_id: String,

@@ -23,7 +23,7 @@ use aituner_platform::{KernelError, NoKernelLog, PlatformError};
 use aituner_schema::{Direction, KnobId, KnobSpec, MetricId, Sample, ThermalLimit, Unit};
 use tokio::task::JoinHandle;
 
-use super::{Cooling, RELEASE_WAIT};
+use super::{Cooling, FAN, FAN_FACTORY, RELEASE_WAIT};
 
 pub const REAL_CO_CORES: u8 = 8;
 pub const REAL_BOOST: &str = "cpu.boost_limit_mhz";
@@ -135,6 +135,15 @@ pub fn known_reference() -> SpeedReference {
         all_core: ppt_speed_pct(REAL_PPT_FACTORY),
         single_core: ppt_speed_pct(REAL_PPT_FACTORY),
     }
+}
+
+/// [`known_reference`] of the computer of `hwd`, which may have a fan.
+pub async fn known_reference_of(hwd: &RealHwd) -> SpeedReference {
+    let mut reference = known_reference();
+    if (hwd.hwd.lock().await.knobs().iter()).any(|k| k.spec.id == kid(FAN)) {
+        reference.factory.insert(kid(FAN), FAN_FACTORY);
+    }
+    reference
 }
 
 struct RealCpuState {

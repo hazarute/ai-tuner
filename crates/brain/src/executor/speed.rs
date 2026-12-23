@@ -91,13 +91,20 @@ enum ReferenceEnd {
     NotApplied(NotApplied),
 }
 
-/// The factory value of every CPU knob in `knobs`.
-fn cpu_factory(knobs: &[KnobState]) -> BTreeMap<KnobId, i32> {
-    knobs
-        .iter()
-        .filter(|k| k.spec.id.as_str().starts_with("cpu."))
-        .map(|k| (k.spec.id.clone(), k.factory))
-        .collect()
+fn is_cpu(knob: &KnobState) -> bool {
+    is_ceiling(&knob.spec.id) || is_co(&knob.spec.id)
+}
+
+/// Whether the reference is measured with `knob` at factory: one of the CPU,
+/// or one that cools. A fan that is quiet enough next to a low power limit may
+/// not cool the CPU at its factory one, and a fast one gains speed.
+fn is_measured_at_factory(knob: &KnobState) -> bool {
+    is_cpu(knob) || knob.spec.factory_on_overheat
+}
+
+fn factory_of(knobs: &[KnobState], wanted: fn(&KnobState) -> bool) -> BTreeMap<KnobId, i32> {
+    let wanted = knobs.iter().filter(|k| wanted(k));
+    wanted.map(|k| (k.spec.id.clone(), k.factory)).collect()
 }
 
 /// When the candidate of a reference was on the hardware.
@@ -158,22 +165,20 @@ fn is_co(id: &KnobId) -> bool {
     id.as_str().starts_with("cpu.co.")
 }
 
-/// The factory values that a measurement is valid for.
+/// The factory values that the measurement of a trial is told with: those of
+/// every CPU knob.
 pub(super) fn measured_factory(knobs: &[KnobState]) -> BTreeMap<KnobId, i32> {
-    let measured = knobs
-        .iter()
-        .filter(|k| is_ceiling(&k.spec.id) || is_co(&k.spec.id));
-    measured.map(|k| (k.spec.id.clone(), k.factory)).collect()
+    factory_of(knobs, is_cpu)
 }
 
 /// Whether nothing on the hardware could make the CPU faster than at factory:
-/// no limit is above it, a boost value included, and no curve-optimizer value
-/// below it.
+/// no limit is above it, a boost value included, no curve-optimizer value
+/// below it, and nothing cools more than at factory.
 fn nothing_speeds_up(on: Attempt<'_>) -> bool {
     in_effect(on).all(|(k, value)| match &k.spec.id {
         id if is_ceiling(id) => value <= k.factory,
         id if is_co(id) => value >= k.factory,
-        _ => true,
+        _ => !k.spec.factory_on_overheat || !moved_away(&k.spec, value, k.factory),
     })
 }
 
@@ -388,7 +393,7 @@ impl Executor {
     /// One measured just now serves the attempt that follows it; a test the
     /// user asks for takes no other.
     pub(super) fn take_reference(&mut self, knobs: &[KnobState]) -> Option<SpeedReference> {
-        let factory = cpu_factory(knobs);
+        let factory = factory_of(knobs, is_measured_at_factory);
         let duration_s = self.cfg.baseline.as_secs();
         let holds = |r: &SpeedReference| r.factory == factory && r.duration_s == duration_s;
         if let Some(measured) = self.go_reference.take().filter(holds) {
@@ -420,8 +425,10 @@ impl Executor {
         Ok(())
     }
 
-    /// Puts every CPU knob to factory, as a candidate that the stored mark
-    /// tells from any other.
+    /// Puts every CPU knob and every cooling one to factory, as a candidate
+    /// that the stored mark tells from any other. The daemon slows a fan down
+    /// by no more than one change may: where one is kept further above
+    /// factory, it refuses, and the attempt is a broken one.
     async fn apply_factory(&mut self, knobs: &[KnobState]) -> Result<(), ReferenceEnd> {
         let blocked = |blocked| ReferenceEnd::NotApplied(NotApplied::Blocked(blocked));
         self.cleanup_candidate().await.map_err(blocked)?;
@@ -431,13 +438,19 @@ impl Executor {
         })?;
         let mut changes: Vec<KnobChange> = knobs
             .iter()
-            .filter(|k| k.spec.id.as_str().starts_with("cpu."))
+            .filter(|k| is_measured_at_factory(k))
             .map(|k| {
+                // A cooling knob may hold factory whatever failed near it.
+                if k.spec.factory_on_overheat {
+                    return KnobChange {
+                        knob: k.spec.id.clone(),
+                        value: k.factory,
+                    };
+                }
                 let failed = failures.get(&k.spec.id).map_or(&[][..], Vec::as_slice);
                 let factory = desired_target(k, k.lkg, StepBackTarget::Factory, failed);
                 // Only a curve-optimizer value can be kept on the safe side.
-                let keeps = k.spec.id.as_str().starts_with("cpu.co.")
-                    && moved_away(&k.spec, k.lkg, factory);
+                let keeps = is_co(&k.spec.id) && moved_away(&k.spec, k.lkg, factory);
                 KnobChange {
                     knob: k.spec.id.clone(),
                     value: if keeps { k.lkg } else { factory },
@@ -626,7 +639,7 @@ impl Executor {
             ReferenceEnd::Measured([all_core, single_core]) => {
                 let measured = SpeedReference {
                     boot: self.bench.boot_id(),
-                    factory: cpu_factory(knobs),
+                    factory: factory_of(knobs, is_measured_at_factory),
                     duration_s: self.cfg.baseline.as_secs(),
                     all_core,
                     single_core,

@@ -21,7 +21,7 @@ use crate::executor::{START_MS, cores, good_model};
 use crate::limit_blame::*;
 use crate::support::{
     Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, REAL_PPT, REAL_TDC, RealBench,
-    RealHwd, RealHwdOptions, RunFault, known_reference, start_real_hwd,
+    RealHwd, RealHwdOptions, RunFault, known_reference_of, start_real_hwd,
 };
 
 pub(crate) const EN: aituner_ai::Lang = aituner_ai::Lang::En;
@@ -127,7 +127,7 @@ impl Scene {
         s.last_check_ms = START_MS;
         s.last_look_ms = START_MS;
         s.last_consult_ms = START_MS;
-        s.speed.reference = Some(known_reference());
+        s.speed.reference = Some(known_reference_of(&self.hwd).await);
         s
     }
 
