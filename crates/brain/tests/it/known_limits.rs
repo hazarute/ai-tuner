@@ -1613,6 +1613,13 @@ async fn an_overheat_at_factory_limits_counts_unless_something_else_may_cause_it
         (vec![slow], vec![slow], false),
         (vec![slow, tdc], vec![back, (REAL_TDC, 900)], false),
         (vec![slow], vec![back, tuned], false),
+        // Nor does a value that comes nearer to factory.
+        (vec![slow, tuned, (core, -10)], vec![back, tuned], true),
+        (
+            vec![slow, tuned, (core, -10)],
+            vec![back, (core, -15)],
+            false,
+        ),
         (vec![slow], vec![back, fan], false),
         (vec![slow, fan], vec![back], false),
         // Nor may a kept boost be put back with it where it has another phase.

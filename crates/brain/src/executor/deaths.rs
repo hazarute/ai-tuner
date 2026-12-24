@@ -31,8 +31,9 @@ pub(super) fn held_after_deaths(session: &Session, changes: &[KnobChange]) -> bo
     !waits && held.any(|d| same_changes(&d.changes, changes))
 }
 
-/// Whether `trial` put a limit to factory and changed nothing else to another
-/// value, so that none of its values is why the computer overheated. What is
+/// Whether `trial` put a limit to factory, changed no other limit to another
+/// value and moved nothing else away from factory, so that none of its values
+/// is why the computer overheated. What is
 /// merely kept does not matter: limits kept lower and an undervolt only make
 /// less heat, and a boost kept above factory may have a phase of its own, so
 /// that it cannot be put back in the same trial.
@@ -44,11 +45,17 @@ fn at_factory_limits(trial: &PendingTrial) -> bool {
     };
     let to_factory = |c: &KnobChange| factory.get(&c.knob) == Some(&c.value);
     let stays = |c: &KnobChange| trial.base.get(&c.knob) == Some(&c.value);
+    let nearer = |c: &KnobChange| {
+        let (factory, base) = (factory.get(&c.knob), trial.base.get(&c.knob));
+        factory.zip(base).is_some_and(|(&factory, base)| {
+            (factory.min(*base)..=factory.max(*base)).contains(&c.value)
+        })
+    };
     let mut changes = trial.changes.iter();
     changes
         .clone()
         .any(|c| is_ceiling(&c.knob) && to_factory(c) && !stays(c))
-        && changes.all(|c| to_factory(c) || stays(c))
+        && changes.all(|c| to_factory(c) || stays(c) || !is_ceiling(&c.knob) && nearer(c))
 }
 
 /// Whether a trip among `events` found a fan slower than factory.
