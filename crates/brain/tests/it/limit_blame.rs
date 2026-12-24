@@ -236,7 +236,7 @@ impl RealEnv {
         let db = dir.path().join("history.db");
         let store = HistoryStore::open(&db).unwrap();
         store
-            .record_qualification("openrouter", "model", true, "ok", START_MS)
+            .record_qualification("openrouter", "model", true, true, "ok", START_MS)
             .unwrap();
         store.save_baseline(true, &[], START_MS).unwrap();
         let clock = Arc::new(ManualClock::new(START_MS));
@@ -1350,7 +1350,7 @@ async fn gpu_power_limit_brake_in_simulator_stops_after_two_failures() {
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
@@ -1510,7 +1510,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1798,7 +1798,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
@@ -2036,7 +2036,7 @@ async fn passed_gpu_power_lowering_does_not_clear_tripped_brake() {
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
@@ -2145,7 +2145,7 @@ async fn gpu_power_limit_trial_mce_with_cpu_number_does_not_blame_cpu_core() {
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;

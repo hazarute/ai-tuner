@@ -957,7 +957,14 @@ async fn looks_while_blocked(blocker: Blocker, tuned_core: bool, user_present: b
     if let Blocker::FailedExam = blocker {
         let cfg = config();
         rig.store()
-            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .record_qualification(
+                &cfg.provider,
+                &cfg.model,
+                false,
+                true,
+                "failed",
+                START_MS + 1,
+            )
             .unwrap();
     }
     let mut bench = ScriptedBench::new(Vec::new());
@@ -1149,7 +1156,14 @@ async fn looks_of_a_blocked_brain(
     if let Blocker::FailedExam = blocker {
         let cfg = config();
         rig.store()
-            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .record_qualification(
+                &cfg.provider,
+                &cfg.model,
+                false,
+                true,
+                "failed",
+                START_MS + 1,
+            )
             .unwrap();
     }
     let mut bench = ScriptedBench::new(Vec::new());

@@ -166,7 +166,7 @@ async fn a_trial_of_a_model_that_failed_its_exam_is_told_to_the_next_one() {
         let store = scene.env.store();
         let verdict = |passed, at| {
             store
-                .record_qualification("openrouter", "model", passed, "exam", at)
+                .record_qualification("openrouter", "model", passed, true, "exam", at)
                 .unwrap();
         };
         verdict(false, START_MS + 1);

@@ -1439,7 +1439,14 @@ fn blocked_in_open_phase(w: &mut Watched, mode: TestMode, blocker: Blocker) {
         let cfg = crate::executor::config();
         w.rig
             .store()
-            .record_qualification(&cfg.provider, &cfg.model, false, "failed", START_MS + 1)
+            .record_qualification(
+                &cfg.provider,
+                &cfg.model,
+                false,
+                true,
+                "failed",
+                START_MS + 1,
+            )
             .unwrap();
     }
 }

@@ -185,6 +185,7 @@ impl Rig {
                 &cfg.provider,
                 &cfg.model,
                 true,
+                true,
                 "kept for the test",
                 START_MS,
             )

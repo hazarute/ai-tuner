@@ -6,7 +6,7 @@ use aituner_schema::{ApiError, Goal, Stage, TestMode};
 use super::model::Blocked;
 use super::{Command, Executor, add_reason, missing_plan_knobs};
 use crate::hwd_client::HwdError;
-use crate::store::{NotRun, Repeats, RetestHold, Returns, Session, Untried};
+use crate::store::{NotRun, Repeats, RetestHold, Returns, Session, Untried, Verdict};
 
 impl Executor {
     pub(super) async fn handle(&mut self, command: Command) {
@@ -140,13 +140,14 @@ impl Executor {
             self.last_explain = None;
         }
         // A model that failed its exam gets one more, because the user asked.
-        session.retry_exam = match self
-            .store
-            .latest_verdict(&self.cfg.provider, &self.cfg.model)
-        {
-            Ok(Some((row, false))) => Some(row),
-            _ => None,
-        };
+        session.retry_exam =
+            match self
+                .store
+                .latest_verdict(&self.cfg.provider, &self.cfg.model, self.real_hardware)
+            {
+                Ok((row, Verdict::Failed)) => row,
+                _ => None,
+            };
 
         // Not for another test mode alone: the clock a core reached holds.
         if goal_changed || session.factory_reset_seen {

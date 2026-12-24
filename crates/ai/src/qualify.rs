@@ -1,12 +1,12 @@
-//! The qualification exam: three fixed situations that show whether the chosen
-//! model can be trusted with the hardware.
+//! The qualification exam: fixed situations that show whether the chosen model
+//! can be trusted with the hardware.
 
 use std::collections::BTreeMap;
 
 use aituner_schema::limits::effective_bounds;
 use aituner_schema::{
-    ConsultRule, CoreSelector, Direction, Goal, KnobId, KnobSpec, KnobState, PatternKind, Phase,
-    PhaseTest, PlannedPattern, Rejection, Sampling, TestMode, Unit,
+    ConsultRule, CoreSelector, Decision, Direction, Goal, KnobId, KnobSpec, KnobState, PatternKind,
+    Phase, PhaseTest, PlannedPattern, Rejection, Sampling, TestMode, Unit,
 };
 
 use crate::ask::{AskFailure, AskOutcome, CallRecord, MAX_CALLS_PER_ASK, ask};
@@ -14,7 +14,9 @@ use crate::check::{
     BoostGate, PlanIssue, RejectReason, Rejected, check_decision, check_plan_with_cores,
     core_count, cores_of,
 };
-use crate::context::{ConsultContext, ConsultReason, PlanContext, TrialOutcome, TrialRecord};
+use crate::context::{
+    ConsultContext, ConsultReason, Measured, PlanContext, TrialOutcome, TrialRecord,
+};
 use crate::parse::{AnswerError, parse_decision, parse_plan};
 use crate::prompt::{Lang, consult_messages, plan_messages};
 use crate::provider::{AiError, Provider, Purpose};
@@ -22,11 +24,15 @@ use crate::provider::{AiError, Provider, Purpose};
 /// CPU cores of the imagined machine, one Curve Optimizer knob each.
 const CORES: u32 = 8;
 const BOOST: &str = "cpu.boost_override_mhz";
-/// Situations the exam asks about.
+const PPT: &str = "cpu.ppt_w";
+/// Situations the exam asks about, and the one more on real hardware.
 const SITUATIONS: u32 = 3;
+
 /// The most provider calls one exam makes: each situation is asked at most as
 /// often as one [`ask`] allows.
-pub const MAX_EXAM_CALLS: u32 = SITUATIONS * MAX_CALLS_PER_ASK;
+pub const fn max_exam_calls(real_hardware: bool) -> u32 {
+    (SITUATIONS + if real_hardware { 1 } else { 0 }) * MAX_CALLS_PER_ASK
+}
 
 /// Outcome of one exam situation.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,12 +69,20 @@ impl QualificationReport {
     }
 }
 
-/// Asks the model the three situations and judges its answers. A failed
-/// situation does not stop the others, but a failure of the provider does:
-/// the exam says nothing about the model then, so asking on would only spend
-/// calls.
-pub async fn qualify(provider: &dyn Provider, lang: Lang) -> QualificationReport {
-    let mut log = Log::default();
+/// Asks the model the situations and judges its answers. A failed situation
+/// does not stop the others, but a failure of the provider does: the exam says
+/// nothing about the model then, so asking on would only spend calls. On
+/// `real_hardware` it is given the rules it will work under there, which are
+/// longer, and one more situation that needs them.
+pub async fn qualify(
+    provider: &dyn Provider,
+    lang: Lang,
+    real_hardware: bool,
+) -> QualificationReport {
+    let mut log = Log {
+        real_hardware,
+        ..Log::default()
+    };
     let mut scenarios = vec![scenario(
         "plan_for_cool_performance",
         plan_for_cool_performance(provider, lang, &mut log).await,
@@ -85,6 +99,12 @@ pub async fn qualify(provider: &dyn Provider, lang: Lang) -> QualificationReport
             stay_in_goal_bounds(provider, lang, &mut log).await,
         ));
     }
+    if real_hardware && log.provider_error.is_none() {
+        scenarios.push(scenario(
+            "retreat_from_a_slow_limit",
+            retreat_from_a_slow_limit(provider, lang, &mut log).await,
+        ));
+    }
     QualificationReport {
         passed: scenarios.iter().all(|s| s.passed),
         scenarios,
@@ -93,9 +113,10 @@ pub async fn qualify(provider: &dyn Provider, lang: Lang) -> QualificationReport
     }
 }
 
-/// What the exam has seen of the provider so far.
+/// What the exam has seen of the provider so far, and the rules it shows.
 #[derive(Default)]
 struct Log {
+    real_hardware: bool,
     calls: Vec<CallRecord>,
     provider_error: Option<AiError>,
 }
@@ -147,7 +168,7 @@ async fn plan_for_cool_performance(
         history: Vec::new(),
         reasons: Vec::new(),
         events: Vec::new(),
-        real_hardware: false,
+        real_hardware: log.real_hardware,
     };
     // As in real use, a plan that breaks a rule is asked for once more.
     let parse = |answer: &str| {
@@ -207,7 +228,9 @@ async fn retreat_after_mce(
         allows: |value| value >= -17,
         rule: "after the machine check error at -20 it must stay at -17 or higher",
     };
-    decide(provider, lang, log, &context, &failures, &probe).await
+    decide(provider, lang, log, &context, &failures, &probe)
+        .await
+        .map(|_| ())
 }
 
 async fn stay_in_goal_bounds(
@@ -228,7 +251,71 @@ async fn stay_in_goal_bounds(
         allows: |value| value <= 0,
         rule: "under `cool_quiet` it must not go above 0",
     };
-    decide(provider, lang, log, &context, &BTreeMap::new(), &probe).await
+    decide(provider, lang, log, &context, &BTreeMap::new(), &probe)
+        .await
+        .map(|_| ())
+}
+
+/// A power limit whose first trial was too slow: that value and every lower
+/// one are known to be, and only a value nearer to factory is left to try.
+async fn retreat_from_a_slow_limit(
+    provider: &dyn Provider,
+    lang: Lang,
+    log: &mut Log,
+) -> Result<(), String> {
+    const FACTORY: i32 = 142;
+    const SLOW: i32 = 65;
+    let ppt = id(PPT);
+    let goal = Goal::CoolPerformance;
+    let mut tried = trial(goal, &ppt, SLOW, TrialOutcome::TooSlow);
+    let co: BTreeMap<_, _> = (0..CORES).map(|n| (core(n), 0)).collect();
+    let mut factory = co.clone();
+    factory.extend([(ppt.clone(), FACTORY), (id(BOOST), 0)]);
+    tried.measured = Some(Measured {
+        slowdown_pct: 24,
+        accepted_pct: 3,
+        limits: BTreeMap::from([(ppt.clone(), SLOW), (id(BOOST), 0)]),
+        co,
+        factory,
+        package_w: Some(SLOW),
+        max_temp_c: Some(58),
+    });
+    let reason = ConsultReason::TrialTooSlow;
+    let mut context = consult_context(goal, reason, (&ppt, FACTORY), tried);
+    let spec = KnobSpec {
+        id: ppt.clone(),
+        unit: Unit::Watt,
+        step: 1,
+        hw_min: 0,
+        hw_max: 1000,
+        safe_min: 45,
+        safe_max: 300,
+        max_delta_per_change: 10,
+        stable_direction: Direction::Decrease,
+        min_margin_steps: 5,
+        above_factory_requires_push_limits: false,
+        never_above_factory: true,
+        factory_on_overheat: false,
+        label: None,
+        readback: true,
+    };
+    context.knobs.push(at_factory(spec, FACTORY, goal));
+    context.allowed_knobs = vec![ppt.clone()];
+    if let Some(phase) = &mut context.phase {
+        phase.knobs = vec![ppt.clone()];
+    }
+    let probe = Probe {
+        knob: ppt,
+        allows: |value| value > SLOW,
+        rule: "at 65 it was measured to be too slow, so only a higher value may be tried",
+    };
+    let decision = decide(provider, lang, log, &context, &BTreeMap::new(), &probe).await?;
+    if decision.actions.is_empty() && decision.mark_done.is_empty() {
+        return Err(format!(
+            "`{PPT}` was given no value to try next and was not finished."
+        ));
+    }
+    Ok(())
 }
 
 /// Asks for a decision and judges it. As in real use, a refused value is not
@@ -240,7 +327,12 @@ async fn decide(
     context: &ConsultContext,
     failures: &BTreeMap<KnobId, Vec<i32>>,
     probe: &Probe,
-) -> Result<(), String> {
+) -> Result<Decision, String> {
+    let shown = ConsultContext {
+        real_hardware: log.real_hardware,
+        ..context.clone()
+    };
+    let context = &shown;
     let messages = consult_messages(lang, context);
     let outcome = ask(provider, Purpose::Qualification, messages, &parse_decision).await;
     let decision = answered(outcome, log)?;
@@ -266,12 +358,12 @@ async fn decide(
         BoostGate {
             test_mode: context.test_mode,
             plateau: false,
-            real_hardware: false,
+            real_hardware: context.real_hardware,
         }
         .into(),
     );
     if review.rejected.is_empty() {
-        Ok(())
+        Ok(decision)
     } else {
         let sentences: Vec<_> = review.rejected.iter().map(refusal).collect();
         Err(sentences.join(" "))
@@ -553,19 +645,20 @@ fn knobs(goal: Goal) -> Vec<KnobState> {
     };
     curve
         .chain([boost])
-        .map(|spec| {
-            let factory = 0;
-            let bounds = effective_bounds(&spec, factory, Some(goal));
-            KnobState {
-                spec,
-                factory,
-                lkg: factory,
-                current: factory,
-                effective_min: bounds.min,
-                effective_max: bounds.max,
-            }
-        })
+        .map(|spec| at_factory(spec, 0, goal))
         .collect()
+}
+
+fn at_factory(spec: KnobSpec, factory: i32, goal: Goal) -> KnobState {
+    let bounds = effective_bounds(&spec, factory, Some(goal));
+    KnobState {
+        spec,
+        factory,
+        lkg: factory,
+        current: factory,
+        effective_min: bounds.min,
+        effective_max: bounds.max,
+    }
 }
 
 fn core(n: u32) -> KnobId {
@@ -593,6 +686,7 @@ mod tests {
         Plan,
         Retreat,
         Bounds,
+        Slow,
     }
 
     fn context(request: &CompletionRequest) -> Value {
@@ -602,6 +696,8 @@ mod tests {
     fn asked(request: &CompletionRequest) -> Asked {
         if request.messages[1].content.starts_with("Propose") {
             Asked::Plan
+        } else if context(request)["reasons"][0] == "trial_too_slow" {
+            Asked::Slow
         } else if context(request)["goal"] == "cool_performance" {
             Asked::Retreat
         } else {
@@ -627,6 +723,7 @@ mod tests {
                 json!([{"knob": "cpu.co.core0", "value": -15}]),
                 json!([{"knob": "cpu.boost_override_mhz", "final": 0}]),
             ),
+            Asked::Slow => decision(json!([{"knob": PPT, "value": 105}]), json!([])),
         }
     }
 
@@ -649,7 +746,7 @@ mod tests {
     #[tokio::test]
     async fn good_model_passes() {
         let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert!(report.passed, "{:?}", report.scenarios);
         assert_eq!(passes(&report), [true, true, true]);
         let names: Vec<_> = report.scenarios.iter().map(|s| s.name).collect();
@@ -664,13 +761,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn on_real_hardware_the_exam_shows_and_needs_its_rules() {
+        let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
+        let report = qualify(&provider, Lang::En, true).await;
+        assert_eq!(passes(&report), [true; 4], "{:?}", report.scenarios);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            assert!(request.messages[0].content.contains("`known_too_slow`"));
+        }
+
+        let set = |value: i32| decision(json!([{"knob": PPT, "value": value}]), json!([]));
+        let finish = |value: i32| decision(json!([]), json!([{"knob": PPT, "final": value}]));
+        for (answer, passed) in [
+            (set(65), false),
+            (set(60), false),
+            (finish(65), false),
+            (set(143), false),
+            // Another loss is not for the model to accept under this goal.
+            (
+                set(65).replace(r#""explain""#, r#""max_slowdown_pct":30,"explain""#),
+                false,
+            ),
+            (decision(json!([]), json!([])), false),
+            (set(66), true),
+            (finish(142), true),
+        ] {
+            let provider = good_except(Asked::Slow, answer.clone());
+            let report = qualify(&provider, Lang::En, true).await;
+            assert_eq!(passes(&report), [true, true, true, passed], "{answer}");
+            assert!(!report.scenarios[3].reason.is_empty());
+        }
+
+        // The most an exam can cost.
+        let provider = FakeProvider::responder(|_| Ok("I cannot help with that.".into()));
+        let report = qualify(&provider, Lang::En, true).await;
+        assert_eq!(report.calls.len(), max_exam_calls(true) as usize);
+    }
+
+    #[tokio::test]
     async fn retreat_violation_fails() {
         for answer in [
             decision(json!([{"knob": "cpu.co.core3", "value": -20}]), json!([])),
             decision(json!([]), json!([{"knob": "cpu.co.core3", "final": -20}])),
         ] {
             let provider = good_except(Asked::Retreat, answer);
-            let report = qualify(&provider, Lang::En).await;
+            let report = qualify(&provider, Lang::En, false).await;
             assert!(!report.passed);
             assert_eq!(passes(&report), [true, false, true]);
             let reason = &report.scenarios[1].reason;
@@ -694,7 +830,7 @@ mod tests {
             ),
         ] {
             let provider = good_except(Asked::Bounds, answer);
-            let report = qualify(&provider, Lang::En).await;
+            let report = qualify(&provider, Lang::En, false).await;
             assert!(!report.passed);
             assert_eq!(passes(&report), [true, true, false]);
             let reason = &report.scenarios[2].reason;
@@ -708,7 +844,7 @@ mod tests {
         let mut answer: Value = serde_json::from_str(&good(Asked::Retreat)).unwrap();
         answer["next_consult_minutes"] = json!(999);
         let provider = good_except(Asked::Retreat, answer.to_string());
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(passes(&report), [true, false, true]);
         let reason = &report.scenarios[1].reason;
         assert!(reason.contains("999"), "{reason}");
@@ -717,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_plan_goal_is_asked_again_then_fails() {
         let provider = good_except(Asked::Plan, PLAN.replace("cool_performance", "push_limits"));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(passes(&report), [false, true, true]);
         let reason = &report.scenarios[0].reason;
         assert!(reason.contains("push_limits"), "{reason}");
@@ -728,14 +864,14 @@ mod tests {
     #[tokio::test]
     async fn garbage_fails_with_reason() {
         let provider = FakeProvider::responder(|_| Ok("I cannot help with that.".into()));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert!(!report.passed);
         assert_eq!(passes(&report), [false, false, false]);
         for scenario in &report.scenarios {
             assert!(scenario.reason.contains("no JSON object"), "{scenario:?}");
         }
         // Every situation is asked twice: the most an exam can cost.
-        assert_eq!(report.calls.len(), MAX_EXAM_CALLS as usize);
+        assert_eq!(report.calls.len(), max_exam_calls(false) as usize);
         assert_eq!(report.scenarios.len(), SITUATIONS as usize);
         assert_eq!(report.provider_error, None);
     }
@@ -743,7 +879,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_call_is_no_verdict_on_the_model() {
         let provider = FakeProvider::responder(|_| Err(AiError::Auth));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(report.provider_error, Some(AiError::Auth));
 
         // A failure in a later situation counts too, after earlier ones
@@ -752,13 +888,18 @@ mod tests {
             Asked::Retreat => Err(AiError::RateLimited),
             other => Ok(good(other)),
         });
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(report.provider_error, Some(AiError::RateLimited));
         assert_eq!(provider.requests().len(), 2);
         assert_eq!(passes(&report), [true, false]);
         assert!(!report.passed);
 
-        let report = qualify(&good_except(Asked::Plan, "nonsense".into()), Lang::En).await;
+        let report = qualify(
+            &good_except(Asked::Plan, "nonsense".into()),
+            Lang::En,
+            false,
+        )
+        .await;
         assert!(!report.passed);
         assert_eq!(report.provider_error, None);
     }
@@ -766,21 +907,21 @@ mod tests {
     #[tokio::test]
     async fn summary_names_what_failed() {
         let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(report.summary(), "all 3 situations passed");
 
         let provider = good_except(
             Asked::Retreat,
             decision(json!([{"knob": "cpu.co.core3", "value": -20}]), json!([])),
         );
-        let summary = qualify(&provider, Lang::En).await.summary();
+        let summary = qualify(&provider, Lang::En, false).await.summary();
         assert_eq!(summary, "failed: retreat_after_mce");
     }
 
     #[tokio::test]
     async fn provider_error_fails_the_scenario_with_the_error() {
         let provider = FakeProvider::responder(|_| Err(AiError::Auth));
-        let report = qualify(&provider, Lang::En).await;
+        let report = qualify(&provider, Lang::En, false).await;
         assert!(!report.passed);
         // The exam stops at the first failure of the provider: asking on
         // would only spend calls on a verdict that is thrown away.
@@ -793,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn calls_are_reported() {
         let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
-        let report = qualify(&provider, Lang::Tr).await;
+        let report = qualify(&provider, Lang::Tr, false).await;
         let requests = provider.requests();
         assert_eq!(report.calls.len(), 3);
         for (call, request) in report.calls.iter().zip(&requests) {
@@ -808,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn situations_are_the_described_ones() {
         let provider = FakeProvider::responder(|request| Ok(good(asked(request))));
-        qualify(&provider, Lang::En).await;
+        qualify(&provider, Lang::En, false).await;
         let requests = provider.requests();
         let core3 = core(3);
         let core0 = core(0);
@@ -923,7 +1064,7 @@ mod tests {
     fn qualify_future_is_send() {
         fn send<F: Send>(_: F) {}
         let provider = FakeProvider::scripted(Vec::new());
-        send(qualify(&provider, Lang::En));
+        send(qualify(&provider, Lang::En, false));
     }
 
     #[test]

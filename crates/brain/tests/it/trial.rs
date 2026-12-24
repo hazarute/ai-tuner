@@ -1657,7 +1657,14 @@ async fn a_failed_exam_written_during_the_idle_wait_keeps_the_candidate_off() {
     let cfg = crate::executor::config();
     away.rig
         .store()
-        .record_qualification(&cfg.provider, &cfg.model, false, "by hand", START_MS + 1)
+        .record_qualification(
+            &cfg.provider,
+            &cfg.model,
+            false,
+            true,
+            "by hand",
+            START_MS + 1,
+        )
         .unwrap();
 
     away.user.set(AWAY);

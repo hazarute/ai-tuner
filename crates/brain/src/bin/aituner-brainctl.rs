@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use aituner_ai::{Lang, MAX_EXAM_CALLS, QualificationReport, qualify};
+use aituner_ai::{Lang, QualificationReport, max_exam_calls, qualify};
 use aituner_brain::{
-    BrainConfig, Clock, Env, ExecConfig, HistoryStore, Prompts, ProviderLookup, ProviderSelect,
-    ProviderSource, SystemClock, account, provider_source, secret_store_for,
+    BrainConfig, Clock, Env, ExecConfig, HistoryStore, HwdClient, Prompts, ProviderLookup,
+    ProviderSelect, ProviderSource, SocketHwdClient, SystemClock, account, provider_source,
+    secret_store_for,
 };
 use aituner_platform::SecretStore;
 use aituner_schema::{
@@ -303,8 +304,10 @@ async fn check_model(
     lang: Lang,
     cfg: &BrainConfig,
     history: &HistoryStore,
+    real_hardware: bool,
     now_ms: u64,
 ) -> Result<String, String> {
+    let max_calls = max_exam_calls(real_hardware);
     let provider = match providers().await {
         ProviderLookup::Ready(provider) => provider,
         ProviderLookup::NoKey => {
@@ -319,9 +322,9 @@ async fn check_model(
         ProviderLookup::NoModel => return Err("no model is set in the config".into()),
     };
     let calls = history.calls_on_day(now_ms).map_err(|e| e.to_string())?;
-    if calls.saturating_add(MAX_EXAM_CALLS) > cfg.max_calls_per_day {
+    if calls.saturating_add(max_calls) > cfg.max_calls_per_day {
         return Err(format!(
-            "the exam needs up to {MAX_EXAM_CALLS} calls; {calls} were made today and \
+            "the exam needs up to {max_calls} calls; {calls} were made today and \
              max_calls_per_day is {}",
             cfg.max_calls_per_day
         ));
@@ -332,7 +335,7 @@ async fn check_model(
             return Err(format!("the monthly budget of ${budget} is used up"));
         }
     }
-    let report = qualify(provider.as_ref(), lang).await;
+    let report = qualify(provider.as_ref(), lang, real_hardware).await;
     // They cost like any other call, so they count like any other.
     for call in &report.calls {
         if let Err(e) = history.record_call(provider.name(), call, now_ms) {
@@ -347,6 +350,7 @@ async fn check_model(
             &exec.provider,
             &exec.model,
             report.passed,
+            real_hardware,
             &summary,
             now_ms,
         ) {
@@ -410,11 +414,16 @@ async fn run(args: Args) -> Result<String, String> {
         .await;
     }
     let history = HistoryStore::open_in(&cfg.data_dir).map_err(|e| e.to_string())?;
+    // Without an answer the rules of real hardware are shown: who passes with
+    // them has passed for the simulator too.
+    let status = SocketHwdClient::new(&cfg.hwd_socket).status().await;
+    let real_hardware = status.map_or(true, |s| s.real_hardware);
     check_model(
         provider_source(&cfg, secrets),
         ExecConfig::from(&cfg).lang,
         &cfg,
         &history,
+        real_hardware,
         SystemClock.now_unix_ms(),
     )
     .await
@@ -931,9 +940,16 @@ mod tests {
         let model = useless_model();
         let cfg = BrainConfig::default();
 
-        let report = check_model(source(Some(model.clone())), Lang::En, &cfg, &history, NOW)
-            .await
-            .unwrap_err();
+        let report = check_model(
+            source(Some(model.clone())),
+            Lang::En,
+            &cfg,
+            &history,
+            false,
+            NOW,
+        )
+        .await
+        .unwrap_err();
 
         assert!(report.contains("retreat_after_mce: failed"), "{report}");
         assert!(report.contains("did not pass"), "{report}");
@@ -985,9 +1001,16 @@ mod tests {
             ..BrainConfig::default()
         };
 
-        let report = check_model(source(Some(passing_model())), Lang::En, &cfg, &history, NOW)
-            .await
-            .unwrap();
+        let report = check_model(
+            source(Some(passing_model())),
+            Lang::En,
+            &cfg,
+            &history,
+            false,
+            NOW,
+        )
+        .await
+        .unwrap();
 
         assert!(report.contains("the model passed the exam"), "{report}");
         // Under the names the executor looks it up by.
@@ -1005,6 +1028,7 @@ mod tests {
             Lang::En,
             &cfg,
             &history,
+            false,
             NOW + 1,
         )
         .await
@@ -1022,6 +1046,7 @@ mod tests {
             Lang::En,
             &BrainConfig::default(),
             &history,
+            false,
             NOW,
         )
         .await
@@ -1042,9 +1067,16 @@ mod tests {
             max_calls_per_day: 5,
             ..BrainConfig::default()
         };
-        let error = check_model(source(Some(model.clone())), Lang::En, &few, &history, NOW)
-            .await
-            .unwrap_err();
+        let error = check_model(
+            source(Some(model.clone())),
+            Lang::En,
+            &few,
+            &history,
+            false,
+            NOW,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("max_calls_per_day"), "{error}");
 
         let call = CallRecord {
@@ -1064,9 +1096,16 @@ mod tests {
             monthly_budget_usd: Some(2.0),
             ..BrainConfig::default()
         };
-        let error = check_model(source(Some(model.clone())), Lang::En, &spent, &history, NOW)
-            .await
-            .unwrap_err();
+        let error = check_model(
+            source(Some(model.clone())),
+            Lang::En,
+            &spent,
+            &history,
+            false,
+            NOW,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("budget"), "{error}");
         assert!(model.requests().is_empty());
     }
@@ -1075,7 +1114,7 @@ mod tests {
     async fn the_exam_needs_a_key() {
         let history = HistoryStore::open_in_memory().unwrap();
         let cfg = BrainConfig::default();
-        let error = check_model(source(None), Lang::En, &cfg, &history, NOW)
+        let error = check_model(source(None), Lang::En, &cfg, &history, false, NOW)
             .await
             .unwrap_err();
         assert!(error.contains("set-key"), "{error}");

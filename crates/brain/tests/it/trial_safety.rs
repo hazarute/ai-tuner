@@ -846,7 +846,7 @@ async fn sim_gpu_scene(dir: &std::path::Path) -> (SimHwd, HistoryStore) {
     }
     let store = HistoryStore::open(&dir.join("history.db")).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     (hwd, store)

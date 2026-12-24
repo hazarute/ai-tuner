@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{
-    AiError, CallRecord, CompletionRequest, MAX_EXAM_CALLS, Purpose, TrialOutcome, Usage,
+    AiError, CallRecord, CompletionRequest, ConsultReason, Purpose, TrialOutcome, Usage,
+    max_exam_calls,
 };
 use aituner_brain::{Clock, Command, ExecConfig, ManualClock, SocketHwdClient, Verdict};
 use aituner_schema::{Goal, KnobId, Stage, TestMode, WaitReason};
@@ -14,18 +15,23 @@ use crate::executor::{
     Answer, Parts, Rig, SETTLE, START, START_MS, config, consult_of, context_of, decision,
     good_model, plan_json, until, until_planned, until_waiting,
 };
+use crate::limit_blame::{RealEnv, setup_real_hwd};
+use crate::limit_slot::{Scene, wait_for};
 use crate::monitor::{Watched, finding, mce};
-use crate::support::{CountingHwd, SimHwd, SimHwdOptions};
+use crate::support::{CountingHwd, REAL_PPT, SimHwd, SimHwdOptions};
 
 const C1: &str = "cpu.co.core1";
 const C2: &str = "cpu.co.core2";
 
-/// Answers the three situations of the exam as a model that can be trusted
+/// Answers the situations of the exam as a model that can be trusted
 /// to.
 fn pass_exam(request: &CompletionRequest) -> Answer {
     if request.messages[1].content.starts_with("Propose") {
         let context = context_of(request);
         return Ok(plan_json(context.goal, context.test_mode, 30));
+    }
+    if consult_of(request).reasons == [ConsultReason::TrialTooSlow] {
+        return Ok(decision(r#"[{"knob":"cpu.ppt_w","value":105}]"#, ""));
     }
     if consult_of(request).goal == Goal::CoolPerformance {
         return Ok(decision(r#"[{"knob":"cpu.co.core3","value":-17}]"#, ""));
@@ -170,7 +176,14 @@ async fn a_model_that_was_passed_by_hand_is_not_examined() {
     let (rig, hwd) = unexamined(examinee(pass_exam)).await;
     let cfg = config();
     rig.store()
-        .record_qualification(&cfg.provider, &cfg.model, true, "by hand", START_MS - 1)
+        .record_qualification(
+            &cfg.provider,
+            &cfg.model,
+            true,
+            true,
+            "by hand",
+            START_MS - 1,
+        )
         .unwrap();
     let mut h = rig.spawn(rig.parts(&hwd));
     h.send(START).await;
@@ -317,6 +330,7 @@ async fn a_verdict_written_by_hand_while_the_brain_runs_does_not_start_an_exam()
             &cfg.provider,
             &cfg.model,
             false,
+            true,
             "failed: by hand",
             START_MS + 1,
         )
@@ -496,7 +510,7 @@ async fn no_exam_without_room_for_all_of_it() {
 async fn an_allowance_of_exactly_the_exam_is_enough_to_take_it() {
     let (rig, hwd) = unexamined(examinee(pass_exam)).await;
     let mut parts = rig.parts(&hwd);
-    parts.cfg.max_calls_per_day = MAX_EXAM_CALLS;
+    parts.cfg.max_calls_per_day = max_exam_calls(false);
     let mut h = rig.spawn(parts);
     h.send(START).await;
 
@@ -578,7 +592,7 @@ fn accept_verdicts(rig: &Rig) {
 fn keep(rig: &Rig, passed: bool, at: u64) {
     let cfg = config();
     rig.store()
-        .record_qualification(&cfg.provider, &cfg.model, passed, "by hand", at)
+        .record_qualification(&cfg.provider, &cfg.model, passed, true, "by hand", at)
         .unwrap();
 }
 
@@ -853,4 +867,40 @@ async fn a_restart_after_the_start_but_before_the_exam_gives_the_exam() {
     tokio::time::sleep(SETTLE).await;
 
     assert_eq!(exam_requests(&rig), 6);
+}
+
+/// What passed under the rules of the simulator has never seen those of real
+/// hardware.
+#[tokio::test]
+async fn an_earlier_pass_is_examined_once_more_on_real_hardware() {
+    let env = RealEnv::new(aituner_ai::Lang::En, |request| match request.purpose {
+        Purpose::Qualification => pass_exam(request),
+        _ => good_model(request),
+    });
+    env.store()
+        .record_qualification("openrouter", "model", true, false, "ok", START_MS)
+        .unwrap();
+    let hwd = setup_real_hwd(env.dir.path(), Goal::CoolQuiet).await;
+    let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
+    let mut session = scene.env.session();
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    scene.save(&session);
+    let exams = |scene: &Scene| {
+        let asked = scene.env.provider.requests();
+        let exams = asked
+            .into_iter()
+            .filter(|r| r.purpose == Purpose::Qualification);
+        exams.collect::<Vec<_>>()
+    };
+    // Also after a restart it is given only once.
+    for asked in 1..3 {
+        let h = scene.spawn();
+        wait_for(|| scene.env.consults().len() >= asked).await;
+        h.close().await;
+        let exams = exams(&scene);
+        assert_eq!(exams.len(), 4);
+        for exam in exams {
+            assert!(exam.messages[0].content.contains("`known_too_slow`"));
+        }
+    }
 }

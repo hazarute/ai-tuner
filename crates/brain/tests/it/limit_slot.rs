@@ -1422,7 +1422,14 @@ async fn a_model_that_failed_the_exam_drops_the_waiting_trial() {
     scene
         .env
         .store()
-        .record_qualification("openrouter", "model", false, "failed: x", START_MS + 1)
+        .record_qualification(
+            "openrouter",
+            "model",
+            false,
+            true,
+            "failed: x",
+            START_MS + 1,
+        )
         .unwrap();
     scene.away();
     let h = scene.spawn();

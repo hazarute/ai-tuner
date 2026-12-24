@@ -32,4 +32,4 @@ pub use prompt::{Lang, consult_messages, plan_messages, system_prompt};
 pub use provider::{
     AiError, BoxFuture, ChatMessage, Completion, CompletionRequest, Provider, Purpose, Role, Usage,
 };
-pub use qualify::{MAX_EXAM_CALLS, QualificationReport, ScenarioResult, qualify};
+pub use qualify::{QualificationReport, ScenarioResult, max_exam_calls, qualify};

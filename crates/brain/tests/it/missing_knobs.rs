@@ -244,7 +244,7 @@ async fn saved_values_not_offered_limit_knob_sets_co_recheck() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, RealHwdOptions::default()).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -309,7 +309,7 @@ async fn lkg_out_of_range_for_boost_forgets_gain_but_bios_limit_lowered_does_not
     let hwd = setup_real_hwd(dir.path(), Goal::PushLimits, RealHwdOptions::default()).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -386,7 +386,7 @@ async fn missing_co_knob_waits_24h_without_paid_consults_reports_errors_and_resu
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -511,7 +511,7 @@ async fn missing_knobs_clears_on_stop_and_monitoring() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -593,7 +593,7 @@ async fn missing_knobs_clears_live_on_monitoring_transition() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -669,7 +669,7 @@ async fn missing_knobs_refreshes_live_on_entering_testing() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, RealHwdOptions::default()).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -773,7 +773,7 @@ async fn deferred_start_when_hwd_returns_without_plan_knob_drops_plan() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)
@@ -835,7 +835,7 @@ async fn start_while_plan_knob_missing_drops_plan() {
     let hwd = setup_real_hwd(dir.path(), Goal::CoolPerformance, opts).await;
     let store = HistoryStore::open(&db).unwrap();
     store
-        .record_qualification("openrouter", "model", true, "ok", START_MS)
+        .record_qualification("openrouter", "model", true, true, "ok", START_MS)
         .unwrap();
     store
         .save_baseline(true, &[], START_MS)

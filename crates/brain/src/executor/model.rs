@@ -4,11 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{AiError, CallRecord, Lang, MAX_CALLS_PER_ASK, MAX_EXAM_CALLS, Provider, qualify};
+use aituner_ai::{AiError, CallRecord, Lang, MAX_CALLS_PER_ASK, Provider, max_exam_calls, qualify};
 use aituner_schema::{TestMode, WaitReason};
 
 use super::{Executor, ProviderLookup};
-use crate::store::{Session, UnsavedCall};
+use crate::store::{Session, UnsavedCall, Verdict};
 
 /// A question may be asked a second time, so that many calls must be left.
 const CALLS_PER_QUESTION: u32 = MAX_CALLS_PER_ASK;
@@ -72,9 +72,9 @@ impl Executor {
             return Err(Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry));
         }
         self.keep_unsaved_pass()?;
-        let latest = self.latest_verdict()?;
+        let (before, latest) = self.latest_verdict()?;
         match latest {
-            Some((_, true)) => {
+            Verdict::Passed => {
                 if let Some(session) = &mut self.session {
                     session.retry_exam = None;
                 }
@@ -84,19 +84,18 @@ impl Executor {
             // Only the user's start gives a failed model another exam, and
             // only over the very verdict it saw: neither a restart nor a
             // verdict written since does.
-            Some((row, false)) if !self.may_retry_over(row) => {
+            Verdict::Failed if !self.may_retry_over(before) => {
                 let blocked = Blocked::until_command(WaitReason::ModelNotQualified);
                 // Kept until a start, so that a verdict written meanwhile
                 // does not free a brain that is watching the hardware.
                 self.model_wait = Some((blocked, self.clock.now_unix_ms()));
                 return Err(blocked);
             }
-            Some((_, false)) | None => {}
+            Verdict::Failed | Verdict::Unexamined => {}
         }
         // The exam is paid for like any question, so it needs the room for
         // all of it before it is begun.
-        self.check_limits(MAX_EXAM_CALLS)?;
-        let before = latest.map(|(row, _)| row);
+        self.check_limits(max_exam_calls(self.real_hardware))?;
         self.take_exam(provider.as_ref(), before).await?;
         if self.inbox.is_pending() {
             return Ok(None);
@@ -105,11 +104,10 @@ impl Executor {
         Ok(Some(provider))
     }
 
-    /// The latest verdict of the model that is asked, as its row and whether
-    /// it passed. A history that cannot be read closes the gate.
-    fn latest_verdict(&self) -> Result<Option<(i64, bool)>, Blocked> {
+    /// The latest verdict of the model that is asked, with its row. A history that cannot be read closes the gate.
+    fn latest_verdict(&self) -> Result<(Option<i64>, Verdict), Blocked> {
         self.store
-            .latest_verdict(&self.cfg.provider, &self.cfg.model)
+            .latest_verdict(&self.cfg.provider, &self.cfg.model, self.real_hardware)
             .map_err(|e| {
                 eprintln!("brain: {e}");
                 Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
@@ -117,16 +115,16 @@ impl Executor {
     }
 
     /// Whether the user started again over the failure in `row`.
-    fn may_retry_over(&self, row: i64) -> bool {
+    fn may_retry_over(&self, row: Option<i64>) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.retry_exam == Some(row))
+            .is_some_and(|s| s.retry_exam.is_some() && s.retry_exam == row)
     }
 
     /// Whether the model that is asked has failed its exam. A history that
     /// cannot be read closes the gate here too.
     pub(super) fn has_failed_exam(&self) -> Result<bool, Blocked> {
-        Ok(matches!(self.latest_verdict()?, Some((_, false))))
+        Ok(self.latest_verdict()?.1 == Verdict::Failed)
     }
 
     /// Keeps a passed verdict that could not be written before. The exam is
@@ -136,7 +134,7 @@ impl Executor {
         let Some((summary, before)) = self.unsaved_pass.take() else {
             return Ok(());
         };
-        let now = self.latest_verdict().map(|v| v.map(|(row, _)| row));
+        let now = self.latest_verdict().map(|(row, _)| row);
         match now {
             Ok(row) if row != before => return Ok(()),
             Ok(_) => {}
@@ -154,7 +152,14 @@ impl Executor {
     fn record_verdict(&mut self, passed: bool, summary: &str) -> Result<(), Blocked> {
         let now = self.clock.now_unix_ms();
         self.store
-            .record_qualification(&self.cfg.provider, &self.cfg.model, passed, summary, now)
+            .record_qualification(
+                &self.cfg.provider,
+                &self.cfg.model,
+                passed,
+                self.real_hardware,
+                summary,
+                now,
+            )
             .map_err(|e| {
                 eprintln!("brain: cannot record the exam: {e}");
                 Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry)
@@ -173,7 +178,7 @@ impl Executor {
         provider: &dyn Provider,
         before: Option<i64>,
     ) -> Result<(), Blocked> {
-        let report = qualify(provider, self.cfg.lang).await;
+        let report = qualify(provider, self.cfg.lang, self.real_hardware).await;
         self.record_calls(provider.name(), &report.calls);
         let blocked = match &report.provider_error {
             Some(error) => self.provider_failed(error),

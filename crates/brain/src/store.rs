@@ -102,7 +102,8 @@ CREATE TABLE IF NOT EXISTS qualifications (
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     passed INTEGER NOT NULL,
-    summary TEXT NOT NULL
+    summary TEXT NOT NULL,
+    real_hardware INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -1666,52 +1667,66 @@ impl HistoryStore {
             SCHEMA_VERSION => {}
             other => return Err(StoreError::Version(other)),
         }
+        note_exam_rules(&tx)?;
         tx.commit()?;
         Ok(Self { conn })
     }
 
-    /// Notes the verdict of an exam of `model` of `provider`.
+    /// Notes the verdict of an exam of `model` of `provider`, which was given
+    /// with the rules of `real_hardware` or with those of the simulator.
     pub fn record_qualification(
         &self,
         provider: &str,
         model: &str,
         passed: bool,
+        real_hardware: bool,
         summary: &str,
         at_ms: u64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO qualifications (at_ms, provider, model, passed, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![db_ms(at_ms), provider, model, passed, summary],
+            "INSERT INTO qualifications (at_ms, provider, model, passed, summary, real_hardware)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                db_ms(at_ms),
+                provider,
+                model,
+                passed,
+                summary,
+                real_hardware
+            ],
         )?;
         Ok(())
     }
 
-    /// The latest verdict of `model` of `provider`: the row it was written
-    /// in, and whether it was a pass.
+    /// The latest verdict of `model` of `provider` and the row it was written
+    /// in. A pass under the rules of the simulator is none where the model is
+    /// to work on `real_hardware`: it has not seen the rules there.
     pub fn latest_verdict(
         &self,
         provider: &str,
         model: &str,
-    ) -> Result<Option<(i64, bool)>, StoreError> {
-        Ok(self
+        real_hardware: bool,
+    ) -> Result<(Option<i64>, Verdict), StoreError> {
+        let latest = self
             .conn
             .query_row(
-                "SELECT id, passed FROM qualifications WHERE provider = ?1 AND model = ?2
-                 ORDER BY id DESC LIMIT 1",
+                "SELECT id, passed, real_hardware FROM qualifications
+                 WHERE provider = ?1 AND model = ?2 ORDER BY id DESC LIMIT 1",
                 params![provider, model],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?)
+            .optional()?;
+        Ok(match latest {
+            None => (None, Verdict::Unexamined),
+            Some((row, false, _)) => (Some(row), Verdict::Failed),
+            Some((row, true, false)) if real_hardware => (Some(row), Verdict::Unexamined),
+            Some((row, true, _)) => (Some(row), Verdict::Passed),
+        })
     }
 
     /// What the latest exam of `model` of `provider` found.
     pub fn verdict(&self, provider: &str, model: &str) -> Result<Verdict, StoreError> {
-        Ok(match self.latest_verdict(provider, model)? {
-            None => Verdict::Unexamined,
-            Some((_, true)) => Verdict::Passed,
-            Some((_, false)) => Verdict::Failed,
-        })
+        Ok(self.latest_verdict(provider, model, false)?.1)
     }
 
     /// Whether the latest exam of `model` of `provider` was passed.
@@ -2206,6 +2221,22 @@ fn rows_to_show(rows: &[&TrialRecord]) -> Vec<usize> {
 /// What version 3 added to the tables of version 2.
 fn add_measurements(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch("ALTER TABLE trials ADD COLUMN measured TEXT")?;
+    Ok(())
+}
+
+/// Exam verdicts were kept before the exam showed the rules of real hardware.
+fn note_exam_rules(conn: &Connection) -> Result<(), StoreError> {
+    let missing: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 AND SUM(name = 'real_hardware') = 0
+         FROM pragma_table_info('qualifications')",
+        [],
+        |row| row.get(0),
+    )?;
+    if missing {
+        conn.execute_batch(
+            "ALTER TABLE qualifications ADD COLUMN real_hardware INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 
@@ -3428,7 +3459,14 @@ mod tests {
         // And a verdict can be kept.
         assert!(!store.is_qualified("openrouter", "m").unwrap());
         store
-            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW)
+            .record_qualification(
+                "openrouter",
+                "m",
+                true,
+                true,
+                "all 3 situations passed",
+                NOW,
+            )
             .unwrap();
         assert!(store.is_qualified("openrouter", "m").unwrap());
         drop(store);
@@ -3458,7 +3496,7 @@ mod tests {
             .record_call("openrouter", &failed_call(CallFailure::Timeout), NOW)
             .unwrap();
         store
-            .record_qualification("openrouter", "m", false, "failed: x", NOW)
+            .record_qualification("openrouter", "m", false, true, "failed: x", NOW)
             .unwrap();
         assert_eq!(store.qualifications().unwrap().len(), 1);
     }
@@ -3511,7 +3549,7 @@ mod tests {
         let path = dir.path().join("history.db");
         let first = HistoryStore::open(&path).unwrap();
         first
-            .record_qualification("groq", "m", true, "all 3 situations passed", NOW)
+            .record_qualification("groq", "m", true, true, "all 3 situations passed", NOW)
             .unwrap();
         drop(first);
 
@@ -3548,6 +3586,9 @@ mod tests {
 
         assert_eq!(version(&store.conn), 3);
         assert!(store.is_qualified("groq", "m").unwrap());
+        // That exam did not show the rules of real hardware.
+        let on_real = |store: &HistoryStore| store.latest_verdict("groq", "m", true).unwrap();
+        assert_eq!(on_real(&store), (Some(1), Verdict::Unexamined));
         let old = store.trials().unwrap();
         assert_eq!(old.len(), 1);
         assert_eq!((old[0].value, old[0].measured.clone()), (-5, None));
@@ -3557,6 +3598,15 @@ mod tests {
         };
         store.record_trial(&record).unwrap();
         assert_eq!(store.trials().unwrap()[1], record);
+        store
+            .record_qualification("groq", "m", true, true, "all passed", NOW)
+            .unwrap();
+        assert_eq!(on_real(&store), (Some(2), Verdict::Passed));
+        // Who fails is trusted nowhere.
+        store
+            .record_qualification("groq", "m", false, false, "failed", NOW)
+            .unwrap();
+        assert_eq!(on_real(&store), (Some(3), Verdict::Failed));
     }
 
     #[test]
@@ -3600,7 +3650,14 @@ mod tests {
         assert_eq!(store.qualifications().unwrap(), []);
 
         store
-            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW)
+            .record_qualification(
+                "openrouter",
+                "m",
+                true,
+                true,
+                "all 3 situations passed",
+                NOW,
+            )
             .unwrap();
         assert!(store.is_qualified("openrouter", "m").unwrap());
         // Another model or another provider has not been examined.
@@ -3614,13 +3671,21 @@ mod tests {
                 "openrouter",
                 "m",
                 false,
+                true,
                 "failed: retreat_after_mce",
                 NOW + 1,
             )
             .unwrap();
         assert!(!store.is_qualified("openrouter", "m").unwrap());
         store
-            .record_qualification("openrouter", "m", true, "all 3 situations passed", NOW + 2)
+            .record_qualification(
+                "openrouter",
+                "m",
+                true,
+                true,
+                "all 3 situations passed",
+                NOW + 2,
+            )
             .unwrap();
         assert!(store.is_qualified("openrouter", "m").unwrap());
 
@@ -3837,15 +3902,29 @@ mod tests {
         let store = store();
         assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Unexamined);
         store
-            .record_qualification("groq", "m", true, "all 3 situations passed", NOW + 500)
+            .record_qualification(
+                "groq",
+                "m",
+                true,
+                true,
+                "all 3 situations passed",
+                NOW + 500,
+            )
             .unwrap();
         store
-            .record_qualification("groq", "m", false, "failed: retreat_after_mce", NOW)
+            .record_qualification("groq", "m", false, true, "failed: retreat_after_mce", NOW)
             .unwrap();
         assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Failed);
         assert!(!store.is_qualified("groq", "m").unwrap());
         store
-            .record_qualification("groq", "m", true, "all 3 situations passed", NOW - 500)
+            .record_qualification(
+                "groq",
+                "m",
+                true,
+                true,
+                "all 3 situations passed",
+                NOW - 500,
+            )
             .unwrap();
         assert_eq!(store.verdict("groq", "m").unwrap(), Verdict::Passed);
     }
