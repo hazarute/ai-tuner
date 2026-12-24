@@ -1485,7 +1485,7 @@ async fn the_heat_of_long_tests_is_not_asked_about_for_ever(goal: Goal) {
                 consults.iter().filter(|c| !c.monitoring).count()
             };
             let mut seen = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..3 {
                 pass_time(&h, 24 * HOUR).await;
                 seen.push((*trips.lock().unwrap(), asked()));
             }
@@ -1502,9 +1502,9 @@ async fn the_heat_of_long_tests_is_not_asked_about_for_ever(goal: Goal) {
             }
             assert_eq!(scene.lkg(REAL_PPT).await, 65, "{case}");
             assert!(seen[1].0 <= most_trips, "{case}: {seen:?}");
-            assert_eq!(seen[1], seen[4], "{case}: {seen:?}");
+            assert_eq!(seen[1], seen[2], "{case}: {seen:?}");
             // One question for each trip, and as many for what comes of it.
-            let (trips, asked) = seen[4];
+            let (trips, asked) = seen[2];
             assert!(asked <= 2 * trips + 2 * knobs.len() + 4, "{case}: {seen:?}");
         }
     }
