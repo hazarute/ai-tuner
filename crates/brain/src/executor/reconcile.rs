@@ -778,9 +778,13 @@ impl Executor {
             return;
         }
         if let Some(trial) = self.session.as_mut().and_then(|s| s.take_trial()) {
-            self.record_trials(&trial.changes, outcome);
+            if outcome == TrialOutcome::Thermal {
+                self.record_overheat(&trial);
+            } else {
+                self.record_trials(&trial.changes, outcome);
+                self.note_limit_verdict(&trial);
+            }
             self.note_verdict(trial.candidate_id.as_deref());
-            self.note_limit_verdict(&trial);
         }
     }
 }

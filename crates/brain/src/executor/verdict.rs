@@ -171,8 +171,7 @@ impl Executor {
                 )
             });
             if thermal {
-                self.record_trials(&trial.changes, TrialOutcome::Thermal);
-                self.note_limit_verdict(trial);
+                self.record_overheat(trial);
                 self.end_trial(ConsultReason::Thermal);
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
@@ -250,8 +249,7 @@ impl Executor {
         }
         self.note_events_of_trial(on.trial, on.knobs, &events);
         self.note_verdict(on.trial.candidate_id.as_deref());
-        self.record_trials(&on.trial.changes, TrialOutcome::Thermal);
-        self.note_limit_verdict(on.trial);
+        self.record_overheat(on.trial);
         self.end_trial(ConsultReason::Thermal);
         self.revert_trial_candidate().await;
         Some(true)

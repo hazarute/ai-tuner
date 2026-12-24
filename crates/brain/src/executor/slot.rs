@@ -452,6 +452,11 @@ impl Executor {
                 "Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
                 "The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
             )
+        } else if start == Start::Paused && self.overheated(&waiting.changes) {
+            (
+                "Son sınamasında sıcaklık sınırı aşıldı; gittikçe uzayan, en çok altı saatlik aralarla yeniden denenir. \"Şimdi test et\" onu hemen çalıştırır.",
+                "Its last test exceeded the temperature limit, so it is tried again after longer and longer pauses of up to six hours. \"Test now\" runs it at once.",
+            )
         } else if start == Start::Paused {
             (
                 "Sınaması hiçbir şey başarısız olmadan yarıda kaldı; gittikçe uzayan, en çok altı saatlik aralarla kendiliğinden yeniden denenir. \"Şimdi test et\" onu hemen çalıştırır.",

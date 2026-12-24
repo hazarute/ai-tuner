@@ -642,13 +642,15 @@ pub struct LoadDeaths {
     pub held: bool,
     /// The most of their runs that were finished at a time.
     pub furthest: usize,
-    /// Tries that ended without a result although nothing died.
+    /// Tries that ended without a result although nothing died, or that
+    /// overheated the computer.
     #[serde(skip_serializing_if = "Repeats::is_none")]
     pub repeats: Repeats,
 }
 
 /// How often in a row a load ended without a result, with nothing to blame and
-/// nothing gained. Each time the next try waits longer.
+/// nothing gained, or overheated the computer. Each time the next try waits
+/// longer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Repeats {
@@ -657,6 +659,9 @@ pub struct Repeats {
     pub since_ms: Option<u64>,
     /// The model has heard of it.
     pub told: bool,
+    /// It was an overheat that ended it last. The model hears of each.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hot: bool,
 }
 
 /// How often a load may end without a result before the model hears of it: one
@@ -672,11 +677,21 @@ impl Repeats {
 
     /// The load ended like that again. `true` if the model is to hear of it.
     pub(crate) fn note(&mut self, now_ms: u64) -> bool {
-        self.times = self.times.saturating_add(1);
-        self.since_ms = Some(now_ms);
+        self.count(now_ms, false);
         let tell = self.go_on() && !self.told;
         self.told |= tell;
         tell
+    }
+
+    /// The load overheated the computer, which the model is told each time.
+    pub(crate) fn note_overheat(&mut self, now_ms: u64) {
+        self.count(now_ms, true);
+    }
+
+    fn count(&mut self, now_ms: u64, hot: bool) {
+        self.times = self.times.saturating_add(1);
+        self.since_ms = Some(now_ms);
+        self.hot = hot;
     }
 
     /// Whether it happened so often that it will hardly end by itself.
@@ -2164,6 +2179,7 @@ mod tests {
                 times: 2,
                 since_ms: Some(DEC_8),
                 told: false,
+                hot: false,
             },
             load_deaths: vec![LoadDeaths {
                 changes: Vec::new(),
@@ -2174,6 +2190,7 @@ mod tests {
                     times: 6,
                     since_ms: None,
                     told: true,
+                    hot: true,
                 },
             }],
             last_consult_ms: DEC_8,
@@ -3729,6 +3746,26 @@ mod tests {
         assert_eq!(repeats.left_ms(999, 30_000), 0);
         repeats.since_ms = None;
         assert_eq!(repeats.left_ms(1000, 30_000), 0);
+    }
+
+    /// Each overheat is told by itself, and waits like any other end.
+    #[test]
+    fn a_load_that_overheats_waits_longer_each_time_too() {
+        let mut repeats = Repeats::default();
+        let mut pauses = Vec::new();
+        for _ in 1..=7 {
+            repeats.note_overheat(1000);
+            pauses.push(repeats.left_ms(1000, 30_000) / 30_000);
+        }
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!((repeats.hot, repeats.told), (true, false));
+        // The last end says what it waits for. One without a word is news.
+        assert!(repeats.note(1000));
+        assert!(!repeats.hot);
+        // A session of the previous version has no word of heat.
+        let old = r#"{"times":2,"since_ms":5,"told":true}"#;
+        let old: Repeats = serde_json::from_str(old).unwrap();
+        assert_eq!((old.times, old.told, old.hot), (2, true, false));
     }
 
     /// Progress over a trial with one finished run, in boot `a`.

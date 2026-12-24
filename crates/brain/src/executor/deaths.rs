@@ -250,13 +250,46 @@ impl Executor {
         }
     }
 
+    /// The computer overheated under `trial`, which ends it. The same values
+    /// may be proposed again, and wait longer each time before they are tried.
+    /// What overheats with one limit may do so with every other one, factory
+    /// too: the next limit trial measures the speed at factory anew, and a
+    /// computer that cannot run at factory either has limit trials stopped.
+    pub(super) fn record_overheat(&mut self, trial: &PendingTrial) {
+        self.record_trials(&trial.changes, TrialOutcome::Thermal);
+        self.note_limit_verdict(trial);
+        if !self.real_hardware || trial.applied_ms.is_none() {
+            return;
+        }
+        let now = self.clock.now_unix_ms();
+        if let Some(tries) = self.tries_of(&trial.changes) {
+            tries.repeats.note_overheat(now);
+        }
+        if trial.limit_trial {
+            self.go_reference = None;
+            if let Some(session) = &mut self.session {
+                session.speed.reference = None;
+                session.speed.half_reference = None;
+            }
+        }
+    }
+
+    /// Whether the last test of `changes` overheated the computer.
+    pub(super) fn overheated(&self, changes: &[KnobChange]) -> bool {
+        let tries = self.session.as_ref().map(|s| &s.load_deaths);
+        tries.is_some_and(|t| {
+            t.iter()
+                .any(|d| d.repeats.hot && same_changes(&d.changes, changes))
+        })
+    }
+
     fn pause_left(&self, repeats: &Repeats) -> Duration {
         let first = u64::try_from(self.cfg.hwd_retry.as_millis()).unwrap_or(u64::MAX);
         Duration::from_millis(repeats.left_ms(self.clock.now_unix_ms(), first))
     }
 
     /// How long the next test of `changes` still waits because the last ones
-    /// ended without a result.
+    /// ended without a result or overheated the computer.
     pub(super) fn trial_pause(&self, changes: &[KnobChange]) -> Duration {
         let tries = self.session.as_ref().map(|s| &s.load_deaths);
         let its = tries.and_then(|t| t.iter().find(|d| same_changes(&d.changes, changes)));
@@ -306,6 +339,7 @@ impl Executor {
             for tries in &mut session.load_deaths {
                 tries.repeats.since_ms = None;
             }
+            session.baseline_repeats.since_ms = None;
         }
     }
 
@@ -422,7 +456,8 @@ impl Executor {
         // A limit trial that waits says it in its own sentence.
         let slot = session.load_trial.as_ref().map(|t| &t.changes);
         let paused = session.load_deaths.iter().filter(|d| {
-            d.repeats.go_on()
+            !d.repeats.hot
+                && d.repeats.go_on()
                 && !self.pause_left(&d.repeats).is_zero()
                 && slot.is_none_or(|slot| !same_changes(slot, &d.changes))
         });
@@ -438,6 +473,24 @@ impl Executor {
                 ),
                 Lang::En => format!(
                     "Values whose test was cut short again and again although nothing failed ({names}) are tried again by themselves after longer and longer pauses of up to six hours. \"Test now\" ends the wait."
+                ),
+            });
+        }
+        // Values that nobody wants to test again wait for nothing.
+        let pending = [&session.trial, &session.deferred_trial];
+        let hot = pending.into_iter().flatten().find(|trial| {
+            self.overheated(&trial.changes) && !self.trial_pause(&trial.changes).is_zero()
+        });
+        if let Some(trial) = hot {
+            let names = trial.changes.iter();
+            let names: Vec<String> = names.map(|c| format!("{} {}", c.knob, c.value)).collect();
+            let names = names.join(", ");
+            said.push(match self.cfg.lang {
+                Lang::Tr => format!(
+                    "Son sınamasında sıcaklık sınırı aşılan değerler ({names}) gittikçe uzayan, en çok altı saatlik aralarla yeniden denenir. \"Şimdi test et\" beklemeyi bitirir."
+                ),
+                Lang::En => format!(
+                    "Values whose last test exceeded the temperature limit ({names}) are tried again after longer and longer pauses of up to six hours. \"Test now\" ends the wait."
                 ),
             });
         }

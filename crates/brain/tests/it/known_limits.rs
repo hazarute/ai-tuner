@@ -1,6 +1,7 @@
 //! A limit is not finished without being tried, and no value is tried again
 //! that is known to be too slow.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aituner_ai::{
@@ -819,6 +820,27 @@ async fn a_limit_whose_waiting_trial_is_dropped_is_not_finished_untried() {
     assert_eq!(told[0], (900, RejectReason::NeverTried), "{told:?}");
 }
 
+/// The computer overheats in each load that a candidate runs with a value of
+/// `knob` that is `hot`. Counts them.
+fn too_hot(
+    scene: &Scene,
+    knob: &str,
+    hot: impl Fn(i32) -> bool + Send + Sync + 'static,
+) -> Arc<Mutex<usize>> {
+    let trips = Arc::new(Mutex::new(0));
+    let (count, knob) = (trips.clone(), knob.to_owned());
+    let (trip, hwd) = (overheat(scene), scene.hwd.hwd.clone());
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        let on = || hwd.try_lock().is_ok_and(|c| c.status().candidate_active);
+        if run.load && hot(cpu.value_of(&knob)) && on() {
+            *count.lock().unwrap() += 1;
+            trip();
+        }
+        None
+    }));
+    trips
+}
+
 /// The trial of the kept value overheats each time, which is a verdict of the
 /// value but no measurement: another value is the way out.
 #[tokio::test]
@@ -827,14 +849,7 @@ async fn a_kept_value_that_overheats_in_its_trial_is_given_up_for_another() {
     for mode in BOTH_MODES {
         let goal = Goal::CoolPerformance;
         let scene = scene_of(goal, mode, &kept, &LIMITS, follows_the_refusals).await;
-        let (trips, hwd) = (overheat(&scene), scene.hwd.hwd.clone());
-        scene.bench.on_fault(Box::new(move |_, run, cpu| {
-            let tried = || hwd.try_lock().is_ok_and(|c| c.status().candidate_active);
-            if run.load && cpu.value_of(REAL_PPT) == 900 && tried() {
-                trips();
-            }
-            None
-        }));
+        too_hot(&scene, REAL_PPT, |ppt| ppt == 900);
         until_all_are_done(&scene, &format!("{mode:?}")).await;
         let outcomes = scene.outcomes(REAL_PPT, 900);
         assert!(outcomes.contains(&TrialOutcome::Thermal), "{outcomes:?}");
@@ -928,6 +943,122 @@ async fn a_step_toward_factory_that_is_still_too_slow_is_kept_and_not_finished()
                 false => vec![(70, too_slow(33, 3))],
             };
             assert_eq!(refusals(&scene, REAL_PPT), told, "{case}");
+        }
+    }
+}
+
+/// Every overheat is told at once, but the same values wait longer each time
+/// before they are tried again, in any trial.
+#[tokio::test]
+async fn values_that_overheat_each_time_are_tried_less_and_less_often() {
+    let core = co(2);
+    let limit = [(REAL_PPT, 900)];
+    let cases = [
+        (REAL_PPT, 900, &limit[..]),
+        (REAL_PPT, 800, &limit),
+        (core.as_str(), -5, &[]),
+    ];
+    for (knob, value, kept) in cases {
+        let case = format!("{knob} {value}");
+        let named = knob.to_owned();
+        let repeats = move |req: &CompletionRequest| match req.purpose {
+            Purpose::Decision => Ok(propose(&[(&named, value)])),
+            _ => good_model(req),
+        };
+        let mode = TestMode::IdleOnly;
+        let scene = scene_of(Goal::CoolPerformance, mode, kept, &[knob], repeats).await;
+        let trips = too_hot(&scene, knob, move |v| v == value);
+        let h = scene.spawn();
+        pass_time(&h, 24 * HOUR).await;
+        h.close().await;
+        let trips = *trips.lock().unwrap();
+        assert!((8..=20).contains(&trips), "{case}: {trips} in a day");
+        let consults = scene.env.consults();
+        let told = |c: &&ConsultContext| c.reasons.contains(&ConsultReason::Thermal);
+        assert_eq!(consults.iter().filter(told).count(), trips, "{case}");
+        let outcomes = scene.outcomes(knob, value);
+        assert_eq!(outcomes, vec![TrialOutcome::Thermal; trips], "{case}");
+        assert!(!scene.env.session().limit_trials_stopped, "{case}");
+    }
+}
+
+/// The status says that it was the heat, and a request to test now ends the
+/// wait.
+#[tokio::test]
+async fn the_status_says_that_values_wait_because_of_the_heat() {
+    use aituner_ai::Lang;
+    let core = co(2);
+    for (lang, says, not) in [
+        (
+            Lang::En,
+            "exceeded the temperature limit",
+            "although nothing failed",
+        ),
+        (
+            Lang::Tr,
+            "sıcaklık sınırı aşıl",
+            "hiçbir şey başarısız olmadan",
+        ),
+    ] {
+        for (knob, value) in [(REAL_PPT, 800), (core.as_str(), -5)] {
+            let named = knob.to_owned();
+            let repeats = move |req: &CompletionRequest| match req.purpose {
+                Purpose::Decision => Ok(propose(&[(&named, value)])),
+                _ => good_model(req),
+            };
+            let mode = TestMode::IdleOnly;
+            let mut scene = scene_of(Goal::CoolPerformance, mode, &[], &[knob], repeats).await;
+            scene.env.lang = lang;
+            let trips = too_hot(&scene, knob, move |v| v == value);
+            let h = scene.spawn();
+            pass_time(&h, 5 * HOUR).await;
+            let limit = knob == REAL_PPT;
+            let status = h.status.borrow().clone();
+            let said = match limit {
+                true => status.limit_trial_wait,
+                false => status.loads_held,
+            };
+            let said = said.unwrap_or_default();
+            assert!(said.contains(says) && !said.contains(not), "{knob}: {said}");
+            let before = *trips.lock().unwrap();
+            let from = h.clock.now_unix_ms();
+            h.send(Command::TestNow).await;
+            wait_for(|| *trips.lock().unwrap() > before).await;
+            let waited = h.clock.now_unix_ms() - from;
+            assert!(waited < 1_800_000, "{knob}: {waited}");
+            h.close().await;
+        }
+    }
+}
+
+/// The kept value is too slow and every higher one overheats, factory too. The
+/// computer failing at factory stops limit trials, and it can be finished.
+#[tokio::test]
+async fn a_slow_limit_below_values_that_all_overheat_is_finished_in_the_end() {
+    let kept = [(REAL_PPT, 65)];
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            for stored in [true, false] {
+                let case = format!("{goal:?} {mode:?}, reference stored: {stored}");
+                let scene = scene_of(goal, mode, &kept, &[REAL_PPT], follows_the_refusals).await;
+                if !stored {
+                    let mut session = scene.env.session();
+                    session.speed.reference = None;
+                    scene.save(&session);
+                }
+                too_hot(&scene, REAL_PPT, |ppt| ppt > 65);
+                let h = scene.spawn();
+                pass_time(&h, 24 * HOUR).await;
+                h.close().await;
+                assert!(
+                    is_done(&scene, REAL_PPT),
+                    "{case}: {:?}",
+                    scene.env.trials()
+                );
+                assert!(scene.env.session().limit_trials_stopped, "{case}");
+                assert!(scene.applies() <= 8, "{case}: {}", scene.applies());
+                assert_eq!(scene.lkg(REAL_PPT).await, 65, "{case}");
+            }
         }
     }
 }

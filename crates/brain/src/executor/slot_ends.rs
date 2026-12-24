@@ -184,8 +184,7 @@ impl Executor {
         let Some(trial) = self.take_attempted(seq) else {
             return false;
         };
-        self.record_trials(&trial.changes, TrialOutcome::Thermal);
-        self.note_limit_verdict(&trial);
+        self.record_overheat(&trial);
         self.note_verdict(trial.candidate_id.as_deref());
         true
     }

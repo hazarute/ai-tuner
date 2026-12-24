@@ -10,7 +10,7 @@ use aituner_schema::{EventKind, TestMode};
 
 use crate::chains::{hours, waiting_beside_a_core};
 use crate::deaths::{baseline_loads, no_baseline, told_at_once};
-use crate::executor::until;
+use crate::executor::{START_MS, until};
 use crate::killed::{core_trial, tried, with_daemon};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -209,4 +209,35 @@ async fn a_baseline_that_only_fails_is_left_out_of_the_plan() {
     assert!(asked[0].contains("\"baseline_failed\":true"), "{asked:?}");
     assert!(!asked[0].contains("\"baseline_ends_program\":true"));
     assert!(scene.env.session().plan.is_some());
+}
+
+/// So does the pause before the next try to measure the baseline.
+#[tokio::test]
+async fn a_request_to_test_now_ends_the_pause_of_the_baseline() {
+    for asks in [false, true] {
+        let (scene, _) = no_baseline().await;
+        let mut session = scene.env.session();
+        session.baseline_repeats.times = 5;
+        session.baseline_repeats.since_ms = Some(START_MS);
+        scene.save(&session);
+        let (clock, began) = (scene.env.clock.clone(), Arc::new(Mutex::new(None)));
+        let first = began.clone();
+        scene.bench.on_run(Box::new(move |_, run| {
+            if run.phase_id == "baseline" {
+                let mut first = first.lock().unwrap();
+                first.get_or_insert_with(|| clock.now_unix_ms() - START_MS);
+            }
+        }));
+        scene.away();
+        let h = scene.spawn();
+        if asks {
+            // It is there before the program looks at anything.
+            h.send(Command::TestNow).await;
+        }
+        wait_for(|| began.lock().unwrap().is_some()).await;
+        h.close().await;
+        // The fifth pause is one of 160 seconds.
+        let waited = began.lock().unwrap().unwrap();
+        assert_eq!(waited < 160_000, asks, "{waited}");
+    }
 }
