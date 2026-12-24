@@ -258,7 +258,7 @@ impl Executor {
     pub(super) fn record_overheat(&mut self, trial: &PendingTrial) {
         self.record_trials(&trial.changes, TrialOutcome::Thermal);
         self.note_limit_verdict(trial);
-        if !self.real_hardware || trial.applied_ms.is_none() {
+        if !self.real_hardware {
             return;
         }
         let now = self.clock.now_unix_ms();
@@ -430,7 +430,7 @@ impl Executor {
         }
     }
 
-    /// What the status says of values and of the re-test that are held back
+    /// What the status says of values, the re-test and the baseline that wait
     /// over their loads. `None` where nothing is, or tuning is stopped. A limit
     /// trial that waits has its own sentence.
     pub(super) fn held_note(&self) -> Option<String> {
@@ -493,6 +493,16 @@ impl Executor {
                     "Values whose last test exceeded the temperature limit ({names}) are tried again after longer and longer pauses of up to six hours. \"Test now\" ends the wait."
                 ),
             });
+        }
+        let measures = session.plan.is_none() && !self.baseline_failed();
+        if self.real_hardware && measures && !self.baseline_pause().is_zero() {
+            said.push(
+                match self.cfg.lang {
+                    Lang::Tr => "İlk plandan önce bilgisayarın ölçülmesi tamamlanamadı; gittikçe uzayan aralarla kendiliğinden yeniden denenir. \"Şimdi test et\" beklemeyi bitirir.",
+                    Lang::En => "The measurement of the computer before the first plan could not be finished and is tried again by itself after longer and longer pauses. \"Test now\" ends the wait.",
+                }
+                .to_owned(),
+            );
         }
         let hold = &session.co_recheck_hold;
         if self.gate.is_some() && session.co_recheck && hold.holds(self.clock.now_unix_ms()) {

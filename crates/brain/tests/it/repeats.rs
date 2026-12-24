@@ -3,10 +3,11 @@
 //! once.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
-use aituner_brain::{Clock, Command};
-use aituner_schema::{EventKind, TestMode};
+use aituner_ai::{BoxFuture, ConsultReason, Lang, NotRunReason, TrialOutcome};
+use aituner_brain::{Clock, Command, SHUTDOWN_DEADLINE};
+use aituner_schema::{BrainRequest, BrainResponse, BrainResponseBody, EventKind, TestMode};
 
 use crate::chains::{hours, waiting_beside_a_core};
 use crate::deaths::{baseline_loads, no_baseline, told_at_once};
@@ -14,6 +15,7 @@ use crate::executor::{START_MS, until};
 use crate::killed::{core_trial, tried, with_daemon};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
+use crate::server::{ask, serve, status_until};
 use crate::support::{REAL_PPT, REAL_TDC, RunFault};
 
 /// What ends a load without a word about the values.
@@ -239,5 +241,51 @@ async fn a_request_to_test_now_ends_the_pause_of_the_baseline() {
         // The fifth pause is one of 160 seconds.
         let waited = began.lock().unwrap().unwrap();
         assert_eq!(waited < 160_000, asks, "{waited}");
+    }
+}
+
+/// Time stands still: only a command ends a wait.
+struct Still;
+
+impl Clock for Still {
+    fn now_unix_ms(&self) -> u64 {
+        START_MS
+    }
+
+    fn awake_ms(&self) -> u64 {
+        0
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The user asks over the socket, which refuses a request with nothing to
+/// test. The status says that the baseline waits.
+#[tokio::test]
+async fn test_now_over_the_socket_ends_the_pause_of_the_baseline() {
+    for (lang, says) in [
+        (Lang::En, "measurement of the computer"),
+        (Lang::Tr, "bilgisayarın ölçülmesi"),
+    ] {
+        let (mut scene, _) = no_baseline().await;
+        let mut session = scene.env.session();
+        session.baseline_repeats.times = 5;
+        session.baseline_repeats.since_ms = Some(START_MS);
+        scene.save(&session);
+        scene.env.lang = lang;
+        scene.time = Some(Arc::new(Still));
+        scene.away();
+        let (dir, hwd) = (scene.env.dir.path(), scene.client.clone());
+        let service = serve(dir, scene.executor(), hwd, SHUTDOWN_DEADLINE);
+        let waits = status_until(&service.socket, |s| s.waiting.is_some()).await;
+        assert_eq!(baseline_loads(&scene), 0);
+        let said = waits.loads_held.unwrap_or_default();
+        assert!(said.contains(says), "{said}");
+        let answer = ask(&service.socket, BrainRequest::TestNow).await;
+        assert_eq!(answer, BrainResponseBody::Ok(BrainResponse::Done));
+        wait_for(|| baseline_loads(&scene) > 0).await;
+        service.end().await.unwrap();
     }
 }

@@ -151,9 +151,9 @@ pub struct BrainStatus {
     /// That a limit trial waits and what runs it, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_trial_wait: Option<String>,
-    /// That values or the re-test of what is kept are held back over what
-    /// their loads did, although no trial waits, and what releases them, in
-    /// the user's language.
+    /// That values, the re-test of what is kept or the first measurement of the
+    /// computer are held back over what their loads did, although no trial
+    /// waits, and what releases them, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loads_held: Option<String>,
 }

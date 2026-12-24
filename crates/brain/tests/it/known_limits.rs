@@ -1367,3 +1367,39 @@ async fn a_model_that_follows_the_refusals_gets_past_heat_and_refused_plans() {
         }
     }
 }
+
+/// A revision that comes with another value of the limit: the limit keeps its
+/// phase, wherever that is, and the value is tried.
+#[tokio::test]
+async fn a_revision_with_a_new_value_keeps_the_limit_until_it_is_tried() {
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            for value in [900, 1000] {
+                let case = format!("{goal:?} {mode:?} {value}");
+                let new = || propose(&[(REAL_PPT, value)]);
+                let answers = vec![
+                    with_revision(new(), goal, mode, &[REAL_TDC]),
+                    with_revision(new(), goal, mode, &[REAL_TDC, REAL_PPT]),
+                ];
+                let knobs = [REAL_PPT, REAL_TDC];
+                let kept = [(REAL_PPT, 65)];
+                let scene = scene_of(goal, mode, &kept, &knobs, scripted(answers)).await;
+                known_loss(&scene, goal, 65, 36).await;
+                scene.back();
+                let h = asked(&scene, 1).await;
+                wait_for(|| scene.waiting().is_some()).await;
+                assert_eq!(
+                    phase_knobs(&scene),
+                    [[id(REAL_PPT), id(REAL_TDC)]],
+                    "{case}"
+                );
+                scene.away();
+                wait_for(|| scene.passed(REAL_PPT, value)).await;
+                wait_for(|| phase_knobs(&scene) == [[id(REAL_TDC)], [id(REAL_PPT)]]).await;
+                h.close().await;
+                assert_eq!(refused_plans(&scene).len(), 1, "{case}");
+                assert!(!is_done(&scene, REAL_PPT), "{case}");
+            }
+        }
+    }
+}

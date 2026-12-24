@@ -8,9 +8,9 @@ use std::time::Duration;
 use aituner_ai::{
     AiError, CompletionRequest, ConsultReason, Purpose, RejectReason, Rejected, TrialOutcome,
 };
-use aituner_brain::{Clock, Command, HistoryStore, Interrupt, PendingTrial};
+use aituner_brain::{Clock, Command, HistoryStore, Interrupt, PendingTrial, Session};
 use aituner_platform::Activity;
-use aituner_schema::{ApiError, EventKind, Goal, RevertReason, TestMode, WaitReason};
+use aituner_schema::{ApiError, EventKind, Goal, KnobChange, RevertReason, TestMode, WaitReason};
 
 use crate::executor::good_model;
 use crate::limit_blame::*;
@@ -145,6 +145,16 @@ async fn assert_the_trip_ended_it(scene: &Scene, h: crate::support::ExecHarness)
         scene.outcomes(REAL_PPT, 900)
     );
     assert!(!scene.passed(REAL_PPT, 900));
+    // The same values wait before they are tried again, and the speed at
+    // factory is measured anew, wherever the trip was read.
+    let session = scene.env.session();
+    assert!(waits_over_heat(&session, &[change(REAL_PPT, 900)]));
+    assert_eq!(session.speed.reference, None);
+}
+
+fn waits_over_heat(session: &Session, changes: &[KnobChange]) -> bool {
+    let mut tries = session.load_deaths.iter();
+    tries.any(|t| t.changes == changes && t.repeats.hot && t.repeats.since_ms.is_some())
 }
 
 #[tokio::test]
@@ -905,6 +915,8 @@ async fn a_trip_on_a_trial_that_lost_a_knob_over_a_restart_is_thermal() {
     h.close().await;
     assert_eq!(scene.outcomes(&co0, -5), [TrialOutcome::Thermal]);
     assert_eq!(scene.outcomes(&co1, -5), [TrialOutcome::Thermal]);
+    let changes = [change(&co0, -5), change(&co1, -5)];
+    assert!(waits_over_heat(&scene.env.session(), &changes));
 }
 
 #[tokio::test]
