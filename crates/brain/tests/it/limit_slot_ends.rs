@@ -210,28 +210,50 @@ async fn a_thermal_trip_as_the_user_returns_ends_the_trial() {
 /// the trial is when it is read.
 #[tokio::test]
 async fn a_late_trip_at_factory_limits_counts_as_a_failure_there() {
-    for restart in [true, false] {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Read {
+        AfterARestart,
+        OnceTheDaemonAnswers,
+        /// The trial is back in the slot, off the hardware.
+        AfterTheUserReturned,
+    }
+    for read in [
+        Read::AfterARestart,
+        Read::OnceTheDaemonAnswers,
+        Read::AfterTheUserReturned,
+    ] {
         let answers = vec![propose(&[(REAL_PPT, 1000)])];
         let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], answers).await;
         keep_real_step(&scene.hwd, &[(REAL_PPT, 900)]).await;
         let mut h = scene.spawn();
         wait_for(|| scene.waiting().is_some()).await;
         let (brain, client) = (h.task.abort_handle(), scene.client.clone());
+        let (user, overheat) = (scene.user.clone(), crate::chains::overheat(&scene));
         cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), move || {
-            client.inject_event(trip());
-            match restart {
-                true => brain.abort(),
-                false => client.set_failing("status", true),
+            // The trip is in the log before what takes the values off.
+            overheat();
+            match read {
+                Read::AfterARestart => brain.abort(),
+                Read::OnceTheDaemonAnswers => client.set_failing("status", true),
+                Read::AfterTheUserReturned => {
+                    client.set_failing("events_since", true);
+                    user.set(aituner_platform::Activity::Active);
+                }
             }
         });
         scene.away();
-        if restart {
+        if read == Read::AfterARestart {
             wait_for(|| h.task.is_finished()).await;
             h = scene.spawn();
         } else {
             wait_for(|| scene.applies() == 1).await;
             pass_time(&h, Duration::from_secs(120)).await;
+            if read == Read::AfterTheUserReturned {
+                let waits = scene.waiting().expect("back in the slot");
+                assert!(waits.limit_factory.is_empty() && waits.attempt.is_some());
+            }
             scene.client.set_failing("status", false);
+            scene.client.set_failing("events_since", false);
         }
         wait_for(|| {
             scene
@@ -241,7 +263,7 @@ async fn a_late_trip_at_factory_limits_counts_as_a_failure_there() {
         .await;
         h.close().await;
         let failures = scene.env.session().speed.factory_failures;
-        assert_eq!(failures, [TrialOutcome::Thermal], "restart: {restart}");
+        assert_eq!(failures, [TrialOutcome::Thermal], "{read:?}");
     }
 }
 

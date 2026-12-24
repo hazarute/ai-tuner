@@ -1541,6 +1541,8 @@ async fn an_overheat_at_factory_limits_counts_unless_something_else_may_cause_it
         (vec![slow, tdc], vec![back], true),
         (vec![slow, tuned], vec![back], true),
         (vec![slow], vec![(REAL_PPT, 900)], false),
+        // The kept value itself.
+        (vec![slow], vec![slow], false),
         (vec![slow, tdc], vec![back, (REAL_TDC, 900)], false),
         (vec![slow], vec![back, tuned], false),
         (vec![slow], vec![back, fan], false),
@@ -1676,4 +1678,17 @@ async fn new_values_that_overheat_do_not_each_have_factory_measured_anew() {
         .filter(|r| r.load && r.phase_id.is_empty())
         .count();
     assert_eq!(at_factory, 3, "{trips} trips");
+
+    // After a start the next one has it measured again.
+    let again = || scene.env.session().speed.remeasured_over_heat;
+    assert!(again());
+    let h = scene.spawn();
+    let start = Command::Start {
+        goal: Goal::PushLimits,
+        test_mode: mode,
+    };
+    h.send(start).await;
+    wait_for(|| scene.env.session().goal == Goal::PushLimits).await;
+    h.close().await;
+    assert!(!again());
 }
