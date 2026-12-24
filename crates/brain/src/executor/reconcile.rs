@@ -63,12 +63,13 @@ impl Executor {
     /// the previous version, logs the same: that only ended what was on.
     pub(super) async fn heard_since(&mut self, seq: u64) -> Result<Vec<Event>, HwdError> {
         let mut events = self.hwd.events_since(seq).await?;
-        self.no_crash.clear();
         if self.heard_in_this_boot() {
             for event in events.iter_mut().filter(|e| is_crash(e)) {
                 let reason = RevertReason::Shutdown;
                 event.kind = EventKind::CandidateReverted { reason };
-                self.no_crash.push(event.seq);
+                if !self.no_crash.contains(&event.seq) {
+                    self.no_crash.push(event.seq);
+                }
             }
         }
         Ok(events)
@@ -121,10 +122,14 @@ impl Executor {
         let since = session
             .last_event_seq
             .map_or(status.last_event_seq, |seq| seq.min(status.last_event_seq));
+        // Those before it were taken up.
+        self.no_crash.clear();
         let events = match self.heard_since(since).await {
             Ok(events) => events,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
+        // The daemon of the previous version only logs it.
+        let killed = self.daemon_was_killed(&status) || !self.no_crash.is_empty();
         // After a crash the candidate was not on the hardware of this boot,
         // and the daemon's event says what there is to say.
         let rebooted = events.iter().any(is_crash);
@@ -159,7 +164,6 @@ impl Executor {
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
-        let killed = self.daemon_was_killed(&status);
         let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
         let ended = match &deadly {

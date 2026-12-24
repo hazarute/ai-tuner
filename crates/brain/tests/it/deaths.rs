@@ -1062,6 +1062,32 @@ async fn a_baseline_that_ends_only_the_daemon_is_left_out_of_the_plan() {
     }
 }
 
+/// The daemon of the previous version only logs a start that followed no
+/// shutdown, and takes it for one of the computer.
+#[tokio::test]
+async fn a_load_of_no_trial_that_ends_a_previous_daemon_is_made_three_times() {
+    for (name, scene) in [
+        ("a baseline", no_baseline().await.0),
+        ("a re-test", due_retest().await),
+    ] {
+        scene.client.pretend_previous_version();
+        let client = scene.client.clone();
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            let its = run.load && ["baseline", "co_recheck"].contains(&run.phase_id.as_str());
+            its.then(|| {
+                let lkg_is_factory = false;
+                client.inject_event(EventKind::UncleanBootAtLkg { lkg_is_factory });
+                RunFault::Error("no daemon".into())
+            })
+        }));
+        scene.away();
+        hours(&scene, 12).await;
+        let loads = scene.bench.runs().iter().filter(|r| r.load).count();
+        assert_eq!(loads, 3, "{name}");
+        assert_eq!(scene.env.session().co_recheck, name == "a re-test");
+    }
+}
+
 /// No value is on that a crash of the computer could be blamed on, so nothing
 /// else would ever end the measurement.
 #[tokio::test]
