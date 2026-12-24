@@ -115,6 +115,11 @@ impl Executor {
         let Some(session) = &self.session else {
             return Reconciled::Stopped;
         };
+        // Until then a test would run without them.
+        if status.kept_values_pending {
+            let retry = self.cfg.hwd_retry;
+            return Reconciled::Blocked(Blocked::after(WaitReason::HwdUnavailable, retry));
+        }
         let goal = session.goal;
         let lost_log = session
             .last_event_seq
@@ -315,7 +320,7 @@ impl Executor {
     /// Reads the log for an attempt that nobody judged to its end, because
     /// the brain ended or the daemon could not be asked. This comes before
     /// the trial is dropped or taken up again.
-    async fn judge_unfinished(&mut self) -> Result<(), Blocked> {
+    pub(super) async fn judge_unfinished(&mut self) -> Result<(), Blocked> {
         let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
             return Ok(());
         };

@@ -160,6 +160,10 @@ pub struct Status {
     pub real_hardware: bool,
     #[serde(default)]
     pub lkg_stable_in_s: Option<u64>,
+    /// The kept values are not on the hardware yet after a start or a wake-up:
+    /// writing them is tried again shortly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_values_pending: bool,
 }
 
 fn default_real_hardware() -> bool {
@@ -176,6 +180,7 @@ mod tests {
         assert!(status.real_hardware);
         assert_eq!(status.lkg_stable_in_s, None);
         assert_eq!(status.unclean_start_id, None);
+        assert!(!status.kept_values_pending);
     }
 
     /// A field of a newer daemon is passed over, unlike an event of a kind
@@ -542,6 +547,7 @@ mod tests {
                 unclean_start_id: Some("start".into()),
                 real_hardware: true,
                 lkg_stable_in_s: Some(23),
+                kept_values_pending: true,
             })),
             ResponseBody::Ok(Response::Knobs { knobs: vec![] }),
             ResponseBody::Ok(Response::Telemetry {

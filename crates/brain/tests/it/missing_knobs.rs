@@ -52,6 +52,7 @@ fn empty_status() -> BrainStatus {
         loads_held: None,
         history_trouble: None,
         trial_trouble: None,
+        model_explain: None,
     }
 }
 

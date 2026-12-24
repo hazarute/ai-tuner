@@ -110,6 +110,7 @@ pub struct CountingHwd {
     co_hidden: Mutex<bool>,
     hidden_knob: Mutex<Option<String>>,
     lkg_stable_in: Mutex<Option<u64>>,
+    kept_values_pending: Mutex<bool>,
     previous_version: Mutex<bool>,
     restarted: Mutex<Option<String>>,
     injected_events: Mutex<Vec<EventKind>>,
@@ -135,6 +136,7 @@ impl CountingHwd {
             co_hidden: Mutex::default(),
             hidden_knob: Mutex::default(),
             lkg_stable_in: Mutex::default(),
+            kept_values_pending: Mutex::default(),
             previous_version: Mutex::default(),
             restarted: Mutex::default(),
             injected_events: Mutex::default(),
@@ -261,6 +263,12 @@ impl CountingHwd {
         *self.lkg_stable_in.lock().unwrap() = secs;
     }
 
+    /// Makes the status say that the kept values are not written yet, or that
+    /// they are.
+    pub fn pretend_kept_values_pending(&self, pending: bool) {
+        *self.kept_values_pending.lock().unwrap() = pending;
+    }
+
     /// Makes `method` answer that the daemon is unavailable, or stop doing so.
     pub fn set_failing(&self, method: &'static str, failing: bool) {
         let mut set = self.failing.lock().unwrap();
@@ -342,6 +350,7 @@ impl HwdClient for CountingHwd {
             if *self.previous_version.lock().unwrap() {
                 status.unclean_start_id = None;
             }
+            status.kept_values_pending |= *self.kept_values_pending.lock().unwrap();
             Ok(status)
         })
     }

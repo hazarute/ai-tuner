@@ -1151,3 +1151,32 @@ async fn a_baseline_that_is_only_cut_is_still_made() {
     let asked = asked.lock().unwrap();
     assert!(!asked.last().unwrap().contains("baseline_ends_program"));
 }
+
+/// Where nobody is seen to come back, the status does not name that as what
+/// releases the values; and the model sees what is refused for now.
+#[tokio::test]
+async fn what_is_held_back_is_named_with_what_releases_it() {
+    let core = co(2);
+    let mut scene = Scene::new(TestMode::NormalUse, &[&core], Vec::new()).await;
+    scene.gate = false;
+    let mut session = scene.session(&[&core], ALL_CORE).await;
+    let held = vec![change(&core, -5)];
+    session.load_deaths = vec![aituner_brain::LoadDeaths {
+        changes: held.clone(),
+        deaths: 3,
+        held: true,
+        ..Default::default()
+    }];
+    session.limit_trials_stopped = true;
+    session.pending_reasons = vec![ConsultReason::Scheduled];
+    scene.save(&session);
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    let said = h.status.borrow().loads_held.clone().unwrap();
+    h.close().await;
+    assert!(said.contains("until you say \"test now\""), "{said}");
+    assert!(!said.contains("are back"), "{said}");
+    let told = &scene.env.consults()[0];
+    assert_eq!(told.stopped.held_trials, [held]);
+    assert!(told.stopped.limit_trials_stopped);
+}

@@ -476,10 +476,10 @@ impl Executor {
             session.speed.tell_unmeasured && !session.limit_trials_stopped && !session.user_stopped;
         let text = match self.cfg.lang {
             Lang::Tr => {
-                "Bir sınır denemesi sonuçsuz bitti: hız üç kez ölçülemedi. Ayar kalıcı yapılmadı; modele bildirilir."
+                "Bir sınır denemesi sonuçsuz bitti: hız üç kez ölçülemedi. Ayar kalıcı yapılmadı; modele bildirilir, sizin bir şey yapmanız gerekmez."
             }
             Lang::En => {
-                "A limit trial ended without a verdict: its speed could not be measured three times in a row. The setting was not kept, and the model is told."
+                "A limit trial ended without a verdict: its speed could not be measured three times in a row. The setting was not kept, and the model is told; you need not do anything."
             }
         };
         tells.then(|| text.to_owned())

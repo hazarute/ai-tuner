@@ -7,11 +7,11 @@
 
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, Lang, NotRunReason, TrialOutcome};
+use aituner_ai::{ConsultReason, Lang, NotRunReason, Stopped, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::{Event, EventKind, KnobChange, Status};
 
-use super::{Executor, add_reason, is_ceiling};
+use super::{Executor, add_reason, gpu_raises_stopped, is_ceiling};
 use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
 use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Repeats, Session};
 
@@ -475,6 +475,41 @@ impl Executor {
         }
     }
 
+    /// What the brake refuses for now, for the model. The rules it is told only
+    /// name it on real hardware.
+    pub(super) fn what_is_stopped(&self, session: &Session) -> Stopped {
+        if !self.real_hardware {
+            return Stopped::default();
+        }
+        let held = session.load_deaths.iter().map(|d| &d.changes);
+        Stopped {
+            limit_trials_stopped: session.limit_trials_stopped,
+            boost_raises_stopped: session.boost_plateau,
+            gpu_power_raises_stopped: gpu_raises_stopped(session),
+            held_trials: held
+                .filter(|changes| held_after_deaths(session, changes))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Forgets the tries of values that nobody tests any more and that nothing
+    /// happened with: each set of values that was ever tried left an entry.
+    pub(super) fn forget_quiet_tries(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let trials = session.trial.iter().chain(&session.load_trial);
+        let trials = trials.chain(&session.deferred_trial);
+        let trials: Vec<_> = trials.chain(&session.held_trials).collect();
+        session.load_deaths.retain(|d| {
+            d.deaths > 0
+                || d.held
+                || d.repeats != Repeats::default()
+                || trials.iter().any(|t| same_changes(&t.changes, &d.changes))
+        });
+    }
+
     /// What was held may be tried again: the user was seen, or asks for it.
     pub(super) fn release_loads(&mut self) {
         self.release_slot();
@@ -499,12 +534,19 @@ impl Executor {
         let mut said = Vec::new();
         if !names.is_empty() {
             let names = names.join(", ");
-            said.push(match self.cfg.lang {
-                Lang::Tr => format!(
+            // Without idle detection nobody is seen to come back.
+            said.push(match (self.cfg.lang, self.gate.is_some()) {
+                (Lang::Tr, true) => format!(
                     "Sınaması programı ya da donanım hizmetini üç kez sonlandıran değerler ({names}), siz uzakta kalıp dönene ya da \"şimdi test et\" diyene kadar yeniden denenmez."
                 ),
-                Lang::En => format!(
+                (Lang::Tr, false) => format!(
+                    "Sınaması programı ya da donanım hizmetini üç kez sonlandıran değerler ({names}), siz \"şimdi test et\" diyene ya da ayarlamayı yeniden başlatana kadar yeniden denenmez."
+                ),
+                (Lang::En, true) => format!(
                     "Values whose test ended the program or the hardware service three times ({names}) are not tried again until you have been away and are back, or say \"test now\"."
+                ),
+                (Lang::En, false) => format!(
+                    "Values whose test ended the program or the hardware service three times ({names}) are not tried again until you say \"test now\" or start tuning anew."
                 ),
             });
         }

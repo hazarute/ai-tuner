@@ -77,7 +77,7 @@ pub enum BrainResponseBody {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrainResponse {
-    Status(BrainStatus),
+    Status(Box<BrainStatus>),
     Done,
 }
 
@@ -164,6 +164,10 @@ pub struct BrainStatus {
     /// user's language. A limit trial that waits has `limit_trial_wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_trouble: Option<String>,
+    /// What the model said about its last decision, where `last_explain` says
+    /// why limit trials are stopped instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_explain: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +249,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            model_explain: None,
         }
     }
 
@@ -425,7 +430,7 @@ mod tests {
         let env = BrainResponseEnvelope {
             v: 4,
             id: Some(2),
-            result: BrainResponseBody::Ok(BrainResponse::Status(status())),
+            result: BrainResponseBody::Ok(BrainResponse::Status(Box::new(status()))),
         };
         let j = serde_json::to_string(&env).unwrap();
         assert_eq!(

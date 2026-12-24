@@ -220,6 +220,8 @@ pub struct Executor {
     cut_sweeps: u32,
     /// What the model said about its last decision.
     last_explain: Option<String>,
+    /// The same while `last_explain` says why limit trials are stopped.
+    model_explain: Option<String>,
     /// A passed exam whose verdict could not be written yet.
     unsaved_pass: Option<(String, Option<i64>)>,
     /// Knobs of the current phase that are not currently offered by `hwd`.
@@ -331,6 +333,7 @@ impl Executor {
             lock_given_up: false,
             cut_sweeps: 0,
             last_explain,
+            model_explain: None,
             unsaved_pass: None,
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
@@ -751,6 +754,7 @@ impl Executor {
             loads_held: self.held_note(),
             history_trouble: self.history_note(),
             trial_trouble: self.trial_trouble_note(),
+            model_explain: self.model_explain.clone(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;
@@ -914,12 +918,16 @@ impl Executor {
     /// why, where it was not over the values of the trials.
     pub(super) fn stop_limit_trials(&mut self, stop: Option<SpeedStop>) {
         if let Some(session) = &mut self.session {
-            session.limit_trials_stopped = true;
+            let was_stopped = std::mem::replace(&mut session.limit_trials_stopped, true);
             if stop.is_some() {
                 session.speed.stop = stop;
             }
             let raised = session.raised_boost();
-            self.last_explain = Some(limit_stop_message(self.cfg.lang, stop, raised));
+            let said = limit_stop_message(self.cfg.lang, stop, raised);
+            let before = self.last_explain.replace(said);
+            if !was_stopped {
+                self.model_explain = before;
+            }
         }
     }
 
@@ -1012,7 +1020,7 @@ fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>, raised: bool) -> Stri
             "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause"
         }
         (Lang::Tr, Some(SpeedStop::FactoryFailure)) => {
-            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil."
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil"
         }
         (Lang::En, Some(SpeedStop::FactoryFailure)) => {
             "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause"
@@ -1148,7 +1156,7 @@ pub(super) fn brake_refusal(
             out.push((change.clone(), RejectReason::LoadEndsProgram));
         } else if limit_stopped && is_ceiling(&change.knob) {
             out.push((change.clone(), RejectReason::LimitTrialsStopped));
-        } else if session.gpu_power_return_failures >= 2
+        } else if gpu_raises_stopped(session)
             && change.knob.as_str() == GPU_POWER_LIMIT
             && knobs
                 .iter()
@@ -1159,6 +1167,11 @@ pub(super) fn brake_refusal(
         }
     }
     out
+}
+
+/// Whether raising the GPU's power limit failed too often.
+pub(super) fn gpu_raises_stopped(session: &Session) -> bool {
+    session.gpu_power_return_failures >= 2
 }
 
 pub(super) fn is_brake_reason(reason: &RejectReason) -> bool {

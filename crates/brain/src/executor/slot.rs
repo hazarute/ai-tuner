@@ -552,6 +552,14 @@ fn value_of(trial: &PendingTrial, knob: &KnobId) -> Option<i32> {
         .map(|c| c.value)
 }
 
+/// Whether `changes` replace the `waiting` trial: one of them is another value
+/// for a limit of it.
+fn replaces<'a>(changes: impl IntoIterator<Item = &'a KnobChange>, waiting: &PendingTrial) -> bool {
+    changes.into_iter().any(|c| {
+        is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
+    })
+}
+
 /// What a decision proposes, against the limit trial that waits.
 pub(super) struct Proposal<'a> {
     /// The values a trial would be made of; emptied where none is to be.
@@ -579,10 +587,7 @@ pub(super) fn judge_waiting(session: &mut Session, proposal: Proposal<'_>) -> Ve
     let Some(waiting) = &mut session.load_trial else {
         return Vec::new();
     };
-    let replaced = changes.iter().chain(kept).any(|c| {
-        is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
-    });
-    if replaced {
+    if replaces(changes.iter().chain(kept), waiting) {
         let dropped: Vec<KnobId> = waiting
             .changes
             .iter()
@@ -602,7 +607,12 @@ pub(super) fn judge_waiting(session: &mut Session, proposal: Proposal<'_>) -> Ve
     if same {
         waiting.max_slowdown_pct = max_slowdown_pct;
         changes.clear();
-        done_after.clear();
+        // To finish one of its limits there is no reason to ask again later.
+        for knob in done_after.drain(..) {
+            if !waiting.done_after.contains(&knob) {
+                waiting.done_after.push(knob);
+            }
+        }
         return Vec::new();
     }
     let shares = changes.iter().any(|c| value_of(waiting, &c.knob).is_some());
@@ -700,11 +710,8 @@ pub(super) fn plan_keeps_waiting(
         .filter(|c| !braked.iter().any(|(refused, _)| refused == *c))
         .cloned()
         .collect();
-    let waiting = session.load_trial.as_ref().filter(|waiting| {
-        !proposed.iter().any(|c| {
-            is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
-        })
-    });
+    let waiting = session.load_trial.as_ref();
+    let waiting = waiting.filter(|waiting| !replaces(&proposed, waiting));
     let needed: Vec<KnobId> = match waiting {
         Some(waiting) => waiting.changes.iter().map(|c| c.knob.clone()).collect(),
         None => {

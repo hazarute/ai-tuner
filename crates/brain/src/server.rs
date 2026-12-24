@@ -369,7 +369,7 @@ async fn handle(control: &BrainControl, req: BrainRequest) -> Result<BrainRespon
             let mut status = control.status.borrow().clone();
             // The pace may have changed since the executor last published.
             status.consult_pace = control.pace.current();
-            return Ok(BrainResponse::Status(status));
+            return Ok(BrainResponse::Status(Box::new(status)));
         }
         BrainRequest::SetConsultPace { pace } => {
             return control

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use aituner_ai::{
     BoxFuture, ConsultContext, PlanContext, Purpose, RejectReason, Rejected, TrialOutcome,
 };
-use aituner_brain::{Clock, Command, ManualClock};
+use aituner_brain::{Clock, Command, LoadDeaths, ManualClock};
 use aituner_platform::Activity;
 use aituner_schema::{Goal, KnobId, Plan, RISK_TEXT_VERSION, TestMode};
 
@@ -343,6 +343,10 @@ async fn a_user_with_short_pauses_gets_a_verdict_for_every_knob() {
             assert!(weeks.has_verdict(knob), "{knob}, {case}");
         }
         let session = weeks.scene.env.session();
+        // What was tried and ended well leaves nothing behind.
+        let quiet = |d: &&LoadDeaths| d.deaths == 0 && d.repeats == Default::default();
+        let quiet = session.load_deaths.iter().filter(quiet).count();
+        assert_eq!(quiet, 0, "{case}");
         let phases = session.plan.as_ref().unwrap().phases.len();
         assert_eq!(session.phase_index, phases, "{case}");
         assert!(!session.co_recheck, "{case}");

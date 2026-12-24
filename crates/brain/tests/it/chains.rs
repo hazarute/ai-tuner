@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{AiError, ConsultReason, NotRunReason, TrialOutcome};
 use aituner_brain::{Clock, Command, ExecOutcome, Interrupt, OwedStepBack, PendingTrial, Session};
-use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode};
+use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode, WaitReason};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -920,4 +920,23 @@ async fn a_core_that_comes_back_unannounced_is_seen_within_five_minutes() {
         let looks = *looks.lock().unwrap();
         assert!((1..=10).contains(&looks), "waits {waits}: {looks}");
     }
+}
+
+/// After a start or a wake-up the daemon may need a few tries until the kept
+/// values are on the hardware. What runs before that is no test of them.
+#[tokio::test]
+async fn nothing_is_tested_before_the_kept_values_are_on_the_hardware() {
+    let scene = monitoring(&[(0, -5)], |s| s.co_recheck = true).await;
+    scene.client.pretend_kept_values_pending(true);
+    let loads = || scene.bench.runs().iter().filter(|r| r.load).count();
+    let h = scene.spawn();
+    let waiting = || h.status.borrow().waiting == Some(WaitReason::HwdUnavailable);
+    wait_for(|| waiting() || loads() > 0).await;
+    pass_time(&h, Duration::from_secs(60)).await;
+    assert_eq!(loads(), 0);
+    scene.client.pretend_kept_values_pending(false);
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert!(loads() > 0);
+    assert!(!scene.env.session().co_recheck);
 }

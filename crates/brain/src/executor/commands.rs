@@ -1,7 +1,7 @@
 //! Carrying out what the user asks.
 
 use aituner_ai::ConsultReason;
-use aituner_schema::{ApiError, Goal, Stage, TestMode};
+use aituner_schema::{ApiError, Goal, Stage, Status, TestMode};
 
 use super::model::Blocked;
 use super::{Command, Executor, add_reason, missing_plan_knobs};
@@ -69,7 +69,22 @@ impl Executor {
         if let Some(st) = &status {
             self.real_hardware = st.real_hardware;
         }
-        let reset_id = status.map(|status| status.factory_reset_id);
+        let reset_id = status
+            .as_ref()
+            .map(|status| status.factory_reset_id.clone());
+        // What the log has to say of the values of a plan that may be dropped
+        // now is taken up while it is known which ones were on.
+        if self.real_hardware
+            && let Some(session) = &self.session
+        {
+            let ours = |st: &Status| {
+                !st.candidate_active || st.candidate_id.as_deref() == session.owned_candidate_id()
+            };
+            if status.as_ref().is_some_and(ours) {
+                let _ = self.judge_unfinished().await;
+            }
+            let _ = self.look_at_log().await;
+        }
         // The key or the model may have changed.
         self.provider = None;
         self.model_wait = None;
@@ -137,7 +152,7 @@ impl Executor {
         session.speed.tell_unmeasured = false;
         session.waiting = None;
         if was_limit_stopped {
-            self.last_explain = None;
+            self.last_explain = self.model_explain.take();
         }
         // A model that failed its exam gets one more, because the user asked.
         session.retry_exam =

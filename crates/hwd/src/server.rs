@@ -979,6 +979,7 @@ mod tests {
         }
         assert_eq!(c3_attempts.load(Ordering::SeqCst), 2);
         assert!(shared.lock().await.reapply_pending());
+        assert!(shared.lock().await.status().kept_values_pending);
 
         tokio::time::advance(Duration::from_millis(4999)).await;
         tokio::task::yield_now().await;
@@ -1001,6 +1002,7 @@ mod tests {
         }
         assert_eq!(c3_attempts.load(Ordering::SeqCst), 4);
         assert!(!shared.lock().await.reapply_pending());
+        assert!(!shared.lock().await.status().kept_values_pending);
         assert_eq!(sim.value(&k(C3)), -5);
 
         done.notify_one();

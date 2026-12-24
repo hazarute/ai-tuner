@@ -6,8 +6,8 @@ use std::sync::Arc;
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, Gates, IdleTrialReturns,
     Known, PlanIssue, Provider, Purpose, Rejected, TrialRecord, WaitingTrialReturns, WindowBrief,
-    WindowSummary, ask, check_decision, check_plan_with_cores, consult_messages, core_count,
-    cores_of, measured_factory, parse_decision,
+    WindowSummary, accepted_slowdown, ask, check_decision, check_plan_with_cores, consult_messages,
+    core_count, cores_of, measured_factory, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
@@ -192,6 +192,10 @@ impl Executor {
                 .as_ref()
                 .map(|trial| trial.changes.clone())
                 .unwrap_or_default(),
+            waiting_trial_max_slowdown_pct: session
+                .load_trial
+                .as_ref()
+                .map(|trial| accepted_slowdown(session.goal, trial.max_slowdown_pct)),
             waiting_trial_not_run: session
                 .load_trial
                 .as_ref()
@@ -209,6 +213,7 @@ impl Executor {
                     values: trial.changes.clone(),
                     returns: returns_of(&trial.returns),
                 }),
+            stopped: self.what_is_stopped(session),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
             deferred_idle_test: self.deferred_prompt_idle_state(),
@@ -255,8 +260,11 @@ impl Executor {
         if let Err(e) = self.store.save_decision(decision, &review, now) {
             eprintln!("brain: cannot save the decision: {e}");
         }
-        if !stopped {
-            self.last_explain = Some(decision.explain.clone());
+        let explain = Some(decision.explain.clone());
+        if stopped {
+            self.model_explain = explain;
+        } else {
+            self.last_explain = explain;
         }
 
         let proposed = proposed_values(&review, context);
@@ -662,6 +670,7 @@ impl Executor {
                 count_rejected(session);
             }
         }
+        self.forget_quiet_tries();
     }
 }
 

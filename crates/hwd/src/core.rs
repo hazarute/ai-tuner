@@ -570,6 +570,7 @@ impl Hwd {
                 .values()
                 .any(|(index, _)| self.modules[*index].real_hardware()),
             lkg_stable_in_s,
+            kept_values_pending: self.reapply_pending,
         }
     }
 

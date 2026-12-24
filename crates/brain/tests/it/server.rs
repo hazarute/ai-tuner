@@ -127,7 +127,7 @@ pub(crate) async fn ask(socket: &Path, req: BrainRequest) -> BrainResponseBody {
 
 async fn status(socket: &Path) -> BrainStatus {
     match ask(socket, BrainRequest::GetStatus).await {
-        BrainResponseBody::Ok(BrainResponse::Status(status)) => status,
+        BrainResponseBody::Ok(BrainResponse::Status(status)) => *status,
         other => panic!("{other:?}"),
     }
 }

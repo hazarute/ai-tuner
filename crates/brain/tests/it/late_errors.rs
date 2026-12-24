@@ -6,10 +6,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use aituner_ai::{ConsultReason, TrialOutcome};
-use aituner_brain::{Clock, ExecOutcome, PendingTrial, Session};
+use aituner_brain::{Clock, Command, ExecOutcome, PendingTrial, Session};
 use aituner_platform::{Activity, KernelError};
 use aituner_platform_linux::parse_journal_json;
-use aituner_schema::TestMode;
+use aituner_schema::{Goal, TestMode};
 
 use crate::chains::{hours, monitoring, waiting_beside_a_core};
 use crate::executor::cores;
@@ -280,5 +280,37 @@ async fn an_error_found_as_the_reference_begins_is_that_of_the_kept_value() {
         assert_eq!(outcomes.contains(&TrialOutcome::Mce), kept, "{outcomes:?}");
         let failures = scene.env.session().speed.factory_failures.len();
         assert_eq!(failures, usize::from(!kept));
+    }
+}
+
+/// The values that raised it are gone with the plan when the user chooses
+/// another goal, and are blamed all the same.
+#[tokio::test]
+async fn an_error_logged_before_the_goal_changes_is_not_lost() {
+    for goal in [Goal::PushLimits, Goal::CoolQuiet] {
+        let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
+        let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+        session.load_trial = Some(waiting_ppt_trial());
+        scene.save(&session);
+        let mut loads = 0;
+        let user = scene.user.clone();
+        scene.bench.on_fault(Box::new(move |_, run, cpu| {
+            loads += u32::from(run.load && cpu.value_of(REAL_PPT) == 900);
+            (loads == 4).then(|| {
+                user.set(Activity::Active);
+                RunFault::ReturnedAfter(MINUTE / 2)
+            })
+        }));
+        scene.away();
+        let h = scene.spawn();
+        let on = || Some(scene.waiting()?.progress.on_hardware.last()?.from_ms);
+        wait_for(|| on().is_some() && all_off(&scene.env.session())).await;
+        scene.bench.push_error(machine_check(on().unwrap() + 10, 0));
+        let test_mode = TestMode::IdleOnly;
+        h.send(Command::Start { goal, test_mode }).await;
+        pass_time(&h, 3 * HOUR).await;
+        h.close().await;
+        let failed = scene.outcomes(REAL_PPT, 900);
+        assert!(failed.contains(&TrialOutcome::Mce), "{goal:?}: {failed:?}");
     }
 }

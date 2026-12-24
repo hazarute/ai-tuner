@@ -472,6 +472,9 @@ pub struct ConsultContext {
     /// Empty (and not sent) when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_trial: Vec<KnobChange>,
+    /// The loss in percent that the waiting limit trial may cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_trial_max_slowdown_pct: Option<u32>,
     /// What kept the last attempt to run the waiting limit trial from being
     /// carried out, for as long as none was since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,6 +486,9 @@ pub struct ConsultContext {
     /// The same of another trial that is tested while the user is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_trial_returns: Option<IdleTrialReturns>,
+    /// What is refused whatever its value. Not sent where nothing is.
+    #[serde(flatten)]
+    pub stopped: Stopped,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
@@ -491,6 +497,22 @@ pub struct ConsultContext {
     /// idle; only selects the system prompt text, so it is not sent.
     #[serde(skip)]
     pub deferred_idle_test: DeferredIdleTest,
+}
+
+/// What is refused on real hardware until the user starts again, or for longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stopped {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub limit_trials_stopped: bool,
+    /// The clock did not rise with the last step.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub boost_raises_stopped: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_power_raises_stopped: bool,
+    /// Trials whose load ended the program each time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held_trials: Vec<Vec<KnobChange>>,
 }
 
 /// Returns of the user in a row that each cut the same run of a trial, with no

@@ -178,17 +178,85 @@ fn wire_name(value: &impl serde::Serialize) -> String {
         .unwrap_or_default()
 }
 
+/// What a wait means and what the user can do about it. `None` where the status
+/// has more to say of it.
+fn wait_sentence(why: WaitReason) -> Option<&'static str> {
+    Some(match why {
+        WaitReason::NoApiKey => {
+            "no key for the model provider is stored; store one with `aituner-brainctl set-key`"
+        }
+        WaitReason::KeyringUnavailable => {
+            "the keyring is locked or cannot be reached; unlock it, and tuning goes on by itself"
+        }
+        WaitReason::NoModel => {
+            "no model is chosen; set `model` in the configuration and start the brain again"
+        }
+        WaitReason::NoConnection => {
+            "the model provider cannot be reached; it is tried again by itself"
+        }
+        WaitReason::ProviderRefused => {
+            "the provider refused the key or the request; check the key and the model, then use \
+             `aituner-brainctl start`"
+        }
+        WaitReason::BudgetExhausted => {
+            "the monthly budget is used up; the model is asked again next month, or with a higher \
+             `monthly_budget_usd` once the brain was started again"
+        }
+        WaitReason::CallLimit => {
+            "the daily number of model calls is used up, or the calls cannot be counted now; \
+             tuning goes on by itself, on the next UTC day at the latest where it is the number"
+        }
+        WaitReason::NotIdle => "the tests run while you are away from the computer",
+        WaitReason::IdleUnsupported => {
+            "this system cannot tell when you are away; use `aituner-brainctl start` with \
+             `normal-use` mode"
+        }
+        WaitReason::HwdUnavailable => {
+            "the hardware service does not answer or has not finished starting; it is tried again \
+             by itself"
+        }
+        WaitReason::HwdMonitorOnly => {
+            "the hardware service only watches and changes nothing; `aituner-hwctl accept-risk` is \
+             needed once before it does, and `aituner-hwctl events` shows other causes"
+        }
+        WaitReason::HwdGuardTripped => {
+            "the hardware service keeps factory values after repeated crashes at start; \
+             `aituner-hwctl ack-guard` lets tuning go on"
+        }
+        WaitReason::CandidateActive => {
+            "a setting that somebody else is trying out is on the hardware; tuning goes on once it \
+             is kept or taken back"
+        }
+        WaitReason::LkgSettling => {
+            "the next boost step waits until the kept value has held for a while; nothing needs to \
+             be done"
+        }
+        WaitReason::InvalidAnswer => {
+            "the model gave several unusable answers in a row; use `aituner-brainctl start` to go \
+             on, or choose another model"
+        }
+        WaitReason::ModelNotQualified => {
+            "the model failed the exam; `aituner-brainctl start` gives it once more, or choose \
+             another model"
+        }
+        WaitReason::BenchFailed => {
+            "a test could not be run, the hardware log not be read or the progress not be saved; \
+             it is tried again by itself"
+        }
+        WaitReason::NotEnoughUse => {
+            "tuning needs the computer to be used; `idle-only` mode tests by itself"
+        }
+        WaitReason::TrialNeedsUse | WaitReason::KnobNotOffered => return None,
+    })
+}
+
 fn render_status(status: &BrainStatus) -> String {
     // Goals and modes are shown as `start` takes them.
     let argument = |value: String| value.replace('_', "-");
     let mut lines = vec![format!("stage: {}", wire_name(&status.stage))];
     if let Some(why) = status.waiting {
         lines.push(format!("waiting for: {}", wire_name(&why)));
-        if why == WaitReason::NotEnoughUse {
-            lines.push(
-                "tuning needs the computer to be used; `idle-only` mode tests by itself".into(),
-            );
-        }
+        lines.extend(wait_sentence(why).map(str::to_owned));
         if why == WaitReason::KnobNotOffered {
             if status.missing_knobs.is_empty() {
                 lines.push(
@@ -265,6 +333,9 @@ fn render_status(status: &BrainStatus) -> String {
     }
     if let Some(explain) = &status.last_explain {
         lines.push(format!("last explanation: {}", printable(explain)));
+    }
+    if let Some(explain) = &status.model_explain {
+        lines.push(format!("the model said: {}", printable(explain)));
     }
     lines.push(format!(
         "cost this month: ${:.4} ({} calls of unknown price)",
@@ -604,6 +675,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            model_explain: None,
         }
     }
 
@@ -651,6 +723,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            model_explain: None,
         });
         for line in [
             "stage: waiting",
@@ -852,6 +925,23 @@ mod tests {
             "{shown}"
         );
         assert!(!render_status(&status()).contains("may sleep"));
+    }
+
+    #[test]
+    fn a_wait_says_what_it_means() {
+        for (why, says) in [
+            (WaitReason::NoApiKey, "set-key"),
+            (WaitReason::HwdGuardTripped, "ack-guard"),
+            (WaitReason::BenchFailed, "tried again by itself"),
+            (WaitReason::ProviderRefused, "aituner-brainctl start"),
+        ] {
+            let shown = render_status(&BrainStatus {
+                stage: Stage::Waiting,
+                waiting: Some(why),
+                ..status()
+            });
+            assert!(shown.contains(says), "{shown}");
+        }
     }
 
     #[test]

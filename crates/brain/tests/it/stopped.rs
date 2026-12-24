@@ -122,3 +122,18 @@ async fn the_stop_names_boost_only_where_it_was_raised() {
         }
     }
 }
+
+/// Why limit trials are stopped does not hide what the model does meanwhile.
+#[tokio::test]
+async fn the_words_of_the_model_are_shown_beside_the_stop() {
+    let words = "the cores come next";
+    let answers = vec![decision_json(&[], &[], words); 500];
+    let scene = stopped(EN, answers, |_| ()).await;
+    let h = scene.spawn();
+    wait_for(|| scene.env.consults().len() > 1).await;
+    let status = h.status.borrow().clone();
+    h.close().await;
+    let stop = status.last_explain.unwrap();
+    assert!(stop.contains("limit trials stopped"), "{stop}");
+    assert_eq!(status.model_explain.as_deref(), Some(words));
+}

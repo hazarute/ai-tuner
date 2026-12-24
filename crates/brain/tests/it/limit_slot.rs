@@ -1562,3 +1562,18 @@ async fn a_value_that_shares_only_a_fan_knob_with_the_waiting_trial_is_refused()
         assert_eq!(told.reasons, [ConsultReason::Scheduled], "{value}");
     }
 }
+
+/// That it is to be finished there says the model, and it is not asked again
+/// over it once the values have passed.
+#[tokio::test]
+async fn a_limit_finished_at_the_value_that_waits_is_finished_once_it_passed() {
+    let finish = decision_json(&[], &[(REAL_PPT, 900)], "enough");
+    let answers = vec![propose(&[(REAL_PPT, 900)]), finish];
+    // The other knob keeps the consultations of the schedule going.
+    let (scene, h) = answered(&[REAL_PPT, &co(0)], answers).await;
+    assert_eq!(scene.waiting().unwrap().done_after, [id(REAL_PPT)]);
+    scene.away();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+    assert_eq!(scene.env.session().done_knobs, [id(REAL_PPT)]);
+}
