@@ -1,7 +1,8 @@
 //! What a finished test run says about the candidate.
 
 use aituner_ai::{
-    ConsultReason, Measured, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
+    ConsultReason, Measured, NotRunReason, RejectReason, Rejected, TrialOutcome, is_boost_knob,
+    raises_boost,
 };
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
@@ -548,6 +549,14 @@ impl Executor {
         self.broken_trials = 0;
         self.note_limit_verdict(trial);
         self.learnt_from_trial();
+        // Kept are now the values of the trial.
+        let mut now_kept = knobs.to_vec();
+        for k in &mut now_kept {
+            if let Some(c) = trial.changes.iter().find(|c| c.knob == k.spec.id) {
+                k.lkg = c.value;
+            }
+        }
+        let unfinished = self.not_to_be_finished(trial, &now_kept);
         if let Some(session) = &mut self.session {
             // The daemon's report of this promote is not news to the verdict.
             session.judged_promotes.push(
@@ -591,13 +600,6 @@ impl Executor {
             } else if moved {
                 session.make_recheck_due();
             }
-            // Kept are now the values of the trial.
-            let mut now_kept = knobs.to_vec();
-            for k in &mut now_kept {
-                if let Some(c) = trial.changes.iter().find(|c| c.knob == k.spec.id) {
-                    k.lkg = c.value;
-                }
-            }
             if session.co_recheck && !session.co_recheck_running {
                 // While the test is due only for a core that was away, a value
                 // of another core that passed was tested under the limits of
@@ -630,12 +632,55 @@ impl Executor {
                 session.gpu_power_return_failures = 0;
             }
             for knob in &trial.done_after {
-                finish(session, knob.clone());
+                if !unfinished.iter().any(|(k, ..)| k == knob) {
+                    finish(session, knob.clone());
+                }
             }
+            session
+                .pending_rejections
+                .extend(
+                    unfinished
+                        .into_iter()
+                        .map(|(knob, value, reason)| Rejected::MarkDone {
+                            knob,
+                            value,
+                            reason,
+                        }),
+                );
             session.trial = None;
             add_reason(&mut session.pending_reasons, ConsultReason::TrialPassed);
             self.note_seen(&now_kept);
         }
+    }
+
+    /// The knobs that `trial` was to finish and that may not be, now that its
+    /// values are kept: a step toward factory passes also where it is still
+    /// too slow. By the rule for a knob that is finished where it is kept.
+    fn not_to_be_finished(
+        &self,
+        trial: &PendingTrial,
+        now_kept: &[KnobState],
+    ) -> Vec<(KnobId, i32, RejectReason)> {
+        if trial.done_after.is_empty() || !self.is_slot_trial(trial) {
+            return Vec::new();
+        }
+        let mut trials = self.store.trials().unwrap_or_else(|e| {
+            eprintln!("brain: {e}");
+            Vec::new()
+        });
+        // Those of this step are not stored yet.
+        trials.extend(self.trial_records.iter().cloned());
+        let Some(known) = self.known_limits(&trials, trial.max_slowdown_pct) else {
+            return Vec::new();
+        };
+        let finals = trial.changes.iter();
+        let finals = finals.filter(|c| trial.done_after.contains(&c.knob));
+        finals
+            .filter_map(|c| {
+                let reason = known.finish_refusal(now_kept, &c.knob)?;
+                Some((c.knob.clone(), c.value, reason))
+            })
+            .collect()
     }
 
     /// A trial was judged, passed or failed: the consultation that made it

@@ -356,7 +356,7 @@ fn why(reason: &RejectReason) -> String {
             slowdown_pct,
             accepted_pct,
         } => format!(
-            "the kept limits cost {slowdown_pct} percent of the speed and {accepted_pct} are accepted; try a value nearer to factory"
+            "the kept limits together cost {slowdown_pct} percent of the speed and {accepted_pct} are accepted; try a value nearer to factory, of the limit that is lowered most first"
         ),
         RejectReason::KnownTooSlow {
             at,

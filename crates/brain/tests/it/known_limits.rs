@@ -892,3 +892,42 @@ async fn a_loss_just_over_what_is_accepted_is_too_much_everywhere() {
         assert!(!is_done(&scene, REAL_PPT));
     }
 }
+
+/// A `final` nearer to factory is kept as a step, and finishes the limit only
+/// where what it costs is accepted.
+#[tokio::test]
+async fn a_step_toward_factory_that_is_still_too_slow_is_kept_and_not_finished() {
+    let kept = [(REAL_PPT, 65)];
+    for (goal, accepted) in GOALS
+        .map(|goal| (goal, None))
+        .into_iter()
+        .chain([(Goal::CoolQuiet, Some(40))])
+    {
+        for mode in BOTH_MODES {
+            let case = format!("{goal:?} {mode:?} {accepted:?}");
+            let step = match accepted {
+                Some(pct) => accepting(finish(REAL_PPT, 70), pct),
+                None => finish(REAL_PPT, 70),
+            };
+            let answers = vec![step, finish(REAL_PPT, 1000)];
+            let scene = scene_of(goal, mode, &kept, &[REAL_PPT], scripted(answers)).await;
+            let h = asked(&scene, 2).await;
+            assert!(scene.passed(REAL_PPT, 70), "{case}");
+            let first = scene.env.consults()[1].clone();
+            wait_for(|| is_done(&scene, REAL_PPT)).await;
+            h.close().await;
+            assert_eq!(first.reasons, [ConsultReason::TrialPassed], "{case}");
+            let is_finished = accepted.is_some();
+            assert_eq!(
+                scene.lkg(REAL_PPT).await,
+                if is_finished { 70 } else { 1000 },
+                "{case}"
+            );
+            let told = match is_finished {
+                true => vec![],
+                false => vec![(70, too_slow(33, 3))],
+            };
+            assert_eq!(refusals(&scene, REAL_PPT), told, "{case}");
+        }
+    }
+}
