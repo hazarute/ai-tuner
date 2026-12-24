@@ -9,6 +9,7 @@ use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, Event, EventKind, KnobId, KnobState, Rejection, RevertReason};
 
 use super::consult::finish;
+use super::deaths::slow_fan_in;
 use super::progress::casts_doubt;
 use super::recheck::note_kept_co;
 use super::reconcile::is_crash;
@@ -171,7 +172,7 @@ impl Executor {
                 )
             });
             if thermal {
-                self.record_overheat(trial);
+                self.record_overheat(trial, slow_fan_in(&events));
                 self.end_trial(ConsultReason::Thermal);
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
@@ -249,7 +250,7 @@ impl Executor {
         }
         self.note_events_of_trial(on.trial, on.knobs, &events);
         self.note_verdict(on.trial.candidate_id.as_deref());
-        self.record_overheat(on.trial);
+        self.record_overheat(on.trial, slow_fan_in(&events));
         self.end_trial(ConsultReason::Thermal);
         self.revert_trial_candidate().await;
         Some(true)

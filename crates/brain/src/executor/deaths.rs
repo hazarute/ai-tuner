@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use aituner_ai::{ConsultReason, Lang, NotRunReason, TrialOutcome};
 use aituner_platform::KernelError;
-use aituner_schema::{KnobChange, Status};
+use aituner_schema::{Event, EventKind, KnobChange, Status};
 
-use super::{Executor, add_reason};
+use super::{Executor, add_reason, is_boost_knob, is_ceiling};
 use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
 use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Repeats, Session};
 
@@ -29,6 +29,40 @@ pub(super) fn held_after_deaths(session: &Session, changes: &[KnobChange]) -> bo
         .is_some_and(|t| same_changes(&t.changes, changes));
     let mut held = session.load_deaths.iter().filter(|d| d.held);
     !waits && held.any(|d| same_changes(&d.changes, changes))
+}
+
+/// Whether the computer would be no cooler at factory than under `trial`,
+/// fans aside: it put a limit to factory and changed nothing else to another
+/// value, and boost is not above factory. Limits kept lower and a kept
+/// undervolt only make less heat.
+fn at_factory_limits(trial: &PendingTrial) -> bool {
+    // Off the hardware again, only the attempt has what it was judged by.
+    let (kept, factory) = match &trial.attempt {
+        Some(attempt) if trial.limit_factory.is_empty() => (&attempt.kept, &attempt.factory),
+        _ => (&trial.limit_kept, &trial.limit_factory),
+    };
+    let to_factory = |c: &KnobChange| factory.get(&c.knob) == Some(&c.value);
+    let stays = |c: &KnobChange| trial.base.get(&c.knob) == Some(&c.value);
+    let raised = kept.iter().filter(|c| is_boost_knob(&c.knob));
+    let mut lowered_again = raised.map(|k| {
+        trial
+            .changes
+            .iter()
+            .any(|c| c.knob == k.knob && to_factory(c))
+    });
+    let mut changes = trial.changes.iter();
+    changes
+        .clone()
+        .any(|c| is_ceiling(&c.knob) && to_factory(c) && !stays(c))
+        && changes.all(|c| to_factory(c) || stays(c))
+        && lowered_again.all(|back| back)
+}
+
+/// Whether a trip among `events` found a fan slower than factory.
+pub(super) fn slow_fan_in<'a>(events: impl IntoIterator<Item = &'a Event>) -> bool {
+    events
+        .into_iter()
+        .any(|e| matches!(&e.kind, EventKind::ThermalTrip { cooling, .. } if !cooling.is_empty()))
 }
 
 /// How the program or the daemon ended while the computer went on.
@@ -253,9 +287,11 @@ impl Executor {
     /// The computer overheated under `trial`, which ends it. The same values
     /// may be proposed again, and wait longer each time before they are tried.
     /// What overheats with one limit may do so with every other one, factory
-    /// too: the next limit trial measures the speed at factory anew, and a
-    /// computer that cannot run at factory either has limit trials stopped.
-    pub(super) fn record_overheat(&mut self, trial: &PendingTrial) {
+    /// too: the first time, the speed at factory is measured anew for the next
+    /// limit trial. A computer that fails there, or in a trial that is at
+    /// factory limits, has limit trials stopped. `slow_fan` says that a fan was
+    /// slower than factory.
+    pub(super) fn record_overheat(&mut self, trial: &PendingTrial, slow_fan: bool) {
         self.record_trials(&trial.changes, TrialOutcome::Thermal);
         self.note_limit_verdict(trial);
         if !self.real_hardware {
@@ -265,12 +301,18 @@ impl Executor {
         if let Some(tries) = self.tries_of(&trial.changes) {
             tries.repeats.note_overheat(now);
         }
-        if trial.limit_trial {
+        if !trial.limit_trial {
+            return;
+        }
+        if let Some(session) = &mut self.session
+            && !std::mem::replace(&mut session.speed.remeasured_over_heat, true)
+        {
             self.go_reference = None;
-            if let Some(session) = &mut self.session {
-                session.speed.reference = None;
-                session.speed.half_reference = None;
-            }
+            session.speed.reference = None;
+            session.speed.half_reference = None;
+        }
+        if !slow_fan && at_factory_limits(trial) {
+            self.count_factory_failure(TrialOutcome::Thermal);
         }
     }
 

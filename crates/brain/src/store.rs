@@ -744,8 +744,12 @@ pub struct SpeedState {
     /// before its values go on until they are off and the logs were read, so
     /// that what happens meanwhile is told from anything else.
     pub reference_run: Option<ReferenceRun>,
-    /// How the measurements since the user started failed at factory values;
-    /// the second one stops limit trials.
+    /// The reference was dropped over a limit trial that overheated. One made
+    /// after that says that factory is cool enough for it, and stays.
+    pub remeasured_over_heat: bool,
+    /// How the computer failed at factory values since the user started, while
+    /// the speed was measured there or in a trial of limits at factory; the
+    /// second time stops limit trials.
     pub factory_failures: Vec<TrialOutcome>,
     /// Why limit trials are stopped, where it was not over their values.
     pub stop: Option<SpeedStop>,
@@ -831,7 +835,8 @@ pub struct ReferenceRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeedStop {
-    /// The computer crashed twice at factory values.
+    /// The computer crashed twice at factory values, while the speed was
+    /// measured.
     FactoryCrash,
     /// It failed twice at factory values, not by a crash each time.
     FactoryFailure,
@@ -2329,6 +2334,7 @@ mod tests {
                     unread: true,
                     killed: false,
                 }),
+                remeasured_over_heat: true,
                 factory_failures: vec![TrialOutcome::Crashed, TrialOutcome::Mce],
                 stop: Some(SpeedStop::FactoryFailure),
                 unclear: 2,

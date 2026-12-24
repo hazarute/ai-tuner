@@ -1024,11 +1024,24 @@ impl Executor {
         }
         speed.reference = None;
         speed.half_reference = None;
-        speed.factory_failures.push(outcome);
         add_reason(&mut session.pending_reasons, reason);
         if let Some(trial) = &mut session.load_trial {
             trial.not_run.why = Some(NotRunReason::FailedAtFactory);
         }
+        self.count_factory_failure(outcome);
+        self.hold_slot_back();
+        self.test_now = false;
+    }
+
+    /// The computer failed at factory values, while the speed was measured
+    /// there or in a trial of limits at factory. The second time since the
+    /// user started stops limit trials.
+    pub(super) fn count_factory_failure(&mut self, outcome: TrialOutcome) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let speed = &mut session.speed;
+        speed.factory_failures.push(outcome);
         if speed.factory_failures.len() >= MAX_FACTORY_FAILURES {
             let crashes = speed.factory_failures.iter();
             let stop = match crashes.clone().all(|f| *f == TrialOutcome::Crashed) {
@@ -1039,8 +1052,6 @@ impl Executor {
             session.limit_trials_stopped = true;
             self.last_explain = Some(limit_stop_message(self.cfg.lang, Some(stop)).to_owned());
         }
-        self.hold_slot_back();
-        self.test_now = false;
         // A computer that fails at factory leaves it in doubt what clean runs
         // under other values are worth.
         self.void_progress();

@@ -206,6 +206,45 @@ async fn a_thermal_trip_as_the_user_returns_ends_the_trial() {
     assert_the_trip_ended_it(&scene, h).await;
 }
 
+/// A trip of a limit that goes back to factory is a failure there, wherever
+/// the trial is when it is read.
+#[tokio::test]
+async fn a_late_trip_at_factory_limits_counts_as_a_failure_there() {
+    for restart in [true, false] {
+        let answers = vec![propose(&[(REAL_PPT, 1000)])];
+        let scene = Scene::new(TestMode::NormalUse, &[REAL_PPT], answers).await;
+        keep_real_step(&scene.hwd, &[(REAL_PPT, 900)]).await;
+        let mut h = scene.spawn();
+        wait_for(|| scene.waiting().is_some()).await;
+        let (brain, client) = (h.task.abort_handle(), scene.client.clone());
+        cut_first_load(&scene, RunFault::Cut(Interrupt::UserReturned), move || {
+            client.inject_event(trip());
+            match restart {
+                true => brain.abort(),
+                false => client.set_failing("status", true),
+            }
+        });
+        scene.away();
+        if restart {
+            wait_for(|| h.task.is_finished()).await;
+            h = scene.spawn();
+        } else {
+            wait_for(|| scene.applies() == 1).await;
+            pass_time(&h, Duration::from_secs(120)).await;
+            scene.client.set_failing("status", false);
+        }
+        wait_for(|| {
+            scene
+                .outcomes(REAL_PPT, 1000)
+                .contains(&TrialOutcome::Thermal)
+        })
+        .await;
+        h.close().await;
+        let failures = scene.env.session().speed.factory_failures;
+        assert_eq!(failures, [TrialOutcome::Thermal], "restart: {restart}");
+    }
+}
+
 #[tokio::test]
 async fn a_thermal_trip_while_the_trial_only_waits_is_not_blamed_on_it() {
     let (scene, h) = waiting_ppt(TestMode::NormalUse).await;

@@ -6,6 +6,7 @@ use aituner_ai::{RejectReason, Rejected, TrialOutcome, TrialRecord, is_boost_kno
 use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState, RevertReason};
 
 use super::consult::count_rejected;
+use super::deaths::slow_fan_in;
 use super::trial::{MAX_BROKEN_TRIALS, limits_before};
 use super::{Executor, is_limit_trial};
 use crate::store::{PendingTrial, Session};
@@ -178,13 +179,13 @@ impl Executor {
         Some(trial)
     }
 
-    /// A temperature limit tripped at event `seq`. A limit trial that was on
+    /// A temperature limit tripped with `event`. A limit trial that was on
     /// the hardware then is over, wherever it is by now. `true` if one was.
-    pub(super) fn end_tripped_limit_trial(&mut self, seq: u64) -> bool {
-        let Some(trial) = self.take_attempted(seq) else {
+    pub(super) fn end_tripped_limit_trial(&mut self, event: &Event) -> bool {
+        let Some(trial) = self.take_attempted(event.seq) else {
             return false;
         };
-        self.record_overheat(&trial);
+        self.record_overheat(&trial, slow_fan_in([event]));
         self.note_verdict(trial.candidate_id.as_deref());
         true
     }

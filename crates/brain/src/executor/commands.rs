@@ -127,6 +127,7 @@ impl Executor {
         session.limit_failures = 0;
         session.gpu_power_return_failures = 0;
         session.speed.factory_failures.clear();
+        session.speed.remeasured_over_heat = false;
         session.speed.stop = None;
         session.speed.unclear = 0;
         session.speed.unmeasured_trials = 0;

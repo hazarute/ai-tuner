@@ -17,7 +17,8 @@ use crate::killed::starts_with;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::support::{
-    ExecHarness, REAL_EDC, REAL_PPT, REAL_TDC, REAL_TEMP, RealHwdOptions, RunFault, ppt_speed_pct,
+    ExecHarness, FAN, REAL_BOOST, REAL_EDC, REAL_PPT, REAL_TDC, REAL_TEMP, RealHwdOptions,
+    RunFault, ppt_speed_pct,
 };
 
 const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
@@ -1411,6 +1412,182 @@ async fn a_revision_with_a_new_value_keeps_the_limit_until_it_is_tried() {
     }
 }
 
+const LONG: &str = r#"{"kind":"cpu_all_core_heavy","minutes":3}"#;
+
+/// Gives the plan of `scene` tests that are longer than the runs that measure
+/// the speed, in which the computer overheats where `hot`. Counts the trips.
+fn too_hot_in_long_runs(
+    scene: &Scene,
+    knobs: &[&str],
+    hot: impl Fn(i32) -> bool + Send + Sync + 'static,
+) -> Arc<Mutex<usize>> {
+    let mut session = scene.env.session();
+    session.plan = Some(plan_with(session.goal, scene.mode, knobs, LONG));
+    scene.save(&session);
+    let trips = Arc::new(Mutex::new(0));
+    let count = trips.clone();
+    let (trip, hwd) = (overheat(scene), scene.hwd.hwd.clone());
+    scene.bench.on_fault(Box::new(move |_, run, cpu| {
+        let on = || hwd.try_lock().is_ok_and(|c| c.status().candidate_active);
+        let long = run.load && run.duration > Duration::from_secs(60);
+        if long && hot(cpu.value_of(REAL_PPT)) && on() {
+            *count.lock().unwrap() += 1;
+            trip();
+        }
+        None
+    }));
+    trips
+}
+
+/// Tries the power limit in steps of 25 W, from the kept one on.
+fn climbs(req: &CompletionRequest) -> Result<String, AiError> {
+    if req.purpose != Purpose::Decision {
+        return good_model(req);
+    }
+    let context: ConsultContext = embedded(req);
+    if context.done_knobs.contains(&id(REAL_PPT)) || !context.waiting_trial.is_empty() {
+        return Ok(decision_json(&[], &[], "wait"));
+    }
+    let hot = |value: i32| {
+        let mut its = context.history.iter();
+        its.any(|t| t.value == value && t.outcome == TrialOutcome::Thermal)
+    };
+    let next = (4..=40).map(|n| n * 25).find(|v| !hot(*v)).unwrap_or(1000);
+    Ok(match refused(&context, &id(REAL_PPT)) {
+        Some((_, RejectReason::TooSlowForGoal { .. })) => propose(&[(REAL_PPT, next)]),
+        Some((_, RejectReason::NeverTried)) => propose(&[(REAL_PPT, 65)]),
+        _ => finish(REAL_PPT, 65),
+    })
+}
+
+/// Factory passes the short runs that measure the speed, and overheats in the
+/// tests of the phase like everything above the kept value. The limits are
+/// finished all the same, and the heat is paid for no longer.
+async fn the_heat_of_long_tests_is_not_asked_about_for_ever(goal: Goal) {
+    type Model = fn(&CompletionRequest) -> Result<String, AiError>;
+    let models: [(&str, Model, &[&str], usize); 3] = [
+        ("follows", follows_the_refusals, &LIMITS, 8),
+        ("leaves out", leaves_out_what_it_works_on, &LIMITS, 8),
+        // Each step of 25 W overheats up to factory.
+        ("climbs", climbs, &[REAL_PPT], 38),
+    ];
+    for mode in BOTH_MODES {
+        for (name, model, knobs, most_trips) in models {
+            let case = format!("{goal:?} {mode:?}, {name}");
+            let kept = [(REAL_PPT, 65)];
+            let scene = scene_of(goal, mode, &kept, knobs, model).await;
+            let trips = too_hot_in_long_runs(&scene, knobs, |ppt| ppt > 65);
+            let h = scene.spawn();
+            // Questions while there is something to try: monitoring has a
+            // schedule of its own.
+            let asked = || {
+                let consults = scene.env.consults();
+                consults.iter().filter(|c| !c.monitoring).count()
+            };
+            let mut seen = Vec::new();
+            for _ in 0..5 {
+                pass_time(&h, 24 * HOUR).await;
+                seen.push((*trips.lock().unwrap(), asked()));
+            }
+            let status = h.status.borrow().clone();
+            h.close().await;
+            assert!(status.limit_trials_stopped, "{case}: {seen:?}");
+            let said = status.last_explain.unwrap_or_default();
+            assert!(
+                said.contains("tried at their factory value"),
+                "{case}: {said}"
+            );
+            for knob in knobs {
+                assert!(is_done(&scene, knob), "{case}: {knob}");
+            }
+            assert_eq!(scene.lkg(REAL_PPT).await, 65, "{case}");
+            assert!(seen[1].0 <= most_trips, "{case}: {seen:?}");
+            assert_eq!(seen[1], seen[4], "{case}: {seen:?}");
+            // One question for each trip, and as many for what comes of it.
+            let (trips, asked) = seen[4];
+            assert!(asked <= 2 * trips + 2 * knobs.len() + 4, "{case}: {seen:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn heat_in_long_tests_ends_the_trials_under_cool_quiet() {
+    the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::CoolQuiet).await;
+}
+
+#[tokio::test]
+async fn heat_in_long_tests_ends_the_trials_under_cool_performance() {
+    the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::CoolPerformance).await;
+}
+
+#[tokio::test]
+async fn heat_in_long_tests_ends_the_trials_under_push_limits() {
+    the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::PushLimits).await;
+}
+
+/// What overheats with the limits at factory says that factory does, unless
+/// something else that is set may be the cause.
+#[tokio::test]
+async fn an_overheat_at_factory_limits_counts_unless_something_else_may_cause_it() {
+    let core = co(2);
+    let core = core.as_str();
+    let slow = (REAL_PPT, 65);
+    let (tdc, tuned) = ((REAL_TDC, 60), (core, -5));
+    let (raised, fan) = ((REAL_BOOST, 5575), (FAN, 120));
+    let back = (REAL_PPT, 1000);
+    for (kept, tried, counts) in [
+        (vec![slow], vec![back], true),
+        // What is kept lower only makes less heat, and so does an undervolt.
+        (vec![slow, tdc], vec![back], true),
+        (vec![slow, tuned], vec![back], true),
+        (vec![slow], vec![(REAL_PPT, 900)], false),
+        (vec![slow, tdc], vec![back, (REAL_TDC, 900)], false),
+        (vec![slow], vec![back, tuned], false),
+        (vec![slow], vec![back, fan], false),
+        (vec![slow, fan], vec![back], false),
+        (vec![slow, raised], vec![back], false),
+        (vec![slow, raised], vec![back, (REAL_BOOST, 5550)], true),
+        (vec![slow], vec![back, raised], false),
+    ] {
+        let case = format!("{kept:?}, {tried:?}");
+        let mode = TestMode::IdleOnly;
+        let mut answers = vec![propose(&tried)];
+        // The service has put a slow fan back to factory by then.
+        let again = tried == [back] && kept.contains(&fan);
+        answers.extend(again.then(|| propose(&[back])));
+        let knobs = [REAL_PPT, REAL_TDC, REAL_BOOST, core, FAN];
+        let scene = Scene::with_fan(mode, &knobs, answers).await;
+        for step in &kept {
+            keep_real_step(&scene.hwd, &[*step]).await;
+        }
+        let light = r#",{"kind":"cpu_single_core_light","minutes":1,"core":"all"}"#;
+        let mut session = scene.session(&knobs, &format!("{LONG}{light}")).await;
+        session.pending_reasons = vec![ConsultReason::PhaseStart];
+        scene.save(&session);
+        let trips = Arc::new(Mutex::new(0));
+        let count = trips.clone();
+        let (trip, hwd) = (overheat(&scene), scene.hwd.hwd.clone());
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            let on = || hwd.try_lock().is_ok_and(|c| c.status().candidate_active);
+            if run.duration > Duration::from_secs(60) && on() {
+                *count.lock().unwrap() += 1;
+                trip();
+            }
+            None
+        }));
+        scene.away();
+        let wanted = if again { 2 } else { 1 };
+        let h = scene.spawn();
+        wait_for(|| scene.outcomes(REAL_PPT, tried[0].1).len() >= wanted).await;
+        h.close().await;
+        assert_eq!(*trips.lock().unwrap(), wanted, "{case}");
+        let failures = scene.env.session().speed.factory_failures;
+        let expected = usize::from(counts) + usize::from(again);
+        assert_eq!(failures, vec![TrialOutcome::Thermal; expected], "{case}");
+        assert!(!scene.env.session().limit_trials_stopped, "{case}");
+    }
+}
+
 /// The re-test of the kept values does not wait for values that wait out a
 /// pause, and those are not lost over it.
 #[tokio::test]
@@ -1466,4 +1643,37 @@ async fn a_due_retest_goes_before_values_that_wait_because_of_the_heat() {
             h.close().await;
         }
     }
+}
+
+/// Another value that overheats each time has the speed at factory measured
+/// once more, not once for each.
+#[tokio::test]
+async fn new_values_that_overheat_do_not_each_have_factory_measured_anew() {
+    let next = Mutex::new(1000);
+    let model = move |req: &CompletionRequest| {
+        if req.purpose != Purpose::Decision {
+            return good_model(req);
+        }
+        let context: ConsultContext = embedded(req);
+        if !context.waiting_trial.is_empty() {
+            return Ok(decision_json(&[], &[], "wait"));
+        }
+        let mut next = next.lock().unwrap();
+        *next -= 5;
+        Ok(propose(&[(REAL_PPT, *next)]))
+    };
+    let (goal, mode) = (Goal::CoolPerformance, TestMode::IdleOnly);
+    let scene = scene_of(goal, mode, &[], &[REAL_PPT], model).await;
+    let trips = too_hot_in_long_runs(&scene, &[REAL_PPT], |ppt| ppt < 1000);
+    let h = scene.spawn();
+    pass_time(&h, 24 * HOUR).await;
+    h.close().await;
+    let trips = *trips.lock().unwrap();
+    assert!(trips >= 8, "{trips}");
+    let runs = scene.bench.runs();
+    let at_factory = runs
+        .iter()
+        .filter(|r| r.load && r.phase_id.is_empty())
+        .count();
+    assert_eq!(at_factory, 3, "{trips} trips");
 }

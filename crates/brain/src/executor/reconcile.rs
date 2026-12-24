@@ -9,7 +9,7 @@ use aituner_schema::{
 
 use crate::store::{PendingTrial, co_core_of};
 
-use super::deaths::Ended;
+use super::deaths::{Ended, slow_fan_in};
 use super::model::{Blocked, Hold};
 use super::progress::casts_doubt;
 use super::recheck::{note_kept_co, tuned_changes};
@@ -605,8 +605,8 @@ impl Executor {
             // Our own doing.
             EventKind::GoalChanged { .. } => return,
             EventKind::ThermalTrip { cooling, .. } => {
-                if !self.end_tripped_limit_trial(event.seq) {
-                    self.drop_trial(TrialOutcome::Thermal);
+                if !self.end_tripped_limit_trial(event) {
+                    self.drop_overheated_trial(event);
                 }
                 // Fan values that were on while it overheated are failures,
                 // whether or not a trial had set them.
@@ -759,6 +759,15 @@ impl Executor {
     /// trial of the slot waits again instead, unless it was on the hardware
     /// for what ends it: an interruption is not its own doing.
     fn drop_trial(&mut self, outcome: TrialOutcome) {
+        self.drop_trial_over(outcome, None);
+    }
+
+    /// [`Executor::drop_trial`] over a temperature limit that tripped.
+    fn drop_overheated_trial(&mut self, trip: &Event) {
+        self.drop_trial_over(TrialOutcome::Thermal, Some(trip));
+    }
+
+    fn drop_trial_over(&mut self, outcome: TrialOutcome, trip: Option<&Event>) {
         if self.end_parked_by_error() {
             return;
         }
@@ -778,8 +787,8 @@ impl Executor {
             return;
         }
         if let Some(trial) = self.session.as_mut().and_then(|s| s.take_trial()) {
-            if outcome == TrialOutcome::Thermal {
-                self.record_overheat(&trial);
+            if let Some(trip) = trip {
+                self.record_overheat(&trial, slow_fan_in([trip]));
             } else {
                 self.record_trials(&trial.changes, outcome);
                 self.note_limit_verdict(&trial);
