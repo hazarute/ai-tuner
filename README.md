@@ -85,12 +85,12 @@ AI Tuner is planned as three processes:
 
 Lower power, current and temperature limits (and a lower boost limit) trade speed for a cooler, quieter computer. On real hardware they are tried like this; the simulator tries them like any other setting.
 
-- **The trial waits until you are away.** A new value goes on the processor only while you are not using the computer, or when you ask for the test with `aituner-brainctl test-now`. This holds in both test schedules. If you come back, the value is taken off; the test runs that were already finished still count as long as nothing else has changed, and the rest waits for your next absence.
+- **The trial waits until you are away.** A new value goes on the processor only while you are not using the computer, or when you ask for the test with `aituner-brainctl test-now`. This holds in both test schedules. If you come back, the value is taken off; the test runs that were already finished still count as long as nothing else has changed (after a restart of the computer the speed may have to be measured again), and the rest waits for your next absence.
 - **The speed is measured.** The program runs its own test loads at factory settings and again with the new value, and compares the two.
 - **The language model says how much slowdown is acceptable.** Only with *Cool and quiet* may it accept more than 3 percent; with the other goals the limit is always 3 percent (a fixed estimate, not yet measured on real hardware). A lower value that costs more is taken back, and the model is told the figures.
 - **A low limit stays when you change the goal.** It goes up again only after a trial of a higher value has passed, and that trial also waits until you are away (or `test-now`). This is because a value is kept only after it has run under the program's load, and more power also means more heat and current for a kept undervolt. `aituner-hwctl factory-reset` puts everything back at once.
 
-Measured on one Ryzen 7 9700X (2026-12-22): a lowered power limit was held under load, and it was on the processor again after one sleep. Not measured: current and temperature limits under load, what a raised boost limit gains, and other processors or PM table versions. The figures are in [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md). No end-to-end tuning run has been done on real hardware yet.
+Measured on one Ryzen 7 9700X (2026-12-22): a lowered power limit was held under load, and it was on the processor again after one sleep (the service writes it again after waking). Not measured: current and temperature limits under load, what a raised boost limit gains, and other processors or PM table versions. The figures are in [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md). No end-to-end tuning run has been done on real hardware yet.
 
 ## Supported hardware
 
