@@ -3,11 +3,11 @@
 use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob, raises_boost};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
-    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobState, RevertReason, Status,
-    WaitReason,
+    ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobId, KnobState, RevertReason,
+    Status, WaitReason,
 };
 
-use crate::store::{PendingTrial, co_core_of};
+use crate::store::{PendingTrial, SeenCo, co_core_of};
 
 use super::deaths::{Ended, slow_fan_in};
 use super::model::{Blocked, Hold};
@@ -366,8 +366,8 @@ impl Executor {
 
     /// Notes events of the daemon, in order. The trial of the session, which
     /// the events may end, is what a crash is blamed against. When
-    /// `blame_recheck` is true (reconciliation), an `UncleanBootAtLkg` while
-    /// `co_recheck_running` is set blames the values stored for that test.
+    /// `blame_recheck` is true (reconciliation), an `UncleanBootAtLkg` blames
+    /// what is kept, or the values stored for a re-test that was running.
     pub(super) async fn take_events(
         &mut self,
         events: &[Event],
@@ -389,9 +389,7 @@ impl Executor {
 
     /// The knobs, when `events` cannot be taken up without them: a crash of a
     /// candidate has to be blamed on values, an unclean boot on real hardware
-    /// may blame kept values (including when an earlier event in the same
-    /// batch triggers `co_recheck`), and a kept boost value is a raise only
-    /// above factory.
+    /// on what is kept, and a kept boost value is a raise only above factory.
     async fn knobs_for_events(
         &mut self,
         events: &[Event],
@@ -399,10 +397,6 @@ impl Executor {
     ) -> Result<Vec<KnobState>, Blocked> {
         let unclean_needs_knobs = blame_recheck
             && self.real_hardware
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| !s.co_recheck_running || s.co_recheck_kept.is_empty())
             && events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::UncleanBootAtLkg { .. }));
@@ -544,12 +538,14 @@ impl Executor {
                 Some(ConsultReason::Crash)
             }
             EventKind::UncleanBootAtLkg { .. } => {
-                if blame_recheck
-                    && self.session.as_ref().is_some_and(|s| {
-                        s.co_recheck_running || (self.real_hardware && s.co_recheck)
-                    })
-                {
+                let session = self.session.as_ref();
+                let testing = session.is_some_and(|s| s.co_recheck_running);
+                let due = self.real_hardware && session.is_some_and(|s| s.co_recheck);
+                if blame_recheck && (testing || due) {
                     self.blame_recheck_crash(knobs);
+                }
+                if blame_recheck && self.real_hardware {
+                    self.blame_kept_values(knobs, testing);
                 }
                 self.forget_trial();
                 Some(ConsultReason::Crash)
@@ -702,6 +698,36 @@ impl Executor {
             session.told_reports.drain(..surplus);
         }
         news
+    }
+
+    /// The computer went down with nothing but the kept values on, so each of
+    /// them that is beyond factory may be the cause and is owed one step back:
+    /// a raised boost, and the curve-optimizer values unless the crash came
+    /// while they were under `test`, which blames those it loaded. A value
+    /// that is owed a step already gets no second one, and a lowered limit
+    /// makes the computer no less stable. A power cut looks the same and
+    /// costs the same step.
+    fn blame_kept_values(&mut self, knobs: &[KnobState], test: bool) {
+        let boost = |k: &&KnobState| is_boost_knob(&k.spec.id) && k.lkg > k.factory;
+        let mut kept: Vec<KnobChange> = knobs
+            .iter()
+            .filter(boost)
+            .map(|k| KnobChange {
+                knob: k.spec.id.clone(),
+                value: k.lkg,
+            })
+            .collect();
+        if !test && let Some(session) = &self.session {
+            let offered = |id: &KnobId| knobs.iter().any(|k| k.spec.id == *id);
+            let seen = session.co_seen.iter().map(SeenCo::change);
+            let mut cores: Vec<KnobChange> = seen.filter(|c| !offered(&c.knob)).collect();
+            cores.extend(tuned_changes(knobs));
+            cores.retain(|c| session.co_was_on(&c.knob));
+            kept.extend(cores);
+        }
+        for change in &kept {
+            self.owe_step_back(&change.knob, change.value, TrialOutcome::Crashed);
+        }
     }
 
     /// Blames a crash during the kept-value re-test, or while it is due, on

@@ -279,7 +279,9 @@ async fn a_crash_of_a_boot_without_a_core_does_not_blame_it_and_leaves_it_due() 
     let scene = boots(scene, false, "boot-2").await;
     let before = scene.bench.runs().len();
     hours(&scene, 6).await;
-    assert_eq!(crashed(&scene), []);
+    // Core 1 was on, and what is on in a crash goes back one step.
+    assert_eq!(crashed(&scene), [id(&co(1))]);
+    assert_eq!(scene.lkg(&co(1)).await, -4);
     assert_eq!(scene.lkg(&co(0)).await, -5);
     assert_eq!(tested(&scene, before), [0]);
     assert!(!scene.env.session().co_recheck);

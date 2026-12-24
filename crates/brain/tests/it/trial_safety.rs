@@ -1935,7 +1935,7 @@ async fn a_crash_during_a_retest_keeps_the_absent_core_due() {
 }
 
 #[tokio::test]
-async fn a_crash_while_only_the_absent_core_is_due_blames_it_alone() {
+async fn a_crash_while_only_the_absent_core_is_due_blames_everything_kept() {
     let (env, hwd) = absent_core_scene().await;
     let mut s = env.session();
     s.co_recheck_done = vec![id(&co(1))];
@@ -1952,7 +1952,8 @@ async fn a_crash_while_only_the_absent_core_is_due_blames_it_alone() {
         .filter(|t| t.outcome == TrialOutcome::Crashed)
         .map(|t| t.knob)
         .collect();
-    assert_eq!(crashed, [id(&co(0))]);
+    // Core 1 passed its test, but it was on in the crash as well.
+    assert_eq!(crashed, [id(&co(0)), id(&co(1))]);
 }
 
 /// The scene in which only the absent core 0 is still due.
@@ -2018,7 +2019,8 @@ async fn a_step_back_of_an_absent_core_does_not_hold_up_the_retest() {
 
     let owed_core_0 = || {
         let owed = env.session().owed_step_backs;
-        owed.iter().map(|o| o.knob.clone()).collect::<Vec<_>>() == [id(&co(0))]
+        // That of core 1 is owed too: it was on in the crash.
+        owed.iter().any(|o| o.knob == id(&co(0)))
     };
     // An unclean boot blames the stored value of the absent core.
     let second = without_core_0(&hwd);
@@ -2029,6 +2031,11 @@ async fn a_step_back_of_an_absent_core_does_not_hold_up_the_retest() {
     wait_for(owed_core_0).await;
     h.close().await;
 
+    // The step back of core 1 cannot be taken here: this daemon has more
+    // knobs than its client shows, so it refuses every apply.
+    let mut session = env.session();
+    session.owed_step_backs.retain(|o| o.knob == id(&co(0)));
+    env.store().save_session(&session).unwrap();
     // The limit changes again: core 1 is tested under it.
     let again = without_core_0(&hwd);
     again.inject_event(EventKind::LimitsSnappedToFactory {

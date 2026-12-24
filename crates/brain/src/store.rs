@@ -774,7 +774,7 @@ pub struct SeenCo {
 }
 
 impl SeenCo {
-    fn change(&self) -> KnobChange {
+    pub(crate) fn change(&self) -> KnobChange {
         KnobChange {
             knob: self.knob.clone(),
             value: self.value,

@@ -22,6 +22,7 @@ mod limit_slot_ends;
 mod missing_knobs;
 mod monitor;
 mod nothing_tried;
+mod ordinary_crash;
 mod pace;
 mod pauses;
 mod qualification;
