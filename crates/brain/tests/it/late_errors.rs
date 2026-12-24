@@ -16,7 +16,7 @@ use crate::executor::cores;
 use crate::killed::{due, starts_again, with_daemon};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
-use crate::support::{REAL_PPT, RunFault};
+use crate::support::{REAL_BOOST, REAL_PPT, RunFault};
 
 /// A corrected machine check of `cpu` as Linux 7.4 prints it for an AMD
 /// processor of family 1Ah (`drivers/edac/mce_amd.c`), logged at `at_ms`.
@@ -313,4 +313,31 @@ async fn an_error_logged_before_the_goal_changes_is_not_lost() {
         let failed = scene.outcomes(REAL_PPT, 900);
         assert!(failed.contains(&TrialOutcome::Mce), "{goal:?}: {failed:?}");
     }
+}
+
+/// The same for a trial whose values were still on when the brain ended, and
+/// that the user's choice drops before anybody looked.
+#[tokio::test]
+async fn an_error_of_a_trial_that_a_new_goal_drops_is_its_own() {
+    let scene = Scene::new(TestMode::IdleOnly, &[REAL_BOOST], Vec::new()).await;
+    let mut session = scene.session(&[REAL_BOOST], ALL_CORE).await;
+    let now = scene.env.clock.now_unix_ms();
+    session.trial = Some(PendingTrial {
+        changes: vec![change(REAL_BOOST, 5575)],
+        base: [(id(REAL_BOOST), 5550)].into(),
+        limit_trial: false,
+        applied_ms: Some(now),
+        ..waiting_ppt_trial()
+    });
+    scene.save(&session);
+    scene.bench.push_error(machine_check(now, 0));
+    let h = scene.spawn();
+    h.send(Command::Start {
+        goal: Goal::CoolQuiet,
+        test_mode: TestMode::IdleOnly,
+    })
+    .await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(REAL_BOOST, 5575), [TrialOutcome::Mce]);
 }
