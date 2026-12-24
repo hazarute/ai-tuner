@@ -59,12 +59,15 @@ fn values(
     .collect()
 }
 
-/// The limit of `knobs` that these rules are about, if `knob` is one.
+fn limit<'a>(knobs: &'a [KnobState], knob: &KnobId) -> Option<&'a KnobState> {
+    let its = |k: &&KnobState| &k.spec.id == knob && is_cpu_limit(knob);
+    knobs.iter().find(its)
+}
+
+/// The limit of `knobs` that the rules for finishing are about, if `knob` is
+/// one. Boost, which may be raised too, is one where it is kept below factory.
 fn down_only<'a>(knobs: &'a [KnobState], knob: &KnobId) -> Option<&'a KnobState> {
-    knobs
-        .iter()
-        .find(|k| &k.spec.id == knob)
-        .filter(|k| is_cpu_limit(knob) && k.spec.never_above_factory)
+    limit(knobs, knob).filter(|k| k.spec.never_above_factory || k.lkg < k.factory)
 }
 
 /// Whether a trial with `outcome` taught something of the value.
@@ -199,7 +202,7 @@ impl Known<'_> {
         changes: &[KnobChange],
         change: &KnobChange,
     ) -> Option<RejectReason> {
-        let state = down_only(knobs, &change.knob)?;
+        let state = limit(knobs, &change.knob)?;
         // Naming the kept value takes a waiting trial of the knob back.
         let taken_back =
             change.value == state.lkg && self.waiting.iter().any(|c| c.knob == change.knob);
@@ -757,16 +760,65 @@ mod tests {
         }
     }
 
+    const BOOST: &str = "cpu.boost_limit_mhz";
+
+    fn with_boost(lkg: i32) -> Vec<KnobState> {
+        let mut knobs = kept(100, 100, -5);
+        knobs.push(knob(BOOST, 100, lkg));
+        knobs[3].spec.never_above_factory = false;
+        knobs
+    }
+
     #[test]
     fn other_knobs_are_not_concerned() {
-        let boost = "cpu.boost_limit_mhz";
-        let mut knobs = kept(100, 100, -5);
-        knobs.push(knob(boost, 100, 90));
-        knobs[3].spec.never_above_factory = false;
         let known = known(&[], Performance, None);
-        for name in [CORE, boost, "gpu.power_limit_w"] {
-            assert_eq!(known.finish_refusal(&knobs, &id(name)), None, "{name}");
-            assert!(!known.may_try_kept(&knobs, &id(name)), "{name}");
+        // Boost is one only where it is kept below factory.
+        for boost in [100, 110] {
+            let knobs = with_boost(boost);
+            for name in [CORE, BOOST, "gpu.power_limit_w"] {
+                assert_eq!(known.finish_refusal(&knobs, &id(name)), None, "{name}");
+                assert!(!known.may_try_kept(&knobs, &id(name)), "{name}");
+            }
+            for value in [100, 105, 115] {
+                let change = change(BOOST, value);
+                let one = std::slice::from_ref(&change);
+                assert_eq!(known.slow_refusal(&knobs, one, &change), None, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lowered_boost_limit_is_judged_like_any_other_limit() {
+        let knobs = with_boost(60);
+        let boost = id(BOOST);
+        assert_eq!(
+            known(&[], Quiet, None).finish_refusal(&knobs, &boost),
+            NEVER
+        );
+        assert!(known(&[], Quiet, None).may_try_kept(&knobs, &boost));
+
+        let mut slow = row(Quiet, (100, 100, -5), 18, 3);
+        slow.knob = boost.clone();
+        slow.value = 60;
+        let measured = slow.measured.as_mut().unwrap();
+        measured.limits = values(&knobs, &[], is_cpu_limit);
+        measured.factory = measured_factory(&knobs);
+        let trials = [slow];
+        for (asked, finish, again) in [
+            (None, too_slow(18, 3), known_slow(60, 18, 3)),
+            (Some(18), None, None),
+        ] {
+            let known = known(&trials, Quiet, asked);
+            assert_eq!(known.finish_refusal(&knobs, &boost), finish, "{asked:?}");
+            let left_out = known.leaving_out_refusal(&knobs, &boost, &[]);
+            assert_eq!(left_out.is_some(), finish.is_some(), "{asked:?}");
+            // Nor is it tried again, from factory or from a raised value.
+            for kept in [60, 100, 110] {
+                let change = change(BOOST, 60);
+                let one = std::slice::from_ref(&change);
+                let refused = known.slow_refusal(&with_boost(kept), one, &change);
+                assert_eq!(refused, again, "{asked:?}, kept {kept}");
+            }
         }
     }
 

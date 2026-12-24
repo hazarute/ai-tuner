@@ -46,6 +46,34 @@ async fn scene_of(
     scene
 }
 
+/// A lowered boost limit stays after a goal change like any other limit.
+#[tokio::test]
+async fn a_lowered_boost_limit_that_was_never_measured_is_not_finished() {
+    let low = 4550;
+    let goal = Goal::CoolPerformance;
+    let mode = TestMode::NormalUse;
+    let scene = scene_of(
+        goal,
+        mode,
+        &[(REAL_BOOST, low)],
+        &[REAL_BOOST],
+        move |req| match req.purpose {
+            Purpose::Decision => Ok(finish(REAL_BOOST, low)),
+            _ => good_model(req),
+        },
+    )
+    .await;
+    let h = scene.spawn();
+    wait_for(|| scene.env.consults().len() > 1).await;
+    h.close().await;
+    assert_eq!(scene.env.session().done_knobs, []);
+    let told = &scene.env.consults()[1].rejections;
+    let [Rejected::MarkDone { reason, .. }] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    assert_eq!(*reason, RejectReason::NeverTried);
+}
+
 fn finish(knob: &str, value: i32) -> String {
     decision_json(&[], &[(knob, value)], "enough")
 }
