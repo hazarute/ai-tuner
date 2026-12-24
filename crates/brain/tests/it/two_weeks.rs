@@ -466,3 +466,37 @@ async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
     assert!(weeks.scene.waiting().is_some(), "{case}");
     assert!(names_the_minutes(&note), "{note}");
 }
+
+/// Where both could start, the one that fits goes first.
+#[tokio::test]
+async fn a_core_trial_goes_before_a_limit_trial_that_fits_no_pause() {
+    for fits_none in [false, true] {
+        let core = co(1);
+        let knobs = [core.as_str(), REAL_PPT];
+        let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
+        let mut session = scene.session(&knobs, ALL_CORE).await;
+        let mut limit = waiting_ppt_trial();
+        limit.returns.in_a_row = if fits_none { 3 } else { 0 };
+        let mut trial = waiting_ppt_trial();
+        trial.limit_trial = false;
+        trial.changes = vec![change(&core, -5)];
+        trial.base = [(id(&core), 0)].into();
+        session.load_trial = Some(limit);
+        session.trial = Some(trial);
+        scene.save(&session);
+        let first = Arc::new(Mutex::new(None));
+        let (seen, tuned) = (first.clone(), core.clone());
+        scene.bench.on_fault(Box::new(move |_, run, cpu| {
+            if run.load {
+                let core_trial = cpu.value_of(&tuned) == -5;
+                seen.lock().unwrap().get_or_insert(core_trial);
+            }
+            None
+        }));
+        scene.away();
+        let h = scene.spawn();
+        wait_for(|| first.lock().unwrap().is_some()).await;
+        h.close().await;
+        assert_eq!(*first.lock().unwrap(), Some(fits_none));
+    }
+}
