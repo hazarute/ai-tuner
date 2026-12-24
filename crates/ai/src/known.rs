@@ -11,9 +11,9 @@ use crate::check::{RejectReason, SLOWDOWN_ALLOWANCE_PCT, accepted_slowdown};
 use crate::context::{Measured, TrialOutcome, TrialRecord};
 use crate::qualify::why;
 
-/// After so many trials in a row that could not be written, a limit counts as
-/// one that never can.
-const NEVER_WRITTEN: usize = 2;
+/// After so many different values that cannot be tried, a limit counts as one
+/// that never can. A refused write may pass: it takes as many trials in a row.
+const NEVER_TRIABLE: usize = 2;
 
 /// What is known of the limits. Only given on real hardware, and not while
 /// limit trials are stopped: nothing could be tried then.
@@ -144,8 +144,15 @@ impl Known<'_> {
 
     /// Why a plan may not go on without `knob`, which would finish it where it
     /// is kept: by the rule for finishing it, whatever waits. `None` also for
-    /// a limit whose values cannot be written.
-    pub fn leaving_out_refusal(&self, knobs: &[KnobState], knob: &KnobId) -> Option<String> {
+    /// a limit that cannot be tried: the last trials could not be written or
+    /// `ends_program` names the values that ended the program each time, and
+    /// these are two values or all that are left to try.
+    pub fn leaving_out_refusal(
+        &self,
+        knobs: &[KnobState],
+        knob: &KnobId,
+        ends_program: &[i32],
+    ) -> Option<String> {
         let alone = Known {
             waiting: &[],
             ..*self
@@ -155,7 +162,17 @@ impl Known<'_> {
         let its = self.trials.iter().rev();
         let its = its.filter(|t| t.goal == self.goal && &t.knob == knob);
         let unwritten = its.take_while(|t| t.outcome == TrialOutcome::Rejected);
-        if unwritten.take(NEVER_WRITTEN).count() == NEVER_WRITTEN {
+        let mut unwritten: Vec<i32> = unwritten.map(|t| t.value).collect();
+        if unwritten.len() < NEVER_TRIABLE {
+            unwritten.clear();
+        }
+        let unwritten = BTreeSet::from_iter(unwritten);
+        let ends_program = BTreeSet::from_iter(ends_program.iter().copied());
+        let both: BTreeSet<i32> = &unwritten | &ends_program;
+        if unwritten.len() >= NEVER_TRIABLE
+            || ends_program.len() >= NEVER_TRIABLE
+            || !both.is_empty() && !self.another_can_be_tried(knobs, state, &both)
+        {
             return None;
         }
         Some(format!(
@@ -226,6 +243,32 @@ impl Known<'_> {
                     && !self.done.contains(id)
             }),
         }
+    }
+
+    /// Whether a value of `state` other than the kept one and `tried` could be
+    /// tried.
+    fn another_can_be_tried(
+        &self,
+        knobs: &[KnobState],
+        state: &KnobState,
+        tried: &BTreeSet<i32>,
+    ) -> bool {
+        let spec = &state.spec;
+        let step = usize::try_from(spec.step).unwrap_or(1).max(1);
+        let mut values = (spec.safe_min..=state.factory).rev().step_by(step);
+        values.any(|value| {
+            let goal = Some(self.goal);
+            let change = KnobChange {
+                knob: spec.id.clone(),
+                value,
+            };
+            value != state.lkg
+                && !tried.contains(&value)
+                && check_change(spec, state.factory, state.current, state.lkg, goal, value).is_ok()
+                && self
+                    .slow_refusal(knobs, std::slice::from_ref(&change), &change)
+                    .is_none()
+        })
     }
 
     /// What `setting` is known to cost where that is more than is accepted:
@@ -677,6 +720,41 @@ mod tests {
         // There is none in the safe range.
         knobs[0].spec.safe_min = 100;
         assert_eq!(accepted.finish_refusal(&knobs, &id(PPT)), None);
+    }
+
+    /// A limit may be left out once two of its values cannot be tried, or all
+    /// that are left.
+    #[test]
+    fn a_limit_that_cannot_be_tried_may_be_left_out() {
+        let rejected = |value| {
+            let mut trial = row(Performance, (65, 100, 0), 0, 3);
+            (trial.value, trial.outcome) = (value, TrialOutcome::Rejected);
+            trial.measured = None;
+            trial
+        };
+        let slow = |at| row(Performance, (at, 100, 0), 12, 3);
+        for (ppt, unwritten, ends_program, may) in [
+            (65, vec![], vec![], false),
+            (65, vec![80], vec![], false),
+            (65, vec![80, 80, 80], vec![], false),
+            (65, vec![80, 90], vec![], true),
+            (65, vec![], vec![80], false),
+            (65, vec![], vec![80, 80], false),
+            (65, vec![], vec![80, 90], true),
+            // Only factory is left to try there.
+            (95, vec![100], vec![], false),
+            (95, vec![100, 100], vec![], true),
+            (95, vec![], vec![100], true),
+            (90, vec![95, 95], vec![100], true),
+            (90, vec![95], vec![100], false),
+        ] {
+            let case = format!("{ppt}: {unwritten:?} {ends_program:?}");
+            let mut trials = vec![slow(ppt)];
+            trials.extend(unwritten.into_iter().map(rejected));
+            let known = known(&trials, Performance, None);
+            let refusal = known.leaving_out_refusal(&kept(ppt, 100, 0), &id(PPT), &ends_program);
+            assert_eq!(refusal.is_none(), may, "{case}");
+        }
     }
 
     #[test]

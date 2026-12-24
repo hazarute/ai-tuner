@@ -1190,8 +1190,10 @@ async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried()
         AtFactory(Goal),
         Stopped,
         Gone,
-        Unwritten(usize),
-        EndsTheProgram(usize),
+        /// The values of its last trials.
+        Unwritten(&'static [i32]),
+        /// The settings, each with a value of another limit or none.
+        EndsTheProgram(&'static [(i32, Option<i32>)]),
     }
     let performance = Goal::CoolPerformance;
     for (how, accepted) in [
@@ -1201,10 +1203,13 @@ async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried()
         (How::AtFactory(performance), false),
         (How::Stopped, true),
         (How::Gone, true),
-        (How::Unwritten(1), false),
-        (How::Unwritten(2), true),
-        (How::EndsTheProgram(1), false),
-        (How::EndsTheProgram(2), true),
+        (How::Unwritten(&[800]), false),
+        // The same value again says nothing of the others.
+        (How::Unwritten(&[800, 800]), false),
+        (How::Unwritten(&[800, 900]), true),
+        (How::EndsTheProgram(&[(800, None)]), false),
+        (How::EndsTheProgram(&[(800, None), (800, Some(900))]), false),
+        (How::EndsTheProgram(&[(800, None), (900, None)]), true),
     ] {
         let case = format!("{how:?}");
         let mode = TestMode::IdleOnly;
@@ -1227,21 +1232,23 @@ async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried()
             How::Stopped => session.limit_trials_stopped = true,
             // Only errors are told while a knob is not offered.
             How::Gone => session.pending_reasons = vec![ConsultReason::ErrorEvent],
-            How::EndsTheProgram(values) => {
-                let ended = |value| LoadDeaths {
-                    changes: vec![change(REAL_PPT, value)],
+            How::EndsTheProgram(settings) => {
+                let ended = |&(value, tdc): &(i32, Option<i32>)| LoadDeaths {
+                    changes: std::iter::once(change(REAL_PPT, value))
+                        .chain(tdc.map(|tdc| change(REAL_TDC, tdc)))
+                        .collect(),
                     deaths: 3,
                     held: true,
                     ..LoadDeaths::default()
                 };
-                session.load_deaths = [800, 900].map(ended)[..values].to_vec();
+                session.load_deaths = settings.iter().map(ended).collect();
             }
-            How::Unwritten(times) => {
-                for n in 0..times {
+            How::Unwritten(values) => {
+                for (n, &value) in values.iter().enumerate() {
                     let trial = aituner_ai::TrialRecord {
                         goal,
                         knob: id(REAL_PPT),
-                        value: 800,
+                        value,
                         outcome: TrialOutcome::Rejected,
                         at_unix_ms: crate::executor::START_MS + n as u64,
                         measured: None,

@@ -626,8 +626,8 @@ pub(super) fn to_be_tried(
 
 /// Why `plan` may not go on without the limits among `knobs` that it has no
 /// phase for: where they are kept they may not be finished. One that is not
-/// offered is none of `knobs`. Nor is one demanded that cannot be tried, as
-/// two of its settings ended the program each time.
+/// offered is none of `knobs`. The values in `deaths` that ended the program
+/// each time cannot be tried.
 pub(super) fn left_out_unfinished(
     plan: &Plan,
     knobs: impl Iterator<Item = KnobId>,
@@ -635,16 +635,14 @@ pub(super) fn left_out_unfinished(
     known: &Known<'_>,
     deaths: &[LoadDeaths],
 ) -> Vec<String> {
-    let ends_program = |knob: &KnobId| {
+    let ends_program = |knob: &KnobId| -> Vec<i32> {
         let its = deaths.iter().filter(|d| d.deaths >= MAX_LOAD_DEATHS);
-        its.filter(|d| d.changes.iter().any(|c| &c.knob == knob))
-            .count()
-            >= 2
+        let its = its.flat_map(|d| &d.changes).filter(|c| &c.knob == knob);
+        its.map(|c| c.value).collect()
     };
     knobs
         .filter(|knob| !plan.phases.iter().any(|phase| phase.knobs.contains(knob)))
-        .filter(|knob| !ends_program(knob))
-        .filter_map(|knob| known.leaving_out_refusal(offered, &knob))
+        .filter_map(|knob| known.leaving_out_refusal(offered, &knob, &ends_program(&knob)))
         .collect()
 }
 
