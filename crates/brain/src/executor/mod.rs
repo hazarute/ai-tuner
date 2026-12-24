@@ -973,10 +973,10 @@ pub(super) fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>) -> &'stati
             "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause; start again to allow them"
         }
         (Lang::Tr, Some(SpeedStop::FactoryFailure)) => {
-            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil. Yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil. Boost fabrikanın üstünde korunuyorsa bunda payı olabilir. Yeniden başlatana kadar izin verilmez"
         }
         (Lang::En, Some(SpeedStop::FactoryFailure)) => {
-            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause; start again to allow them"
+            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause; a boost kept above factory may have a part in it; start again to allow them"
         }
         (Lang::Tr, Some(SpeedStop::Unmeasured)) => {
             "sınır denemeleri durduruldu: iki denemede de hız ölçülemedi, bu yüzden denenen ayarların hıza etkisi bilinemiyor. Yeniden başlatana kadar izin verilmez"

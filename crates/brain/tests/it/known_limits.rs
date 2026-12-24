@@ -1525,6 +1525,45 @@ async fn heat_in_long_tests_ends_the_trials_under_push_limits() {
     the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::PushLimits).await;
 }
 
+/// A boost kept above factory has a phase of its own, so that the power limit
+/// cannot be tried together with boost at factory. That is no dead end.
+#[tokio::test]
+async fn heat_in_long_tests_ends_the_trials_beside_a_kept_boost_raise() {
+    for mode in BOTH_MODES {
+        for boost_done in [true, false] {
+            let case = format!("{mode:?}, boost finished: {boost_done}");
+            let kept = [(REAL_BOOST, 5575), (REAL_PPT, 65)];
+            let knobs = match boost_done {
+                true => [REAL_BOOST, REAL_PPT],
+                false => [REAL_PPT, REAL_BOOST],
+            };
+            let model = follows_the_refusals;
+            let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+            let trips = too_hot_in_long_runs(&scene, &knobs, |ppt| ppt > 65);
+            let mut session = scene.env.session();
+            let phases = &mut session.plan.as_mut().unwrap().phases;
+            let mut second = phases[0].clone();
+            phases[0].knobs = vec![id(knobs[0])];
+            (second.id, second.knobs) = ("p2".into(), vec![id(knobs[1])]);
+            phases.push(second);
+            if boost_done {
+                session.phase_index = 1;
+                session.done_knobs = vec![id(REAL_BOOST)];
+            }
+            scene.save(&session);
+            let h = scene.spawn();
+            pass_time(&h, 48 * HOUR).await;
+            let early = *trips.lock().unwrap();
+            pass_time(&h, 24 * HOUR).await;
+            h.close().await;
+            assert!(scene.env.session().limit_trials_stopped, "{case}: {early}");
+            assert!(is_done(&scene, REAL_PPT), "{case}");
+            assert_eq!(*trips.lock().unwrap(), early, "{case}");
+            assert_eq!(scene.lkg(REAL_BOOST).await, 5575, "{case}");
+        }
+    }
+}
+
 /// What overheats with the limits at factory says that factory does, unless
 /// something else that is set may be the cause.
 #[tokio::test]
@@ -1547,7 +1586,8 @@ async fn an_overheat_at_factory_limits_counts_unless_something_else_may_cause_it
         (vec![slow], vec![back, tuned], false),
         (vec![slow], vec![back, fan], false),
         (vec![slow, fan], vec![back], false),
-        (vec![slow, raised], vec![back], false),
+        // Nor may a kept boost be put back with it where it has another phase.
+        (vec![slow, raised], vec![back], true),
         (vec![slow, raised], vec![back, (REAL_BOOST, 5550)], true),
         (vec![slow], vec![back, raised], false),
     ] {

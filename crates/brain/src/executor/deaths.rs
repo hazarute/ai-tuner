@@ -11,7 +11,7 @@ use aituner_ai::{ConsultReason, Lang, NotRunReason, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::{Event, EventKind, KnobChange, Status};
 
-use super::{Executor, add_reason, is_boost_knob, is_ceiling};
+use super::{Executor, add_reason, is_ceiling};
 use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
 use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Repeats, Session};
 
@@ -31,31 +31,24 @@ pub(super) fn held_after_deaths(session: &Session, changes: &[KnobChange]) -> bo
     !waits && held.any(|d| same_changes(&d.changes, changes))
 }
 
-/// Whether the computer would be no cooler at factory than under `trial`,
-/// fans aside: it put a limit to factory and changed nothing else to another
-/// value, and boost is not above factory. Limits kept lower and a kept
-/// undervolt only make less heat.
+/// Whether `trial` put a limit to factory and changed nothing else to another
+/// value, so that none of its values is why the computer overheated. What is
+/// merely kept does not matter: limits kept lower and an undervolt only make
+/// less heat, and a boost kept above factory may have a phase of its own, so
+/// that it cannot be put back in the same trial.
 fn at_factory_limits(trial: &PendingTrial) -> bool {
     // Off the hardware again, only the attempt has what it was judged by.
-    let (kept, factory) = match &trial.attempt {
-        Some(attempt) if trial.limit_factory.is_empty() => (&attempt.kept, &attempt.factory),
-        _ => (&trial.limit_kept, &trial.limit_factory),
+    let factory = match &trial.attempt {
+        Some(attempt) if trial.limit_factory.is_empty() => &attempt.factory,
+        _ => &trial.limit_factory,
     };
     let to_factory = |c: &KnobChange| factory.get(&c.knob) == Some(&c.value);
     let stays = |c: &KnobChange| trial.base.get(&c.knob) == Some(&c.value);
-    let raised = kept.iter().filter(|c| is_boost_knob(&c.knob));
-    let mut lowered_again = raised.map(|k| {
-        trial
-            .changes
-            .iter()
-            .any(|c| c.knob == k.knob && to_factory(c))
-    });
     let mut changes = trial.changes.iter();
     changes
         .clone()
         .any(|c| is_ceiling(&c.knob) && to_factory(c) && !stays(c))
         && changes.all(|c| to_factory(c) || stays(c))
-        && lowered_again.all(|back| back)
 }
 
 /// Whether a trip among `events` found a fan slower than factory.
