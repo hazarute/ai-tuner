@@ -351,6 +351,7 @@ impl Executor {
             return;
         }
         self.release_loads();
+        self.end_pauses();
         // The re-test runs whenever the user is away, so only they can say
         // that it is not to wait: seeing them come back says nothing.
         if let Some(session) = &mut self.session {
@@ -411,14 +412,15 @@ impl Executor {
     }
 
     /// Whether a deferred trial is allowed to restart on its own right now
-    /// (a plan exists, no consultation reason takes priority and every knob
-    /// of the trial is offered).
+    /// (a plan exists, no consultation reason takes priority, every knob of the
+    /// trial is offered and no pause after its last tests is left).
     pub(super) fn deferred_restart_allowed(&self) -> bool {
         self.deferred_missing.is_empty()
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.plan.is_some() && s.pending_reasons.is_empty())
+            && self.session.as_ref().is_some_and(|s| {
+                let trial = s.deferred_trial.as_ref();
+                let paused = trial.is_some_and(|t| !self.trial_pause(&t.changes).is_zero());
+                s.plan.is_some() && s.pending_reasons.is_empty() && !paused
+            })
     }
 
     /// Whether a deferred trial will actually restart on its own right now.

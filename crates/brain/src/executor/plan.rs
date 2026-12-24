@@ -15,6 +15,7 @@ use super::speed::measured_factory;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, Interrupt};
 use crate::idle_gate::IdleHold;
+use crate::store::Repeats;
 
 /// Most trial records sent to the model.
 pub(super) const HISTORY_LIMIT: usize = 200;
@@ -35,13 +36,13 @@ pub(super) enum IdleWait {
 impl Executor {
     /// Takes one step toward a plan: measures the baseline if there is none,
     /// otherwise asks for the plan. A baseline whose loads keep ending the
-    /// program is done without.
+    /// program or keep failing is done without.
     pub(super) async fn make_plan(
         &mut self,
         provider: Arc<dyn Provider>,
     ) -> Result<(), MachineCrashed> {
         match self.store.load_baseline() {
-            Ok(None) if self.baseline_ends_program() => {
+            Ok(None) if self.baseline_ends_program() || self.baseline_failed() => {
                 self.ask_plan(provider, None).await;
                 Ok(())
             }
@@ -119,6 +120,14 @@ impl Executor {
         let Some(mode) = self.session.as_ref().map(|s| s.test_mode) else {
             return Ok(());
         };
+        // Not in one piece: what the daemon has to say is looked at meanwhile.
+        let pause = self.baseline_pause();
+        if !pause.is_zero() {
+            let mut blocked = self.bench_blocked();
+            blocked.hold = Hold::For(pause.min(self.cfg.hwd_retry));
+            self.wait(blocked).await;
+            return Ok(());
+        }
         // A synthetic load only while the user is away.
         let load = mode == TestMode::IdleOnly;
         let hold = if load {
@@ -204,6 +213,7 @@ impl Executor {
                             // The reconciliation counts it.
                             Ok(_) => return Ok(()),
                             Err(e) => {
+                                self.note_baseline_repeat();
                                 self.wait(self.hwd_blocked(&e)).await;
                                 return Ok(());
                             }
@@ -220,6 +230,7 @@ impl Executor {
                 (result, _) => {
                     if let Err(e) = result {
                         eprintln!("brain: baseline run failed: {e}");
+                        self.note_baseline_repeat();
                     }
                     self.wait(self.bench_blocked()).await;
                     return Ok(());
@@ -232,6 +243,7 @@ impl Executor {
             self.wait(self.bench_blocked()).await;
         } else if let Some(session) = &mut self.session {
             session.baseline_deaths = 0;
+            session.baseline_repeats = Repeats::default();
         }
         Ok(())
     }
@@ -262,7 +274,8 @@ impl Executor {
         };
         let (goal, test_mode) = (session.goal, session.test_mode);
         let layout_cores = self.layout_cores();
-        let baseline_ends_program = baseline.is_none();
+        let baseline_ends_program = baseline.is_none() && self.baseline_ends_program();
+        let baseline_failed = baseline.is_none() && !baseline_ends_program;
         let (baseline_at_factory, baseline) =
             baseline.unwrap_or_else(|| (all_at_factory(&knobs), Vec::new()));
         let context = PlanContext {
@@ -274,6 +287,7 @@ impl Executor {
             baseline: baseline.iter().map(WindowBrief::from).collect(),
             baseline_at_factory,
             baseline_ends_program,
+            baseline_failed,
             history,
             reasons: session.pending_reasons.clone(),
             events: session.pending_events.clone(),

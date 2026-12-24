@@ -205,6 +205,9 @@ pub struct Session {
     /// computer, since the user started or it was last measured.
     #[serde(default)]
     pub baseline_deaths: u32,
+    /// Tries of the baseline that ended without one although nothing died.
+    #[serde(default)]
+    pub baseline_repeats: Repeats,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -377,6 +380,7 @@ impl Session {
             load_deaths: Vec::new(),
             told_reports: Vec::new(),
             baseline_deaths: 0,
+            baseline_repeats: Repeats::default(),
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -638,6 +642,59 @@ pub struct LoadDeaths {
     pub held: bool,
     /// The most of their runs that were finished at a time.
     pub furthest: usize,
+    /// Tries that ended without a result although nothing died.
+    #[serde(skip_serializing_if = "Repeats::is_none")]
+    pub repeats: Repeats,
+}
+
+/// How often in a row a load ended without a result, with nothing to blame and
+/// nothing gained. Each time the next try waits longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Repeats {
+    pub times: u32,
+    /// When it ended last; `None` once the user asked for the test.
+    pub since_ms: Option<u64>,
+    /// The model has heard of it.
+    pub told: bool,
+}
+
+/// How often a load may end without a result before the model hears of it: one
+/// cut a few times by a service that somebody restarts is no news.
+pub(crate) const REPEATS_TOLD: u32 = 6;
+/// The longest pause before such a load is tried again.
+const MAX_REPEAT_PAUSE_MS: u64 = 6 * 60 * 60 * 1000;
+
+impl Repeats {
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The load ended like that again. `true` if the model is to hear of it.
+    pub(crate) fn note(&mut self, now_ms: u64) -> bool {
+        self.times = self.times.saturating_add(1);
+        self.since_ms = Some(now_ms);
+        let tell = self.go_on() && !self.told;
+        self.told |= tell;
+        tell
+    }
+
+    /// Whether it happened so often that it will hardly end by itself.
+    pub(crate) fn go_on(&self) -> bool {
+        self.times >= REPEATS_TOLD
+    }
+
+    /// How long the next try still waits at `now_ms`: `first_ms` after the
+    /// first end, and twice as long after each further one. A clock that was
+    /// set back does not make it wait longer.
+    pub(crate) fn left_ms(&self, now_ms: u64, first_ms: u64) -> u64 {
+        let Some(waited) = self.since_ms.and_then(|since| now_ms.checked_sub(since)) else {
+            return 0;
+        };
+        let doublings = self.times.saturating_sub(1).min(32);
+        let pause = first_ms.saturating_mul(1 << doublings);
+        pause.min(MAX_REPEAT_PAUSE_MS).saturating_sub(waited)
+    }
 }
 
 /// The kept value of a tuned core as it was last seen.
@@ -744,6 +801,9 @@ pub struct ReferenceRun {
     /// It went off because the computer slept.
     #[serde(default)]
     pub slept: bool,
+    /// It went off because the daemon stopped in an orderly way.
+    #[serde(default)]
+    pub stopped: bool,
     /// The log of hardware errors could not be read for it.
     #[serde(default)]
     pub unread: bool,
@@ -2092,11 +2152,21 @@ mod tests {
                 message: "again".into(),
             }],
             baseline_deaths: 3,
+            baseline_repeats: Repeats {
+                times: 2,
+                since_ms: Some(DEC_8),
+                told: false,
+            },
             load_deaths: vec![LoadDeaths {
                 changes: Vec::new(),
                 deaths: 3,
                 held: true,
                 furthest: 2,
+                repeats: Repeats {
+                    times: 6,
+                    since_ms: None,
+                    told: true,
+                },
             }],
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
@@ -2230,6 +2300,7 @@ mod tests {
                     failed: true,
                     over: true,
                     slept: true,
+                    stopped: false,
                     unread: true,
                     killed: false,
                 }),
@@ -3567,6 +3638,7 @@ mod tests {
             "load_deaths",
             "told_reports",
             "baseline_deaths",
+            "baseline_repeats",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3587,12 +3659,35 @@ mod tests {
         assert_eq!(old.loading, None);
         assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());
         assert_eq!(old.baseline_deaths, 0);
+        assert_eq!(old.baseline_repeats, Repeats::default());
+        let tries: LoadDeaths = serde_json::from_str(r#"{"changes":[],"deaths":1}"#).unwrap();
+        assert_eq!(tries.repeats, Repeats::default());
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {
             assert_eq!(trial.progress, Progress::default());
             assert_eq!(trial.returns, Returns::default());
         }
+    }
+
+    #[test]
+    fn a_load_that_ends_without_a_result_waits_longer_each_time() {
+        let mut repeats = Repeats::default();
+        assert_eq!(repeats.left_ms(5, 30_000), 0);
+        let mut pauses = Vec::new();
+        let mut told = Vec::new();
+        for time in 1..=12 {
+            told.extend(repeats.note(1000).then_some(time));
+            pauses.push(repeats.left_ms(1000, 30_000) / 30_000);
+        }
+        // In units of the first pause of half a minute, up to six hours.
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 720, 720]);
+        assert_eq!(told, [6], "told once");
+        // Time passes, and the clock may be set back.
+        assert_eq!(repeats.left_ms(2000, 30_000), 720 * 30_000 - 1000);
+        assert_eq!(repeats.left_ms(999, 30_000), 0);
+        repeats.since_ms = None;
+        assert_eq!(repeats.left_ms(1000, 30_000), 0);
     }
 
     /// Progress over a trial with one finished run, in boot `a`.

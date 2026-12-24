@@ -11,6 +11,7 @@ use aituner_platform::{CpuUsage, CpuUtilisation, PhysicalCore};
 use aituner_schema::{TestMode, WaitReason};
 
 use super::Executor;
+use super::slot::Start;
 use crate::clock::Clock;
 use crate::idle_gate::IdleGate;
 use crate::pace::USE_TABLE;
@@ -479,7 +480,7 @@ impl Executor {
             Some(WaitReason::KnobNotOffered)
         } else if self.deferred_waits() {
             Some(WaitReason::TrialNeedsUse)
-        } else if self.waiting_start().is_some() {
+        } else if self.waiting_start().is_some_and(|s| s != Start::Paused) {
             Some(WaitReason::NotIdle)
         } else if self.held_for_use() {
             Some(WaitReason::NotEnoughUse)

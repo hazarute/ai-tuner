@@ -199,7 +199,7 @@ async fn a_trial_that_a_report_ended_is_counted_too() {
 }
 
 /// How often the model was asked over a trial or a test that was cut short.
-fn told_at_once(scene: &Scene) -> usize {
+pub(crate) fn told_at_once(scene: &Scene) -> usize {
     let over = |r: &ConsultReason| {
         use ConsultReason::{Crash, ErrorEvent, Interrupted};
         matches!(r, Crash | ErrorEvent | Interrupted)
@@ -884,6 +884,7 @@ async fn what_is_held_is_told_in_both_languages() {
         deaths: 3,
         held: true,
         furthest: 0,
+        ..LoadDeaths::default()
     }];
     scene.save(&session);
     wait_long(&mut scene);
@@ -971,11 +972,11 @@ async fn no_load_begins_that_could_not_be_noted_first() {
 }
 
 /// What the model was asked with for a plan, as it was sent.
-type PlanRequests = Arc<Mutex<Vec<String>>>;
+pub(crate) type PlanRequests = Arc<Mutex<Vec<String>>>;
 
 /// Tuning that has just begun: neither a measurement of the computer as it is
 /// nor a plan.
-async fn no_baseline() -> (Scene, PlanRequests) {
+pub(crate) async fn no_baseline() -> (Scene, PlanRequests) {
     let asked = PlanRequests::default();
     let seen = asked.clone();
     let env = RealEnv::new(EN, move |request| {
@@ -1001,7 +1002,7 @@ fn has_baseline(scene: &Scene) -> bool {
     scene.env.store().load_baseline().unwrap().is_some()
 }
 
-fn baseline_loads(scene: &Scene) -> usize {
+pub(crate) fn baseline_loads(scene: &Scene) -> usize {
     let runs = scene.bench.runs();
     let its = runs.iter().filter(|r| r.load && r.phase_id == "baseline");
     its.count()

@@ -1,7 +1,11 @@
 //! Loads that end the program or the hardware daemon while the computer goes
 //! on. That is no failure of a value, and nothing is blamed for it, but the
 //! next try may end the same way: the tries are counted in the stored session,
-//! and after a few the load is not started again by itself.
+//! and after a few the load is not started again by itself. One that ends
+//! without a result again and again although nothing dies is started less and
+//! less often.
+
+use std::time::Duration;
 
 use aituner_ai::{ConsultReason, Lang, NotRunReason, TrialOutcome};
 use aituner_platform::KernelError;
@@ -9,7 +13,7 @@ use aituner_schema::{KnobChange, Status};
 
 use super::{Executor, add_reason};
 use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
-use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Session};
+use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Repeats, Session};
 
 /// Whether `a` and `b` are the same values, in whatever order.
 fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
@@ -200,6 +204,108 @@ impl Executor {
         {
             tries.furthest = far;
             tries.deaths = 0;
+            tries.repeats = Repeats::default();
+        }
+    }
+
+    /// The test of `changes` ended without a result and with nothing to blame.
+    /// `true` if the model is to hear of it.
+    fn note_repeat(&mut self, changes: &[KnobChange], told: bool) -> bool {
+        let now = self.clock.now_unix_ms();
+        self.tries_of(changes).is_some_and(|tries| {
+            tries.repeats.told |= told;
+            tries.repeats.note(now)
+        })
+    }
+
+    /// The daemon was stopped in an orderly way under the test of `changes`, or
+    /// under the reference measured for it. A limit trial that waits says so
+    /// for as long as it goes on.
+    pub(super) fn note_orderly_end(&mut self, changes: &[KnobChange]) {
+        let tell = self.note_repeat(changes, false);
+        let goes_on = self.tries_of(changes).is_some_and(|t| t.repeats.go_on());
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if let Some(trial) = &mut session.load_trial
+            && goes_on
+            && same_changes(&trial.changes, changes)
+        {
+            trial.not_run.why = Some(NotRunReason::TakenBack);
+        }
+        if tell {
+            add_reason(&mut session.pending_reasons, ConsultReason::Interrupted);
+        }
+    }
+
+    /// The daemon reported something that says nothing about the `changes` it
+    /// ended the test of. A report that is news has the model asked already.
+    pub(super) fn note_foreign_end(&mut self, changes: &[KnobChange]) {
+        let reasons = self.session.as_ref().map(|s| &s.pending_reasons);
+        let told = reasons.is_some_and(|r| r.contains(&ConsultReason::ErrorEvent));
+        if self.note_repeat(changes, told)
+            && let Some(session) = &mut self.session
+        {
+            add_reason(&mut session.pending_reasons, ConsultReason::Interrupted);
+        }
+    }
+
+    fn pause_left(&self, repeats: &Repeats) -> Duration {
+        let first = u64::try_from(self.cfg.hwd_retry.as_millis()).unwrap_or(u64::MAX);
+        Duration::from_millis(repeats.left_ms(self.clock.now_unix_ms(), first))
+    }
+
+    /// How long the next test of `changes` still waits because the last ones
+    /// ended without a result.
+    pub(super) fn trial_pause(&self, changes: &[KnobChange]) -> Duration {
+        let tries = self.session.as_ref().map(|s| &s.load_deaths);
+        let its = tries.and_then(|t| t.iter().find(|d| same_changes(&d.changes, changes)));
+        its.map_or(Duration::ZERO, |tries| self.pause_left(&tries.repeats))
+    }
+
+    /// Whether the pending trial waits like that. It stands aside meanwhile.
+    pub(super) fn trial_pauses(&self) -> bool {
+        let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
+        trial.is_some_and(|t| !self.trial_pause(&t.changes).is_zero())
+    }
+
+    /// The time until the first of the trials that wait like that may go on.
+    pub(super) fn until_pause_ends(&self) -> Option<Duration> {
+        let session = self.session.as_ref()?;
+        let trials = session.trial.iter().chain(&session.load_trial);
+        let trials = trials.chain(&session.deferred_trial);
+        let pauses = trials.map(|t| self.trial_pause(&t.changes));
+        pauses.filter(|pause| !pause.is_zero()).min()
+    }
+
+    /// The baseline could not be measured, and nothing died.
+    pub(super) fn note_baseline_repeat(&mut self) {
+        let now = self.clock.now_unix_ms();
+        if self.real_hardware
+            && let Some(session) = &mut self.session
+        {
+            session.baseline_repeats.note(now);
+        }
+    }
+
+    pub(super) fn baseline_pause(&self) -> Duration {
+        let session = self.session.as_ref();
+        session.map_or(Duration::ZERO, |s| self.pause_left(&s.baseline_repeats))
+    }
+
+    /// Whether the baseline is done without because it could not be measured
+    /// again and again.
+    pub(super) fn baseline_failed(&self) -> bool {
+        let session = self.session.as_ref();
+        self.real_hardware && session.is_some_and(|s| s.baseline_repeats.go_on())
+    }
+
+    /// The user asks for a test: nothing waits out its pause.
+    pub(super) fn end_pauses(&mut self) {
+        if let Some(session) = &mut self.session {
+            for tries in &mut session.load_deaths {
+                tries.repeats.since_ms = None;
+            }
         }
     }
 
@@ -215,7 +321,8 @@ impl Executor {
     /// The program or the daemon ended under the test of `changes`, which
     /// failed nothing: it is begun again, with nobody asked. Its load may be
     /// what ends them, so after a few times a limit trial is held and any
-    /// other ends. An orderly end is no doing of the load, and is not counted.
+    /// other ends. An orderly end is no doing of the load: it holds nothing,
+    /// and only has the next try wait.
     pub(super) fn repeat_after_end(&mut self, how: Ended, changes: &[KnobChange]) {
         let held = how == Ended::Killed && self.count_death(changes);
         let Some(session) = &self.session else {
@@ -230,8 +337,13 @@ impl Executor {
         let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
             return;
         };
+        let orderly = how == Ended::Orderly;
         if !held && trial.idle_test {
-            return self.defer_unfinished_idle_trial();
+            self.defer_unfinished_idle_trial();
+            if orderly {
+                self.note_orderly_end(changes);
+            }
+            return;
         }
         // The reference is measured before the trial has a candidate.
         if trial.candidate_id.is_some() {
@@ -247,6 +359,9 @@ impl Executor {
             }
             (false, true) => self.break_trial(reason, why),
             (false, false) => self.retire_attempt(),
+        }
+        if orderly {
+            self.note_orderly_end(changes);
         }
     }
 
@@ -301,6 +416,28 @@ impl Executor {
                 ),
                 Lang::En => format!(
                     "Values whose test ended the program or the hardware service three times ({names}) are not tried again until you have been away and are back, or say \"test now\"."
+                ),
+            });
+        }
+        // A limit trial that waits says it in its own sentence.
+        let slot = session.load_trial.as_ref().map(|t| &t.changes);
+        let paused = session.load_deaths.iter().filter(|d| {
+            d.repeats.go_on()
+                && !self.pause_left(&d.repeats).is_zero()
+                && slot.is_none_or(|slot| !same_changes(slot, &d.changes))
+        });
+        let names: Vec<String> = paused
+            .flat_map(|d| &d.changes)
+            .map(|change| format!("{} {}", change.knob, change.value))
+            .collect();
+        if !names.is_empty() {
+            let names = names.join(", ");
+            said.push(match self.cfg.lang {
+                Lang::Tr => format!(
+                    "Sınaması hiçbir şey başarısız olmadan defalarca yarıda kalan değerler ({names}) gittikçe uzayan, en çok altı saatlik aralarla kendiliğinden yeniden denenir. \"Şimdi test et\" beklemeyi bitirir."
+                ),
+                Lang::En => format!(
+                    "Values whose test was cut short again and again although nothing failed ({names}) are tried again by themselves after longer and longer pauses of up to six hours. \"Test now\" ends the wait."
                 ),
             });
         }

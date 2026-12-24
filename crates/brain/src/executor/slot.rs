@@ -24,6 +24,8 @@ pub(super) enum Start {
     /// Its attempts could not be carried out: it waits until the user has been
     /// seen again, or asks for the test.
     HeldAfterBreak,
+    /// Its tests ended without a result a few times: the next one waits.
+    Paused,
     WaitsForIdle,
     Now,
 }
@@ -57,11 +59,21 @@ impl Executor {
             Start::Now
         } else if self.slot_held {
             Start::HeldAfterBreak
+        } else if self.slot_pauses() {
+            Start::Paused
         } else if self.gate.as_ref().is_some_and(|g| g.is_idle()) {
             Start::Now
         } else {
             Start::WaitsForIdle
         }
+    }
+
+    fn slot_pauses(&self) -> bool {
+        let session = self.session.as_ref();
+        let running = session.and_then(|s| s.trial.as_ref());
+        let running = running.filter(|t| self.is_slot_trial(t));
+        let trial = running.or(session.and_then(|s| s.load_trial.as_ref()));
+        trial.is_some_and(|t| !self.trial_pause(&t.changes).is_zero())
     }
 
     /// [`Executor::may_start`] for the trial in the slot; `None` where none
@@ -439,6 +451,11 @@ impl Executor {
             (
                 "Bekleyen deneme, bilgisayarı yeniden kullanıp bıraktığınızda ya da \"şimdi test et\" dediğinizde başlatılır.",
                 "The waiting one is started after you have been back at the computer and left it, or on \"test now\".",
+            )
+        } else if start == Start::Paused {
+            (
+                "Sınaması hiçbir şey başarısız olmadan yarıda kaldı; gittikçe uzayan, en çok altı saatlik aralarla kendiliğinden yeniden denenir. \"Şimdi test et\" onu hemen çalıştırır.",
+                "Its test was cut short although nothing failed, and is tried again by itself after longer and longer pauses of up to six hours. \"Test now\" runs it at once.",
             )
         } else if waiting.returns.own && waiting.returns.in_a_row >= MAX_INTERRUPTIONS {
             let minutes = waiting.returns.needs_ms.div_ceil(60_000);

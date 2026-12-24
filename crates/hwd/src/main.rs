@@ -142,7 +142,10 @@ async fn run(args: Args) -> Result<Infallible, String> {
         sleep_guard.abort();
     }
     let mut core = shared.lock().await;
-    core.shutdown();
+    match failure {
+        None => core.shutdown(),
+        Some(_) => core.shutdown_after_failure(),
+    }
     remove_socket(&cfg.socket_path);
     let code = match failure {
         None => 0,

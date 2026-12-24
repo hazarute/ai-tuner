@@ -667,6 +667,7 @@ impl Executor {
             failed: false,
             over: false,
             slept: false,
+            stopped: false,
             unread: false,
             killed: false,
         };
@@ -784,7 +785,9 @@ impl Executor {
         // Counted with the event already.
         let killed = closed.as_ref().is_some_and(|run| run.killed);
         let failed = closed.as_ref().is_some_and(|run| run.failed);
-        let sound = |run: &ReferenceRun| !run.failed && !run.unread && !run.slept;
+        let stopped_with = closed.as_ref().is_some_and(|run| run.stopped);
+        let cut = |run: &ReferenceRun| run.slept || run.stopped;
+        let sound = |run: &ReferenceRun| !run.failed && !run.unread && !cut(run);
         if closed.as_ref().is_some_and(sound) && self.keep_half_reference(knobs) {
             self.note_run_kept(true);
         }
@@ -796,8 +799,8 @@ impl Executor {
             ReferenceEnd::Measured(..) if closed.as_ref().is_none_or(|run| run.unread) => {
                 ReferenceEnd::Broken(NotRunReason::LogUnreadable)
             }
-            // The computer slept: nobody is asked about that.
-            ReferenceEnd::Broken(_) if closed.is_some_and(|run| run.slept) => ReferenceEnd::Cut,
+            // The computer slept or the daemon was stopped: that is no fault.
+            ReferenceEnd::Broken(_) if closed.as_ref().is_some_and(cut) => ReferenceEnd::Cut,
             end => end,
         };
         match end {
@@ -825,8 +828,14 @@ impl Executor {
                 self.note_run_kept(!self.test_now);
                 self.go_reference = Some(measured);
             }
-            // The next try does not follow at once: nothing counts these.
-            ReferenceEnd::Cut => self.hold_slot_back(),
+            // The next try does not follow at once.
+            ReferenceEnd::Cut => {
+                self.hold_slot_back();
+                let waiting = self.session.as_ref().and_then(|s| s.load_trial.as_ref());
+                if stopped_with && let Some(changes) = waiting.map(|t| t.changes.clone()) {
+                    self.note_orderly_end(&changes);
+                }
+            }
             ReferenceEnd::Returned => {
                 self.note_return(self.measuring_needs());
             }
@@ -973,8 +982,8 @@ impl Executor {
                 // The daemon ended, not the computer: nothing failed. An
                 // orderly end is one more thing that nobody is asked about.
                 run.killed = no_crash;
-                run.slept = *reason == RevertReason::Sleep
-                    || (same_boot && !no_crash && *reason == RevertReason::Shutdown);
+                run.slept = *reason == RevertReason::Sleep;
+                run.stopped = same_boot && !no_crash && *reason == RevertReason::Shutdown;
                 true
             }
             EventKind::CandidateDiscardedOnShutdown => {
@@ -1088,6 +1097,7 @@ mod tests {
             failed: false,
             over: false,
             slept: false,
+            stopped: false,
             unread: false,
             killed: false,
         };

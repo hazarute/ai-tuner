@@ -81,13 +81,13 @@ impl Executor {
             // A limit trial that waits for the user to be away goes first.
             && !matches!(
                 self.waiting_start(),
-                Some(Start::WaitsForIdle | Start::HeldAfterBreak)
+                Some(Start::WaitsForIdle | Start::HeldAfterBreak | Start::Paused)
             )
             && self.session.as_ref().is_some_and(|s| {
                 s.co_recheck
                     && !s.co_recheck_hold.holds(self.clock.now_unix_ms())
                     && s.is_monitoring()
-                    && (s.trial.is_none() || !self.trial_missing.is_empty())
+                    && (s.trial.is_none() || self.trial_stands_aside())
                     && (s.pending_reasons.is_empty() || model_blocked)
             })
     }

@@ -203,6 +203,7 @@ impl Executor {
         if foreign {
             if self.clear_of_errors(on).await {
                 self.return_to_slot();
+                self.note_foreign_end(&trial.changes);
             }
             false
         } else if demanding {

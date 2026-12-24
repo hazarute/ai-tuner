@@ -113,12 +113,12 @@ impl Executor {
     }
 
     /// The time until the next look, which is also the time until the
-    /// consultation if that comes first.
+    /// consultation if that comes first, or until a trial that waits out a
+    /// pause may go on.
     pub(super) fn until_look(&self) -> Option<Duration> {
         let at = self.look_at()?;
-        Some(Duration::from_millis(
-            at.saturating_sub(self.clock.now_unix_ms()),
-        ))
+        let look = Duration::from_millis(at.saturating_sub(self.clock.now_unix_ms()));
+        Some(self.until_pause_ends().map_or(look, |left| left.min(look)))
     }
 
     /// Looks for what a consultation would be told about: errors in the

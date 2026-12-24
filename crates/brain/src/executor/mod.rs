@@ -447,8 +447,7 @@ impl Executor {
             return Ok(());
         };
         let planless = session.plan.is_none();
-        // One that waits for a knob stands aside.
-        let trial = session.trial.is_some() && self.trial_missing.is_empty();
+        let trial = session.trial.is_some() && !self.trial_stands_aside();
         let reasons = !session.pending_reasons.is_empty();
         let monitoring = session.is_monitoring();
         // A request to test now is spent with the trial it was for.
@@ -621,6 +620,12 @@ impl Executor {
             self.missing_knobs = missing;
         }
         misses
+    }
+
+    /// Whether the pending trial cannot go on yet, so that other work does: it
+    /// waits for a knob, or for the end of a pause.
+    pub(super) fn trial_stands_aside(&self) -> bool {
+        !self.trial_missing.is_empty() || self.trial_pauses()
     }
 
     /// Notes which knobs the trials that wait are missing, and returns the

@@ -413,6 +413,9 @@ pub struct PlanContext {
     /// The baseline is missing because its load kept ending the program.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub baseline_ends_program: bool,
+    /// The baseline is missing because it could not be measured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_failed: bool,
     pub history: Vec<TrialRecord>,
     pub reasons: Vec<ConsultReason>,
     pub events: Vec<EventBrief>,

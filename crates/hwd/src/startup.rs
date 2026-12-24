@@ -226,6 +226,18 @@ impl Hwd {
         }
     }
 
+    /// [`Hwd::shutdown`] of a daemon that goes down because a part of it
+    /// failed. The next start tells of one that followed no orderly shutdown,
+    /// so that whatever made it fail is not taken for one that somebody asked
+    /// for. The clean mark is left all the same: the values are off, and the
+    /// computer going down later is no crash of any.
+    pub fn shutdown_after_failure(&mut self) {
+        if let Err(e) = self.store.write_json(store::UNCLEAN_START, &operation_id()) {
+            eprintln!("hwd: cannot write {}: {e}", store::UNCLEAN_START);
+        }
+        self.shutdown();
+    }
+
     /// Called when the computer is about to sleep: takes an active candidate
     /// back to LKG, then refuses candidates until `resume_after_sleep`. A
     /// failing revert is only logged; the candidate is gone either way.
@@ -1452,6 +1464,36 @@ mod tests {
         assert!(exists(&dir, store::CLEAN));
         assert!(new_kinds(&h, seq).is_empty());
         assert_eq!(sim.value(&k(C3)), -5);
+    }
+
+    /// It is no shutdown that somebody asked for: whoever counts the starts
+    /// that followed none is told. The candidate is off all the same, so
+    /// that the computer going down later says nothing about any value.
+    #[test]
+    fn a_shutdown_after_a_failure_is_told_as_none_and_blames_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, sim) = with_lkg(&dir);
+        let known = unclean_id(&h);
+        h.apply_candidate(&[ch(C3, -10)], Instant::now()).unwrap();
+        h.shutdown_after_failure();
+        assert_eq!(sim.value(&k(C3)), -5);
+        let seq = h.status().last_event_seq;
+        drop(h);
+        let (mut h, _) = boot(&dir);
+        let told = unclean_id(&h);
+        assert_ne!(told, known);
+        let blamed = |e: &EventKind| {
+            matches!(
+                e,
+                EventKind::UncleanBootAtLkg { .. } | EventKind::CandidateCrashed { .. }
+            )
+        };
+        assert!(!new_kinds(&h, seq).iter().any(blamed));
+        assert!(!exists(&dir, store::FAILURES));
+        // An orderly one after it tells of nothing new.
+        h.shutdown();
+        drop(h);
+        assert_eq!(unclean_id(&boot(&dir).0), told);
     }
 
     #[test]
