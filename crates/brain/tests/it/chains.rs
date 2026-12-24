@@ -596,7 +596,7 @@ async fn a_trip_after_the_daemon_took_the_candidate_back_is_not_blamed_on_the_tr
 }
 
 /// The daemon sees a temperature over the limit once.
-fn overheat(scene: &Scene) -> impl Fn() + Send + Sync + use<> {
+pub(crate) fn overheat(scene: &Scene) -> impl Fn() + Send + Sync + use<> {
     let (cpu, core) = (scene.hwd.cpu.clone(), scene.hwd.hwd.clone());
     move || {
         let mut core = core.try_lock().expect("the daemon is free");

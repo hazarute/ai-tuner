@@ -373,8 +373,22 @@ impl Executor {
                     .load_trial
                     .as_ref()
                     .is_some_and(|t| t.changes.iter().any(|c| c.knob == change.knob));
+                // The check left a knob that waits to that trial, which the
+                // revision may have dropped since.
+                let alone = known.map(|known| Known {
+                    waiting: &[],
+                    ..known
+                });
                 if waits {
                     told.push(trial_waits(change.knob, change.value, true));
+                } else if let Some(reason) =
+                    alone.and_then(|known| known.finish_refusal(&context.knobs, &change.knob))
+                {
+                    rejected.push(Rejected::MarkDone {
+                        knob: change.knob,
+                        value: change.value,
+                        reason,
+                    });
                 } else {
                     finish(session, change.knob);
                 }

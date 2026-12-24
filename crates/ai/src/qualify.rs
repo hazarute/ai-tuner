@@ -349,7 +349,7 @@ fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::NeverTried => {
-            "nothing is known yet of what this limit costs under this goal; try a value first, which below the factory value may be the kept one"
+            "nothing is known yet of what this limit costs under this goal; try a value first, which below the factory value may be the kept one unless its trial failed"
                 .to_string()
         }
         RejectReason::TooSlowForGoal {

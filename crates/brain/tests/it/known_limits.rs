@@ -10,7 +10,8 @@ use aituner_ai::{
 use aituner_brain::{Clock, Command, LoadDeaths};
 use aituner_schema::{Goal, KnobId, TestMode};
 
-use crate::executor::good_model;
+use crate::chains::overheat;
+use crate::executor::{good_model, until};
 use crate::killed::starts_with;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -648,7 +649,12 @@ fn follows_the_refusals(req: &CompletionRequest) -> Result<String, AiError> {
         left if left <= factory / 50 => factory,
         left => factory - left / 2,
     };
+    let failed = context.history.iter().any(|t| {
+        let failure = !matches!(t.outcome, TrialOutcome::Passed | TrialOutcome::Interrupted);
+        &t.knob == knob && t.value == kept && failure
+    });
     let value = match refused(&context, knob) {
+        Some((_, RejectReason::NeverTried)) if kept < factory && failed => nearer(kept),
         Some((_, RejectReason::NeverTried)) if kept < factory => kept,
         Some((_, RejectReason::NeverTried)) => factory - (factory / 10).max(1),
         Some((
@@ -780,5 +786,84 @@ async fn a_model_that_follows_the_refusals_finishes_while_knobs_are_not_offered(
     scene = starts_with(scene, "boot-0", opts).await;
     scene.away();
     until_all_are_done(&scene, "hidden").await;
+    assert!(scene.passed(REAL_PPT, 900));
+}
+
+/// A plan revision can drop the waiting trial of a limit. In the same answer
+/// the limit is judged as one that waits no more.
+#[tokio::test]
+async fn a_limit_whose_waiting_trial_is_dropped_is_not_finished_untried() {
+    let mode = TestMode::NormalUse;
+    let plain = revision(mode, &[REAL_PPT]);
+    let mark = format!(r#""mark_done":[{{"knob":"{REAL_PPT}","final":900}}]"#);
+    let new = plain.replace(r#""mark_done":[]"#, &mark);
+    assert_ne!(new, plain);
+    let knobs = [REAL_PPT, REAL_TDC];
+    let kept = [(REAL_PPT, 900)];
+    let model = scripted(vec![new]);
+    let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+    scene.back();
+    let mut session = scene.env.session();
+    session.pending_reasons = vec![ConsultReason::ErrorEvent];
+    let mut trial = waiting_ppt_trial();
+    trial.changes = vec![change(REAL_PPT, 800), change(REAL_TDC, 900)];
+    trial.base = [(id(REAL_PPT), 900), (id(REAL_TDC), 1000)].into();
+    session.load_trial = Some(trial);
+    scene.save(&session);
+    scene.client.hide_knob(REAL_TDC);
+    let h = asked(&scene, 2).await;
+    h.close().await;
+    assert_eq!(scene.waiting(), None);
+    assert!(!is_done(&scene, REAL_PPT));
+    let told = refusals(&scene, REAL_PPT);
+    assert_eq!(told[0], (900, RejectReason::NeverTried), "{told:?}");
+}
+
+/// The trial of the kept value overheats each time, which is a verdict of the
+/// value but no measurement: another value is the way out.
+#[tokio::test]
+async fn a_kept_value_that_overheats_in_its_trial_is_given_up_for_another() {
+    let kept = [(REAL_PPT, 900)];
+    for mode in BOTH_MODES {
+        let goal = Goal::CoolPerformance;
+        let scene = scene_of(goal, mode, &kept, &LIMITS, follows_the_refusals).await;
+        let (trips, hwd) = (overheat(&scene), scene.hwd.hwd.clone());
+        scene.bench.on_fault(Box::new(move |_, run, cpu| {
+            let tried = || hwd.try_lock().is_ok_and(|c| c.status().candidate_active);
+            if run.load && cpu.value_of(REAL_PPT) == 900 && tried() {
+                trips();
+            }
+            None
+        }));
+        until_all_are_done(&scene, &format!("{mode:?}")).await;
+        let outcomes = scene.outcomes(REAL_PPT, 900);
+        assert!(outcomes.contains(&TrialOutcome::Thermal), "{outcomes:?}");
+        assert!(outcomes.len() <= 2, "{mode:?}: {outcomes:?}");
+    }
+}
+
+/// Where the computer cannot tell that the user is away, only the user can
+/// have the trial run that a limit needs. Until then nothing is repeated. (In
+/// idle-only mode the brain does not begin there.)
+#[tokio::test]
+async fn without_an_idle_gate_a_limit_is_finished_once_the_user_asks_for_the_test() {
+    let mode = TestMode::NormalUse;
+    let answers = vec![finish(REAL_PPT, 1000), propose(&[(REAL_PPT, 900)])];
+    let answers = [answers, vec![finish(REAL_PPT, 900)]].concat();
+    let model = scripted(answers);
+    let goal = Goal::CoolPerformance;
+    let mut scene = scene_of(goal, mode, &[], &[REAL_PPT], model).await;
+    scene.gate = false;
+    let mut h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    pass_time(&h, 24 * HOUR).await;
+    assert_eq!(scene.env.consults().len(), 2);
+    assert_eq!(scene.applies(), 0);
+    let status = until(&mut h, |s| s.limit_trial_wait.is_some()).await;
+    let note = status.limit_trial_wait.unwrap();
+    assert!(note.contains("only \"test now\""), "{note}");
+    h.send(Command::TestNow).await;
+    wait_for(|| is_done(&scene, REAL_PPT)).await;
+    h.close().await;
     assert!(scene.passed(REAL_PPT, 900));
 }
