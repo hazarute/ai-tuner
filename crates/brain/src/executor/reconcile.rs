@@ -163,14 +163,16 @@ impl Executor {
         let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
         let ended = match &deadly {
-            Some(mark) if !mark.retest => Some(Ended::Killed),
+            Some(mark) if mark.of_trial() => Some(Ended::Killed),
             _ => ended,
         };
         if reference {
             self.end_reference(killed || ended == Some(Ended::Killed));
         }
-        if let Some(mark) = deadly.filter(|mark| mark.retest) {
-            self.count_retest_death(&mark);
+        match deadly {
+            Some(mark) if mark.retest => self.count_retest_death(&mark),
+            Some(mark) if mark.baseline => self.count_baseline_death(),
+            _ => {}
         }
         // With no candidate on the hardware every attempt is over, and the
         // status was read before the events.

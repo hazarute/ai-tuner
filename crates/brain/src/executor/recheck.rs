@@ -16,6 +16,7 @@ use aituner_platform::KernelError;
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, KnobChange, KnobId, KnobState, PatternKind, Sampling, Stage};
 
+use super::deaths::LoadOf;
 use super::model::Blocked;
 use super::monitor::Look;
 use super::plan::IdleWait;
@@ -631,14 +632,14 @@ impl Executor {
         step: &Step,
         told: &[ConsultReason],
     ) -> Result<Result<f64, Sweep>, MachineCrashed> {
-        if !self.begin_load(&step.run, true) {
+        let Some(marked) = self.begin_load(&step.run, LoadOf::Retest) else {
             return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
-        }
+        };
         // The bench reads the log during the run, so after this.
         let began = self.clock.now_unix_ms();
         let result = self
             .inbox
-            .during_run(token, self.bench.run(&step.run, token.clone()))
+            .during_run(token, self.bench.run(marked, token.clone()))
             .await;
         let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);
         // Nothing is written: the daemon sees the crash at the next boot.
@@ -647,7 +648,7 @@ impl Executor {
         }
         // One that nothing cut may have ended the daemon.
         match &result {
-            Ok(seen) if seen.interrupted.is_none() => self.end_retest_load(),
+            Ok(seen) if seen.interrupted.is_none() => self.load_is_over(),
             _ => self.end_load(),
         }
         let seen = match result {

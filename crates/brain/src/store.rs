@@ -201,6 +201,10 @@ pub struct Session {
     /// come again at each of its starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told_reports: Vec<EventKind>,
+    /// How often a load of the baseline ended the program, the daemon or the
+    /// computer, since the user started or it was last measured.
+    #[serde(default)]
+    pub baseline_deaths: u32,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -372,6 +376,7 @@ impl Session {
             loading: None,
             load_deaths: Vec::new(),
             told_reports: Vec::new(),
+            baseline_deaths: 0,
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -602,6 +607,9 @@ pub struct LoadMark {
     /// Whether it tests what is kept, and is none of the pending trial.
     #[serde(default)]
     pub retest: bool,
+    /// Whether it measures the computer as it is, before there is a plan.
+    #[serde(default)]
+    pub baseline: bool,
     pub kind: PatternKind,
     pub cpu: Option<u32>,
     /// The boot it began in, where it can be told.
@@ -610,6 +618,13 @@ pub struct LoadMark {
     /// It is over, and only whether the daemon ended in it is yet to be asked.
     #[serde(default)]
     pub over: bool,
+}
+
+impl LoadMark {
+    /// Whether it is one of the pending trial.
+    pub(crate) fn of_trial(&self) -> bool {
+        !self.retest && !self.baseline
+    }
 }
 
 /// How often a try of `changes` ended with the program. Getting farther than
@@ -2067,6 +2082,7 @@ mod tests {
             slot_held: true,
             loading: Some(LoadMark {
                 retest: true,
+                baseline: false,
                 kind: PatternKind::CpuAllCoreHeavy,
                 cpu: None,
                 boot: Some("boot-1".into()),
@@ -2075,6 +2091,7 @@ mod tests {
             told_reports: vec![EventKind::RevertFailed {
                 message: "again".into(),
             }],
+            baseline_deaths: 3,
             load_deaths: vec![LoadDeaths {
                 changes: Vec::new(),
                 deaths: 3,
@@ -3549,6 +3566,7 @@ mod tests {
             "loading",
             "load_deaths",
             "told_reports",
+            "baseline_deaths",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3568,6 +3586,7 @@ mod tests {
         assert!(!old.slot_held);
         assert_eq!(old.loading, None);
         assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());
+        assert_eq!(old.baseline_deaths, 0);
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {

@@ -9,6 +9,7 @@ use aituner_ai::{
 };
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
 
+use super::deaths::LoadOf;
 use super::model::{Blocked, Hold};
 use super::speed::measured_factory;
 use super::{Executor, MachineCrashed, add_reason};
@@ -33,19 +34,24 @@ pub(super) enum IdleWait {
 
 impl Executor {
     /// Takes one step toward a plan: measures the baseline if there is none,
-    /// otherwise asks for the plan.
+    /// otherwise asks for the plan. A baseline whose loads keep ending the
+    /// program is done without.
     pub(super) async fn make_plan(
         &mut self,
         provider: Arc<dyn Provider>,
     ) -> Result<(), MachineCrashed> {
         match self.store.load_baseline() {
-            Ok(Some((at_factory, baseline))) => {
-                self.ask_plan(provider, at_factory, baseline).await;
+            Ok(None) if self.baseline_ends_program() => {
+                self.ask_plan(provider, None).await;
+                Ok(())
+            }
+            Ok(baseline) if baseline.is_some() => {
+                self.ask_plan(provider, baseline).await;
                 Ok(())
             }
             // Asked for on the next round, after looking at the daemon again:
             // measuring can take long.
-            Ok(None) => self.measure_baseline().await,
+            Ok(_) => self.measure_baseline().await,
             Err(e) => {
                 eprintln!("brain: {e}");
                 self.wait(self.bench_blocked()).await;
@@ -124,7 +130,7 @@ impl Executor {
             None
         };
         let at_factory = match self.hwd.knobs().await {
-            Ok(knobs) => knobs.iter().all(|k| k.lkg == k.factory),
+            Ok(knobs) => all_at_factory(&knobs),
             Err(e) => {
                 self.wait(self.hwd_blocked(&e)).await;
                 return Ok(());
@@ -160,13 +166,17 @@ impl Executor {
                 metrics: Vec::new(),
                 load,
             };
+            let Some(marked) = self.begin_load(&run, LoadOf::Baseline) else {
+                self.wait(self.bench_blocked()).await;
+                return Ok(());
+            };
             let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
             let timed = meter.during(
                 clock.as_ref(),
                 run.load,
                 run.duration,
                 &[],
-                self.bench.run(&run, token.clone()),
+                self.bench.run(marked, token.clone()),
             );
             let (result, spent) = self.inbox.during_run(&token, timed).await;
             let result = result.map(|mut seen| {
@@ -177,11 +187,30 @@ impl Executor {
             if interrupted == Some(Interrupt::Crashed) {
                 return Err(MachineCrashed);
             }
+            // One that nothing cut may have ended the daemon.
+            if interrupted.is_none() {
+                self.load_is_over();
+            } else {
+                self.end_load();
+            }
             if self.inbox.stop_requested() {
                 return Ok(());
             }
             match (result, interrupted) {
-                (Ok(seen), None) => windows.push(seen.window),
+                (Ok(seen), None) => {
+                    if self.real_hardware && load {
+                        match self.hwd.status().await {
+                            Ok(status) if !self.daemon_was_killed(&status) => self.end_load(),
+                            // The reconciliation counts it.
+                            Ok(_) => return Ok(()),
+                            Err(e) => {
+                                self.wait(self.hwd_blocked(&e)).await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    windows.push(seen.window);
+                }
                 (Ok(_), Some(Interrupt::UserReturned)) => {
                     drop(hold);
                     // Also keeps a broken activity source from spinning.
@@ -201,15 +230,18 @@ impl Executor {
         if let Err(e) = self.store.save_baseline(at_factory, &windows, now) {
             eprintln!("brain: cannot save the baseline: {e}");
             self.wait(self.bench_blocked()).await;
+        } else if let Some(session) = &mut self.session {
+            session.baseline_deaths = 0;
         }
         Ok(())
     }
 
+    /// Asks for a plan, with the `baseline` and whether it was taken at
+    /// factory values, or without one.
     async fn ask_plan(
         &mut self,
         provider: Arc<dyn Provider>,
-        baseline_at_factory: bool,
-        baseline: Vec<WindowSummary>,
+        baseline: Option<(bool, Vec<WindowSummary>)>,
     ) {
         let knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
@@ -230,6 +262,9 @@ impl Executor {
         };
         let (goal, test_mode) = (session.goal, session.test_mode);
         let layout_cores = self.layout_cores();
+        let baseline_ends_program = baseline.is_none();
+        let (baseline_at_factory, baseline) =
+            baseline.unwrap_or_else(|| (all_at_factory(&knobs), Vec::new()));
         let context = PlanContext {
             goal,
             test_mode,
@@ -238,6 +273,7 @@ impl Executor {
             knobs: knobs.clone(),
             baseline: baseline.iter().map(WindowBrief::from).collect(),
             baseline_at_factory,
+            baseline_ends_program,
             history,
             reasons: session.pending_reasons.clone(),
             events: session.pending_events.clone(),
@@ -294,6 +330,11 @@ impl Executor {
         session.pending_events.clear();
         add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
     }
+}
+
+/// Whether nothing is kept off its factory value.
+fn all_at_factory(knobs: &[KnobState]) -> bool {
+    knobs.iter().all(|k| k.lkg == k.factory)
 }
 
 /// The plan in `answer`, if it fits the user's choice and the knobs.

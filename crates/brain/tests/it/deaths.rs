@@ -6,12 +6,13 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_ai::{ConsultReason, NotRunReason, Purpose, TrialOutcome};
 use aituner_brain::{BenchRun, Clock, Command, Interrupt};
 use aituner_platform::Activity;
-use aituner_schema::{Event, EventKind, RevertReason, TestMode};
+use aituner_schema::{Event, EventKind, Goal, RevertReason, TestMode};
 
 use crate::chains::{hours, monitoring, waiting_beside_a_core};
+use crate::executor::good_model;
 use crate::killed::{
     core_trial, due, killed, retest_loads, starts_again, starts_with, tried, with_daemon,
 };
@@ -795,14 +796,51 @@ async fn values_that_ended_the_program_are_not_tried_again_when_proposed_anew() 
     assert!(scene.env.session().load_deaths.is_empty());
 }
 
+/// Whatever a load is for, it is on record before it begins.
+#[tokio::test]
+async fn every_load_is_noted_before_it_begins() {
+    let reference = waiting_beside_a_core(Vec::new()).await;
+    let mut session = reference.env.session();
+    session.speed.reference = None;
+    reference.save(&session);
+    for (name, scene) in [
+        ("a baseline", no_baseline().await.0),
+        ("a re-test", due_retest().await),
+        ("a limit trial", due_limit_trial().await),
+        ("a reference", reference),
+        ("a core trial", core_trial(TestMode::IdleOnly).await),
+        ("an idle test", core_trial(TestMode::NormalUse).await),
+    ] {
+        let scene = with_daemon(scene, true).await;
+        let (store, loads) = (scene.env.store(), Arc::new(Mutex::new(0)));
+        let count = loads.clone();
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            if run.load {
+                *count.lock().unwrap() += 1;
+                let session = store.load_session().unwrap().unwrap();
+                let mark = session.loading.expect("a mark");
+                assert_eq!((mark.kind, mark.cpu), (run.kind, run.cpu));
+                assert_eq!(mark.retest, name == "a re-test");
+                assert_eq!(mark.baseline, name == "a baseline");
+                assert!(!mark.over);
+            }
+            None
+        }));
+        scene.away();
+        hours(&scene, 3).await;
+        assert!(*loads.lock().unwrap() >= 1, "{name}");
+        assert_eq!(scene.env.session().loading, None, "{name}");
+    }
+}
+
 /// Nothing would tell that the program ended in a load that is not on record.
 #[tokio::test]
 async fn no_load_begins_that_could_not_be_noted_first() {
-    for retest in [true, false] {
-        let scene = match retest {
-            true => due_retest().await,
-            false => due_limit_trial().await,
-        };
+    for (name, scene) in [
+        ("a baseline", no_baseline().await.0),
+        ("a re-test", due_retest().await),
+        ("a limit trial", due_limit_trial().await),
+    ] {
         rusqlite::Connection::open(&scene.env.db)
             .unwrap()
             .execute_batch(
@@ -813,6 +851,156 @@ async fn no_load_begins_that_could_not_be_noted_first() {
             .unwrap();
         scene.away();
         hours(&scene, 3).await;
-        assert!(scene.bench.runs().iter().all(|run| !run.load), "{retest}");
+        assert!(scene.bench.runs().iter().all(|run| !run.load), "{name}");
     }
+}
+
+/// What the model was asked with for a plan, as it was sent.
+type PlanRequests = Arc<Mutex<Vec<String>>>;
+
+/// Tuning that has just begun: neither a measurement of the computer as it is
+/// nor a plan.
+async fn no_baseline() -> (Scene, PlanRequests) {
+    let asked = PlanRequests::default();
+    let seen = asked.clone();
+    let env = RealEnv::new(EN, move |request| {
+        if request.purpose == Purpose::Plan {
+            let mut seen = seen.lock().unwrap();
+            seen.push(request.messages[1].content.clone());
+        }
+        good_model(request)
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
+    rusqlite::Connection::open(&scene.env.db)
+        .unwrap()
+        .execute_batch("DELETE FROM baseline;")
+        .unwrap();
+    let mut session = scene.env.session();
+    session.plan = None;
+    scene.save(&session);
+    (with_daemon(scene, true).await, asked)
+}
+
+fn has_baseline(scene: &Scene) -> bool {
+    scene.env.store().load_baseline().unwrap().is_some()
+}
+
+fn baseline_loads(scene: &Scene) -> usize {
+    let runs = scene.bench.runs();
+    let its = runs.iter().filter(|r| r.load && r.phase_id == "baseline");
+    its.count()
+}
+
+/// The measurement of the computer as it is ends the program in the same load
+/// of each life. After three times the plan is made without it, and the model
+/// is told why.
+#[tokio::test]
+async fn a_baseline_that_ends_the_program_each_time_is_left_out_of_the_plan() {
+    for ends in [Ends::Brain, Ends::Both] {
+        for deadly in [1, 2, 3] {
+            let case = format!("{ends:?}, load {deadly}");
+            let (mut scene, asked) = no_baseline().await;
+            let mut deaths = 0;
+            for _ in 0..12 {
+                let mut loads = 0;
+                let kills = move |run: &BenchRun| {
+                    loads += usize::from(run.phase_id == "baseline");
+                    run.phase_id == "baseline" && loads == deadly
+                };
+                let ended;
+                (scene, ended) = life(scene, ends, kills).await;
+                deaths += usize::from(ended);
+            }
+            assert_eq!(deaths, 3, "{case}");
+            assert_eq!(baseline_loads(&scene), 3 * deadly, "{case}");
+            assert!(!has_baseline(&scene), "{case}");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 1, "{case}");
+            assert!(asked[0].contains("baseline_ends_program"), "{case}");
+        }
+    }
+}
+
+/// So is one that ends the daemon alone, whatever the run says then.
+#[tokio::test]
+async fn a_baseline_that_ends_only_the_daemon_is_left_out_of_the_plan() {
+    for fails in [false, true] {
+        let (scene, asked) = no_baseline().await;
+        let client = scene.client.clone();
+        let mut starts = 0;
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            if run.phase_id != "baseline" {
+                return None;
+            }
+            starts += 1;
+            client.pretend_restarted(&format!("start-{starts}"));
+            fails.then(|| RunFault::Error("no daemon".into()))
+        }));
+        scene.away();
+        hours(&scene, 12).await;
+        assert_eq!(baseline_loads(&scene), 3, "{fails}");
+        assert!(!has_baseline(&scene), "{fails}");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "{fails}");
+        assert!(asked[0].contains("baseline_ends_program"), "{fails}");
+    }
+}
+
+/// No value is on that a crash of the computer could be blamed on, so nothing
+/// else would ever end the measurement.
+#[tokio::test]
+async fn a_baseline_that_crashes_the_computer_is_left_out_of_the_plan() {
+    let (mut scene, asked) = no_baseline().await;
+    let mut deaths = 0;
+    for boot in 1..=8 {
+        let ended;
+        let kills = |run: &BenchRun| run.phase_id == "baseline";
+        (scene, ended) = life(scene, Ends::Brain, kills).await;
+        deaths += usize::from(ended);
+        scene = starts_again(scene, &format!("boot-{boot}"), true).await;
+    }
+    assert_eq!(deaths, 3);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+/// The user's return and an orderly end are no such end, however often they
+/// come, and a Start that needs another plan measures what was left out.
+#[tokio::test]
+async fn a_baseline_that_is_only_cut_is_still_made() {
+    let (mut scene, asked) = no_baseline().await;
+    for _ in 0..5 {
+        scene.back();
+        let h = scene.spawn();
+        let user = scene.user.clone();
+        scene.bench.on_fault(Box::new(move |_, _, _| {
+            user.set(Activity::Active);
+            Some(RunFault::Cut(Interrupt::UserReturned))
+        }));
+        scene.away();
+        let before = baseline_loads(&scene);
+        wait_for(|| baseline_loads(&scene) > before).await;
+        h.close().await;
+    }
+    assert!(!has_baseline(&scene));
+    scene.bench.on_fault(Box::new(|_, _, _| None));
+    scene.away();
+    hours(&scene, 1).await;
+    assert!(has_baseline(&scene));
+    assert!(!asked.lock().unwrap()[0].contains("baseline_ends_program"));
+
+    let asked;
+    (scene, asked) = no_baseline().await;
+    let deaths;
+    (scene, deaths) = lives(scene, Ends::Both, 5).await;
+    assert_eq!((deaths, asked.lock().unwrap().len()), (3, 1));
+    scene.away();
+    let h = scene.spawn();
+    let (goal, test_mode) = (Goal::CoolQuiet, TestMode::IdleOnly);
+    h.send(Command::Start { goal, test_mode }).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert!(has_baseline(&scene));
+    let asked = asked.lock().unwrap();
+    assert!(!asked.last().unwrap().contains("baseline_ends_program"));
 }

@@ -48,6 +48,7 @@ use crate::store::{
     HistoryStore, MonthCost, OwedStepBack, PendingTrial, ReferenceRun, Session, SpeedReference,
     SpeedStop, StepBackTarget,
 };
+use deaths::Bench;
 use inbox::Inbox;
 use model::{Blocked, Hold};
 use reconcile::Reconciled;
@@ -170,7 +171,7 @@ struct MachineCrashed;
 pub struct Executor {
     hwd: Arc<dyn HwdClient>,
     providers: ProviderSource,
-    bench: Box<dyn TestBench>,
+    bench: Bench,
     store: HistoryStore,
     clock: Arc<dyn Clock>,
     gate: Option<Arc<IdleGate>>,
@@ -305,7 +306,7 @@ impl Executor {
         let mut executor = Executor {
             hwd,
             providers,
-            bench,
+            bench: Bench::new(bench),
             store,
             clock,
             gate: gate.map(Arc::new),

@@ -18,6 +18,7 @@ use aituner_schema::{
 use tokio::time::MissedTickBehavior;
 
 use super::consult::count_rejected;
+use super::deaths::LoadOf;
 use super::model::{Blocked, Hold};
 use super::plan::IdleWait;
 use super::progress::{Needs, knob_values};
@@ -1116,15 +1117,15 @@ impl Executor {
         co_cores: &[u32],
         waiting_for_use: bool,
     ) -> Result<Observation, BenchError> {
-        if !self.begin_load(run, false) {
+        let Some(marked) = self.begin_load(run, LoadOf::Trial) else {
             return Err(BenchError::Task("the session cannot be saved".into()));
-        }
+        };
         let watched = {
             let watcher = watch_revert(self.hwd.clone(), run.sampling, token.clone());
             let bench = &mut self.bench;
             let cancel = token.clone();
             async move {
-                let mut running = bench.run(run, cancel);
+                let mut running = std::pin::pin!(bench.run(marked, cancel));
                 tokio::select! {
                     done = &mut running => done,
                     () = watcher => running.await,

@@ -142,6 +142,7 @@ async fn plan_for_cool_performance(
         knobs,
         baseline: Vec::new(),
         baseline_at_factory: true,
+        baseline_ends_program: false,
         history: Vec::new(),
         reasons: Vec::new(),
         events: Vec::new(),

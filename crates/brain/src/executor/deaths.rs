@@ -4,10 +4,11 @@
 //! and after a few the load is not started again by itself.
 
 use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_platform::KernelError;
 use aituner_schema::{KnobChange, Status};
 
 use super::{Executor, add_reason};
-use crate::bench::BenchRun;
+use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
 use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Session};
 
 /// Whether `a` and `b` are the same values, in whatever order.
@@ -35,17 +36,62 @@ pub(super) enum Ended {
     Orderly,
 }
 
+/// What a load tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadOf {
+    /// The pending trial, or the reference it is compared with.
+    Trial,
+    /// The values that are kept.
+    Retest,
+    /// The computer as it is, before there is a plan.
+    Baseline,
+}
+
+/// A run that may be made, once. Only [`Executor::begin_load`] gives one, so
+/// that no load begins which is not on record.
+pub(super) struct Marked(BenchRun);
+
+/// The bench, which runs nothing but what is [`Marked`].
+pub(super) struct Bench(Box<dyn TestBench>);
+
+impl Bench {
+    pub(super) fn new(bench: Box<dyn TestBench>) -> Self {
+        Self(bench)
+    }
+
+    pub(super) async fn run(
+        &mut self,
+        run: Marked,
+        cancel: CancelToken,
+    ) -> Result<Observation, BenchError> {
+        self.0.run(&run.0, cancel).await
+    }
+
+    pub(super) async fn errors_since(
+        &mut self,
+        since_unix_ms: u64,
+    ) -> Result<Vec<KernelError>, BenchError> {
+        self.0.errors_since(since_unix_ms).await
+    }
+
+    pub(super) fn boot_id(&self) -> Option<String> {
+        self.0.boot_id()
+    }
+}
+
 impl Executor {
-    /// Stores that `run` begins. `false` if it cannot be stored: the load is
+    /// Stores that `run` begins. `None` if it cannot be stored: the load is
     /// not made then, as nothing would tell that the program ended in it.
-    pub(super) fn begin_load(&mut self, run: &BenchRun, retest: bool) -> bool {
+    pub(super) fn begin_load(&mut self, run: &BenchRun, of: LoadOf) -> Option<Marked> {
+        let marked = Marked(run.clone());
         if !self.real_hardware || !run.load {
-            return true;
+            return Some(marked);
         }
         let boot = self.bench.boot_id();
         if let Some(session) = &mut self.session {
             session.loading = Some(LoadMark {
-                retest,
+                retest: of == LoadOf::Retest,
+                baseline: of == LoadOf::Baseline,
                 kind: run.kind,
                 cpu: run.cpu,
                 boot,
@@ -56,7 +102,7 @@ impl Executor {
         if !saved && let Some(session) = &mut self.session {
             session.loading = None;
         }
-        saved
+        saved.then_some(marked)
     }
 
     /// The run is over and the program is there to see it, whatever cut it.
@@ -68,12 +114,13 @@ impl Executor {
         }
     }
 
-    /// The run of the re-test is over: whether the daemon ended in it is told
-    /// by its next answer, or by the next reconciliation.
-    pub(super) fn end_retest_load(&mut self) {
+    /// The run is over: whether the daemon ended in it is told by its next
+    /// answer, or by the next reconciliation.
+    pub(super) fn load_is_over(&mut self) {
         let mark = self.session.as_mut().and_then(|s| s.loading.as_mut());
         if let Some(mark) = mark {
             mark.over = true;
+            self.save();
         }
     }
 
@@ -91,12 +138,31 @@ impl Executor {
 
     /// Takes the mark of a load that the program or the daemon ended in, if
     /// there is one. It is none where the computer `crashed`, or was started
-    /// again since: what that means is told by the daemon.
+    /// again since: what that means is told by the daemon. Only the baseline
+    /// tests no value that a crash could be blamed on, and counts it too.
     pub(super) fn take_deadly_load(&mut self, crashed: bool, killed: bool) -> Option<LoadMark> {
         let mark = self.session.as_mut()?.loading.take()?;
         let boot = self.bench.boot_id();
         let other_boot = mark.boot.is_some() && boot.is_some() && mark.boot != boot;
-        (self.real_hardware && !crashed && !other_boot && (killed || !mark.over)).then_some(mark)
+        let its = mark.baseline || (!crashed && !other_boot);
+        (self.real_hardware && its && (killed || !mark.over)).then_some(mark)
+    }
+
+    /// The program, the daemon or the computer ended in a load of the baseline.
+    pub(super) fn count_baseline_death(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.baseline_deaths = session.baseline_deaths.saturating_add(1);
+        }
+        if self.baseline_ends_program() {
+            eprintln!("brain: planning without a baseline, which ended the program each time");
+        }
+    }
+
+    /// Whether the baseline is not measured again by itself, because its loads
+    /// ended the program a few times.
+    pub(super) fn baseline_ends_program(&self) -> bool {
+        let deaths = self.session.as_ref().map_or(0, |s| s.baseline_deaths);
+        self.real_hardware && deaths >= MAX_LOAD_DEATHS
     }
 
     /// What is counted of the tries of `changes`.

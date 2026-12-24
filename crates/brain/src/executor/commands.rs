@@ -113,6 +113,7 @@ impl Executor {
         session.co_recheck_hold = RetestHold::default();
         session.loading = None;
         session.load_deaths.clear();
+        session.baseline_deaths = 0;
         session.told_reports.clear();
         session.limit_break_asks = 0;
         session.returns_asked = false;

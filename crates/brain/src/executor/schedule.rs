@@ -5,6 +5,7 @@ use std::time::Duration;
 use aituner_ai::{CONSULT_MINUTES, ConsultReason, EventBrief};
 use aituner_schema::{PatternKind, RevertReason, Stage, TestMode};
 
+use super::deaths::LoadOf;
 use super::usage::{Counted, idle_or_never};
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{CancelToken, Interrupt};
@@ -217,6 +218,9 @@ impl Executor {
             let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
             let before = meter.counted();
             let token = CancelToken::new();
+            let Some(marked) = self.begin_load(&run, LoadOf::Trial) else {
+                return Ok(());
+            };
             let wake = self.wake_for_use();
             let idle_gate = self.idle_wake_gate();
             // The use is counted for as long as the run takes; when the wait
@@ -246,7 +250,8 @@ impl Executor {
                         }
                         woke
                     };
-                    let (seen, woke) = tokio::join!(self.bench.run(&run, token.clone()), sampling);
+                    let (seen, woke) =
+                        tokio::join!(self.bench.run(marked, token.clone()), sampling);
                     (seen, woke)
                 })
                 .await;

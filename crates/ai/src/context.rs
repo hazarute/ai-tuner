@@ -410,6 +410,9 @@ pub struct PlanContext {
     pub knobs: Vec<KnobState>,
     pub baseline: Vec<WindowBrief>,
     pub baseline_at_factory: bool,
+    /// The baseline is missing because its load kept ending the program.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_ends_program: bool,
     pub history: Vec<TrialRecord>,
     pub reasons: Vec<ConsultReason>,
     pub events: Vec<EventBrief>,
