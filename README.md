@@ -4,7 +4,7 @@ English | [Türkçe](README.tr.md)
 
 LLM-guided, self-learning CPU and GPU undervolt and clock tuner for Linux.
 
-AI Tuner aims to find stable undervolt and clock settings for your CPU and GPU without manual trial and error. It is designed so that you pick a goal and a language model you choose decides which setting to try next, how far to move it and when to stop. A separate privileged service will apply each change in small, bounded steps away from stability (a move toward stability is not capped), check every value against fixed safety limits, and fall back to the last known good settings when stability is in doubt.
+AI Tuner aims to find stable undervolt and clock settings for your CPU and GPU without manual trial and error. It is designed so that you pick a goal and a language model you choose decides which setting to try next, how far to move it and when to stop. A separate privileged service will apply each change in small, bounded steps away from stability (a move toward stability is not capped, and neither is giving a lowered power, current, temperature or boost limit back up to its factory value), check every value against fixed safety limits, and fall back to the last known good settings when stability is in doubt.
 
 ## Project status
 
@@ -34,7 +34,7 @@ On Linux the Ryzen settings are not stored in firmware; they reset when the comp
 Safety layers. They are implemented in the hardware service and tested against the simulator and fake hardware trees; no end-to-end tuning run on real hardware with a normal build has been performed yet:
 
 - Hard limits enforced by the hardware service that the language model cannot override.
-- A cap on how much any setting may change in a single step away from stability (a move toward stability is not capped).
+- A cap on how much any setting may change in a single step away from stability (a move toward stability is not capped, and neither is giving a lowered power, current, temperature or boost limit back up to its factory value).
 - Every write verified by reading the value back.
 - A temperature guard that reverts a setting under test when a threshold is exceeded.
 - Crash detection at boot: a setting that was under test during a crash is marked as failed and the last known good settings are restored.
@@ -45,6 +45,7 @@ Safety layers. They are implemented in the hardware service and tested against t
 - [Background](#background)
 - [Features](#features)
 - [How it works](#how-it-works)
+- [How limits are tried](#how-limits-are-tried)
 - [Supported hardware](#supported-hardware)
 - [Install](#install)
 - [Usage](#usage)
@@ -63,7 +64,7 @@ AI Tuner is designed to hand this trial-and-error loop to a language model while
 
 - **Three goals:** *Cool and quiet*, *Cool but performant*, *Push the limits*. — The brain accepts them and runs against the simulator; real-hardware modules exist for Ryzen and Nuvoton fans, with no end-to-end real-hardware run yet
 - **Every official adjustment:** the AI is meant to work with every adjustment the manufacturer officially allows: power limits, clock limits, voltage/frequency curve offsets and fan control. Power, current and temperature limits never go above factory in any goal. Boost may go above factory only under *Push the limits*, one step at a time. Fans may run faster than factory in every goal, and Curve Optimizer may be raised slightly for stability. — Implemented in `aituner-hwd` and supported Ryzen/fan modules (see [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md)); NVIDIA and unmeasured Ryzen write paths remain closed or planned
-- **Two test schedules:** during normal use, or only while the computer is idle. — The brain supports both against the simulator; real-hardware modules exist, with no end-to-end real-hardware run yet
+- **Two test schedules:** during normal use, or only while the computer is idle. On real hardware, trials of lower limits wait until you are away in both ([how limits are tried](#how-limits-are-tried)). — The brain supports both against the simulator; real-hardware modules exist, with no end-to-end real-hardware run yet
 - **LLM-driven decisions:** the model writes and updates its own monitoring plan in a fixed JSON format; every number it produces is checked before reaching hardware. — Works in the brain against the simulator; tried with OpenRouter against the simulator
 - **Bring your own model:** connect through OpenRouter or Groq with your own API key. — The brain side works against the simulator and has been tried with OpenRouter; automated HTTP tests use only a local mock server and never call a real provider
 - **Stability in every goal:** the target is always a setting that does not crash; each limit found is backed off by a margin. — Implemented in `aituner-hwd` (failure margin) and the brain; not tried end to end on real hardware
@@ -79,6 +80,17 @@ AI Tuner is planned as three processes:
 - **Hardware service** (`aituner-hwd`): a root system service with no network access that reads and writes hardware settings on supported hardware (`hardware = "auto"`), runs against the built-in simulator in `[hardware.sim]`, and enforces all safety limits; not yet packaged as a service.
 - **Brain** (`aituner-brain`): a user service that collects measurements, runs stress tests and talks to the language model. It exists and runs against the simulator; it is not installed as a service.
 - **Panel** (`aituner-panel`): a desktop app with a tray icon for choosing goals, following progress and returning to factory settings.
+
+## How limits are tried
+
+Lower power, current and temperature limits (and a lower boost limit) trade speed for a cooler, quieter computer. On real hardware they are tried like this; the simulator tries them like any other setting.
+
+- **The trial waits until you are away.** A new value goes on the processor only while you are not using the computer, or when you ask for the test with `aituner-brainctl test-now`. This holds in both test schedules. If you come back, the value is taken off; the test runs that were already finished still count as long as nothing else has changed, and the rest waits for your next absence.
+- **The speed is measured.** The program runs its own test loads at factory settings and again with the new value, and compares the two.
+- **The language model says how much slowdown is acceptable.** Only with *Cool and quiet* may it accept more than 3 percent; with the other goals the limit is always 3 percent (a fixed estimate, not yet measured on real hardware). A value that costs more is taken back, and the model is told the figures.
+- **A low limit stays when you change the goal.** It goes up again only after a trial of a higher value has passed, and that trial also waits until you are away (or `test-now`). This is because a value is kept only after it has run under the program's load, and more power also means more heat and current for a kept undervolt. `aituner-hwctl factory-reset` puts everything back at once.
+
+Measured on one Ryzen 7 9700X: a lowered power limit was held under load, and it was on the processor again after one sleep. Not measured: current and temperature limits under load, what a raised boost limit gains, and other processors or PM table versions. The figures are in [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md). No end-to-end tuning run has been done on real hardware yet.
 
 ## Supported hardware
 
@@ -152,7 +164,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 The exit code is 1 if a result was wrong or the load could not be pinned to the chosen CPUs, and 2 for a usage error such as a missing option or a CPU that does not exist. `--seconds` accepts 1 to 86400.
 
-The simulator example (`examples/hwd-sim.toml`) only writes tuning settings to the simulator. On supported systems, `hardware = "auto"` targets real hardware and requires root privileges plus explicit user risk consent via `aituner-hwctl accept-risk` (not packaged yet; no end-to-end tuning run has been done on real hardware with a normal build — see [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md)). With `platform = "auto"`, the other changes `aituner-hwd` makes to the real system are the temporary sleep lock it holds while running and, if you turned the optional watchdog switch on, arming the watchdog (when you flip the switch and again at every service start). Turning the switch off sets systemd's runtime watchdog to 0, which also stops a runtime watchdog you configured in systemd yourself; if the watchdog is running with "no way out" set, nothing is changed and a reboot is needed instead. With `platform = "auto"` the brain also asks the system not to sleep during `idle-only` tests, during automatic idle tests of deferred trials in `normal-use`, and during a test you ask for with `aituner-brainctl test-now`, `aituner-brainctl set-key` writes to the real keyring (and may show an unlock or create prompt), and the brain's tests run real CPU load; none of these write tuning settings.
+The simulator example (`examples/hwd-sim.toml`) only writes tuning settings to the simulator. On supported systems, `hardware = "auto"` targets real hardware and requires root privileges plus explicit user risk consent via `aituner-hwctl accept-risk` (not packaged yet; no end-to-end tuning run has been done on real hardware with a normal build — see [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md)). With `platform = "auto"`, the other changes `aituner-hwd` makes to the real system are the temporary sleep lock it holds while running and, if you turned the optional watchdog switch on, arming the watchdog (when you flip the switch and again at every service start). Turning the switch off sets systemd's runtime watchdog to 0, which also stops a runtime watchdog you configured in systemd yourself; if the watchdog is running with "no way out" set, nothing is changed and a reboot is needed instead. With `platform = "auto"` the brain also asks the system not to sleep during `idle-only` tests, during the tests that `normal-use` runs only while you are away (limit trials, re-tests of kept Curve Optimizer values and automatic idle tests of deferred trials), and during a test you ask for with `aituner-brainctl test-now`, `aituner-brainctl set-key` writes to the real keyring (and may show an unlock or create prompt), and the brain's tests run real CPU load; none of these write tuning settings.
 
 ## Roadmap
 

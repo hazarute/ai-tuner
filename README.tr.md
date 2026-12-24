@@ -4,7 +4,7 @@
 
 Linux için dil modeli yönetimli, kendi kendine öğrenen işlemci ve ekran kartı undervolt ve hız ayarlayıcısı.
 
-AI Tuner, işlemciniz ve ekran kartınız için kararlı undervolt ve hız ayarlarını elle deneme-yanılma yapmadan bulmayı amaçlar. Siz bir hedef seçeceksiniz, seçtiğiniz dil modeli de sıradaki ayarın hangisi olacağına, ne kadar değişeceğine ve ne zaman durulacağına karar verecek; sistem bu şekilde tasarlanıyor. Ayrı ve yetkili bir servisin her değişikliği kararlılıktan uzaklaşan yönde küçük ve sınırlı adımlarla uygulaması (kararlılığa doğru bir hareket sınırlanmaz), her değeri sabit güvenlik sınırlarına karşı denetlemesi ve kararlılıktan şüphe edildiğinde bilinen son güvenli ayarlara dönmesi planlanıyor.
+AI Tuner, işlemciniz ve ekran kartınız için kararlı undervolt ve hız ayarlarını elle deneme-yanılma yapmadan bulmayı amaçlar. Siz bir hedef seçeceksiniz, seçtiğiniz dil modeli de sıradaki ayarın hangisi olacağına, ne kadar değişeceğine ve ne zaman durulacağına karar verecek; sistem bu şekilde tasarlanıyor. Ayrı ve yetkili bir servisin her değişikliği kararlılıktan uzaklaşan yönde küçük ve sınırlı adımlarla uygulaması (kararlılığa doğru bir hareket sınırlanmaz; düşürülmüş bir güç, akım, sıcaklık ya da boost sınırını fabrika değerine kadar geri vermek de sınırlanmaz), her değeri sabit güvenlik sınırlarına karşı denetlemesi ve kararlılıktan şüphe edildiğinde bilinen son güvenli ayarlara dönmesi planlanıyor.
 
 ## Proje durumu
 
@@ -34,7 +34,7 @@ Linux'ta Ryzen ayarları donanım yazılımına (firmware) kaydedilmez; bilgisay
 Güvenlik katmanları. Donanım servisinde uygulandılar ve benzetim ile sahte donanım ağaçları üzerinde test edildiler; henüz gerçek donanımda normal derlemeyle uçtan uca bir ayar denemesi yapılmadı:
 
 - Donanım servisinin uyguladığı, dil modelinin aşamayacağı kesin sınırlar.
-- Bir ayarın kararlılıktan uzaklaşan yönde tek adımda ne kadar değişebileceğine üst sınır (kararlılığa doğru hareket sınırlanmaz).
+- Bir ayarın kararlılıktan uzaklaşan yönde tek adımda ne kadar değişebileceğine üst sınır (kararlılığa doğru hareket sınırlanmaz; düşürülmüş bir güç, akım, sıcaklık ya da boost sınırını fabrika değerine kadar geri vermek de sınırlanmaz).
 - Her yazılan değerin geri okunarak doğrulanması.
 - Bir eşik aşıldığında test edilen ayarı geri alan sıcaklık bekçisi.
 - Açılışta çökme algılama: çökme sırasında test edilmekte olan ayar başarısız sayılır ve bilinen son güvenli ayarlar geri yüklenir.
@@ -45,6 +45,7 @@ Güvenlik katmanları. Donanım servisinde uygulandılar ve benzetim ile sahte d
 - [Arka plan](#arka-plan)
 - [Özellikler](#özellikler)
 - [Nasıl çalışır](#nasıl-çalışır)
+- [Sınırlar nasıl denenir](#sınırlar-nasıl-denenir)
 - [Desteklenen donanım](#desteklenen-donanım)
 - [Kurulum](#kurulum)
 - [Kullanım](#kullanım)
@@ -63,7 +64,7 @@ AI Tuner, bu deneme-yanılma döngüsünü bir dil modeline devretmek, donanım 
 
 - **Üç hedef:** *Serin ve sessiz*, *Serin ama performanslı*, *Sınırları zorla*. — Beyin bunları kabul eder ve benzetimle çalışır; Ryzen ve Nuvoton fanları için gerçek donanım modülleri vardır, ancak henüz gerçek donanımda uçtan uca deneme yapılmadı
 - **Resmî olarak izin verilen her ayar:** yapay zekânın, üreticinin resmî olarak izin verdiği her ayarla çalışması amaçlanır: güç sınırları, hız sınırları, voltaj/frekans eğrisi kaydırmaları ve fan denetimi. Güç, akım ve sıcaklık sınırları hiçbir hedefte fabrikanın üstüne çıkmaz. Boost yalnızca *Sınırları zorla* altında, adım adım fabrikanın üstüne çıkabilir. Fanlar her hedefte fabrikadan hızlı çalışabilir, Curve Optimizer kararlılık için biraz yükseltilebilir. — `aituner-hwd` ve desteklenen Ryzen/fan modüllerinde uygulandı (bkz. [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md)); NVIDIA ve ölçülmemiş Ryzen yazma yolları kapalı ya da planlandı
-- **İki test zamanı:** normal kullanım sırasında ya da yalnızca bilgisayar boştayken. — Beyin ikisini de benzetimle destekler; gerçek donanım modülleri vardır, ancak henüz gerçek donanımda uçtan uca deneme yapılmadı
+- **İki test zamanı:** normal kullanım sırasında ya da yalnızca bilgisayar boştayken. Gerçek donanımda düşük sınır denemeleri ikisinde de siz uzaklaşana kadar bekler ([sınırlar nasıl denenir](#sınırlar-nasıl-denenir)). — Beyin ikisini de benzetimle destekler; gerçek donanım modülleri vardır, ancak henüz gerçek donanımda uçtan uca deneme yapılmadı
 - **Dil modelinin verdiği kararlar:** model kendi takip planını sabit bir JSON biçiminde yazar ve günceller; ürettiği her sayı donanıma ulaşmadan önce denetlenir. — Beyinde benzetimle çalışıyor; OpenRouter ile benzetim üzerinde denendi
 - **Kendi modelinizi kullanın:** kendi API anahtarınızla OpenRouter ya da Groq üzerinden bağlanın. — Beyin tarafı benzetimle çalışıyor ve OpenRouter ile denendi; otomatik HTTP testleri yalnızca yerel bir sahte sunucu kullanır ve gerçek bir sağlayıcıyı çağırmaz
 - **Her hedefte kararlılık:** amaç her zaman çökmeyen bir ayardır; bulunan her sınırdan bir pay bırakılarak geri çekilinir. — `aituner-hwd` (başarısızlık payı) ve beyinde uygulandı; gerçek donanımda uçtan uca denenmedi
@@ -79,6 +80,17 @@ AI Tuner'ın üç süreçten oluşması planlanıyor:
 - **Donanım servisi** (`aituner-hwd`): ağ erişimi olmayan, root yetkisiyle çalışan bir sistem servisi; desteklenen donanımda (`hardware = "auto"`) ya da `[hardware.sim]` ile yerleşik benzetim üzerinde ayarları okuyup yazar ve bütün güvenlik sınırlarını uygular; henüz servis olarak paketlenmedi.
 - **Beyin** (`aituner-brain`): ölçümleri toplayan, yük testlerini çalıştıran ve dil modeliyle konuşan bir kullanıcı servisi. Var ve benzetimle çalışıyor; servis olarak kurulmuyor.
 - **Panel** (`aituner-panel`): hedef seçmek, ilerlemeyi izlemek ve fabrika ayarlarına dönmek için görev çubuğu simgeli bir masaüstü uygulaması.
+
+## Sınırlar nasıl denenir
+
+Daha düşük güç, akım ve sıcaklık sınırları (ve daha düşük bir boost sınırı), hızdan biraz vererek daha serin ve sessiz bir bilgisayar sağlar. Gerçek donanımda şöyle denenirler; benzetim bunları öteki ayarlar gibi dener.
+
+- **Deneme sizin uzaklaşmanızı bekler.** Yeni değer işlemciye yalnızca bilgisayarı kullanmadığınız sırada ya da `aituner-brainctl test-now` ile testi istediğinizde yazılır. Bu iki test zamanında da böyledir. Dönerseniz değer geri alınır; bitmiş test koşuları, başka bir şey değişmedikçe yine sayılır ve kalanı bir sonraki aranızı bekler.
+- **Hız ölçülür.** Program kendi test yüklerini fabrika ayarlarında ve bir kez de yeni değerle çalıştırıp ikisini karşılaştırır.
+- **Ne kadar yavaşlamanın kabul edileceğini dil modeli söyler.** Yalnızca *Serin ve sessiz* hedefinde yüzde 3'ten fazlasını kabul edebilir; öteki hedeflerde sınır her zaman yüzde 3'tür (sabit bir tahmin; gerçek donanımda henüz ölçülmedi). Bundan fazlasına mal olan değer geri alınır ve rakamlar modele bildirilir.
+- **Hedefi değiştirince düşük sınır yerinde kalır.** Ancak daha yüksek bir değerin denemesi geçince yeniden yükselir; o deneme de siz uzaklaşana (ya da `test-now` diyene) kadar bekler. Çünkü bir değer ancak programın yükü altında çalıştıktan sonra korunur ve daha fazla güç, korunan bir undervolt için daha fazla ısı ve akım demektir. `aituner-hwctl factory-reset` her şeyi hemen geri getirir.
+
+Tek bir Ryzen 7 9700X'te ölçülen: düşürülmüş güç sınırı yük altında tutuldu ve bir uykudan sonra yine işlemcideydi. Ölçülmeyenler: yük altında akım ve sıcaklık sınırları, yükseltilmiş bir boost sınırının ne kazandırdığı ve başka işlemciler ya da PM tablosu sürümleri. Rakamlar [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md) dosyasında. Gerçek donanımda henüz baştan sona bir ayar denemesi yapılmadı.
 
 ## Desteklenen donanım
 
@@ -152,7 +164,7 @@ cargo run -p aituner-stress -- all-core-heavy --seconds 5
 
 Bir sonuç yanlışsa ya da yük seçilen işlemci çekirdeklerine sabitlenemezse çıkış kodu 1, eksik seçenek ya da var olmayan işlemci gibi kullanım hatalarında 2 olur. `--seconds` 1 ile 86400 arasını kabul eder.
 
-Benzetim örneği (`examples/hwd-sim.toml`) ayarları yalnızca benzetime yazar. Desteklenen sistemlerde `hardware = "auto"` gerçek donanımı hedefler; root yetkisi ve `aituner-hwctl accept-risk` ile açık kullanıcı risk onayı gerektirir (henüz paketlenmedi ve gerçek donanımda normal derlemeyle uçtan uca bir ayar denemesi yapılmadı — bkz. [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md)). `platform = "auto"` ile donanım servisinin gerçek sistemde yaptığı diğer değişiklikler: çalışırken tuttuğu geçici uyku kilidi ve isteğe bağlı bekçi anahtarını açtıysanız bekçiyi kurmaktır (anahtarı çevirdiğinizde ve her servis başlangıcında). Anahtarı kapatmak systemd'nin çalışma zamanı bekçisini 0'a çeker; systemd'de kendiniz kurduğunuz bir çalışma zamanı bekçisi varsa o da durur. Bekçi "durdurulamaz" ayarıyla çalışıyorsa hiçbir şey değiştirilmez, bunun yerine yeniden başlatma gerekir. `platform = "auto"` ile beyin ayrıca `idle-only` testleri sırasında, `normal-use` kipindeki ertelenmiş denemelerin otomatik boşta sınamaları sırasında ve `aituner-brainctl test-now` ile istediğiniz bir test sırasında sistemden uykuya geçmemesini ister, `aituner-brainctl set-key` gerçek anahtarlığa yazar (anahtarlığı açma ya da oluşturma penceresi çıkabilir) ve beynin testleri gerçek işlemci yükü bindirir; bunların hiçbiri ayar yazmaz.
+Benzetim örneği (`examples/hwd-sim.toml`) ayarları yalnızca benzetime yazar. Desteklenen sistemlerde `hardware = "auto"` gerçek donanımı hedefler; root yetkisi ve `aituner-hwctl accept-risk` ile açık kullanıcı risk onayı gerektirir (henüz paketlenmedi ve gerçek donanımda normal derlemeyle uçtan uca bir ayar denemesi yapılmadı — bkz. [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md)). `platform = "auto"` ile donanım servisinin gerçek sistemde yaptığı diğer değişiklikler: çalışırken tuttuğu geçici uyku kilidi ve isteğe bağlı bekçi anahtarını açtıysanız bekçiyi kurmaktır (anahtarı çevirdiğinizde ve her servis başlangıcında). Anahtarı kapatmak systemd'nin çalışma zamanı bekçisini 0'a çeker; systemd'de kendiniz kurduğunuz bir çalışma zamanı bekçisi varsa o da durur. Bekçi "durdurulamaz" ayarıyla çalışıyorsa hiçbir şey değiştirilmez, bunun yerine yeniden başlatma gerekir. `platform = "auto"` ile beyin ayrıca `idle-only` testleri sırasında, `normal-use` kipinde yalnızca siz uzaktayken çalışan testler sırasında (sınır denemeleri, korunan Curve Optimizer değerlerinin yeniden sınanması ve ertelenmiş denemelerin otomatik boşta sınamaları) ve `aituner-brainctl test-now` ile istediğiniz bir test sırasında sistemden uykuya geçmemesini ister, `aituner-brainctl set-key` gerçek anahtarlığa yazar (anahtarlığı açma ya da oluşturma penceresi çıkabilir) ve beynin testleri gerçek işlemci yükü bindirir; bunların hiçbiri ayar yazmaz.
 
 ## Yol haritası
 
