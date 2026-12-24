@@ -1,12 +1,45 @@
 //! Reading the previous boot's kernel log through journalctl.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::command::CommandRunner;
 use aituner_platform::{BootScan, KernelError, KernelErrorKind, KernelLog, PlatformError};
 
 /// Where the kernel says which boot this is.
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
+
+// The lines of the kernel over a machine check, in versions 7.0 and 7.4:
+// `mce_log` (arch/x86/kernel/cpu/mce/core.c) announces it. After that, in a
+// work of its own, either `amd_decode_mce` (drivers/edac/mce_amd.c) decodes it
+// or `__print_mce` (core.c) prints its registers.
+const ANNOUNCED: &str = "mce: [Hardware Error]: Machine check events logged";
+const DECODED: &str = "[Hardware Error]: ";
+const REGISTERS: &str = "mce: [Hardware Error]: ";
+
+/// The units of `smca_long_names` (mce_amd.c) that each core has to itself.
+/// The CPU of an error in any other one only is the CPU that read it.
+const CORE_UNITS: [&str; 6] = [
+    "Load Store Unit",
+    "Instruction Fetch Unit",
+    "L2 Cache",
+    "Decode Unit",
+    "Execution Unit",
+    "Floating Point Unit",
+];
+
+/// Longest time between the lines of one error.
+const ONE_ERROR: Duration = Duration::from_secs(10);
+
+/// An error announced less than this ago may still be in decoding.
+const FRESH: Duration = Duration::from_secs(2);
+
+/// How long such an error is waited for, once.
+const DECODING: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    FRESH
+};
 
 /// Decides whether a kernel log line is a hardware error worth reporting.
 pub fn classify(message: &str) -> Option<KernelErrorKind> {
@@ -17,10 +50,46 @@ pub fn classify(message: &str) -> Option<KernelErrorKind> {
     }
     if message.to_lowercase().contains("machine check")
         || message.starts_with("mce: [Hardware Error]")
+        || is_decoded_status(message)
     {
         return Some(KernelErrorKind::Mce);
     }
     None
+}
+
+/// Whether `message` begins as the status line of `amd_decode_mce` does:
+/// `[Hardware Error]: CPU:3 (1a:44:0) MC1_STATUS[...`. It is printed in pieces,
+/// so its end proves nothing.
+fn is_decoded_status(message: &str) -> bool {
+    let bank = |rest: &str| {
+        let (cpu, rest) = rest.split_once(" (")?;
+        let (_, rest) = rest.split_once(") MC")?;
+        let (bank, _) = rest.split_once("_STATUS[")?;
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        (number(cpu) && number(bank)).then_some(())
+    };
+    let rest = message.strip_prefix(DECODED);
+    rest.and_then(|rest| rest.strip_prefix("CPU:"))
+        .and_then(bank)
+        .is_some()
+}
+
+/// The unit that `decode_smca_error` says the error was in.
+fn unit_of(message: &str) -> Option<&str> {
+    let (unit, _) = message
+        .strip_prefix(DECODED)?
+        .split_once(" Ext. Error Code: ")?;
+    Some(unit)
+}
+
+/// Whether `message` is one of the lines that `__print_mce` prints after the
+/// one with the CPU.
+fn is_register_line(message: &str) -> bool {
+    let rest = message.strip_prefix(REGISTERS);
+    rest.is_some_and(|rest| {
+        let begins = ["RIP", "TSC ", "PROCESSOR ", "Run the above"];
+        begins.iter().any(|begin| rest.starts_with(begin))
+    })
 }
 
 /// Reads the number from `Xid (<device>): <number>`.
@@ -32,12 +101,64 @@ fn parse_xid(message: &str) -> Option<u32> {
 }
 
 /// Reads `journalctl -o json` output, one JSON object per line, and keeps the
-/// lines that classify as hardware errors. Unreadable lines are skipped.
+/// hardware errors in it. Unreadable lines are skipped. The lines about one
+/// machine check are one error: it has the time of the first of them, and the
+/// CPU and the text of the one that names a CPU.
 pub fn parse_journal_json(text: &str) -> Vec<KernelError> {
-    text.lines().filter_map(parse_line).collect()
+    let mut errors: Vec<KernelError> = Vec::new();
+    // Where the machine check that further lines are about is in `errors`, and
+    // when its line came.
+    let mut named: Option<(usize, u64)> = None;
+    for (at_ms, message) in text.lines().filter_map(parse_line) {
+        let near = |then: u64| u128::from(at_ms.abs_diff(then)) <= ONE_ERROR.as_millis();
+        let last = named.filter(|(_, then)| near(*then));
+        if let (Some(unit), Some((last, _))) = (unit_of(&message), last) {
+            if !CORE_UNITS.contains(&unit) {
+                errors[last].cpu = None;
+            }
+            continue;
+        }
+        let Some(kind) = classify(&message) else {
+            continue;
+        };
+        if is_register_line(&message) {
+            if last.is_some() {
+                continue;
+            }
+            named = Some((errors.len(), at_ms));
+        }
+        let error = KernelError {
+            cpu: parse_cpu(&message),
+            kind,
+            at_unix_ms: at_ms,
+            line: message,
+        };
+        if error.kind != KernelErrorKind::Mce || error.cpu.is_none() {
+            errors.push(error);
+            continue;
+        }
+        // Errors are decoded in the order they were announced in.
+        let announced = errors
+            .iter()
+            .position(|e| e.line == ANNOUNCED && near(e.at_unix_ms));
+        let at = match announced {
+            Some(at) => {
+                errors[at].cpu = error.cpu;
+                errors[at].line = error.line;
+                at
+            }
+            None => {
+                errors.push(error);
+                errors.len() - 1
+            }
+        };
+        named = Some((at, at_ms));
+    }
+    errors
 }
 
-fn parse_line(line: &str) -> Option<KernelError> {
+/// The time in Unix milliseconds and the message of a journal entry.
+fn parse_line(line: &str) -> Option<(u64, String)> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let message = match value.get("MESSAGE")? {
         serde_json::Value::String(s) => s.clone(),
@@ -55,16 +176,10 @@ fn parse_line(line: &str) -> Option<KernelError> {
         serde_json::Value::Number(n) => n.as_u64()?,
         _ => return None,
     };
-    let kind = classify(&message)?;
-    Some(KernelError {
-        kind,
-        at_unix_ms: micros / 1000,
-        cpu: parse_cpu(&message),
-        line: message,
-    })
+    Some((micros / 1000, message))
 }
 
-/// Reads the number from `CPU <n>` or `CPU: <n>`.
+/// Reads the number from `CPU <n>`, `CPU: <n>` or `CPU:<n>`.
 fn parse_cpu(message: &str) -> Option<u32> {
     let mut rest = message;
     while let Some(at) = rest.find("CPU") {
@@ -76,7 +191,7 @@ fn parse_cpu(message: &str) -> Option<u32> {
         if before_ok {
             let digits_at = after.trim_start_matches(':').trim_start();
             let consumed_sep = after.len() - digits_at.len();
-            // Only a bare space or `: ` may separate the word from the number.
+            // Only a colon and spaces may separate the word from the number.
             if consumed_sep > 0 {
                 let digits: String = digits_at.chars().take_while(char::is_ascii_digit).collect();
                 if let Ok(n) = digits.parse() {
@@ -156,7 +271,38 @@ impl<R: CommandRunner> KernelLog for JournalKernelLog<R> {
     }
 
     fn errors_since(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
-        let since = format!("--since=@{}", since_unix_ms / 1000);
+        let mut errors = self.errors_of_this_boot(since_unix_ms)?;
+        if errors.iter().any(is_being_decoded) {
+            std::thread::sleep(DECODING);
+            errors = self.errors_of_this_boot(since_unix_ms)?;
+        }
+        Ok(errors)
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        let text = std::fs::read_to_string(&self.boot_id_file).ok()?;
+        let id = text.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    }
+}
+
+/// Whether the kernel only just announced `error`: the lines that name its CPU
+/// may still come.
+fn is_being_decoded(error: &KernelError) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let logged = Duration::from_millis(error.at_unix_ms);
+    error.line == ANNOUNCED && now.saturating_sub(logged) < FRESH
+}
+
+impl<R: CommandRunner> JournalKernelLog<R> {
+    /// The errors of this boot whose first line was logged at or after
+    /// `since_unix_ms`. The log is read from a little earlier on: a later line
+    /// of an error that began before then is no new one.
+    fn errors_of_this_boot(&self, since_unix_ms: u64) -> Result<Vec<KernelError>, PlatformError> {
+        let from = (since_unix_ms / 1000).saturating_sub(ONE_ERROR.as_secs());
+        let since = format!("--since=@{from}");
         let log = self.journalctl(&[
             "-k",
             "-b",
@@ -171,12 +317,6 @@ impl<R: CommandRunner> KernelLog for JournalKernelLog<R> {
         let mut errors = parse_journal_json(&log);
         errors.retain(|e| e.at_unix_ms >= since_unix_ms);
         Ok(errors)
-    }
-
-    fn boot_id(&self) -> Option<String> {
-        let text = std::fs::read_to_string(&self.boot_id_file).ok()?;
-        let id = text.trim();
-        (!id.is_empty()).then(|| id.to_owned())
     }
 }
 
@@ -342,7 +482,7 @@ mod tests {
     fn errors_since_runs_exact_command() {
         let runner = FakeRunner::new().expect(
             "journalctl",
-            &current_args("--since=@1700000000"),
+            &current_args("--since=@1699999990"),
             ok(FIXTURE),
         );
         let log = JournalKernelLog::new(runner);
@@ -355,7 +495,7 @@ mod tests {
     fn errors_since_drops_older_entries() {
         let runner = FakeRunner::new().expect(
             "journalctl",
-            &current_args("--since=@1700000003"),
+            &current_args("--since=@1699999993"),
             ok(FIXTURE),
         );
         let log = JournalKernelLog::new(runner);
@@ -364,7 +504,7 @@ mod tests {
         assert_eq!(errors[0].kind, KernelErrorKind::NvidiaXid { xid: Some(79) });
         let runner = FakeRunner::new().expect(
             "journalctl",
-            &current_args("--since=@1700000000"),
+            &current_args("--since=@1699999990"),
             ok(FIXTURE),
         );
         let log = JournalKernelLog::new(runner);
@@ -375,7 +515,7 @@ mod tests {
     fn errors_since_command_failure_is_error() {
         let runner = FakeRunner::new().expect(
             "journalctl",
-            &current_args("--since=@1700000000"),
+            &current_args("--since=@1699999990"),
             Ok(CommandOutput {
                 status: 1,
                 stdout: String::new(),
@@ -408,6 +548,170 @@ mod tests {
             assert_eq!(errors.len(), 1, "{line}");
             assert_eq!(errors[0].cpu, cpu, "{line}");
         }
+    }
+
+    /// What kernel 7.0 and 7.4 print over one corrected error of a CPU of
+    /// family 1Ah: `mce_log` in arch/x86/kernel/cpu/mce/core.c first, then
+    /// `amd_decode_mce`, `decode_smca_error` and `amd_decode_err_code` in
+    /// drivers/edac/mce_amd.c.
+    fn decoded(cpu: u32, bank: u32, unit: &str) -> Vec<String> {
+        vec![
+            "mce: [Hardware Error]: Machine check events logged".into(),
+            "[Hardware Error]: Corrected error, no action required.".into(),
+            format!(
+                "[Hardware Error]: CPU:{cpu} (1a:44:0) MC{bank}_STATUS[-|CE|MiscV|AddrV|-|TCC|SyndV|CECC|-|-|-]: 0x9c2040000001010b"
+            ),
+            "[Hardware Error]: Error Addr: 0x0000000000d9d2c0".into(),
+            "[Hardware Error]: IPID: 0x000100b000000000, Syndrome: 0x000000004a000000".into(),
+            format!("[Hardware Error]: {unit} Ext. Error Code: 1"),
+            "[Hardware Error]: cache level: L1, tx: INSN, mem-tx: IRD".into(),
+        ]
+    }
+
+    /// `lines` in the journal, the first at `at_ms` and each later one a
+    /// millisecond after the one before.
+    fn journal(at_ms: u64, lines: &[String]) -> String {
+        let line = |(n, message): (u64, &String)| {
+            let micros = ((at_ms + n) * 1000).to_string();
+            serde_json::json!({"__REALTIME_TIMESTAMP": micros, "MESSAGE": message}).to_string()
+        };
+        let lines: Vec<String> = (0..).zip(lines).map(line).collect();
+        lines.join("\n")
+    }
+
+    fn found(at_ms: u64, lines: &[String]) -> Vec<(u64, Option<u32>)> {
+        let errors = parse_journal_json(&journal(at_ms, lines));
+        assert!(errors.iter().all(|e| e.kind == KernelErrorKind::Mce));
+        errors.iter().map(|e| (e.at_unix_ms, e.cpu)).collect()
+    }
+
+    #[test]
+    fn a_decoded_machine_check_is_one_error_and_names_its_cpu() {
+        let lines = decoded(3, 1, "Instruction Fetch Unit");
+        assert_eq!(found(5000, &lines), [(5000, Some(3))]);
+        // Left over from before the start of the kernel: nothing announces it.
+        assert_eq!(found(5000, &lines[1..]), [(5001, Some(3))]);
+        // The line is printed in pieces, so it may be cut anywhere.
+        let cut = ["[Hardware Error]: CPU:11 (1a:44:0) MC5_STATUS[-|CE|MiscV".to_owned()];
+        assert_eq!(found(5000, &cut), [(5000, Some(11))]);
+    }
+
+    #[test]
+    fn two_machine_checks_stay_two_however_their_lines_mix() {
+        let one = decoded(3, 1, "Instruction Fetch Unit");
+        let two = decoded(12, 5, "Execution Unit");
+        let apart = [one.clone(), two.clone()].concat();
+        assert_eq!(found(5000, &apart), [(5000, Some(3)), (5007, Some(12))]);
+        // Both are announced before the first is decoded.
+        let mixed = [&one[..1], &two[..1], &one[1..], &two[1..]].concat();
+        assert_eq!(found(5000, &mixed), [(5000, Some(3)), (5001, Some(12))]);
+    }
+
+    #[test]
+    fn a_machine_check_outside_the_cores_names_none() {
+        for unit in ["Unified Memory Controller", "L3 Cache", "Coherent Station"] {
+            let lines = decoded(0, 21, unit);
+            assert_eq!(found(5000, &lines), [(5000, None)], "{unit}");
+        }
+        for unit in [
+            "Load Store Unit",
+            "Instruction Fetch Unit",
+            "L2 Cache",
+            "Decode Unit",
+            "Execution Unit",
+            "Floating Point Unit",
+        ] {
+            let lines = decoded(6, 0, unit);
+            assert_eq!(found(5000, &lines), [(5000, Some(6))], "{unit}");
+        }
+    }
+
+    /// `__print_mce` of kernel 7.0 and 7.4, where nothing decodes the error.
+    #[test]
+    fn the_lines_of_an_undecoded_machine_check_are_one_error() {
+        let lines: Vec<String> = [
+            "mce: [Hardware Error]: Machine check events logged",
+            "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108",
+            "mce: [Hardware Error]: RIP !INEXACT! 10:<ffffffff81000000> {foo+0x0/0x10}",
+            "mce: [Hardware Error]: TSC 0 ADDR 1ffff81000000 SYND 4d000000 IPID 500b000000000",
+            "mce: [Hardware Error]: PROCESSOR 2:b40f40 TIME 1700000000 SOCKET 0 APIC 6 microcode b404023",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert_eq!(found(5000, &lines), [(5000, Some(3))]);
+        // Without its first line the rest still says that there was one.
+        assert_eq!(found(5000, &lines[3..]).len(), 1);
+    }
+
+    #[test]
+    fn a_machine_check_of_an_unknown_core_is_still_an_error() {
+        let lines = decoded(3, 1, "Instruction Fetch Unit");
+        assert_eq!(found(5000, &lines[..2]), [(5000, None)]);
+    }
+
+    #[test]
+    fn hardware_errors_of_other_sources_stay_out() {
+        for line in [
+            "{1}[Hardware Error]: CPU:3 (1a:44:0) MC1_STATUS[-|CE]: 0x9c2040000001010b",
+            "{1}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 1",
+            "pcieport 0000:00:01.1: AER: [Hardware Error]: CPU:3 (1a:44:0) MC1_STATUS[",
+            "[Hardware Error]: Corrected error, no action required.",
+            "[Hardware Error]: Instruction Fetch Unit Ext. Error Code: 1",
+            "[Hardware Error]: cache level: L1, tx: INSN, mem-tx: IRD",
+        ] {
+            assert_eq!(found(5000, &[line.to_owned()]), [], "{line}");
+        }
+    }
+
+    fn now_ms() -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        u64::try_from(now.unwrap().as_millis()).unwrap()
+    }
+
+    fn since_arg(since_ms: u64) -> String {
+        format!("--since=@{}", since_ms / 1000 - 10)
+    }
+
+    #[test]
+    fn an_error_that_is_being_decoded_is_read_again() {
+        let now = now_ms();
+        let lines = decoded(3, 1, "Instruction Fetch Unit");
+        let since = since_arg(now - 500);
+        let args = current_args(&since);
+        let runner = FakeRunner::new()
+            .expect("journalctl", &args, ok(&journal(now, &lines[..1])))
+            .expect("journalctl", &args, ok(&journal(now, &lines)));
+        let log = JournalKernelLog::new(runner);
+        let errors = log.errors_since(now - 500).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!((errors[0].at_unix_ms, errors[0].cpu), (now, Some(3)));
+        log.runner.assert_done();
+    }
+
+    #[test]
+    fn an_error_that_is_never_decoded_is_read_twice_at_most() {
+        let now = now_ms();
+        let lines = decoded(3, 1, "Instruction Fetch Unit");
+        let since = since_arg(now - 500);
+        let args = current_args(&since);
+        let half = journal(now, &lines[..1]);
+        let runner = FakeRunner::new()
+            .expect("journalctl", &args, ok(&half))
+            .expect("journalctl", &args, ok(&half));
+        let log = JournalKernelLog::new(runner);
+        assert_eq!(log.errors_since(now - 500).unwrap().len(), 1);
+        log.runner.assert_done();
+    }
+
+    /// The first look saw the error already, without its CPU.
+    #[test]
+    fn a_line_decoded_after_a_look_is_no_second_error() {
+        let lines = decoded(3, 1, "Instruction Fetch Unit");
+        let since = since_arg(1_700_000_000_001);
+        let text = journal(1_700_000_000_000, &lines);
+        let runner = FakeRunner::new().expect("journalctl", &current_args(&since), ok(&text));
+        let log = JournalKernelLog::new(runner);
+        assert_eq!(log.errors_since(1_700_000_000_001), Ok(Vec::new()));
     }
 
     /// Reads this computer's real current-boot kernel log (read only) and
