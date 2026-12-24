@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose, WindowBrief,
-    WindowSummary, ask, check_plan_with_cores, core_count, cores_of, measured_factory, parse_plan,
-    plan_messages,
+    AnswerError, AskFailure, ConsultReason, Known, PlanContext, PlanIssue, Provider, Purpose,
+    WindowBrief, WindowSummary, ask, check_plan_with_cores, core_count, cores_of, measured_factory,
+    parse_plan, plan_messages,
 };
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
 
 use super::deaths::LoadOf;
 use super::model::{Blocked, Hold};
+use super::slot::left_out_unfinished;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, Interrupt};
 use crate::idle_gate::IdleHold;
@@ -269,10 +270,27 @@ impl Executor {
             eprintln!("brain: {e}");
             Vec::new()
         });
+        let trials = match self.store.trials() {
+            Ok(trials) => trials,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                self.wait(self.bench_blocked()).await;
+                return;
+            }
+        };
         let Some(session) = &self.session else {
             return;
         };
         let (goal, test_mode) = (session.goal, session.test_mode);
+        let known = (self.real_hardware && !session.limit_trials_stopped).then_some(Known {
+            trials: &trials,
+            goal,
+            asked: None,
+            waiting: &[],
+            allowed: &[],
+            done: &[],
+        });
+        let deaths = session.load_deaths.clone();
         let layout_cores = self.layout_cores();
         let baseline_ends_program = baseline.is_none() && self.baseline_ends_program();
         let baseline_failed = baseline.is_none() && !baseline_ends_program;
@@ -300,7 +318,22 @@ impl Executor {
         self.publish(Stage::Planning, None);
 
         let messages = plan_messages(self.cfg.lang, &context);
-        let parse = |answer: &str| checked_plan(answer, &knobs, layout_cores, goal, test_mode);
+        // A limit at factory may be left as it is. One that is kept lower
+        // would stay so.
+        let lowered = || knobs.iter().filter(|k| k.lkg != k.factory);
+        let parse = |answer: &str| {
+            let plan = checked_plan(answer, &knobs, layout_cores, goal, test_mode)?;
+            let issues = known.as_ref().map(|known| {
+                let lowered = lowered().map(|k| k.spec.id.clone());
+                left_out_unfinished(&plan, lowered, &knobs, known, &deaths)
+            });
+            match issues.filter(|issues| !issues.is_empty()) {
+                Some(issues) => Err(AnswerError::Invalid {
+                    message: issues.join(" "),
+                }),
+                None => Ok(plan),
+            }
+        };
         // Not abandoned for a command: the call is paid for and recorded.
         let outcome = ask(provider.as_ref(), Purpose::Plan, messages, &parse).await;
         self.record_calls(provider.name(), &outcome.calls);

@@ -9,6 +9,11 @@ use aituner_schema::{Goal, KnobChange, KnobId, KnobState};
 
 use crate::check::{RejectReason, SLOWDOWN_ALLOWANCE_PCT, accepted_slowdown};
 use crate::context::{Measured, TrialOutcome, TrialRecord};
+use crate::qualify::why;
+
+/// After so many trials in a row that could not be written, a limit counts as
+/// one that never can.
+const NEVER_WRITTEN: usize = 2;
 
 /// What is known of the limits. Only given on real hardware, and not while
 /// limit trials are stopped: nothing could be tried then.
@@ -135,6 +140,30 @@ impl Known<'_> {
             false => learnt || self.goal == Goal::PushLimits || !self.can_be_lowered(knobs, state),
         };
         (!known).then_some(RejectReason::NeverTried)
+    }
+
+    /// Why a plan may not go on without `knob`, which would finish it where it
+    /// is kept: by the rule for finishing it, whatever waits. `None` also for
+    /// a limit whose values cannot be written.
+    pub fn leaving_out_refusal(&self, knobs: &[KnobState], knob: &KnobId) -> Option<String> {
+        let alone = Known {
+            waiting: &[],
+            ..*self
+        };
+        let reason = alone.finish_refusal(knobs, knob)?;
+        let state = down_only(knobs, knob)?;
+        let its = self.trials.iter().rev();
+        let its = its.filter(|t| t.goal == self.goal && &t.knob == knob);
+        let unwritten = its.take_while(|t| t.outcome == TrialOutcome::Rejected);
+        if unwritten.take(NEVER_WRITTEN).count() == NEVER_WRITTEN {
+            return None;
+        }
+        Some(format!(
+            "The plan leaves out `{knob}`, which is kept at {} and may not be finished there: {}. \
+             Keep it in a phase, in any order, until `mark_done` at its `lkg` is accepted.",
+            state.lkg,
+            why(&reason)
+        ))
     }
 
     /// Whether the kept value of `knob` may be tried itself: finishing it is

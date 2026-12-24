@@ -5,14 +5,16 @@
 
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, Known, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome};
+use aituner_ai::{
+    ConsultContext, ConsultReason, Known, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome,
+};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
 use super::slot_ends::is_unsorted_limit_trial;
 use super::trial::MAX_INTERRUPTIONS;
 use super::{Executor, add_reason, brake_refusal, has_urgent_reason, is_ceiling, is_limit_trial};
-use crate::store::{PendingTrial, Session};
+use crate::store::{LoadDeaths, MAX_LOAD_DEATHS, PendingTrial, Session};
 
 /// What stands between a waiting limit trial and its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,21 +624,48 @@ pub(super) fn to_be_tried(
         .partition(|c| known.is_some_and(|known| known.may_try_kept(knobs, &c.knob)))
 }
 
+/// Why `plan` may not go on without the limits among `knobs` that it has no
+/// phase for: where they are kept they may not be finished. One that is not
+/// offered is none of `knobs`. Nor is one demanded that cannot be tried, as
+/// two of its settings ended the program each time.
+pub(super) fn left_out_unfinished(
+    plan: &Plan,
+    knobs: impl Iterator<Item = KnobId>,
+    offered: &[KnobState],
+    known: &Known<'_>,
+    deaths: &[LoadDeaths],
+) -> Vec<String> {
+    let ends_program = |knob: &KnobId| {
+        let its = deaths.iter().filter(|d| d.deaths >= MAX_LOAD_DEATHS);
+        its.filter(|d| d.changes.iter().any(|c| &c.knob == knob))
+            .count()
+            >= 2
+    };
+    knobs
+        .filter(|knob| !plan.phases.iter().any(|phase| phase.knobs.contains(knob)))
+        .filter(|knob| !ends_program(knob))
+        .filter_map(|knob| known.leaving_out_refusal(offered, &knob))
+        .collect()
+}
+
 /// Whether the revised `plan` may be taken up: it has a phase for every
 /// offered knob of the trial that waits once the decision is taken, which is
 /// the limit trial made of the `proposed` values where there is none yet or
 /// they replace the one there is. What is only named (see [`to_be_tried`]) and
-/// what the brake refuses is in no trial. A waiting trial with a knob that is not offered and that the plan
-/// leaves out is dropped. What is to be told goes into `told`.
+/// what the brake refuses is in no trial. A waiting trial with a knob that is
+/// not offered and that the plan leaves out is dropped. What is to be told goes
+/// into `told`. It also keeps each limit that may not be finished: a refusal
+/// over that goes into `rejected`.
 pub(super) fn plan_keeps_waiting(
     session: &mut Session,
     plan: &Plan,
     proposed: &[KnobChange],
-    knobs: &[KnobState],
+    context: &ConsultContext,
     known: Option<&Known<'_>>,
-    real_hardware: bool,
     told: &mut Vec<Rejected>,
+    rejected: &mut Vec<Rejected>,
 ) -> bool {
+    let (knobs, real_hardware) = (&context.knobs[..], context.real_hardware);
     let braked = brake_refusal(session, real_hardware, proposed, knobs);
     let proposed: Vec<KnobChange> = proposed
         .iter()
@@ -677,6 +706,14 @@ pub(super) fn plan_keeps_waiting(
             )],
         });
         return false;
+    }
+    if let (Some(known), Some(old)) = (known, &session.plan) {
+        let planned = old.phases.iter().flat_map(|phase| phase.knobs.clone());
+        let issues = left_out_unfinished(plan, planned, knobs, known, &session.load_deaths);
+        if !issues.is_empty() {
+            rejected.push(Rejected::PlanRevision { issues });
+            return false;
+        }
     }
     if !left_out.is_empty() && session.load_trial.take().is_some() {
         told.push(Rejected::WaitingTrialDropped { knobs: left_out });

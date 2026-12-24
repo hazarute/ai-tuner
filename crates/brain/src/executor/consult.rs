@@ -282,10 +282,10 @@ impl Executor {
                     session,
                     plan,
                     &proposed,
-                    &context.knobs,
+                    context,
                     known.as_ref(),
-                    context.real_hardware,
                     &mut told,
+                    &mut rejected,
                 )
             })
         });

@@ -666,10 +666,69 @@ fn follows_the_refusals(req: &CompletionRequest) -> Result<String, AiError> {
         )) => nearer(value),
         _ => return Ok(finish(knob.as_str(), kept)),
     };
+    // A value that overheated is no better the next time.
+    let hot = |value: i32| {
+        let mut its = context.history.iter();
+        its.any(|t| &t.knob == knob && t.value == value && t.outcome == TrialOutcome::Thermal)
+    };
+    let mut value = value;
+    while value > kept && value < factory && hot(value) {
+        value = nearer(value);
+    }
     if value == kept && value == factory {
         return Ok(finish(knob.as_str(), kept));
     }
     Ok(propose(&[(knob.as_str(), value)]))
+}
+
+/// A decision of [`follows_the_refusals`] that each time also asks for a plan
+/// without the limit it is about.
+fn leaves_out_what_it_works_on(req: &CompletionRequest) -> Result<String, AiError> {
+    let answer = follows_the_refusals(req)?;
+    if req.purpose != Purpose::Decision {
+        return Ok(answer);
+    }
+    let context: ConsultContext = embedded(req);
+    let open: Vec<&KnobId> = LIMITS
+        .iter()
+        .filter_map(|limit| context.knobs.iter().find(|k| k.spec.id == id(limit)))
+        .map(|k| &k.spec.id)
+        .filter(|k| !context.done_knobs.contains(k))
+        .collect();
+    let at_work = context.allowed_knobs.iter().find(|k| open.contains(k));
+    let others = open.iter().filter(|k| Some(**k) != at_work);
+    let others: Vec<&str> = others.map(|k| k.as_str()).collect();
+    match others.is_empty() {
+        true => Ok(answer),
+        false => Ok(with_revision(
+            answer,
+            context.goal,
+            context.test_mode,
+            &others,
+        )),
+    }
+}
+
+/// `answer` that also revises the plan to one phase for each of `phases`.
+fn with_revision(answer: String, goal: Goal, mode: TestMode, phases: &[&str]) -> String {
+    let revised: serde_json::Value = serde_json::from_str(&revision(mode, phases)).unwrap();
+    let mut plan = revised["plan_revision"].clone();
+    plan["goal"] = serde_json::to_value(goal).unwrap();
+    answer.replace(
+        r#""explain""#,
+        &format!(r#""plan_revision":{plan},"explain""#),
+    )
+}
+
+/// What was said against revisions of the plan, in the order told.
+fn refused_plans(scene: &Scene) -> Vec<String> {
+    let consults = scene.env.consults();
+    let told = consults.iter().flat_map(|c| &c.rejections);
+    told.filter_map(|r| match r {
+        Rejected::PlanRevision { issues } => Some(issues.join(" ")),
+        _ => None,
+    })
+    .collect()
 }
 
 const LIMITS: [&str; 4] = [REAL_PPT, REAL_TDC, REAL_EDC, REAL_TEMP];
@@ -1058,6 +1117,252 @@ async fn a_slow_limit_below_values_that_all_overheat_is_finished_in_the_end() {
                 assert!(scene.env.session().limit_trials_stopped, "{case}");
                 assert!(scene.applies() <= 8, "{case}: {}", scene.applies());
                 assert_eq!(scene.lkg(REAL_PPT).await, 65, "{case}");
+            }
+        }
+    }
+}
+
+/// Leaving a limit out of the plan finishes it as `mark_done` would: the one is
+/// accepted where the other is. Its phase may be moved.
+#[tokio::test]
+async fn a_revision_leaves_no_limit_out_that_may_not_be_finished() {
+    let kept = [(REAL_PPT, 65)];
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            let case = format!("{goal:?} {mode:?}");
+            let wait = || decision_json(&[], &[], "revise");
+            let answers = vec![
+                with_revision(wait(), goal, mode, &[REAL_TDC]),
+                with_revision(finish(REAL_PPT, 65), goal, mode, &[REAL_TDC]),
+                with_revision(wait(), goal, mode, &[REAL_TDC, REAL_PPT]),
+            ];
+            let knobs = [REAL_PPT, REAL_TDC];
+            let scene = scene_of(goal, mode, &kept, &knobs, scripted(answers)).await;
+            known_loss(&scene, goal, 65, 36).await;
+            let h = asked(&scene, 3).await;
+            wait_for(|| phase_knobs(&scene) == [[id(REAL_TDC)], [id(REAL_PPT)]]).await;
+            h.close().await;
+            let told = refused_plans(&scene);
+            assert_eq!(told.len(), 2, "{case}: {told:?}");
+            for text in &told {
+                for part in [
+                    "cpu.ppt_w",
+                    "kept at 65",
+                    "36 percent",
+                    "mark_done",
+                    "phase",
+                ] {
+                    assert!(text.contains(part), "{case}, {part}: {text}");
+                }
+            }
+            // As over any refusal, the model is asked again at once.
+            let asked = scene.env.consults();
+            assert_eq!(asked[1].reasons, [ConsultReason::Rejected], "{case}");
+            assert!(!is_done(&scene, REAL_PPT), "{case}");
+        }
+    }
+}
+
+/// Has it on record that the kept limits with a power limit of `watts` cost
+/// `loss` percent, by a trial under `goal`.
+async fn known_loss(scene: &Scene, goal: Goal, watts: i32, loss: i32) {
+    known_fast(&scene.env, &scene.hwd, &[watts]).await;
+    let db = rusqlite::Connection::open(&scene.env.db).unwrap();
+    let goal = serde_json::to_value(goal).unwrap();
+    let outcome = if loss > 3 { "too_slow" } else { "passed" };
+    let changed = db
+        .execute(
+            "UPDATE trials SET goal = ?1, outcome = ?2, \
+             measured = json_set(measured, '$.slowdown_pct', ?3)",
+            rusqlite::params![goal.as_str(), outcome, loss],
+        )
+        .unwrap();
+    assert!(changed > 0);
+}
+
+/// The ways out: what may be finished, what is not offered, what cannot be
+/// tried.
+#[tokio::test]
+async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum How {
+        Fast,
+        AtFactory(Goal),
+        Stopped,
+        Gone,
+        Unwritten(usize),
+        EndsTheProgram(usize),
+    }
+    let performance = Goal::CoolPerformance;
+    for (how, accepted) in [
+        (How::Fast, true),
+        (How::AtFactory(Goal::PushLimits), true),
+        (How::AtFactory(Goal::CoolQuiet), false),
+        (How::AtFactory(performance), false),
+        (How::Stopped, true),
+        (How::Gone, true),
+        (How::Unwritten(1), false),
+        (How::Unwritten(2), true),
+        (How::EndsTheProgram(1), false),
+        (How::EndsTheProgram(2), true),
+    ] {
+        let case = format!("{how:?}");
+        let mode = TestMode::IdleOnly;
+        let (goal, kept) = match how {
+            How::AtFactory(goal) => (goal, vec![]),
+            How::Fast => (performance, vec![(REAL_PPT, 900)]),
+            _ => (performance, vec![(REAL_PPT, 65)]),
+        };
+        let wait = decision_json(&[], &[], "revise");
+        let answers = vec![with_revision(wait, goal, mode, &[REAL_TDC])];
+        let knobs = [REAL_TDC, REAL_PPT];
+        let mut scene = scene_of(goal, mode, &kept, &knobs, scripted(answers)).await;
+        match how {
+            How::Fast => known_loss(&scene, goal, 900, 3).await,
+            How::AtFactory(_) => {}
+            _ => known_loss(&scene, goal, 65, 36).await,
+        }
+        let mut session = scene.env.session();
+        match how {
+            How::Stopped => session.limit_trials_stopped = true,
+            // Only errors are told while a knob is not offered.
+            How::Gone => session.pending_reasons = vec![ConsultReason::ErrorEvent],
+            How::EndsTheProgram(values) => {
+                let ended = |value| LoadDeaths {
+                    changes: vec![change(REAL_PPT, value)],
+                    deaths: 3,
+                    held: true,
+                    ..LoadDeaths::default()
+                };
+                session.load_deaths = [800, 900].map(ended)[..values].to_vec();
+            }
+            How::Unwritten(times) => {
+                for n in 0..times {
+                    let trial = aituner_ai::TrialRecord {
+                        goal,
+                        knob: id(REAL_PPT),
+                        value: 800,
+                        outcome: TrialOutcome::Rejected,
+                        at_unix_ms: crate::executor::START_MS + n as u64,
+                        measured: None,
+                    };
+                    scene.env.store().record_trial(&trial).unwrap();
+                }
+            }
+            _ => {}
+        }
+        scene.save(&session);
+        if how == How::Gone {
+            let opts = RealHwdOptions {
+                hide_knob: Some(REAL_PPT.into()),
+                ..RealHwdOptions::default()
+            };
+            scene.hwd.hwd.lock().await.shutdown();
+            scene = starts_with(scene, "boot-0", opts).await;
+            scene.away();
+        }
+        let h = asked(&scene, 1).await;
+        wait_for(|| scene.env.session().pending_reasons.is_empty() || !accepted).await;
+        if !accepted {
+            wait_for(|| scene.env.consults().len() >= 2).await;
+        }
+        h.close().await;
+        let left_out = phase_knobs(&scene) == [[id(REAL_TDC)]];
+        assert_eq!(left_out, accepted, "{case}");
+        assert_eq!(refused_plans(&scene).is_empty(), accepted, "{case}");
+    }
+}
+
+/// A new plan, as after a change of the goal, has a phase for each limit whose
+/// kept value may not be finished under it.
+#[tokio::test]
+async fn a_new_plan_leaves_no_kept_limit_out_that_may_not_be_finished() {
+    for (kept, loss, demanded) in [(65, 36, true), (900, 3, false)] {
+        for mode in BOTH_MODES {
+            let case = format!("{kept} {mode:?}");
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            let goal = Goal::CoolPerformance;
+            let model = move |req: &CompletionRequest| {
+                if req.purpose == Purpose::Decision {
+                    return Ok(decision_json(&[], &[], "wait"));
+                }
+                let mut seen = seen.lock().unwrap();
+                seen.push(req.messages.last().unwrap().content.clone());
+                let knobs: &[&str] = if seen.len() == 1 {
+                    &["cpu.co.core0"]
+                } else {
+                    &["cpu.co.core0", REAL_PPT]
+                };
+                Ok(serde_json::to_string(&plan_with(goal, mode, knobs, ALL_CORE)).unwrap())
+            };
+            let limit = [(REAL_PPT, kept)];
+            // Decided under the goal before it.
+            let scene = scene_of(Goal::CoolQuiet, mode, &limit, &[REAL_PPT], model).await;
+            known_loss(&scene, goal, kept, loss).await;
+            let h = scene.spawn();
+            h.send(Command::Start {
+                goal,
+                test_mode: mode,
+            })
+            .await;
+            let plan = |scene: &Scene| scene.env.session().plan.filter(|p| p.goal == goal);
+            wait_for(|| plan(&scene).is_some()).await;
+            h.close().await;
+            let asked = asked.lock().unwrap();
+            assert_eq!(
+                asked.len(),
+                if demanded { 2 } else { 1 },
+                "{case}: {asked:?}"
+            );
+            if demanded {
+                for part in ["cpu.ppt_w", "kept at 65", "36 percent", "phase"] {
+                    assert!(asked[1].contains(part), "{case}, {part}: {}", asked[1]);
+                }
+            }
+        }
+    }
+}
+
+/// Also where it asks for plans without the limit it works on, and where the
+/// values it is led to overheat.
+#[tokio::test]
+async fn a_model_that_follows_the_refusals_gets_past_heat_and_refused_plans() {
+    type Model = fn(&CompletionRequest) -> Result<String, AiError>;
+    let models: [(&str, Model); 2] = [
+        ("follows", follows_the_refusals),
+        ("leaves out", leaves_out_what_it_works_on),
+    ];
+    let slow = [(REAL_PPT, 65), (REAL_TDC, 60)];
+    type IsHot = fn(i32) -> bool;
+    let hot: [(&str, IsHot); 3] = [
+        ("nothing", |_| false),
+        ("some", |ppt| (500..700).contains(&ppt)),
+        ("all", |ppt| ppt > 65),
+    ];
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            for (name, model) in models {
+                for (which, is_hot) in hot {
+                    let case = format!("{goal:?} {mode:?}, {name}, hot: {which}");
+                    let scene = scene_of(goal, mode, &slow, &LIMITS, model).await;
+                    slowed_by_both(&scene);
+                    let trips = too_hot(&scene, REAL_PPT, is_hot);
+                    until_all_are_done(&scene, &case).await;
+                    let trips = *trips.lock().unwrap();
+                    assert_eq!(trips > 0, which != "nothing", "{case}: {trips}");
+                    assert_eq!(
+                        scene.env.session().limit_trials_stopped,
+                        which == "all",
+                        "{case}"
+                    );
+                    let refused = refused_plans(&scene).len();
+                    assert_eq!(refused > 0, name == "leaves out", "{case}: {refused}");
+                    if which != "all" {
+                        let kept = scene.lkg(REAL_PPT).await.min(scene.lkg(REAL_TDC).await);
+                        assert!(ppt_speed_pct(kept) >= 96.5, "{case}: {kept}");
+                    }
+                }
             }
         }
     }

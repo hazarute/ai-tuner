@@ -314,7 +314,7 @@ fn refusal(rejected: &Rejected) -> String {
     }
 }
 
-fn why(reason: &RejectReason) -> String {
+pub(crate) fn why(reason: &RejectReason) -> String {
     match reason {
         RejectReason::UnknownKnob => "there is no such knob".to_string(),
         RejectReason::NotInPhase => "the knob may not be changed now".to_string(),
