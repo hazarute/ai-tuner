@@ -1490,8 +1490,7 @@ impl Waited {
         let end = h.clock.now_unix_ms() + u64::from(count) * 60 * MINUTE;
         while h.clock.now_unix_ms() < end && !done() {
             let before = h.clock.now_unix_ms();
-            tokio::time::sleep(Duration::from_millis(4)).await;
-            if h.clock.now_unix_ms() == before {
+            if self.time.user.is_waited_for(&*h.clock).await {
                 let step = self
                     .time
                     .left()

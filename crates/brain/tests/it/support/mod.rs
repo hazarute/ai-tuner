@@ -365,6 +365,29 @@ impl FakeActivity {
     }
 }
 
+impl FakeActivity {
+    /// Whether the brain waits for nothing but the user, so that a test may let
+    /// the time go on. It listens while it waits for them to leave. Where they
+    /// are away, only a clock that stands still for long tells: a step of the
+    /// brain takes its time on a busy computer, and would lose the pause to it.
+    pub async fn is_waited_for(&self, clock: &dyn aituner_brain::Clock) -> bool {
+        const LOOK: Duration = Duration::from_millis(4);
+        const STANDS_STILL: u32 = 100;
+        let before = clock.now_unix_ms();
+        for _ in 0..STANDS_STILL {
+            tokio::time::sleep(LOOK).await;
+            if clock.now_unix_ms() != before {
+                return false;
+            }
+            let here = matches!(*self.0.borrow(), Activity::Active);
+            if here && self.listeners() > 0 {
+                return true;
+            }
+        }
+        true
+    }
+}
+
 impl ActivitySource for FakeActivity {
     fn subscribe(&self) -> watch::Receiver<Activity> {
         self.0.subscribe()

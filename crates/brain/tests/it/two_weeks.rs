@@ -90,9 +90,7 @@ impl Days {
         let days = self.clone();
         tokio::spawn(async move {
             loop {
-                let before = days.clock.now_unix_ms();
-                tokio::time::sleep(Duration::from_millis(4)).await;
-                if days.clock.now_unix_ms() == before {
+                if days.user.is_waited_for(&*days.clock).await {
                     // Nothing but the wait for the user is slept over whole.
                     let step = match days.left() {
                         Some(_) => MINUTE,
