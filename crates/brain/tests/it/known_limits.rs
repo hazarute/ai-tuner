@@ -1,0 +1,784 @@
+//! A limit is not finished without being tried, and no value is tried again
+//! that is known to be too slow.
+
+use std::time::Duration;
+
+use aituner_ai::{
+    AiError, CompletionRequest, ConsultContext, ConsultReason, Purpose, RejectReason, Rejected,
+    TrialOutcome,
+};
+use aituner_brain::{Clock, Command, LoadDeaths};
+use aituner_schema::{Goal, KnobId, TestMode};
+
+use crate::executor::good_model;
+use crate::killed::starts_with;
+use crate::limit_blame::*;
+use crate::limit_slot::*;
+use crate::support::{
+    ExecHarness, REAL_EDC, REAL_PPT, REAL_TDC, REAL_TEMP, RealHwdOptions, RunFault, ppt_speed_pct,
+};
+
+const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+
+/// A user who is away from a computer that keeps `kept`, and a phase over
+/// `knobs` under `goal` that `model` is about to be asked about.
+async fn scene_of(
+    goal: Goal,
+    mode: TestMode,
+    kept: &[(&str, i32)],
+    knobs: &[&str],
+    model: impl Fn(&CompletionRequest) -> Result<String, AiError> + Send + Sync + 'static,
+) -> Scene {
+    let env = RealEnv::new(EN, model);
+    let hwd = setup_real_hwd(env.dir.path(), goal).await;
+    for step in kept {
+        keep_real_step(&hwd, &[*step]).await;
+    }
+    let scene = Scene::on(env, hwd, mode, knobs).await;
+    let mut session = scene.env.session();
+    session.goal = goal;
+    session.plan.as_mut().unwrap().goal = goal;
+    scene.save(&session);
+    scene.away();
+    scene
+}
+
+fn finish(knob: &str, value: i32) -> String {
+    decision_json(&[], &[(knob, value)], "enough")
+}
+
+/// `answer` with a loss of `pct` accepted.
+fn accepting(answer: String, pct: u32) -> String {
+    answer.replace(
+        r#""explain""#,
+        &format!(r#""max_slowdown_pct":{pct},"explain""#),
+    )
+}
+
+/// Runs until `n` consultations were made.
+async fn asked(scene: &Scene, n: usize) -> ExecHarness {
+    let h = scene.spawn();
+    wait_for(|| scene.env.consults().len() >= n).await;
+    h
+}
+
+fn is_done(scene: &Scene, knob: &str) -> bool {
+    scene.env.session().done_knobs.contains(&id(knob))
+}
+
+/// How the values of `knob` were refused, in the order told.
+fn refusals(scene: &Scene, knob: &str) -> Vec<(i32, RejectReason)> {
+    let consults = scene.env.consults();
+    let told = consults.iter().flat_map(|c| &c.rejections);
+    told.filter_map(|r| match r {
+        Rejected::Action {
+            knob: k,
+            value,
+            reason,
+        }
+        | Rejected::MarkDone {
+            knob: k,
+            value,
+            reason,
+        } if *k == id(knob) => Some((*value, reason.clone())),
+        _ => None,
+    })
+    .collect()
+}
+
+fn too_slow(slowdown_pct: i32, accepted_pct: u32) -> RejectReason {
+    RejectReason::TooSlowForGoal {
+        slowdown_pct,
+        accepted_pct,
+    }
+}
+
+fn known_slow(at: i32, slowdown_pct: i32, accepted_pct: u32) -> RejectReason {
+    RejectReason::KnownTooSlow {
+        at,
+        slowdown_pct,
+        accepted_pct,
+    }
+}
+
+#[tokio::test]
+async fn a_limit_is_not_finished_at_factory_without_being_tried() {
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            let case = format!("{goal:?} {mode:?}");
+            let answers = vec![
+                finish(REAL_PPT, 1000),
+                propose(&[(REAL_PPT, 65)]),
+                finish(REAL_PPT, 1000),
+            ];
+            let scene = scene_of(goal, mode, &[], &[REAL_PPT], scripted(answers)).await;
+            let h = scene.spawn();
+            wait_for(|| is_done(&scene, REAL_PPT)).await;
+            h.close().await;
+            // That goal gains nothing from a lower limit.
+            let expected = match goal {
+                Goal::PushLimits => Vec::new(),
+                _ => vec![(1000, RejectReason::NeverTried)],
+            };
+            assert_eq!(refusals(&scene, REAL_PPT), expected, "{case}");
+            let tried = scene.outcomes(REAL_PPT, 65);
+            assert_eq!(tried.len(), expected.len(), "{case}");
+            // Asked again at once, as over any refusal.
+            if goal != Goal::PushLimits {
+                let reasons = &scene.env.consults()[1].reasons;
+                assert_eq!(*reasons, [ConsultReason::Rejected], "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kept_value_nothing_is_known_of_is_tried_itself_and_then_finished() {
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            let case = format!("{goal:?} {mode:?}");
+            let answers = vec![
+                finish(REAL_PPT, 900),
+                propose(&[(REAL_PPT, 900)]),
+                finish(REAL_PPT, 900),
+            ];
+            let kept = [(REAL_PPT, 900)];
+            let scene = scene_of(goal, mode, &kept, &[REAL_PPT], scripted(answers)).await;
+            let h = scene.spawn();
+            wait_for(|| is_done(&scene, REAL_PPT)).await;
+            h.close().await;
+            let told = refusals(&scene, REAL_PPT);
+            assert_eq!(told, [(900, RejectReason::NeverTried)], "{case}");
+            assert_eq!(scene.applies(), 1, "{case}");
+            let trials = scene.env.trials();
+            assert_eq!(trials.len(), 1, "{case}");
+            assert_eq!(trials[0].outcome, TrialOutcome::Passed, "{case}");
+            let measured = trials[0].measured.as_ref().unwrap();
+            assert_eq!(measured.slowdown_pct, 2, "{case}");
+            assert_eq!(scene.lkg(REAL_PPT).await, 900, "{case}");
+        }
+    }
+}
+
+/// The trial waits for the user to leave, over a restart of the brain, and a
+/// lost answer to the promote does not end it without a verdict.
+#[tokio::test]
+async fn a_trial_of_the_kept_value_outlasts_a_restart_and_a_lost_answer() {
+    // Asked in between, over the answer that was lost.
+    let answers = vec![
+        propose(&[(REAL_PPT, 900)]),
+        decision_json(&[], &[], "wait"),
+        finish(REAL_PPT, 900),
+    ];
+    let kept = [(REAL_PPT, 900)];
+    let mode = TestMode::NormalUse;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolPerformance, mode, &kept, &[REAL_PPT], model).await;
+    scene.back();
+    let h = scene.spawn();
+    wait_for(|| scene.waiting().is_some()).await;
+    h.close().await;
+    assert_eq!(scene.applies(), 0);
+    scene.client.lose_next_reply("promote");
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| is_done(&scene, REAL_PPT)).await;
+    h.close().await;
+    assert!(scene.passed(REAL_PPT, 900), "{:?}", scene.env.trials());
+    assert_eq!(refusals(&scene, REAL_PPT), []);
+}
+
+/// One put off by an earlier version is taken up the same way.
+#[tokio::test]
+async fn a_saved_trial_of_the_kept_value_that_was_put_off_is_run() {
+    let kept = [(REAL_PPT, 900)];
+    let mode = TestMode::NormalUse;
+    let model = scripted(Vec::new());
+    let scene = scene_of(Goal::CoolPerformance, mode, &kept, &[REAL_PPT], model).await;
+    let mut session = scene.env.session();
+    session.pending_reasons.clear();
+    let mut trial = saved_limit_trial();
+    trial.base = [(id(REAL_PPT), 900)].into();
+    session.deferred_trial = Some(trial);
+    scene.save(&session);
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 900)).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_kept_value_that_is_too_slow_is_not_finished() {
+    for goal in GOALS {
+        let answers = vec![
+            propose(&[(REAL_PPT, 65)]),
+            finish(REAL_PPT, 65),
+            propose(&[(REAL_PPT, 1000)]),
+            finish(REAL_PPT, 1000),
+        ];
+        let kept = [(REAL_PPT, 65)];
+        let mode = TestMode::IdleOnly;
+        let scene = scene_of(goal, mode, &kept, &[REAL_PPT], scripted(answers)).await;
+        let h = scene.spawn();
+        wait_for(|| is_done(&scene, REAL_PPT)).await;
+        h.close().await;
+        assert_eq!(
+            refusals(&scene, REAL_PPT),
+            [(65, too_slow(36, 3))],
+            "{goal:?}"
+        );
+        assert_eq!(scene.applies(), 2, "{goal:?}");
+        assert_eq!(scene.lkg(REAL_PPT).await, 1000, "{goal:?}");
+    }
+}
+
+/// `cool_quiet` accepts what the decision says, or what the value was judged by.
+#[tokio::test]
+async fn cool_quiet_finishes_what_it_accepts() {
+    for (asked, done) in [(None, true), (Some(36), true), (Some(20), false)] {
+        let last = match asked {
+            Some(pct) => accepting(finish(REAL_PPT, 65), pct),
+            None => finish(REAL_PPT, 65),
+        };
+        let answers = vec![accepting(propose(&[(REAL_PPT, 65)]), 40), last];
+        let mode = TestMode::IdleOnly;
+        let model = scripted(answers);
+        let scene = scene_of(Goal::CoolQuiet, mode, &[], &[REAL_PPT], model).await;
+        let h = scene.spawn();
+        wait_for(|| is_done(&scene, REAL_PPT) || !refusals(&scene, REAL_PPT).is_empty()).await;
+        h.close().await;
+        assert!(scene.passed(REAL_PPT, 65), "{asked:?}");
+        let expected = match done {
+            true => Vec::new(),
+            false => vec![(65, too_slow(36, 20))],
+        };
+        assert_eq!(refusals(&scene, REAL_PPT), expected, "{asked:?}");
+        assert_eq!(is_done(&scene, REAL_PPT), done, "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_kept_for_a_quiet_computer_goes_back_in_one_trial_for_a_fast_one() {
+    let answers = vec![
+        accepting(propose(&[(REAL_PPT, 65)]), 40),
+        finish(REAL_PPT, 65),
+        finish(REAL_PPT, 65),
+        propose(&[(REAL_PPT, 1000)]),
+        finish(REAL_PPT, 1000),
+    ];
+    let mode = TestMode::IdleOnly;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolQuiet, mode, &[], &[REAL_PPT], model).await;
+    let h = scene.spawn();
+    wait_for(|| is_done(&scene, REAL_PPT)).await;
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: mode,
+    })
+    .await;
+    // The new plan asks for the same knob again.
+    wait_for(|| scene.env.session().goal == Goal::CoolPerformance).await;
+    h.close().await;
+    let mut session = scene.env.session();
+    assert!(session.done_knobs.is_empty());
+    session.plan = Some(plan_with(
+        Goal::CoolPerformance,
+        mode,
+        &[REAL_PPT],
+        ALL_CORE,
+    ));
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    let before = scene.applies();
+    let h = scene.spawn();
+    wait_for(|| is_done(&scene, REAL_PPT)).await;
+    h.close().await;
+    let told = refusals(&scene, REAL_PPT);
+    assert_eq!(told, [(65, too_slow(36, 3))]);
+    assert_eq!(scene.applies(), before + 1);
+    assert_eq!(scene.lkg(REAL_PPT).await, 1000);
+}
+
+#[tokio::test]
+async fn a_value_known_to_be_slow_is_refused_with_its_figures() {
+    for goal in GOALS {
+        let answers = vec![
+            propose(&[(REAL_PPT, 65)]),
+            propose(&[(REAL_PPT, 65)]),
+            propose(&[(REAL_PPT, 45)]),
+            finish(REAL_PPT, 50),
+        ];
+        let model = scripted(answers);
+        let scene = scene_of(goal, TestMode::IdleOnly, &[], &[REAL_PPT], model).await;
+        let h = asked(&scene, 5).await;
+        h.close().await;
+        let slow = known_slow(65, 36, 3);
+        assert_eq!(
+            refusals(&scene, REAL_PPT)[..3],
+            [(65, slow.clone()), (45, slow.clone()), (50, slow)],
+            "{goal:?}"
+        );
+        assert_eq!(scene.applies(), 1, "{goal:?}");
+    }
+}
+
+/// Decided by a version that did not know better, or before a deeper
+/// undervolt was taken back.
+#[tokio::test]
+async fn a_value_known_to_be_slow_is_refused_before_the_apply_too() {
+    for kept in [None, Some((co(0), -5))] {
+        let answers = vec![propose(&[(REAL_PPT, 65)])];
+        let mode = TestMode::IdleOnly;
+        let model = scripted(answers);
+        let goal = Goal::CoolPerformance;
+        let scene = scene_of(goal, mode, &[], &[REAL_PPT], model).await;
+        let h = asked(&scene, 2).await;
+        h.close().await;
+        assert_eq!(scene.outcomes(REAL_PPT, 65), [TrialOutcome::TooSlow]);
+        if let Some((core, value)) = &kept {
+            keep_real_step(&scene.hwd, &[(core, *value)]).await;
+        }
+        let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+        session.goal = goal;
+        session.plan.as_mut().unwrap().goal = goal;
+        let mut trial = waiting_ppt_trial();
+        trial.changes = vec![change(REAL_PPT, 60)];
+        session.load_trial = Some(trial);
+        scene.save(&session);
+        let before = scene.applies();
+        let h = scene.spawn();
+        wait_for(|| scene.waiting().is_none() && scene.env.session().trial.is_none()).await;
+        pass_time(&h, HOUR).await;
+        h.close().await;
+        if kept.is_some() {
+            // A deeper undervolt may have made it fast enough.
+            assert_eq!(scene.applies(), before + 1);
+            assert_eq!(refusals(&scene, REAL_PPT), []);
+        } else {
+            assert_eq!(scene.applies(), before);
+            let told = refusals(&scene, REAL_PPT);
+            assert_eq!(told, [(60, known_slow(65, 36, 3))]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slow_value_is_tried_again_after_a_deeper_undervolt_was_kept() {
+    let again = propose(&[(REAL_PPT, 65)]);
+    let core = co(0);
+    let knobs = [REAL_PPT, core.as_str()];
+    let answers = vec![again.clone(), again.clone()];
+    let mode = TestMode::IdleOnly;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolPerformance, mode, &[], &knobs, model).await;
+    let h = asked(&scene, 3).await;
+    h.close().await;
+    assert_eq!(refusals(&scene, REAL_PPT), [(65, known_slow(65, 36, 3))]);
+    keep_real_step(&scene.hwd, &[(&core, -5)]).await;
+    let mut session = scene.env.session();
+    session.load_trial = None;
+    session.last_event_seq = Some(scene.hwd.hwd.lock().await.status().last_event_seq);
+    session.pending_reasons = vec![ConsultReason::PhaseStart];
+    scene.save(&session);
+    // It is fast enough with that.
+    scene.bench.never_slower();
+    let scene = asking(scene, vec![again]);
+    let h = scene.spawn();
+    wait_for(|| scene.passed(REAL_PPT, 65)).await;
+    h.close().await;
+    assert_eq!(scene.lkg(REAL_PPT).await, 65);
+}
+
+/// `scene` with a model that gives `answers` from now on.
+fn asking(mut scene: Scene, answers: Vec<String>) -> Scene {
+    let provider = RealEnv::new(EN, scripted(answers)).provider;
+    scene.env.provider = provider;
+    scene
+}
+
+/// The current limit costs the speed, so the power limit at factory is not
+/// held up by it.
+#[tokio::test]
+async fn a_limit_at_factory_is_finished_while_another_costs_the_speed() {
+    let answers = vec![
+        propose(&[(REAL_TDC, 65)]),
+        decision_json(&[], &[(REAL_PPT, 1000), (REAL_TDC, 65)], "enough"),
+    ];
+    let knobs = [REAL_PPT, REAL_TDC];
+    let kept = [(REAL_TDC, 65)];
+    let mode = TestMode::IdleOnly;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolPerformance, mode, &kept, &knobs, model).await;
+    slowed_by_both(&scene);
+    // The history of the power limit has a verdict.
+    scene
+        .env
+        .store()
+        .record_trial(&aituner_ai::TrialRecord {
+            goal: Goal::CoolPerformance,
+            knob: id(REAL_PPT),
+            value: 60,
+            outcome: TrialOutcome::Crashed,
+            at_unix_ms: crate::executor::START_MS,
+            measured: None,
+        })
+        .unwrap();
+    let h = scene.spawn();
+    wait_for(|| is_done(&scene, REAL_PPT)).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert!(!is_done(&scene, REAL_TDC));
+    let told = refusals(&scene, REAL_TDC);
+    assert!(told.contains(&(65, too_slow(36, 3))), "{told:?}");
+}
+
+/// Next to a limit that costs too much every value of another one is slow. Its
+/// refusal says so, and with the first one back at factory it is tried.
+#[tokio::test]
+async fn a_limit_is_tried_once_the_one_that_costs_the_speed_is_back() {
+    let answers = vec![
+        propose(&[(REAL_PPT, 65)]),
+        finish(REAL_EDC, 1000),
+        propose(&[(REAL_EDC, 900)]),
+        propose(&[(REAL_PPT, 1000)]),
+        propose(&[(REAL_EDC, 900)]),
+        finish(REAL_EDC, 900),
+    ];
+    let knobs = [REAL_PPT, REAL_EDC];
+    let kept = [(REAL_PPT, 65)];
+    let mode = TestMode::IdleOnly;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolPerformance, mode, &kept, &knobs, model).await;
+    let h = scene.spawn();
+    wait_for(|| is_done(&scene, REAL_EDC)).await;
+    h.close().await;
+    assert_eq!(
+        refusals(&scene, REAL_EDC),
+        [
+            (1000, RejectReason::NeverTried),
+            (900, known_slow(1000, 36, 3))
+        ]
+    );
+    assert_eq!(scene.outcomes(REAL_EDC, 900), [TrialOutcome::Passed]);
+}
+
+/// The lower of the power and the current limit costs speed.
+fn slowed_by_both(scene: &Scene) {
+    scene.bench.on_window(Box::new(|cpu, window| {
+        if window.load {
+            let lower = cpu.value_of(REAL_PPT).min(cpu.value_of(REAL_TDC));
+            window.iterations_per_s = ppt_speed_pct(lower);
+        }
+    }));
+}
+
+#[tokio::test]
+async fn nothing_is_asked_of_a_limit_while_limit_trials_are_stopped() {
+    for kept in [900, 65] {
+        let mode = TestMode::NormalUse;
+        let keeps = [(REAL_PPT, kept)];
+        let model = scripted(vec![finish(REAL_PPT, kept)]);
+        let scene = scene_of(Goal::CoolPerformance, mode, &keeps, &[REAL_PPT], model).await;
+        let mut session = scene.env.session();
+        session.limit_trials_stopped = true;
+        scene.save(&session);
+        let h = scene.spawn();
+        wait_for(|| is_done(&scene, REAL_PPT)).await;
+        h.close().await;
+        assert_eq!(refusals(&scene, REAL_PPT), []);
+        assert!(scene.env.trials().is_empty());
+    }
+}
+
+/// A plan has to keep the knob whose kept value is to be tried.
+#[tokio::test]
+async fn a_revision_keeps_the_knob_whose_kept_value_is_proposed() {
+    for (known, taken_up) in [(false, false), (true, true)] {
+        let plain = revision(TestMode::IdleOnly, &[REAL_TDC]);
+        let new = plain.replace(
+            r#""actions":[]"#,
+            &format!(r#""actions":[{{"knob":"{REAL_PPT}","value":900}}]"#),
+        );
+        assert_ne!(new, plain);
+        let first = match known {
+            true => propose(&[(REAL_PPT, 900)]),
+            false => decision_json(&[], &[], "wait"),
+        };
+        let knobs = [REAL_PPT, REAL_TDC];
+        let mode = TestMode::IdleOnly;
+        let kept = [(REAL_PPT, 900)];
+        let model = scripted(vec![first, new]);
+        let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+        let h = asked(&scene, 3).await;
+        h.close().await;
+        let plan = scene.env.session().plan.unwrap();
+        let has_ppt = plan.phases.iter().any(|p| p.knobs.contains(&id(REAL_PPT)));
+        assert_eq!(has_ppt, !taken_up, "known: {known}");
+    }
+}
+
+/// The last way out where no value can be tested: the plan goes on without the
+/// knob, also while its trial waits and is taken back with it.
+#[tokio::test]
+async fn a_limit_whose_loads_end_the_program_can_be_left_out_of_the_plan() {
+    for waits in [false, true] {
+        let mode = TestMode::NormalUse;
+        let plain = revision(mode, &[REAL_TDC]);
+        let new = match waits {
+            true => plain.replace(
+                r#""actions":[]"#,
+                &format!(r#""actions":[{{"knob":"{REAL_PPT}","value":1000}}]"#),
+            ),
+            false => plain.clone(),
+        };
+        assert_eq!(new != plain, waits);
+        let answers = vec![propose(&[(REAL_PPT, 900)]), new];
+        let knobs = [REAL_PPT, REAL_TDC];
+        let model = scripted(match waits {
+            true => answers[1..].to_vec(),
+            false => answers,
+        });
+        let scene = scene_of(Goal::PushLimits, mode, &[], &knobs, model).await;
+        scene.back();
+        let mut session = scene.env.session();
+        session.load_deaths = vec![LoadDeaths {
+            changes: vec![change(REAL_PPT, 900)],
+            deaths: 3,
+            held: true,
+            ..LoadDeaths::default()
+        }];
+        if waits {
+            session.load_trial = Some(waiting_ppt_trial());
+        }
+        scene.save(&session);
+        let h = scene.spawn();
+        let left_out = |scene: &Scene| {
+            let plan = scene.env.session().plan.unwrap();
+            !plan.phases.iter().any(|p| p.knobs.contains(&id(REAL_PPT)))
+        };
+        wait_for(|| left_out(&scene)).await;
+        h.close().await;
+        assert_eq!(scene.waiting(), None, "waits: {waits}");
+        let held = (900, RejectReason::LoadEndsProgram);
+        assert_eq!(refusals(&scene, REAL_PPT).contains(&held), !waits);
+        assert_eq!(scene.applies(), 0, "waits: {waits}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_repeats_a_slow_value_causes_one_trial_and_paced_questions() {
+    let repeats = |req: &CompletionRequest| match req.purpose {
+        Purpose::Decision => Ok(propose(&[(REAL_PPT, 45)])),
+        _ => good_model(req),
+    };
+    let waits = |req: &CompletionRequest| match req.purpose {
+        Purpose::Decision => Ok(decision_json(&[], &[], "wait")),
+        _ => good_model(req),
+    };
+    let mode = TestMode::IdleOnly;
+    let goal = Goal::CoolPerformance;
+    let mut made = Vec::new();
+    for scene in [
+        scene_of(goal, mode, &[], &[REAL_PPT], repeats).await,
+        scene_of(goal, mode, &[], &[REAL_PPT], waits).await,
+    ] {
+        let h = scene.spawn();
+        let from = h.clock.now_unix_ms();
+        pass_time(&h, 24 * HOUR).await;
+        h.close().await;
+        let day = u64::try_from((24 * HOUR).as_millis()).unwrap();
+        assert!(h_span(&scene, from) >= day);
+        made.push((scene.applies(), scene.env.consults().len()));
+        if scene.applies() > 0 {
+            assert_eq!(scene.outcomes(REAL_PPT, 45), [TrialOutcome::TooSlow]);
+        }
+    }
+    let [(tried, asked), (untried, idle)] = made[..] else {
+        unreachable!()
+    };
+    assert_eq!((tried, untried), (1, 0));
+    // The one over the verdict, the quick repeats of a refusal, and the pace
+    // that begins anew after the verdict.
+    assert!(
+        asked <= idle + 6,
+        "{asked} questions, {idle} without a value"
+    );
+}
+
+/// The simulated time that passed since `from`.
+fn h_span(scene: &Scene, from: u64) -> u64 {
+    scene.env.clock.now_unix_ms() - from
+}
+
+// A model that knows nothing but what the refusals say.
+
+/// The last refusal of `knob`, with the value.
+fn refused(context: &ConsultContext, knob: &KnobId) -> Option<(i32, RejectReason)> {
+    context.rejections.iter().rev().find_map(|r| match r {
+        Rejected::Action {
+            knob: k,
+            value,
+            reason,
+        }
+        | Rejected::MarkDone {
+            knob: k,
+            value,
+            reason,
+        } if k == knob => Some((*value, reason.clone())),
+        _ => None,
+    })
+}
+
+/// Works on one limit after the other: finishes it where it is kept, and does
+/// what the refusal says where that is not accepted.
+fn follows_the_refusals(req: &CompletionRequest) -> Result<String, AiError> {
+    if req.purpose != Purpose::Decision {
+        return good_model(req);
+    }
+    let context: ConsultContext = embedded(req);
+    let open = |knob: &&KnobId| !context.done_knobs.contains(knob);
+    let Some(knob) = context.allowed_knobs.iter().find(open) else {
+        return Ok(decision_json(&[], &[], "nothing left"));
+    };
+    if !context.waiting_trial.is_empty() {
+        return Ok(decision_json(&[], &[], "it waits"));
+    }
+    let state = context.knobs.iter().find(|k| &k.spec.id == knob).unwrap();
+    let (factory, kept) = (state.factory, state.lkg);
+    let nearer = |value: i32| match factory - value {
+        left if left <= factory / 50 => factory,
+        left => factory - left / 2,
+    };
+    let value = match refused(&context, knob) {
+        Some((_, RejectReason::NeverTried)) if kept < factory => kept,
+        Some((_, RejectReason::NeverTried)) => factory - (factory / 10).max(1),
+        Some((
+            value,
+            RejectReason::TooSlowForGoal { .. }
+            | RejectReason::KnownTooSlow { .. }
+            | RejectReason::LoadEndsProgram,
+        )) => nearer(value),
+        _ => return Ok(finish(knob.as_str(), kept)),
+    };
+    if value == kept && value == factory {
+        return Ok(finish(knob.as_str(), kept));
+    }
+    Ok(propose(&[(knob.as_str(), value)]))
+}
+
+const LIMITS: [&str; 4] = [REAL_PPT, REAL_TDC, REAL_EDC, REAL_TEMP];
+
+async fn until_all_are_done(scene: &Scene, case: &str) {
+    let h = scene.spawn();
+    let done = |scene: &Scene| LIMITS.iter().all(|knob| is_done(scene, knob));
+    for _ in 0..72 {
+        if done(scene) {
+            break;
+        }
+        pass_time(&h, HOUR).await;
+    }
+    h.close().await;
+    let last = scene.env.consults().last().map(|c| c.rejections.clone());
+    assert!(
+        done(scene),
+        "{case}: {:?}, {last:?}, {:?}",
+        scene.env.session().done_knobs,
+        scene.env.trials()
+    );
+}
+
+#[tokio::test]
+async fn a_model_that_follows_the_refusals_finishes_every_limit() {
+    let slow = [(REAL_PPT, 65), (REAL_TDC, 60), (REAL_TEMP, 90)];
+    let untried: [(&str, i32); 0] = [];
+    for goal in GOALS {
+        for mode in BOTH_MODES {
+            for kept in [&untried[..], &slow] {
+                let case = format!("{goal:?} {mode:?} {kept:?}");
+                let scene = scene_of(goal, mode, kept, &LIMITS, follows_the_refusals).await;
+                slowed_by_both(&scene);
+                until_all_are_done(&scene, &case).await;
+                // Nothing that costs more than is accepted is left.
+                let kept = [scene.lkg(REAL_PPT).await, scene.lkg(REAL_TDC).await];
+                let speed = ppt_speed_pct(kept[0].min(kept[1]));
+                assert!(speed >= 96.5, "{case}: {kept:?}");
+            }
+        }
+    }
+}
+
+/// The trials that the refusals lead to are cut, or end the program.
+#[tokio::test]
+async fn a_model_that_follows_the_refusals_gets_past_trials_without_a_verdict() {
+    let kept = [(REAL_PPT, 900), (REAL_TDC, 60)];
+    for mode in BOTH_MODES {
+        for held in [false, true] {
+            let case = format!("{mode:?}, held: {held}");
+            let goal = Goal::CoolPerformance;
+            let scene = scene_of(goal, mode, &kept, &LIMITS, follows_the_refusals).await;
+            slowed_by_both(&scene);
+            if held {
+                let mut session = scene.env.session();
+                session.load_deaths = vec![LoadDeaths {
+                    changes: vec![change(REAL_PPT, 900)],
+                    deaths: 3,
+                    held: true,
+                    ..LoadDeaths::default()
+                }];
+                scene.save(&session);
+            }
+            let mut cuts = 0;
+            scene.bench.on_fault(Box::new(move |_, run, _| {
+                (!held && run.load && cuts < 3).then(|| {
+                    cuts += 1;
+                    RunFault::ReturnedAfter(Duration::from_secs(5))
+                })
+            }));
+            until_all_are_done(&scene, &case).await;
+            let kept = scene.lkg(REAL_PPT).await.min(scene.lkg(REAL_TDC).await);
+            assert!(ppt_speed_pct(kept) >= 96.5, "{case}: {kept}");
+            // The held value was given up for another one.
+            assert_eq!(scene.passed(REAL_PPT, 900), !held, "{case}");
+        }
+    }
+}
+
+/// While monitoring every knob is finished: naming one again is no trial and
+/// no refusal.
+#[tokio::test]
+async fn a_finished_limit_is_not_asked_for_a_trial_while_monitoring() {
+    let answers = vec![finish(REAL_PPT, 900), propose(&[(REAL_PPT, 900)])];
+    let kept = [(REAL_PPT, 900)];
+    let mode = TestMode::IdleOnly;
+    let model = scripted(answers);
+    let scene = scene_of(Goal::CoolPerformance, mode, &kept, &[REAL_PPT], model).await;
+    let mut session = scene.env.session();
+    session.done_knobs = vec![id(REAL_PPT)];
+    session.phase_index = 1;
+    scene.save(&session);
+    let h = asked(&scene, 2).await;
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    assert_eq!(refusals(&scene, REAL_PPT), []);
+    assert_eq!(scene.applies(), 0);
+}
+
+/// What was measured with all knobs says nothing while some are not offered:
+/// the kept values are measured again.
+#[tokio::test]
+async fn a_model_that_follows_the_refusals_finishes_while_knobs_are_not_offered() {
+    let kept = [(REAL_PPT, 900)];
+    let goal = Goal::CoolPerformance;
+    let mode = TestMode::IdleOnly;
+    let mut scene = scene_of(goal, mode, &kept, &LIMITS, follows_the_refusals).await;
+    known_fast(&scene.env, &scene.hwd, &[900]).await;
+    let opts = RealHwdOptions {
+        hide_co: true,
+        hide_boost: true,
+        ..RealHwdOptions::default()
+    };
+    scene.hwd.hwd.lock().await.shutdown();
+    scene = starts_with(scene, "boot-0", opts).await;
+    scene.away();
+    until_all_are_done(&scene, "hidden").await;
+    assert!(scene.passed(REAL_PPT, 900));
+}

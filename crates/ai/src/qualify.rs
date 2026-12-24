@@ -267,7 +267,8 @@ async fn decide(
             test_mode: context.test_mode,
             plateau: false,
             real_hardware: false,
-        },
+        }
+        .into(),
     );
     if review.rejected.is_empty() {
         Ok(())
@@ -347,6 +348,23 @@ fn why(reason: &RejectReason) -> String {
             "the speed could not be measured in a way that makes sense, three times in a row; the value was not judged"
                 .to_string()
         }
+        RejectReason::NeverTried => {
+            "nothing is known yet of what this limit costs under this goal; try a value first, which below the factory value may be the kept one"
+                .to_string()
+        }
+        RejectReason::TooSlowForGoal {
+            slowdown_pct,
+            accepted_pct,
+        } => format!(
+            "the kept limits cost {slowdown_pct} percent of the speed and {accepted_pct} are accepted; try a value nearer to factory"
+        ),
+        RejectReason::KnownTooSlow {
+            at,
+            slowdown_pct,
+            accepted_pct,
+        } => format!(
+            "at {at} the limit was measured to cost {slowdown_pct} percent of the speed and {accepted_pct} are accepted; try a value nearer to factory, or where that is the factory value move the other limits toward factory first"
+        ),
         RejectReason::AnotherPhase => {
             "while monitoring a trial runs the tests of one phase, and this knob is not in it; propose it on its own"
                 .to_string()

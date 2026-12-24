@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    ConsultReason, NotRunReason, RejectReason, Rejected, TrialOutcome, WindowSummary, core_count,
-    cores_of, is_boost_knob, raises_boost,
+    ConsultReason, Known, NotRunReason, RejectReason, Rejected, TrialOutcome, TrialRecord,
+    WindowSummary, core_count, cores_of, is_boost_knob, raises_boost,
 };
 use aituner_platform::PhysicalCore;
 use aituner_schema::limits::{check_margin, is_cpu_limit, moved_away};
@@ -565,6 +565,14 @@ impl Executor {
                 return Ok(());
             }
         };
+        let trials = match self.store.trials() {
+            Ok(trials) => trials,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                self.wait(self.bench_blocked()).await;
+                return Ok(());
+            }
+        };
         let refused: Vec<_> = trial
             .changes
             .iter()
@@ -814,6 +822,13 @@ impl Executor {
                     Some(refusal(change, reason))
                 }));
             }
+            // What was learnt since the decision, or is kept since.
+            if let Some(known) = self.known_limits(&trials, trial.max_slowdown_pct) {
+                refused.extend(trial.changes.iter().filter_map(|change| {
+                    let reason = known.slow_refusal(&knobs, &trial.changes, change)?;
+                    Some(refusal(change, reason))
+                }));
+            }
             if let Some(session) = self.session.as_ref() {
                 for (change, reason) in
                     brake_refusal(session, status.real_hardware, &trial.changes, &knobs)
@@ -826,7 +841,7 @@ impl Executor {
                 self.refuse_trial(refused);
                 return Ok(());
             }
-            if slot && self.end_if_kept(&trial, &knobs) {
+            if slot && self.end_if_kept(&trial, &knobs, &trials) {
                 drop(hold);
                 return Ok(());
             }
@@ -1457,6 +1472,25 @@ impl Executor {
             })
             .collect();
         self.refuse_trial(refused);
+    }
+
+    /// What `trials` say of the limits while a trial of the slot runs, which
+    /// was decided with the slowdown `asked`; `None` where that decides
+    /// nothing.
+    pub(super) fn known_limits<'a>(
+        &'a self,
+        trials: &'a [TrialRecord],
+        asked: Option<u32>,
+    ) -> Option<Known<'a>> {
+        let session = self.session.as_ref()?;
+        (self.real_hardware && !session.limit_trials_stopped).then_some(Known {
+            trials,
+            goal: session.goal,
+            asked,
+            waiting: &[],
+            allowed: &[],
+            done: &session.done_knobs,
+        })
     }
 
     /// Drops the trial and tells the model why at the next consultation.

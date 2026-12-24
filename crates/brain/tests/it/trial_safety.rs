@@ -495,6 +495,7 @@ async fn mixed_boost_scene(stopped: bool, kept_co: bool) -> (RealEnv, RealHwd, S
         keep_real_step(&hwd, &[(&co(0), -5)]).await;
     }
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT, REAL_BOOST], LIGHT).await;
     s.limit_trials_stopped = stopped;
     (env, hwd, s)
@@ -637,6 +638,7 @@ async fn fan_crash(fan_to: i32) -> RealEnv {
     let cooling = Cooling::default();
     let (env, hwd) = fan_scene(&cooling).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     fan_trial(&env, &hwd, 150, fan_to).await;
     let bench = bench(&hwd, &env);
     bench.fault_at(0, RunFault::Crash);
@@ -1710,6 +1712,7 @@ async fn deferred_ppt_answered_with(actions: fn() -> Vec<(String, i32)>) -> (usi
     });
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let co0 = co(0);
     let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT, &co0], ALL_CORE).await;
     s.pending_reasons = vec![ConsultReason::ErrorEvent];

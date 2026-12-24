@@ -2,7 +2,7 @@
 //! own runs: an old session, the daemon's log, a write that does not take, a
 //! kept value and a decision about its knobs.
 
-use aituner_ai::{RejectReason, Rejected, TrialOutcome, is_boost_knob};
+use aituner_ai::{RejectReason, Rejected, TrialOutcome, TrialRecord, is_boost_knob};
 use aituner_schema::{Event, EventKind, KnobChange, KnobId, KnobState, RevertReason};
 
 use super::consult::count_rejected;
@@ -290,10 +290,15 @@ impl Executor {
     }
 
     /// Ends the running limit trial where its values are what is kept
-    /// already: the promote of an earlier attempt went through unseen, or
+    /// already and there is nothing to learn of them: the promote of an earlier attempt went through unseen, or
     /// somebody kept them by hand. No run of ours judged them, so it has not
     /// passed, and a re-test that is due stays due. `true` if it was ended.
-    pub(super) fn end_if_kept(&mut self, trial: &PendingTrial, knobs: &[KnobState]) -> bool {
+    pub(super) fn end_if_kept(
+        &mut self,
+        trial: &PendingTrial,
+        knobs: &[KnobState],
+        trials: &[TrialRecord],
+    ) -> bool {
         let kept = |change: &KnobChange| {
             knobs
                 .iter()
@@ -301,6 +306,17 @@ impl Executor {
                 .is_some_and(|k| k.lkg == change.value)
         };
         if !trial.changes.iter().all(kept) {
+            return false;
+        }
+        // One of a value that was kept when it was decided is made to learn
+        // what that value costs.
+        let known = self.known_limits(trials, trial.max_slowdown_pct);
+        let learns = known.is_some_and(|known| {
+            trial.changes.iter().any(|c| {
+                trial.base.get(&c.knob) == Some(&c.value) && known.may_try_kept(knobs, &c.knob)
+            })
+        });
+        if learns {
             return false;
         }
         let Some(session) = &mut self.session else {

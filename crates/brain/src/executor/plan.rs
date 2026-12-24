@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use aituner_ai::{
     AnswerError, AskFailure, ConsultReason, PlanContext, PlanIssue, Provider, Purpose, WindowBrief,
-    WindowSummary, ask, check_plan_with_cores, core_count, cores_of, parse_plan, plan_messages,
+    WindowSummary, ask, check_plan_with_cores, core_count, cores_of, measured_factory, parse_plan,
+    plan_messages,
 };
 use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMode, WaitReason};
 
 use super::deaths::LoadOf;
 use super::model::{Blocked, Hold};
-use super::speed::measured_factory;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, Interrupt};
 use crate::idle_gate::IdleHold;

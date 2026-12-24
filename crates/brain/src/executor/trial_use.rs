@@ -15,7 +15,7 @@ use super::slot::Start;
 use super::trial::lowered_since_decided;
 use super::trial::{Attempt, loads_every_tuned_core};
 use super::usage::Counted;
-use super::{Executor, MachineCrashed};
+use super::{Executor, MachineCrashed, is_limit_trial};
 use crate::bench::{BenchRun, CancelToken};
 use crate::idle_gate::IdleGate;
 use crate::pace::USE_TABLE;
@@ -596,9 +596,12 @@ impl Executor {
         // While monitoring every knob is finished, and what was proposed then
         // is to be tried all the same.
         let monitored = self.real_hardware && session.is_monitoring();
+        // A limit trial is judged before its apply: of a kept value it may be
+        // yet to be learnt what it costs.
+        let of_slot = self.real_hardware && is_limit_trial(&trial.changes, &knobs);
         let nothing_to_try = trial.changes.iter().any(|change| {
             !monitored && session.done_knobs.contains(&change.knob)
-                || kept(&change.knob) == Some(change.value)
+                || !of_slot && kept(&change.knob) == Some(change.value)
         });
         if nothing_to_try || trial.changes.iter().any(|c| kept(&c.knob).is_none()) {
             // Gone: the status must not go on saying a trial waits.

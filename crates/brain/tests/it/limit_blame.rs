@@ -153,6 +153,47 @@ pub(crate) fn keep_real_step(
     }
 }
 
+/// Has it on record that the CPU was as fast as at factory with each of these
+/// power limits, next to the other kept limits, with boost as it is kept or at
+/// factory: for a model that finishes them where they are kept.
+pub(crate) async fn known_fast(env: &RealEnv, hwd: &RealHwd, watts: &[i32]) {
+    let knobs = hwd.hwd.lock().await.knobs();
+    let factory = aituner_ai::measured_factory(&knobs);
+    let is_co = |id: &KnobId| id.as_str().starts_with("cpu.co.");
+    for boost_kept in [false, true] {
+        for &ppt in watts {
+            let mut limits: BTreeMap<KnobId, i32> = knobs
+                .iter()
+                .filter(|k| factory.contains_key(&k.spec.id) && !is_co(&k.spec.id))
+                .map(|k| (k.spec.id.clone(), k.lkg))
+                .collect();
+            limits.insert(id(REAL_PPT), ppt);
+            if let (false, Some(&boost)) = (boost_kept, factory.get(&id(REAL_BOOST))) {
+                limits.insert(id(REAL_BOOST), boost);
+            }
+            let co = factory.iter().filter(|(id, _)| is_co(id));
+            env.store()
+                .record_trial(&TrialRecord {
+                    goal: Goal::PushLimits,
+                    knob: id(REAL_PPT),
+                    value: ppt,
+                    outcome: TrialOutcome::Passed,
+                    at_unix_ms: START_MS - 1,
+                    measured: Some(aituner_ai::Measured {
+                        slowdown_pct: 0,
+                        accepted_pct: 3,
+                        limits,
+                        co: co.map(|(id, value)| (id.clone(), *value)).collect(),
+                        factory: factory.clone(),
+                        package_w: None,
+                        max_temp_c: None,
+                    }),
+                })
+                .unwrap();
+        }
+    }
+}
+
 pub(crate) async fn setup_real_hwd(dir: &std::path::Path, goal: Goal) -> RealHwd {
     let hwd = start_real_hwd(dir, RealHwdOptions::default()).await;
     {
@@ -434,6 +475,7 @@ async fn first_limit_crash_steps_back_kept_co_and_boost_by_margin_and_records_li
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -534,6 +576,7 @@ async fn limit_trial_unattributed_mce_steps_back_kept_values_by_margin() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -579,6 +622,7 @@ async fn limit_trial_unattributed_mismatch_steps_back_kept_values_by_margin() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(3), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(3), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -616,6 +660,7 @@ async fn limit_trial_named_core_mce_steps_back_that_core_alone() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(3), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(3), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -660,6 +705,7 @@ async fn limit_trial_named_core_mismatch_steps_back_that_core_alone() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(4), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(4), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -700,6 +746,7 @@ async fn limit_trial_changing_co_blames_it_at_trial_value() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(1), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -801,6 +848,7 @@ async fn limit_trial_crash_uses_stored_kept_values_when_daemon_hides_knobs() {
         },
     )
     .await;
+    known_fast(&env, &hwd, &[90]).await;
     let mut h = env.spawn(
         Arc::new(SocketHwdClient::new(&hwd.socket)),
         RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
@@ -828,6 +876,7 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[80, 90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -1040,6 +1089,7 @@ async fn limit_crash_with_empty_event_values_uses_stored_trial() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut session = make_trial_session(
         Goal::PushLimits,
@@ -1897,6 +1947,7 @@ async fn limit_trial_mismatch_naming_core_at_factory_steps_back_boost() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -2381,6 +2432,7 @@ async fn mixed_limit_and_co_crash_one_queues_margin_debt_when_trial_deeper() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(1), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
@@ -2423,6 +2475,7 @@ async fn mixed_limit_and_co_crash_one_leaves_kept_when_trial_much_deeper() {
     let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
+    known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(

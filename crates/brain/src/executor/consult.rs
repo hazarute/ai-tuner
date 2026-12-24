@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
-    AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, PlanIssue, Provider,
-    Purpose, Rejected, WaitingTrialReturns, WindowBrief, WindowSummary, ask, check_decision,
-    check_plan_with_cores, consult_messages, core_count, cores_of, parse_decision,
+    AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, Gates, Known, PlanIssue,
+    Provider, Purpose, Rejected, TrialRecord, WaitingTrialReturns, WindowBrief, WindowSummary, ask,
+    check_decision, check_plan_with_cores, consult_messages, core_count, cores_of,
+    measured_factory, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
@@ -15,8 +16,9 @@ use aituner_schema::{
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::recheck::PHASE_ID as RETEST_PHASE;
-use super::slot::{Proposal, judge_waiting, phase_waits_in_slot, plan_keeps_waiting, trial_waits};
-use super::speed::measured_factory;
+use super::slot::{
+    Proposal, judge_waiting, phase_waits_in_slot, plan_keeps_waiting, to_be_tried, trial_waits,
+};
 use super::trial::{trial_phase, untestable};
 use super::{
     Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
@@ -68,6 +70,14 @@ impl Executor {
                 return;
             }
         };
+        let trials = match self.store.trials() {
+            Ok(trials) => trials,
+            Err(e) => {
+                eprintln!("brain: {e}");
+                self.wait(self.bench_blocked()).await;
+                return;
+            }
+        };
         let Some(context) = self.consult_context(knobs) else {
             return;
         };
@@ -91,7 +101,7 @@ impl Executor {
 
         let blocked = match outcome.result {
             Ok(decision) => {
-                self.take_decision(&decision, &context, &failures);
+                self.take_decision(&decision, &context, &failures, &trials);
                 self.publish(Stage::Consulting, None);
                 return;
             }
@@ -205,7 +215,22 @@ impl Executor {
         decision: &Decision,
         context: &ConsultContext,
         failures: &BTreeMap<KnobId, Vec<i32>>,
+        trials: &[TrialRecord],
     ) {
+        let finished = self.session.as_ref().map(|s| s.done_knobs.clone());
+        let finished = finished.unwrap_or_default();
+        let stopped = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.limit_trials_stopped);
+        let known = (context.real_hardware && !stopped).then_some(Known {
+            trials,
+            goal: context.goal,
+            asked: decision.max_slowdown_pct,
+            waiting: &context.waiting_trial,
+            allowed: &context.allowed_knobs,
+            done: &finished,
+        });
         let boost = BoostGate {
             test_mode: context.test_mode,
             plateau: self.session.as_ref().is_some_and(|s| s.boost_plateau),
@@ -218,17 +243,13 @@ impl Executor {
             &context.allowed_knobs,
             &context.done_knobs,
             failures,
-            boost,
+            Gates { boost, known },
         );
         let now = self.clock.now_unix_ms();
         if let Err(e) = self.store.save_decision(decision, &review, now) {
             eprintln!("brain: cannot save the decision: {e}");
         }
-        let had_limit_stop = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.limit_trials_stopped);
-        if !had_limit_stop {
+        if !stopped {
             self.last_explain = Some(decision.explain.clone());
         }
 
@@ -262,6 +283,7 @@ impl Executor {
                     plan,
                     &proposed,
                     &context.knobs,
+                    known.as_ref(),
                     context.real_hardware,
                     &mut told,
                 )
@@ -432,13 +454,12 @@ impl Executor {
                 .collect();
         changes.retain(|c| !braked.contains(c));
         done_after.retain(|k| !braked.iter().any(|c| &c.knob == k));
-        // What is kept already has nothing to try: a trial of it would pass
-        // and have the model asked again at once, for ever.
+        // What is kept already has nothing to try, unless it is to be learnt
+        // what it costs: a trial of it would pass and have the model asked
+        // again at once, for ever.
         // Naming them is still a decision about a trial that was put off.
-        let mut stayed_values = Vec::new();
-        if changes.iter().all(|c| lkg_of(c) == Some(c.value)) {
-            stayed_values = std::mem::take(&mut changes);
-        }
+        let (tried, stayed_values) = to_be_tried(changes, &context.knobs, known.as_ref());
+        changes = tried;
         told.extend(judge_waiting(
             session,
             Proposal {

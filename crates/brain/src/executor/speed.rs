@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use aituner_ai::{
     ConsultReason, Lang, Measured, NotRunReason, RejectReason, Rejected, SLOWDOWN_ALLOWANCE_PCT,
-    TrialOutcome, WindowSummary, accepted_slowdown,
+    TrialOutcome, WindowSummary, accepted_slowdown, measured_factory,
 };
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
@@ -197,15 +197,6 @@ fn in_effect(on: Attempt<'_>) -> impl Iterator<Item = (&KnobState, i32)> {
 
 fn is_co(id: &KnobId) -> bool {
     id.as_str().starts_with("cpu.co.")
-}
-
-/// The factory values that a measurement is valid for: those of every CPU
-/// knob.
-pub(super) fn measured_factory(knobs: &[KnobState]) -> BTreeMap<KnobId, i32> {
-    let measured = knobs
-        .iter()
-        .filter(|k| is_ceiling(&k.spec.id) || is_co(&k.spec.id));
-    measured.map(|k| (k.spec.id.clone(), k.factory)).collect()
 }
 
 /// Whether nothing on the hardware could make the CPU faster than in the

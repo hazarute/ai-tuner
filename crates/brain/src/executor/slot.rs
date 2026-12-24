@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome};
+use aituner_ai::{ConsultReason, Known, Lang, NotRunReason, RejectReason, Rejected, TrialOutcome};
 use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitReason};
 
 use super::model::Blocked;
@@ -597,6 +597,26 @@ pub(super) fn trial_waits(knob: KnobId, value: i32, marked_done: bool) -> Reject
     }
 }
 
+/// The trial that `changes` make, and the values among them that are only
+/// named: all are tried where one of them is not kept yet, and otherwise those
+/// of which it is yet to be learnt what they cost.
+pub(super) fn to_be_tried(
+    changes: Vec<KnobChange>,
+    knobs: &[KnobState],
+    known: Option<&Known<'_>>,
+) -> (Vec<KnobChange>, Vec<KnobChange>) {
+    let kept = |c: &KnobChange| {
+        let state = knobs.iter().find(|k| k.spec.id == c.knob);
+        state.is_some_and(|k| k.lkg == c.value)
+    };
+    if !changes.iter().all(kept) {
+        return (changes, Vec::new());
+    }
+    changes
+        .into_iter()
+        .partition(|c| known.is_some_and(|known| known.may_try_kept(knobs, &c.knob)))
+}
+
 /// Whether the revised `plan` may be taken up: it has a phase for every
 /// offered knob of the trial that waits once the decision is taken, which is
 /// the limit trial made of the `proposed` values where there is none yet or
@@ -608,6 +628,7 @@ pub(super) fn plan_keeps_waiting(
     plan: &Plan,
     proposed: &[KnobChange],
     knobs: &[KnobState],
+    known: Option<&Known<'_>>,
     real_hardware: bool,
     told: &mut Vec<Rejected>,
 ) -> bool {
@@ -617,14 +638,6 @@ pub(super) fn plan_keeps_waiting(
         .filter(|c| !braked.iter().any(|(refused, _)| refused == *c))
         .cloned()
         .collect();
-    // As the decision makes its trial: none where every value is kept
-    // already, and otherwise one of all of them.
-    let moves = proposed.iter().any(|c| {
-        knobs
-            .iter()
-            .find(|k| k.spec.id == c.knob)
-            .is_none_or(|k| k.lkg != c.value)
-    });
     let waiting = session.load_trial.as_ref().filter(|waiting| {
         !proposed.iter().any(|c| {
             is_ceiling(&c.knob) && value_of(waiting, &c.knob).is_some_and(|value| value != c.value)
@@ -632,10 +645,14 @@ pub(super) fn plan_keeps_waiting(
     });
     let needed: Vec<KnobId> = match waiting {
         Some(waiting) => waiting.changes.iter().map(|c| c.knob.clone()).collect(),
-        None if real_hardware && moves && is_limit_trial(&proposed, knobs) => {
-            proposed.iter().map(|c| c.knob.clone()).collect()
+        None => {
+            // As the decision makes its trial.
+            let (tried, _) = to_be_tried(proposed, knobs, known);
+            match real_hardware && is_limit_trial(&tried, knobs) {
+                true => tried.into_iter().map(|c| c.knob).collect(),
+                false => Vec::new(),
+            }
         }
-        None => Vec::new(),
     };
     let left_out: Vec<KnobId> = needed
         .into_iter()

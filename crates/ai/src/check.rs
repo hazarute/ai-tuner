@@ -12,6 +12,8 @@ use aituner_schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::known::Known;
+
 pub(crate) const PHASES: (i64, i64) = (1, 20);
 pub(crate) const PATTERNS_PER_PHASE: (i64, i64) = (1, 10);
 /// Shortest and longest wait the model may ask for between two consultations.
@@ -47,6 +49,20 @@ pub struct BoostGate {
     /// The reached clock stopped rising with the boost limit.
     pub plateau: bool,
     pub real_hardware: bool,
+}
+
+/// What decides on a decision besides the rules for single values.
+#[derive(Debug, Clone, Copy)]
+pub struct Gates<'a> {
+    pub boost: BoostGate,
+    /// What the CPU limits are known to cost, where that decides.
+    pub known: Option<Known<'a>>,
+}
+
+impl From<BoostGate> for Gates<'_> {
+    fn from(boost: BoostGate) -> Self {
+        Self { boost, known: None }
+    }
 }
 
 /// One reason a plan cannot be used.
@@ -235,6 +251,23 @@ pub enum RejectReason {
     /// On real hardware: what a limit trial costs in speed could not be
     /// measured, a few times in a row. It is no failure of the value.
     SpeedNotMeasured,
+    /// On real hardware: a CPU limit is to be finished where it is kept, and
+    /// nothing was learnt of it under this goal, or what the kept value costs
+    /// is not known.
+    NeverTried,
+    /// On real hardware: a CPU limit is to be finished where it is kept, and
+    /// that costs more speed than is accepted.
+    TooSlowForGoal {
+        slowdown_pct: i32,
+        accepted_pct: u32,
+    },
+    /// On real hardware: the value was measured to cost more speed than is
+    /// accepted, or a higher value of the same limit, `at`, was.
+    KnownTooSlow {
+        at: i32,
+        slowdown_pct: i32,
+        accepted_pct: u32,
+    },
     Limit {
         rejection: Rejection,
     },
@@ -514,7 +547,8 @@ fn find<'a>(knobs: &'a [KnobState], id: &KnobId) -> Option<&'a KnobState> {
 /// `phase_knobs` are the knobs that may be touched now, `done` those already
 /// finished and `failures` the values at which each knob was seen to fail.
 /// `plan_revision` is not looked at; check it with [`check_plan`].
-/// `boost` holds what else limits raising boost and undervolting.
+/// `gates` holds what else limits raising boost and undervolting, and what is
+/// known of the CPU limits.
 pub fn check_decision(
     d: &Decision,
     knobs: &[KnobState],
@@ -522,7 +556,7 @@ pub fn check_decision(
     phase_knobs: &[KnobId],
     done: &[KnobId],
     failures: &BTreeMap<KnobId, Vec<i32>>,
-    boost: BoostGate,
+    gates: Gates<'_>,
 ) -> DecisionReview {
     let mut review = DecisionReview {
         accepted: Vec::new(),
@@ -561,7 +595,7 @@ pub fn check_decision(
         }
         // Finishing a knob at its kept value changes nothing.
         if !(unchanged_ok && value == state.lkg) {
-            boost.check(state, value)?;
+            gates.boost.check(state, value)?;
         }
         Ok(())
     };
@@ -575,8 +609,17 @@ pub fn check_decision(
             }),
         }
     }
+    let lkg_of = |knob: &KnobId| find(knobs, knob).map(|k| k.lkg);
     for mark in &d.mark_done {
-        match judge(&mark.knob, mark.final_value, true) {
+        let judged = judge(&mark.knob, mark.final_value, true).and_then(|()| {
+            let stays = lkg_of(&mark.knob) == Some(mark.final_value);
+            let known = gates.known.filter(|_| stays);
+            match known.and_then(|known| known.finish_refusal(knobs, &mark.knob)) {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            }
+        });
+        match judged {
             Ok(()) => review.done.push(mark.clone()),
             Err(reason) => review.rejected.push(Rejected::MarkDone {
                 knob: mark.knob.clone(),
@@ -584,6 +627,9 @@ pub fn check_decision(
                 reason,
             }),
         }
+    }
+    if let Some(known) = &gates.known {
+        refuse_known_slow(&mut review, known, knobs);
     }
     if let Some(value) = d.next_consult_minutes {
         let (min, max) = CONSULT_MINUTES;
@@ -596,6 +642,45 @@ pub fn check_decision(
         }
     }
     review
+}
+
+/// Refuses what is known to cost too much speed among the values of `review`
+/// that are to be tried. Those that are left run without it, so they are judged
+/// again.
+fn refuse_known_slow(review: &mut DecisionReview, known: &Known<'_>, knobs: &[KnobState]) {
+    let change = |mark: &MarkDone| KnobChange {
+        knob: mark.knob.clone(),
+        value: mark.final_value,
+    };
+    let stays = |c: &KnobChange| find(knobs, &c.knob).is_some_and(|k| k.lkg == c.value);
+    loop {
+        let finals = review.done.iter().map(change).filter(|c| !stays(c));
+        let tried: Vec<KnobChange> = review.accepted.iter().cloned().chain(finals).collect();
+        let refused: Vec<(KnobChange, RejectReason)> = tried
+            .iter()
+            .filter_map(|c| Some((c.clone(), known.slow_refusal(knobs, &tried, c)?)))
+            .collect();
+        if refused.is_empty() {
+            return;
+        }
+        for (KnobChange { knob, value }, reason) in refused {
+            let acted = review.accepted.iter().any(|c| c.knob == knob);
+            review.accepted.retain(|c| c.knob != knob);
+            review.done.retain(|m| m.knob != knob);
+            review.rejected.push(match acted {
+                true => Rejected::Action {
+                    knob,
+                    value,
+                    reason,
+                },
+                false => Rejected::MarkDone {
+                    knob,
+                    value,
+                    reason,
+                },
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -776,7 +861,7 @@ mod tests {
             &allowed,
             done,
             failures,
-            ungated(),
+            ungated().into(),
         )
     }
 
@@ -1218,7 +1303,7 @@ mod tests {
             &[id(BOOST)],
             &[],
             &BTreeMap::new(),
-            ungated(),
+            ungated().into(),
         );
         assert_eq!(
             r.rejected,
@@ -1235,7 +1320,7 @@ mod tests {
             &[id(BOOST)],
             &[],
             &BTreeMap::new(),
-            ungated(),
+            ungated().into(),
         );
         assert_eq!(r.accepted, d.actions);
     }
@@ -1327,7 +1412,7 @@ mod tests {
             &[core(0)],
             &[],
             &BTreeMap::new(),
-            ungated(),
+            ungated().into(),
         );
         assert_eq!(
             r.rejected,
@@ -1447,7 +1532,7 @@ mod tests {
                 &allowed,
                 &[],
                 &BTreeMap::new(),
-                gate,
+                gate.into(),
             )
         }
 
@@ -1548,7 +1633,7 @@ mod tests {
                     &[id(LIMIT)],
                     &[],
                     &BTreeMap::new(),
-                    gate(mode, true, true),
+                    gate(mode, true, true).into(),
                 );
                 assert_eq!(r.accepted, d.actions, "{mode:?} {:?}", r.rejected);
             }
