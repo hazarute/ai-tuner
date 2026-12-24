@@ -26,6 +26,7 @@ mod pauses;
 mod qualification;
 mod recheck;
 mod repeats;
+mod scenario;
 mod scripted_bench;
 mod server;
 mod speed;

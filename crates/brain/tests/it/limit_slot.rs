@@ -105,12 +105,22 @@ impl Scene {
     }
 
     pub(crate) async fn on(env: RealEnv, hwd: RealHwd, mode: TestMode, knobs: &[&str]) -> Self {
+        let scene = Self::unstarted(env, hwd, mode);
+        let mut session = scene.session(knobs, ALL_CORE).await;
+        session.pending_reasons = vec![ConsultReason::PhaseStart];
+        scene.save(&session);
+        scene
+    }
+
+    /// A scene with nothing saved: the brain learns of the user's choice by
+    /// its start command.
+    pub(crate) fn unstarted(env: RealEnv, hwd: RealHwd, mode: TestMode) -> Self {
         let client = Arc::new(CountingHwd::new(Arc::new(SocketHwdClient::new(
             &hwd.socket,
         ))));
         client.follow_clock(env.clock.clone());
         let bench = RealBench::new(hwd.cpu.clone(), Some(env.clock.clone()));
-        let scene = Self {
+        Self {
             env,
             hwd,
             client,
@@ -124,11 +134,7 @@ impl Scene {
             retest: None,
             looks: None,
             layout: cores(),
-        };
-        let mut session = scene.session(knobs, ALL_CORE).await;
-        session.pending_reasons = vec![ConsultReason::PhaseStart];
-        scene.save(&session);
-        scene
+        }
     }
 
     /// A session with a plan over `knobs` that runs `pattern`, caught up with
