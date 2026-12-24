@@ -646,10 +646,10 @@ impl Executor {
         if interrupted == Some(Interrupt::Crashed) {
             return Err(MachineCrashed);
         }
-        // One that nothing cut may have ended the daemon.
-        match &result {
-            Ok(seen) if seen.interrupted.is_none() => self.load_is_over(),
-            _ => self.end_load(),
+        // One that nothing cut may have ended the daemon, also if it failed.
+        match interrupted {
+            None => self.load_is_over(),
+            Some(_) => self.end_load(),
         }
         let seen = match result {
             Ok(seen) => seen,
@@ -844,8 +844,10 @@ impl Executor {
     /// of `before`, with the tuned ones on the hardware.
     async fn kept_as_tested(&mut self, before: &[KnobState]) -> Result<bool, HwdError> {
         let status = self.hwd.status().await?;
-        // One that was killed and is back may have ended in the load.
-        if status.candidate_active || self.daemon_was_killed(&status) {
+        // One that was killed and is back may have ended in the load. That of
+        // the previous version only logs it.
+        let killed = self.daemon_was_killed(&status) || !self.no_crash.is_empty();
+        if status.candidate_active || killed {
             return Ok(false);
         }
         let now = self.hwd.knobs().await?;

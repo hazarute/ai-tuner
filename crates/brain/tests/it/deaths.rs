@@ -1066,25 +1066,35 @@ async fn a_baseline_that_ends_only_the_daemon_is_left_out_of_the_plan() {
 /// shutdown, and takes it for one of the computer.
 #[tokio::test]
 async fn a_load_of_no_trial_that_ends_a_previous_daemon_is_made_three_times() {
-    for (name, scene) in [
-        ("a baseline", no_baseline().await.0),
-        ("a re-test", due_retest().await),
+    // The run may fail with the daemon, or not notice.
+    for (name, fails, scene) in [
+        ("a re-test", true, due_retest().await),
+        ("a re-test", false, due_retest().await),
+        ("a baseline", true, no_baseline().await.0),
     ] {
+        let case = format!("{name}, fails {fails}");
         scene.client.pretend_previous_version();
         let client = scene.client.clone();
         scene.bench.on_fault(Box::new(move |_, run, _| {
             let its = run.load && ["baseline", "co_recheck"].contains(&run.phase_id.as_str());
-            its.then(|| {
+            if its {
                 let lkg_is_factory = false;
                 client.inject_event(EventKind::UncleanBootAtLkg { lkg_is_factory });
-                RunFault::Error("no daemon".into())
-            })
+            }
+            (its && fails).then(|| RunFault::Error("no daemon".into()))
         }));
         scene.away();
         hours(&scene, 12).await;
         let loads = scene.bench.runs().iter().filter(|r| r.load).count();
-        assert_eq!(loads, 3, "{name}");
-        assert_eq!(scene.env.session().co_recheck, name == "a re-test");
+        assert_eq!(loads, 3, "{case}");
+        let session = scene.env.session();
+        // Counted where a new life of the brain finds it.
+        let counted = match name {
+            "a re-test" => session.co_recheck_hold.deaths,
+            _ => session.baseline_deaths,
+        };
+        assert_eq!(counted, 3, "{case}");
+        assert_eq!(session.co_recheck, name == "a re-test", "{case}");
     }
 }
 

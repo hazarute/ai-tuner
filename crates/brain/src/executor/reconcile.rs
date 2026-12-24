@@ -122,14 +122,10 @@ impl Executor {
         let since = session
             .last_event_seq
             .map_or(status.last_event_seq, |seq| seq.min(status.last_event_seq));
-        // Those before it were taken up.
-        self.no_crash.clear();
         let events = match self.heard_since(since).await {
             Ok(events) => events,
             Err(e) => return Reconciled::Blocked(self.hwd_blocked(&e)),
         };
-        // The daemon of the previous version only logs it.
-        let killed = self.daemon_was_killed(&status) || !self.no_crash.is_empty();
         // After a crash the candidate was not on the hardware of this boot,
         // and the daemon's event says what there is to say.
         let rebooted = events.iter().any(is_crash);
@@ -144,7 +140,7 @@ impl Executor {
         };
         let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
         let under_test = trial
-            .filter(|t| t.candidate_id.is_some())
+            .filter(|t| t.candidate_id.is_some() || t.applied_ms.is_some())
             .map(|t| t.changes.clone());
         if !rebooted
             && (!status.candidate_active
@@ -164,6 +160,10 @@ impl Executor {
         if let Err(blocked) = self.take_events(&events, true).await {
             return Reconciled::Blocked(blocked);
         }
+        // The daemon of the previous version only logs it, and that may have
+        // been heard in the step before.
+        let killed = self.daemon_was_killed(&status) || !self.no_crash.is_empty();
+        self.no_crash.clear();
         let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
         let ended = match &deadly {
