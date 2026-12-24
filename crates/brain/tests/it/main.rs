@@ -1,6 +1,7 @@
 //! All integration tests of the brain, in one binary so that they share the
 //! harness in `support`.
 
+mod asked_again;
 mod bench;
 mod boost;
 mod chains;

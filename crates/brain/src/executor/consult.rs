@@ -341,10 +341,12 @@ impl Executor {
         let only_repeating = session.pending_reasons == [ConsultReason::Rejected];
         // A knob already finished, or a plan equal to the one in force,
         // changes nothing.
-        let finished_a_knob = review
+        let open: Vec<KnobId> = review
             .done
             .iter()
-            .any(|mark| !session.done_knobs.contains(&mark.knob));
+            .filter(|mark| !session.done_knobs.contains(&mark.knob))
+            .map(|mark| mark.knob.clone())
+            .collect();
         let revised_the_plan = revision.as_ref().is_some_and(|new| {
             !session
                 .plan
@@ -541,6 +543,13 @@ impl Executor {
             return;
         };
         let made_trial = !changes.is_empty();
+        // What only waits for the user to be away is no progress yet.
+        let limit_trial = context.real_hardware && is_limit_trial(&changes, &context.knobs);
+        let made_other = made_trial && !limit_trial;
+        // Nor is a finish that was refused.
+        let finished_a_knob = open.iter().any(|knob| {
+            session.done_knobs.contains(knob) || made_other && done_after.contains(knob)
+        });
         if made_trial {
             // The same values once more go on with what they have shown.
             let same = |t: &&PendingTrial| same_changes(&t.changes, &changes);
@@ -553,7 +562,6 @@ impl Executor {
                 .iter()
                 .filter_map(|c| Some((c.knob.clone(), lkg_of(c)?)))
                 .collect();
-            let limit_trial = context.real_hardware && is_limit_trial(&changes, &context.knobs);
             let trial = PendingTrial {
                 changes,
                 done_after,
@@ -598,9 +606,9 @@ impl Executor {
         // it where the session stands. A phase that only has another name or
         // other words is the same phase.
         let moved = phase_work(session) != work_before;
-        // Nothing but another phase, reached by a revision: a model that does
-        // only that is not asked again at once for ever.
-        let only_revised = revised_the_plan && moved && !made_trial && !finished_a_knob;
+        // Nothing but another plan: a model that does only that is not asked
+        // again at once for ever.
+        let only_revised = revised_the_plan && !made_other && !finished_a_knob;
         session.revision_only_consults = if only_revised {
             session.revision_only_consults.saturating_add(1)
         } else {
