@@ -276,6 +276,7 @@ impl Rig {
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
             loads_held: None,
+            history_trouble: None,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));

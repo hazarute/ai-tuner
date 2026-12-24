@@ -156,6 +156,10 @@ pub struct BrainStatus {
     /// waits, and what releases them, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loads_held: Option<String>,
+    /// That a paid call to the model could not be stored, so that the model is
+    /// not asked again until storing works, in the user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_trouble: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +239,7 @@ mod tests {
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
             loads_held: None,
+            history_trouble: None,
         }
     }
 

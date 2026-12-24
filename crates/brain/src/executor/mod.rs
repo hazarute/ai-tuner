@@ -699,6 +699,7 @@ impl Executor {
             session.stage = stage;
             session.waiting = waiting;
         }
+        self.store_unsaved_calls();
         self.save();
         let now = self.clock.now_unix_ms();
         let cost = self.store.month_cost(now).unwrap_or(MonthCost {
@@ -746,6 +747,7 @@ impl Executor {
             missing_knobs,
             limit_trial_wait: self.limit_trial_note(),
             loads_held: self.held_note(),
+            history_trouble: self.history_note(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

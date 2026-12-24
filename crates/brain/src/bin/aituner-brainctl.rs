@@ -235,8 +235,8 @@ fn render_status(status: &BrainStatus) -> String {
     if let Some(wait) = &status.limit_trial_wait {
         lines.push(printable(wait));
     }
-    if let Some(held) = &status.loads_held {
-        lines.push(printable(held));
+    for told in [&status.loads_held, &status.history_trouble] {
+        lines.extend(told.as_deref().map(printable));
     }
     if status.awake_lock_missing {
         lines.push(
@@ -588,6 +588,7 @@ mod tests {
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
             loads_held: None,
+            history_trouble: None,
         }
     }
 
@@ -633,6 +634,7 @@ mod tests {
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
             loads_held: None,
+            history_trouble: None,
         });
         for line in [
             "stage: waiting",
@@ -1087,6 +1089,9 @@ mod tests {
             held.loads_held = Some(text.to_owned());
             let shown = render_status(&held);
             assert!(shown.contains(&format!("{text}\n")), "{shown}");
+            held.history_trouble = Some("not stored".into());
+            let shown = render_status(&held);
+            assert!(shown.contains("not stored\n"), "{shown}");
         }
     }
 

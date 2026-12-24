@@ -19,7 +19,7 @@ use aituner_schema::{
     Decision, Event, EventKind, Goal, KernelErrorKind, KnobChange, KnobId, PatternKind, Plan,
     Stage, TestMode, WaitReason,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -183,6 +183,10 @@ pub struct Session {
     /// still the present one. Unlike `running_in` it stays when the brain ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard_in: Option<String>,
+    /// Paid calls that the table of the calls did not take, without their
+    /// texts. Nothing more is asked before it takes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsaved_calls: Vec<UnsavedCall>,
     /// The curve-optimizer values that were on in the last minutes without
     /// being those kept now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -379,6 +383,7 @@ impl Session {
             unclean_start_id: None,
             running_in: None,
             heard_in: None,
+            unsaved_calls: Vec::new(),
             tried_co: Vec::new(),
             slot_held: false,
             loading: None,
@@ -1099,6 +1104,29 @@ impl TimeOn {
     }
 }
 
+/// A call to the model that was made and could not be stored. It is kept small,
+/// as what refuses a large row may still take the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnsavedCall {
+    pub provider: String,
+    pub at_ms: u64,
+    pub call: CallRecord,
+}
+
+impl UnsavedCall {
+    pub(crate) fn new(provider: &str, call: CallRecord, at_ms: u64) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            at_ms,
+            call: CallRecord {
+                request: Vec::new(),
+                response: call.response.map(|_| String::new()),
+                ..call
+            },
+        }
+    }
+}
+
 /// A curve-optimizer value that is not kept any more, or was not when it was
 /// tried, and that an error may still be found of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1522,6 +1550,9 @@ pub(crate) fn lacking_whole_of(trial: &PendingTrial) -> bool {
 }
 
 /// The history database.
+/// How long to wait for another program that writes to the file.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 pub struct HistoryStore {
     conn: Connection,
@@ -1567,8 +1598,16 @@ impl HistoryStore {
 
     /// Creates the tables of a new database, carries an older one over and
     /// refuses an unknown one.
+    ///
+    /// One transaction that writes from its beginning: of two programs that
+    /// open the file at once, the second waits and then finds the work done.
     fn prepare(mut conn: Connection) -> Result<Self, StoreError> {
-        let tx = conn.transaction()?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        // Also syncs the directory after the journal is deleted: without that
+        // a power loss may bring the journal back and undo the last commit,
+        // which is the mark of the load that froze the computer.
+        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
             0 => {
                 tx.execute_batch(SCHEMA)?;
@@ -2248,6 +2287,7 @@ mod tests {
             unclean_start_id: Some("start".into()),
             running_in: Some("boot-1".into()),
             heard_in: Some("boot-1".into()),
+            unsaved_calls: vec![UnsavedCall::new("groq", call(Some(0.5)), NOW)],
             tried_co: vec![TriedCo {
                 change: KnobChange {
                     knob: knob(3),
@@ -3377,6 +3417,48 @@ mod tests {
         assert_eq!(store.qualifications().unwrap().len(), 1);
     }
 
+    /// The brain and its command line tool may open the file at once.
+    #[test]
+    fn two_programs_open_a_new_or_an_old_database_at_the_same_moment() {
+        for old in [None, Some(OLD_V1.to_owned()), Some(old_v2())] {
+            for round in 0..20 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("history.db");
+                if let Some(schema) = &old {
+                    let made = Connection::open(&path).unwrap();
+                    made.execute_batch(schema).unwrap();
+                }
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    let open = || {
+                        start.wait();
+                        HistoryStore::open(&path).map(|store| version(&store.conn))
+                    };
+                    let both = [threads.spawn(open), threads.spawn(open)];
+                    for opened in both {
+                        let opened = opened.join().unwrap();
+                        assert_eq!(opened.expect("opens"), 3, "round {round}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// A commit right before a hard freeze must not be undone: the directory
+    /// is synced too once the journal is deleted.
+    #[test]
+    fn a_commit_lasts_through_a_power_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("history.db")).unwrap();
+        let pragma = |name: &str| -> i64 {
+            let ask = format!("PRAGMA {name}");
+            store.conn.query_row(&ask, [], |row| row.get(0)).unwrap()
+        };
+        const EXTRA: i64 = 3;
+        assert_eq!(pragma("synchronous"), EXTRA);
+        assert!(pragma("busy_timeout") >= 1000);
+    }
+
     #[test]
     fn a_current_database_is_opened_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
@@ -3791,6 +3873,7 @@ mod tests {
             "running_in",
             "heard_in",
             "tried_co",
+            "unsaved_calls",
             "slot_held",
             "loading",
             "load_deaths",
@@ -3814,6 +3897,7 @@ mod tests {
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);
         assert!(old.tried_co.is_empty());
+        assert!(old.unsaved_calls.is_empty());
         assert!(!old.slot_held);
         assert_eq!(old.loading, None);
         assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());

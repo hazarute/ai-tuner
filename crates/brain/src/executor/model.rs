@@ -4,10 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aituner_ai::{AiError, CallRecord, MAX_CALLS_PER_ASK, MAX_EXAM_CALLS, Provider, qualify};
+use aituner_ai::{AiError, CallRecord, Lang, MAX_CALLS_PER_ASK, MAX_EXAM_CALLS, Provider, qualify};
 use aituner_schema::{TestMode, WaitReason};
 
 use super::{Executor, ProviderLookup};
+use crate::store::{Session, UnsavedCall};
 
 /// A question may be asked a second time, so that many calls must be left.
 const CALLS_PER_QUESTION: u32 = MAX_CALLS_PER_ASK;
@@ -67,6 +68,9 @@ impl Executor {
             };
             return Err(Blocked::after(reason, self.cfg.no_key_retry));
         };
+        if !self.store_unsaved_calls() {
+            return Err(Blocked::after(WaitReason::CallLimit, self.cfg.hwd_retry));
+        }
         self.keep_unsaved_pass()?;
         let latest = self.latest_verdict()?;
         match latest {
@@ -261,8 +265,49 @@ impl Executor {
         for call in calls {
             if let Err(e) = self.store.record_call(provider, call, now) {
                 eprintln!("brain: cannot record a model call: {e}");
+                if let Some(session) = &mut self.session {
+                    let unsaved = UnsavedCall::new(provider, call.clone(), now);
+                    session.unsaved_calls.push(unsaved);
+                }
             }
         }
+        self.save();
+    }
+
+    /// Stores the calls that could not be stored as they were made. `false`
+    /// while one still cannot: the limits do not count it then, so nothing
+    /// more may be asked.
+    pub(super) fn store_unsaved_calls(&mut self) -> bool {
+        let Some(session) = &mut self.session else {
+            return true;
+        };
+        while let Some(unsaved) = session.unsaved_calls.first() {
+            let UnsavedCall {
+                provider,
+                at_ms,
+                call,
+            } = unsaved;
+            if self.store.record_call(provider, call, *at_ms).is_err() {
+                return false;
+            }
+            session.unsaved_calls.remove(0);
+        }
+        true
+    }
+
+    /// What the status says while a paid call cannot be stored.
+    pub(super) fn history_note(&self) -> Option<String> {
+        let unsaved = |s: &Session| !s.unsaved_calls.is_empty();
+        let text = match self.cfg.lang {
+            Lang::Tr => {
+                "Modele yapılan bir çağrı kaydedilemedi; disk dolu olabilir. Kayıt yeniden çalışana kadar modele soru sorulmaz."
+            }
+            Lang::En => {
+                "A call to the model could not be stored; the disk may be full. The model is not asked again until storing works."
+            }
+        };
+        let trouble = self.session.as_ref().is_some_and(unsaved);
+        trouble.then(|| text.to_owned())
     }
 
     /// An answer that cannot be used: nothing changes for a while.

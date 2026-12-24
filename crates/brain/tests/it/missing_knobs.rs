@@ -50,6 +50,7 @@ fn empty_status() -> BrainStatus {
         missing_knobs: Vec::new(),
         limit_trial_wait: None,
         loads_held: None,
+        history_trouble: None,
     }
 }
 
