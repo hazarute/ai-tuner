@@ -15,6 +15,7 @@ use aituner_schema::{
 };
 
 use super::consult::count_rejected;
+use super::deaths::Ended;
 use super::model::Blocked;
 use super::monitor::{desired_target, margin_edge_for};
 use super::progress::Needs;
@@ -857,8 +858,11 @@ impl Executor {
         }
         if run.as_ref().is_some_and(|run| run.killed && !run.failed) {
             self.take_out_of_slot();
-            if self.running_limit_trial() {
-                self.repeat_after_death();
+            let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
+            if self.running_limit_trial()
+                && let Some(changes) = trial.map(|t| t.changes.clone())
+            {
+                self.repeat_after_end(Ended::Killed, &changes);
             }
         }
         self.closed_reference = run;
@@ -940,6 +944,7 @@ impl Executor {
     /// candidate was no trial, and the model is not to take it for one.
     pub(super) fn take_reference_event(&mut self, event: &Event) -> bool {
         let same_boot = self.heard_in_this_boot();
+        let no_crash = self.no_crash.contains(&event.seq);
         let Some(run) = self
             .session
             .as_mut()
@@ -965,9 +970,11 @@ impl Executor {
             EventKind::CandidateApplied { .. } => true,
             EventKind::CandidateReverted { reason } => {
                 run.over = true;
-                run.slept = *reason == RevertReason::Sleep;
-                // The daemon ended, not the computer: nothing failed.
-                run.killed = same_boot && *reason == RevertReason::Shutdown;
+                // The daemon ended, not the computer: nothing failed. An
+                // orderly end is one more thing that nobody is asked about.
+                run.killed = no_crash;
+                run.slept = *reason == RevertReason::Sleep
+                    || (same_boot && !no_crash && *reason == RevertReason::Shutdown);
                 true
             }
             EventKind::CandidateDiscardedOnShutdown => {

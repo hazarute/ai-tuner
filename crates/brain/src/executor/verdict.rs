@@ -176,8 +176,10 @@ impl Executor {
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
                 // and nobody is asked.
-            } else if self.daemon_died_under(trial.candidate_id.as_deref(), &events, &status) {
-                self.repeat_after_death();
+            } else if let Some(ended) =
+                self.daemon_ended_under(trial.candidate_id.as_deref(), &events, &status)
+            {
+                self.repeat_after_end(ended, &trial.changes);
             } else {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
                 // A daemon that keeps taking the candidate back would have

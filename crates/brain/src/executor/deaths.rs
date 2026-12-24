@@ -8,7 +8,7 @@ use aituner_schema::{KnobChange, Status};
 
 use super::{Executor, add_reason};
 use crate::bench::BenchRun;
-use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, Session};
+use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Session};
 
 /// Whether `a` and `b` are the same values, in whatever order.
 fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
@@ -24,6 +24,15 @@ pub(super) fn held_after_deaths(session: &Session, changes: &[KnobChange]) -> bo
         .is_some_and(|t| same_changes(&t.changes, changes));
     let mut held = session.load_deaths.iter().filter(|d| d.held);
     !waits && held.any(|d| same_changes(&d.changes, changes))
+}
+
+/// How the program or the daemon ended while the computer went on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// In the middle of its work.
+    Killed,
+    /// As it was told to, with the candidate taken back first.
+    Orderly,
 }
 
 impl Executor {
@@ -90,31 +99,45 @@ impl Executor {
         (self.real_hardware && !crashed && !other_boot && (killed || !mark.over)).then_some(mark)
     }
 
+    /// What is counted of the tries of `changes`.
+    fn tries_of(&mut self, changes: &[KnobChange]) -> Option<&mut LoadDeaths> {
+        let tries = &mut self.session.as_mut()?.load_deaths;
+        let known = tries.iter().position(|d| same_changes(&d.changes, changes));
+        let at = known.unwrap_or_else(|| {
+            tries.push(LoadDeaths {
+                changes: changes.to_vec(),
+                ..LoadDeaths::default()
+            });
+            tries.len() - 1
+        });
+        tries.get_mut(at)
+    }
+
     /// Counts a try of `changes` that ended with the program or the daemon,
     /// and holds them after a few. Returns whether they are held.
     fn count_death(&mut self, changes: &[KnobChange]) -> bool {
-        let Some(session) = &mut self.session else {
+        let Some(tries) = self.tries_of(changes) else {
             return false;
         };
-        let known = session.load_deaths.iter_mut();
-        let known = known
-            .into_iter()
-            .position(|d| same_changes(&d.changes, changes));
-        let at = known.unwrap_or_else(|| {
-            session.load_deaths.push(LoadDeaths {
-                changes: changes.to_vec(),
-                deaths: 0,
-                held: false,
-            });
-            session.load_deaths.len() - 1
-        });
-        let counted = &mut session.load_deaths[at];
-        counted.deaths = counted.deaths.saturating_add(1);
-        counted.held = counted.deaths >= MAX_LOAD_DEATHS;
-        counted.held
+        tries.deaths = tries.deaths.saturating_add(1);
+        tries.held = tries.deaths >= MAX_LOAD_DEATHS;
+        tries.held
     }
 
-    /// The loads of `changes` led to something: their count begins anew.
+    /// The tests of `changes` came `far`, in finished runs that are stored.
+    /// Only farther than ever before is progress, which begins the count anew:
+    /// what voids the runs at each start has the same ones made again.
+    pub(super) fn note_progress(&mut self, changes: &[KnobChange], far: usize) {
+        if self.real_hardware
+            && let Some(tries) = self.tries_of(changes)
+            && far > tries.furthest
+        {
+            tries.furthest = far;
+            tries.deaths = 0;
+        }
+    }
+
+    /// The values passed their tests: nothing is counted of them any more.
     pub(super) fn forget_deaths(&mut self, changes: &[KnobChange]) {
         if let Some(session) = &mut self.session {
             session
@@ -123,14 +146,24 @@ impl Executor {
         }
     }
 
-    /// The program or the daemon ended under the pending trial, which failed
-    /// nothing: it is begun again, with nobody asked. Its load may be what ends
-    /// them, so after a few times a limit trial is held and any other ends.
-    pub(super) fn repeat_after_death(&mut self) {
+    /// The program or the daemon ended under the test of `changes`, which
+    /// failed nothing: it is begun again, with nobody asked. Its load may be
+    /// what ends them, so after a few times a limit trial is held and any
+    /// other ends. An orderly end is no doing of the load, and is not counted.
+    pub(super) fn repeat_after_end(&mut self, how: Ended, changes: &[KnobChange]) {
+        let held = how == Ended::Killed && self.count_death(changes);
+        let Some(session) = &self.session else {
+            return;
+        };
+        // What the daemon reported beside it may have put the trial back into
+        // the slot, or ended it.
+        let of = |trial: &PendingTrial| same_changes(&trial.changes, changes);
+        if session.trial.is_none() && session.load_trial.as_ref().is_some_and(of) {
+            self.take_out_of_slot();
+        }
         let Some(trial) = self.session.as_ref().and_then(|s| s.trial.clone()) else {
             return;
         };
-        let held = self.count_death(&trial.changes);
         if !held && trial.idle_test {
             return self.defer_unfinished_idle_trial();
         }

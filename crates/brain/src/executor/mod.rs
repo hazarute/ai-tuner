@@ -249,6 +249,9 @@ pub struct Executor {
     /// The measurement of the reference that was closed last, for whoever
     /// made it.
     closed_reference: Option<ReferenceRun>,
+    /// The events heard last that the daemon took for a crash of the computer,
+    /// which it was not.
+    no_crash: Vec<u64>,
     /// The finished run on every core of the reference that is measured now.
     half_read: Option<f64>,
     /// A run was finished and stored since the user last left.
@@ -338,6 +341,7 @@ impl Executor {
             slot_not_before: None,
             go_reference: None,
             closed_reference: None,
+            no_crash: Vec::new(),
             half_read: None,
             run_kept: false,
             undisturbed_from: 0,

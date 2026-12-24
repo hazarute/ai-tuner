@@ -280,12 +280,15 @@ async fn an_error_before_the_daemon_was_killed_is_still_judged() {
 /// The candidate goes off as by a daemon that was killed and is back before
 /// the run is judged, at every load under a candidate.
 fn every_load_kills_the_daemon(scene: &Scene) {
-    let hwd = scene.hwd.hwd.clone();
+    let (client, hwd) = (scene.client.clone(), scene.hwd.hwd.clone());
+    let mut starts = 0;
     scene.bench.on_fault(Box::new(move |_, run, _| {
         if run.load
             && let Ok(mut core) = hwd.try_lock()
             && core.status().candidate_active
         {
+            starts += 1;
+            client.pretend_restarted(&format!("start-{starts}"));
             core.revert_to_lkg(RevertReason::Shutdown).unwrap();
         }
         None

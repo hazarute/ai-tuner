@@ -16,8 +16,8 @@ use aituner_ai::context::{
 };
 use aituner_ai::{CallFailure, CallRecord, NotRunReason};
 use aituner_schema::{
-    Decision, Event, Goal, KernelErrorKind, KnobChange, KnobId, PatternKind, Plan, Stage, TestMode,
-    WaitReason,
+    Decision, Event, EventKind, Goal, KernelErrorKind, KnobChange, KnobId, PatternKind, Plan,
+    Stage, TestMode, WaitReason,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -197,6 +197,10 @@ pub struct Session {
     /// daemon alone, while the computer went on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_deaths: Vec<LoadDeaths>,
+    /// The reports of the daemon that the model was asked over and that may
+    /// come again at each of its starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told_reports: Vec<EventKind>,
     pub last_consult_ms: u64,
     pub next_consult_minutes: Option<u32>,
     pub last_check_ms: u64,
@@ -367,6 +371,7 @@ impl Session {
             slot_held: false,
             loading: None,
             load_deaths: Vec::new(),
+            told_reports: Vec::new(),
             last_consult_ms: 0,
             next_consult_minutes: None,
             last_check_ms: 0,
@@ -607,15 +612,17 @@ pub struct LoadMark {
     pub over: bool,
 }
 
-/// How often a try of `changes` ended with the program. A finished run that is
-/// stored, or a passed trial, takes it back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How often a try of `changes` ended with the program. Getting farther than
+/// ever before, or a passed trial, takes it back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoadDeaths {
     pub changes: Vec<KnobChange>,
     pub deaths: u32,
     /// They are not tried until the user was seen to come back, or asks.
-    #[serde(default)]
     pub held: bool,
+    /// The most of their runs that were finished at a time.
+    pub furthest: usize,
 }
 
 /// The kept value of a tuned core as it was last seen.
@@ -662,6 +669,17 @@ pub struct SpeedState {
     pub unmeasured_trials: u32,
     /// The status tells of the last of them, until another limit trial waits.
     pub tell_unmeasured: bool,
+}
+
+impl SpeedState {
+    /// How many of the two counted runs of the reference are finished.
+    pub(crate) fn finished_runs(&self) -> usize {
+        match (&self.reference, &self.half_reference) {
+            (Some(_), _) => 2,
+            (None, Some(_)) => 1,
+            (None, None) => 0,
+        }
+    }
 }
 
 /// The speed at factory values. Raw readings: they hold for one boot, the
@@ -931,6 +949,20 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// How many finished runs count: those of the phase, and the measuring
+    /// ones, which are two.
+    pub(crate) fn finished_runs(&self) -> usize {
+        let measured = match (&self.measured, &self.readings) {
+            (Some(_), _) => 2,
+            (None, Some(readings)) => {
+                usize::from(readings.all_core.is_some())
+                    + usize::from(readings.single_core.is_some())
+            }
+            (None, None) => 0,
+        };
+        self.done.runs.len() + measured
+    }
+
     /// Nothing that was shown counts any more.
     pub(crate) fn void(&mut self) {
         *self = Self {
@@ -2040,10 +2072,14 @@ mod tests {
                 boot: Some("boot-1".into()),
                 over: false,
             }),
+            told_reports: vec![EventKind::RevertFailed {
+                message: "again".into(),
+            }],
             load_deaths: vec![LoadDeaths {
                 changes: Vec::new(),
                 deaths: 3,
                 held: true,
+                furthest: 2,
             }],
             last_consult_ms: DEC_8,
             next_consult_minutes: Some(45),
@@ -3512,6 +3548,7 @@ mod tests {
             "slot_held",
             "loading",
             "load_deaths",
+            "told_reports",
         ] {
             assert!(fields.remove(name).is_some(), "{name}");
         }
@@ -3530,7 +3567,7 @@ mod tests {
         assert_eq!(old.heard_in, None);
         assert!(!old.slot_held);
         assert_eq!(old.loading, None);
-        assert!(old.load_deaths.is_empty());
+        assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());
         assert!(!old.co_recheck_hold.holds(0));
         assert_eq!(old.speed.half_reference, None);
         for trial in [old.trial.unwrap(), old.load_trial.unwrap()] {

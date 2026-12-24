@@ -9,6 +9,7 @@ use aituner_schema::{
 
 use crate::store::{PendingTrial, co_core_of};
 
+use super::deaths::Ended;
 use super::model::{Blocked, Hold};
 use super::progress::casts_doubt;
 use super::recheck::{note_kept_co, tuned_changes};
@@ -62,30 +63,38 @@ impl Executor {
     /// the previous version, logs the same: that only ended what was on.
     pub(super) async fn heard_since(&mut self, seq: u64) -> Result<Vec<Event>, HwdError> {
         let mut events = self.hwd.events_since(seq).await?;
+        self.no_crash.clear();
         if self.heard_in_this_boot() {
             for event in events.iter_mut().filter(|e| is_crash(e)) {
                 let reason = RevertReason::Shutdown;
                 event.kind = EventKind::CandidateReverted { reason };
+                self.no_crash.push(event.seq);
             }
         }
         Ok(events)
     }
 
-    /// Whether the daemon ended while the candidate `id` was on and the
-    /// computer went on: `events` say so, or its `status` tells of a start
-    /// that followed no shutdown.
-    pub(super) fn daemon_died_under(
+    /// How the daemon ended while the candidate `id` was on and the computer
+    /// went on, if it did: `events`, as they were heard last, say that it took
+    /// the candidate back at an orderly end, unless they took a death for a
+    /// crash or its `status` tells of a start that followed no shutdown.
+    pub(super) fn daemon_ended_under(
         &self,
         id: Option<&str>,
         events: &[Event],
         status: &Status,
-    ) -> bool {
-        let ended = events.iter().any(|e| {
-            let its = e.candidate_id.is_none() || e.candidate_id.as_deref() == id;
-            let reason = RevertReason::Shutdown;
-            its && e.kind == EventKind::CandidateReverted { reason }
-        });
-        id.is_some() && self.heard_in_this_boot() && (ended || self.daemon_was_killed(status))
+    ) -> Option<Ended> {
+        if id.is_none() || !self.heard_in_this_boot() {
+            return None;
+        }
+        let its = |e: &&Event| e.candidate_id.is_none() || e.candidate_id.as_deref() == id;
+        let mut its = events.iter().filter(its);
+        if self.daemon_was_killed(status) || its.clone().any(|e| self.no_crash.contains(&e.seq)) {
+            return Some(Ended::Killed);
+        }
+        let reason = RevertReason::Shutdown;
+        its.any(|e| e.kind == EventKind::CandidateReverted { reason })
+            .then_some(Ended::Orderly)
     }
 
     pub(super) async fn reconcile(&mut self) -> Reconciled {
@@ -124,8 +133,14 @@ impl Executor {
             .as_ref()
             .and_then(|s| s.trial.as_ref()?.candidate_id.as_deref());
         let owned_trial = candidate_id.is_some();
-        let died =
-            !status.candidate_active && self.daemon_died_under(candidate_id, &events, &status);
+        let ended = match status.candidate_active {
+            true => None,
+            false => self.daemon_ended_under(candidate_id, &events, &status),
+        };
+        let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
+        let under_test = trial
+            .filter(|t| t.candidate_id.is_some())
+            .map(|t| t.changes.clone());
         if !rebooted
             && (!status.candidate_active
                 || (owned_trial && candidate_id == status.candidate_id.as_deref()))
@@ -147,9 +162,12 @@ impl Executor {
         let killed = self.daemon_was_killed(&status);
         let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
-        let died = died || deadly.as_ref().is_some_and(|mark| !mark.retest);
+        let ended = match &deadly {
+            Some(mark) if !mark.retest => Some(Ended::Killed),
+            _ => ended,
+        };
         if reference {
-            self.end_reference(died);
+            self.end_reference(killed || ended == Some(Ended::Killed));
         }
         if let Some(mark) = deadly.filter(|mark| mark.retest) {
             self.count_retest_death(&mark);
@@ -181,8 +199,8 @@ impl Executor {
                     .and_then(|s| s.trial.as_ref())
                     .is_some_and(|t| t.applied_ms.is_some()))
         {
-            if died {
-                self.repeat_after_death();
+            if let Some(ended) = ended {
+                self.repeat_after_end(ended, under_test.as_deref().unwrap_or_default());
             } else if self.is_idle_test() {
                 self.defer_unfinished_idle_trial();
             } else {
@@ -616,7 +634,7 @@ impl Executor {
             }
             kind if kind.is_mandatory_consult() => {
                 self.drop_trial(TrialOutcome::Interrupted);
-                Some(ConsultReason::ErrorEvent)
+                self.is_news(kind).then_some(ConsultReason::ErrorEvent)
             }
             _ => None,
         };
@@ -631,6 +649,33 @@ impl Executor {
                 .saturating_sub(MAX_PENDING_EVENTS);
             session.pending_events.drain(..over);
         }
+    }
+
+    /// Whether the model is to be asked at once over the report `event`. A
+    /// value that cannot be written may be reported at every start of the
+    /// daemon: the same again is only shown when the model is next asked.
+    fn is_news(&mut self, event: &EventKind) -> bool {
+        let repeats = matches!(
+            event,
+            EventKind::ReadbackMismatch { .. } | EventKind::RevertFailed { .. }
+        );
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|_| self.real_hardware && repeats)
+        else {
+            return true;
+        };
+        let news = !session.told_reports.contains(event);
+        if news {
+            session.told_reports.push(event.clone());
+            let surplus = session
+                .told_reports
+                .len()
+                .saturating_sub(MAX_PENDING_EVENTS);
+            session.told_reports.drain(..surplus);
+        }
+        news
     }
 
     /// Blames a crash during the kept-value re-test, or while it is due, on

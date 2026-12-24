@@ -2,13 +2,14 @@
 //! tries are counted over the lives of either, and after three nothing starts
 //! it again by itself.
 
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
 use aituner_brain::{BenchRun, Clock, Command, Interrupt};
 use aituner_platform::Activity;
-use aituner_schema::{RevertReason, TestMode};
+use aituner_schema::{Event, EventKind, RevertReason, TestMode};
 
 use crate::chains::{hours, monitoring, waiting_beside_a_core};
 use crate::killed::{
@@ -94,6 +95,102 @@ async fn lives(mut scene: Scene, ends: Ends, lives: usize) -> (Scene, usize) {
         deaths += usize::from(died);
     }
     (scene, deaths)
+}
+
+/// What the daemon reports at each of its starts, whatever the brain made of
+/// it before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// A file of its state is damaged. It is not written anew.
+    Corrupt,
+    /// A value reads back wrong.
+    Mismatch,
+}
+
+/// The daemon is to make `report` at its next start.
+fn reports(scene: &Scene, report: Report) {
+    let state = scene.env.dir.path().join("state");
+    match report {
+        Report::Corrupt => std::fs::write(state.join("failures.json"), "{").unwrap(),
+        Report::Mismatch => {
+            let core = scene.hwd.hwd.try_lock().expect("the daemon is free");
+            let event = Event {
+                seq: core.status().last_event_seq + 1,
+                at_unix_ms: 0,
+                candidate_id: None,
+                kind: EventKind::ReadbackMismatch {
+                    knob: id(REAL_TDC),
+                    wrote: 100,
+                    read: 99,
+                },
+            };
+            let log = std::fs::File::options()
+                .append(true)
+                .open(state.join("events.jsonl"));
+            let line = serde_json::to_string(&event).unwrap();
+            writeln!(log.unwrap(), "{line}").unwrap();
+        }
+    }
+}
+
+/// How many of twelve lives end in load number `deadly`, both programs with
+/// it, where the daemon makes `report` at each start.
+async fn lives_with_reports(mut scene: Scene, report: Report, deadly: u32) -> (Scene, usize) {
+    let mut deaths = 0;
+    for _ in 0..12 {
+        reports(&scene, report);
+        scene = killed(scene, true).await;
+        let mut loads = 0;
+        let died;
+        (scene, died) = life(scene, Ends::Brain, move |_| {
+            loads += 1;
+            loads == deadly
+        })
+        .await;
+        deaths += usize::from(died);
+    }
+    (scene, deaths)
+}
+
+/// A report that voids the finished runs has them made again, which is no
+/// progress; and the same report is told at once only once.
+#[tokio::test]
+async fn a_report_at_each_start_does_not_begin_a_count_anew() {
+    for report in [Report::Corrupt, Report::Mismatch] {
+        for deadly in [1, 2, 3] {
+            for retest in [false, true] {
+                let case = format!("{report:?}, load {deadly}, re-test {retest}");
+                let scene = match retest {
+                    true => due_retest().await,
+                    false => due_limit_trial().await,
+                };
+                let (scene, deaths) = lives_with_reports(scene, report, deadly).await;
+                assert_eq!(deaths, 3, "{case}");
+                // Over the report, and over the re-test that is held.
+                let told = usize::from(report == Report::Mismatch) + usize::from(retest);
+                assert_eq!(told_at_once(&scene), told, "{case}");
+                match (retest, scene.waiting()) {
+                    (true, _) => assert!(scene.env.session().co_recheck, "{case}"),
+                    (false, trial) => {
+                        let why = trial.expect("still waits").not_run.why;
+                        assert_eq!(why, Some(NotRunReason::TakenBack), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A report ends an ordinary trial, and the model proposes it again.
+#[tokio::test]
+async fn a_trial_that_a_report_ended_is_counted_too() {
+    let core = co(2);
+    let answers = (0..500).map(|_| propose(&[(core.as_str(), -5)]));
+    let scene = Scene::new(TestMode::IdleOnly, &[&core], answers.collect()).await;
+    let scene = with_daemon(scene, true).await;
+    let (scene, deaths) = lives_with_reports(scene, Report::Mismatch, 1).await;
+    assert_eq!(deaths, 3);
+    assert_eq!(told_at_once(&scene), 1);
 }
 
 /// How often the model was asked over a trial or a test that was cut short.
@@ -404,7 +501,99 @@ async fn an_orderly_end_in_a_load_is_not_counted() {
     }
 }
 
-/// Nor is one while the daemon cannot be asked about a load that is over.
+/// The daemon of the previous version takes its own death for a crash of the
+/// computer, and its status tells of no start.
+#[tokio::test]
+async fn a_load_that_ends_only_a_previous_daemon_is_made_three_times() {
+    let scene = with_daemon(waiting_beside_a_core(Vec::new()).await, false).await;
+    scene.client.pretend_previous_version();
+    scene.client.lose_events(|kind| {
+        let reason = RevertReason::Shutdown;
+        *kind == EventKind::CandidateReverted { reason }
+    });
+    let (client, hwd) = (scene.client.clone(), scene.hwd.hwd.clone());
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        if run.load
+            && let Ok(mut core) = hwd.try_lock()
+            && core.status().candidate_active
+        {
+            core.revert_to_lkg(RevertReason::Shutdown).unwrap();
+            client.inject_event(EventKind::CandidateCrashed {
+                values: [(id(REAL_PPT), 900)].into(),
+            });
+        }
+        None
+    }));
+    scene.away();
+    hours(&scene, 12).await;
+    assert_eq!(scene.applies(), 3);
+    assert!(scene.waiting().is_some_and(|t| t.not_run.held));
+    scene.bench.on_fault(Box::new(|_, _, _| None));
+}
+
+/// An orderly stop of the daemon, which says that it took the candidate back, is
+/// no such end either. The daemon of the previous version says so too.
+#[tokio::test]
+async fn an_orderly_stop_of_the_daemon_in_a_load_is_not_counted() {
+    for knows in [true, false] {
+        let reference = waiting_beside_a_core(Vec::new()).await;
+        let mut session = reference.env.session();
+        session.speed.reference = None;
+        reference.save(&session);
+        for (name, knob, value, scene) in [
+            (
+                "a limit trial",
+                REAL_PPT.to_owned(),
+                900,
+                waiting_beside_a_core(Vec::new()).await,
+            ),
+            ("a reference", REAL_PPT.to_owned(), 900, reference),
+            (
+                "a core trial",
+                co(2),
+                -5,
+                core_trial(TestMode::IdleOnly).await,
+            ),
+            (
+                "an idle test",
+                co(2),
+                -3,
+                core_trial(TestMode::NormalUse).await,
+            ),
+        ] {
+            let case = format!("{name}, knows its boot {knows}");
+            let scene = with_daemon(scene, knows).await;
+            if !knows {
+                scene.client.pretend_previous_version();
+            }
+            let hwd = scene.hwd.hwd.clone();
+            let stops = Arc::new(Mutex::new(0));
+            let count = stops.clone();
+            scene.bench.on_fault(Box::new(move |_, run, _| {
+                let mut stops = count.lock().unwrap();
+                if run.load
+                    && *stops < 5
+                    && let Ok(mut core) = hwd.try_lock()
+                    && core.status().candidate_active
+                {
+                    core.shutdown();
+                    *stops += 1;
+                }
+                None
+            }));
+            scene.away();
+            hours(&scene, 12).await;
+            assert_eq!(*stops.lock().unwrap(), 5, "{case}");
+            assert!(scene.passed(&knob, value), "{case}");
+            assert_eq!(told_at_once(&scene), 0, "{case}");
+            // The hook holds the daemon.
+            scene.bench.on_fault(Box::new(|_, _, _| None));
+        }
+    }
+}
+
+/// Nor is one of the brain while the daemon cannot be asked about a load that is
+/// over.
 #[tokio::test]
 async fn an_orderly_end_before_the_daemon_answered_is_not_counted() {
     let scene = due_retest().await;

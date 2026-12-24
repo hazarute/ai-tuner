@@ -119,19 +119,22 @@ impl Executor {
     }
 
     /// A run was finished and, if `kept`, stored: the count of the user's
-    /// returns begins anew, and so does that of the ends of the program.
+    /// returns begins anew, and so does that of the ends of the program where
+    /// the trial got farther than ever before.
     pub(super) fn note_run_kept(&mut self, kept: bool) {
         if kept && let Some(session) = &mut self.session {
-            let mut led_to_something = Vec::new();
+            let reference = session.speed.finished_runs();
+            let mut reached = Vec::new();
             for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
                 trial.returns = Returns::default();
                 if trial.limit_trial {
-                    led_to_something.push(trial.changes.clone());
+                    let far = reference + trial.progress.finished_runs();
+                    reached.push((trial.changes.clone(), far));
                 }
             }
             self.run_kept = true;
-            for changes in led_to_something {
-                self.forget_deaths(&changes);
+            for (changes, far) in reached {
+                self.note_progress(&changes, far);
             }
         }
     }

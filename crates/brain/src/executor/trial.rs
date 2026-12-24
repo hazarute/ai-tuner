@@ -1009,11 +1009,13 @@ impl Executor {
                 let remaining = self.remaining_lacking(&trial);
                 // Do not persist an empty list before `keep()` promotes the trial.
                 if !remaining.is_empty() {
+                    let proven = co_cores_of(&trial.changes).len();
+                    let proven = proven.saturating_sub(remaining.len());
                     trial.lacking_cores = Some(remaining.clone());
                     if let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) {
                         pending.lacking_cores = Some(remaining);
                     }
-                    self.forget_deaths(&trial.changes);
+                    self.note_progress(&trial.changes, proven);
                     self.save();
                 }
             }
