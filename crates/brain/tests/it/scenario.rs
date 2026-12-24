@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use aituner_ai::{
     ConsultContext, ConsultReason, Measured, PlanContext, Purpose, TrialOutcome, TrialRecord,
+    WindowBrief,
 };
 use aituner_brain::Command;
 use aituner_schema::{EventKind, Goal, PatternKind, TestMode};
@@ -26,11 +27,11 @@ const TOO_LOW: i32 = 90;
 const MILDER: i32 = 400;
 const ACCEPTED: u32 = 15;
 
-/// One call to the model, with what it was shown.
+/// One call to the model: what it was shown and the rules it was told.
 #[derive(Debug, Clone)]
 enum Call {
-    Plan(Box<PlanContext>),
-    Decision(Box<ConsultContext>),
+    Plan(Box<PlanContext>, String),
+    Decision(Box<ConsultContext>, String),
 }
 
 type Calls = Arc<Mutex<Vec<Call>>>;
@@ -56,12 +57,15 @@ fn model(calls: Calls, decisions: Vec<String>) -> RealEnv {
         Purpose::Plan => {
             let asked: PlanContext = embedded(req);
             let plan = plan_with(asked.goal, asked.test_mode, &[REAL_PPT], ALL_CORE);
-            calls.lock().unwrap().push(Call::Plan(Box::new(asked)));
+            let rules = req.messages[0].content.clone();
+            let call = Call::Plan(Box::new(asked), rules);
+            calls.lock().unwrap().push(call);
             Ok(serde_json::to_string(&plan).unwrap())
         }
         Purpose::Decision => {
             let asked = Box::new(embedded(req));
-            calls.lock().unwrap().push(Call::Decision(asked));
+            let rules = req.messages[0].content.clone();
+            calls.lock().unwrap().push(Call::Decision(asked, rules));
             let next = decisions.lock().unwrap().pop_front();
             Ok(next.unwrap_or_else(|| answer(&[], &[])))
         }
@@ -170,6 +174,56 @@ fn untimed(history: &[TrialRecord]) -> Vec<TrialRecord> {
         .collect()
 }
 
+/// A run under load as a consultation shows it: phase, pattern, core, and
+/// package power and temperature.
+type Load = (String, PatternKind, Option<u32>, (i32, i32));
+
+/// The runs under load among `windows`. How many windows only watch the
+/// computer depends on how long the test waited.
+fn loads_in(windows: &[WindowBrief]) -> Vec<Load> {
+    let loads = windows.iter().filter_map(|window| match window {
+        WindowBrief::Load(load) => Some(load),
+        WindowBrief::Observation(_) => None,
+    });
+    loads
+        .map(|load| {
+            let shown = |name: &str| {
+                let mut metrics = load.metrics.iter();
+                let metric = metrics.find(|m| m.metric.as_str() == name);
+                metric.map_or(0, |m| m.avg as i32)
+            };
+            let figures = (shown("cpu.package_w"), shown("cpu.temp_c"));
+            (load.phase_id.clone(), load.pattern, load.cpu, figures)
+        })
+        .collect()
+}
+
+/// What [`measuring`] looks like to the model.
+fn measured_loads(figures: (i32, i32)) -> Vec<Load> {
+    let heavy = PatternKind::CpuAllCoreHeavy;
+    let light = PatternKind::CpuSingleCoreLight;
+    vec![
+        ("p1".into(), heavy, None, figures),
+        ("p1".into(), heavy, None, figures),
+        ("p1".into(), light, Some(0), figures),
+    ]
+}
+
+/// What [`planned`] looks like to the model.
+fn planned_load(figures: (i32, i32)) -> Load {
+    ("p1".into(), PatternKind::CpuAllCoreHeavy, None, figures)
+}
+
+/// What [`retest`] looks like to the model.
+fn retest_loads(figures: (i32, i32)) -> Vec<Load> {
+    let heavy = PatternKind::CpuAllCoreHeavy;
+    let light = PatternKind::CpuSingleCoreLight;
+    vec![
+        ("co_recheck".into(), light, Some(3), figures),
+        ("co_recheck".into(), heavy, None, figures),
+    ]
+}
+
 /// What a consultation was asked for and showed.
 #[derive(Debug, PartialEq)]
 struct Shown {
@@ -181,6 +235,7 @@ struct Shown {
     kept: (i32, i32),
     done: usize,
     history: Vec<TrialRecord>,
+    loads: Vec<Load>,
 }
 
 fn kept_in(knobs: &[aituner_schema::KnobState]) -> (i32, i32) {
@@ -188,10 +243,20 @@ fn kept_in(knobs: &[aituner_schema::KnobState]) -> (i32, i32) {
     (lkg(REAL_PPT), lkg(CORE))
 }
 
+/// `real_hardware` is not sent: it only picks the rules that the model is
+/// told. Only those of real hardware except limit trials from waiting for use.
+fn assert_told_of_real_hardware(rules: &str) {
+    assert!(
+        rules.contains("except for a limit trial"),
+        "told the rules of the simulator"
+    );
+}
+
 fn consultation(call: &Call) -> Shown {
-    let Call::Decision(asked) = call else {
+    let Call::Decision(asked, told) = call else {
         panic!("a consultation was expected: {call:?}");
     };
+    assert_told_of_real_hardware(told);
     assert_eq!(asked.test_mode, TestMode::NormalUse);
     assert_eq!(asked.allowed_knobs, [id(REAL_PPT)]);
     assert_eq!(asked.waiting_trial, []);
@@ -203,13 +268,15 @@ fn consultation(call: &Call) -> Shown {
         kept: kept_in(&asked.knobs),
         done: asked.done_knobs.len(),
         history: untimed(&asked.history),
+        loads: loads_in(&asked.windows),
     }
 }
 
 fn plan_request(call: &Call) -> Shown {
-    let Call::Plan(asked) = call else {
+    let Call::Plan(asked, told) = call else {
         panic!("a plan request was expected: {call:?}");
     };
+    assert_told_of_real_hardware(told);
     assert_eq!(asked.test_mode, TestMode::NormalUse);
     Shown {
         goal: asked.goal,
@@ -218,6 +285,7 @@ fn plan_request(call: &Call) -> Shown {
         kept: kept_in(&asked.knobs),
         done: 0,
         history: untimed(&asked.history),
+        loads: vec![],
     }
 }
 
@@ -306,6 +374,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (1000, KEPT_CO),
             done: 0,
             history: vec![],
+            loads: vec![],
         }
     );
     assert_eq!(
@@ -317,6 +386,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (1000, KEPT_CO),
             done: 0,
             history: vec![],
+            loads: vec![],
         }
     );
 
@@ -348,8 +418,14 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (1000, KEPT_CO),
             done: 0,
             history: vec![too_slow.clone()],
+            loads: measured_loads((90, 58)),
         }
     );
+    // No time passes on the rig between the last run and the question that it
+    // leads to, so the next question shows that run once more.
+    let mut since = vec![measured_loads((90, 58)).remove(2)];
+    since.extend(measured_loads((400, 72)));
+    since.push(planned_load((400, 72)));
     assert_eq!(
         consultation(&asked()[3]),
         Shown {
@@ -359,6 +435,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (MILDER, KEPT_CO),
             done: 0,
             history: vec![passed.clone(), too_slow.clone()],
+            loads: since,
         }
     );
     // The finished plan is told once, and nothing is asked after it.
@@ -371,6 +448,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (MILDER, KEPT_CO),
             done: 0,
             history: vec![passed.clone(), too_slow.clone()],
+            loads: vec![planned_load((400, 72))],
         }
     );
     let mut expected = measuring("", (REAL_PPT_FACTORY, 0), 0);
@@ -407,8 +485,12 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (MILDER, KEPT_CO),
             done: 0,
             history: vec![passed.clone(), too_slow.clone()],
+            loads: vec![],
         }
     );
+    // The test of the undervolt ran after the last question.
+    let mut since = vec![planned_load((400, 72))];
+    since.extend(retest_loads((400, 72)));
     assert_eq!(
         consultation(&asked()[6]),
         Shown {
@@ -418,6 +500,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (MILDER, KEPT_CO),
             done: 0,
             history: vec![passed.clone(), too_slow.clone()],
+            loads: since,
         }
     );
 
@@ -435,6 +518,9 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
         (130, 88),
     );
     assert_eq!(asked().len(), 9, "more was asked than the steps call for");
+    let mut since = measured_loads((130, 88));
+    since.push(planned_load((130, 88)));
+    since.extend(retest_loads((130, 88)));
     assert_eq!(
         consultation(&asked()[7]),
         Shown {
@@ -444,6 +530,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (REAL_PPT_FACTORY, KEPT_CO),
             done: 0,
             history: vec![back.clone(), passed.clone(), too_slow.clone()],
+            loads: since,
         }
     );
     assert_eq!(
@@ -455,6 +542,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
             kept: (REAL_PPT_FACTORY, KEPT_CO),
             done: 0,
             history: vec![back.clone(), passed.clone(), too_slow.clone()],
+            loads: vec![retest_loads((130, 88)).remove(1)],
         }
     );
     let at_factory = (REAL_PPT_FACTORY, KEPT_CO);
