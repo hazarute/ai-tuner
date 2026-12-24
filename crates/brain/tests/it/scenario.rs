@@ -244,7 +244,8 @@ fn kept_in(knobs: &[aituner_schema::KnobState]) -> (i32, i32) {
 }
 
 /// `real_hardware` is not sent: it only picks the rules that the model is
-/// told. Only those of real hardware except limit trials from waiting for use.
+/// told. Only those of real hardware name limit trials as the exception to
+/// running no load of its own in normal use.
 fn assert_told_of_real_hardware(rules: &str) {
     assert!(
         rules.contains("except for a limit trial"),
