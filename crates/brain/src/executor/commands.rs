@@ -73,16 +73,13 @@ impl Executor {
             .as_ref()
             .map(|status| status.factory_reset_id.clone());
         // What the log has to say of the values of a plan that may be dropped
-        // now is taken up while it is known which ones were on.
-        if self.real_hardware
-            && let Some(session) = &self.session
-        {
-            let ours = |st: &Status| {
-                !st.candidate_active || st.candidate_id.as_deref() == session.owned_candidate_id()
-            };
-            if status.as_ref().is_some_and(ours) {
-                let _ = self.judge_unfinished().await;
-            }
+        // now is taken up while it is known which ones were on. After a boot
+        // the daemon's report of a crash comes first, or the log would blame
+        // what is kept for it.
+        let owned = self.session.as_ref().and_then(|s| s.owned_candidate_id());
+        let ours = |st: &Status| !st.candidate_active || st.candidate_id.as_deref() == owned;
+        if self.real_hardware && self.heard_in_this_boot() && status.as_ref().is_some_and(ours) {
+            let _ = self.judge_unfinished().await;
             let _ = self.look_at_log().await;
         }
         // The key or the model may have changed.

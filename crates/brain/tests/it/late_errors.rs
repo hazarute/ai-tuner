@@ -320,7 +320,9 @@ async fn an_error_logged_before_the_goal_changes_is_not_lost() {
 #[tokio::test]
 async fn an_error_of_a_trial_that_a_new_goal_drops_is_its_own() {
     let scene = Scene::new(TestMode::IdleOnly, &[REAL_BOOST], Vec::new()).await;
+    let scene = with_daemon(scene, true).await;
     let mut session = scene.session(&[REAL_BOOST], ALL_CORE).await;
+    session.heard_in = Some("boot-0".into());
     let now = scene.env.clock.now_unix_ms();
     session.trial = Some(PendingTrial {
         changes: vec![change(REAL_BOOST, 5575)],
@@ -340,4 +342,62 @@ async fn an_error_of_a_trial_that_a_new_goal_drops_is_its_own() {
     pass_time(&h, HOUR).await;
     h.close().await;
     assert_eq!(scene.outcomes(REAL_BOOST, 5575), [TrialOutcome::Mce]);
+}
+
+/// Starts the brain and has the user choose `goal` before it has looked at
+/// anything.
+async fn started_by_the_user(scene: &Scene, goal: Goal) {
+    let h = scene.spawn();
+    let test_mode = scene.env.session().test_mode;
+    h.send(Command::Start { goal, test_mode }).await;
+    pass_time(&h, 6 * HOUR).await;
+    h.close().await;
+}
+
+const GOALS: [Goal; 2] = [Goal::PushLimits, Goal::CoolQuiet];
+
+/// The start is taken up before the brain hears of the crash.
+#[tokio::test]
+async fn a_start_after_a_crash_does_not_blame_what_the_crash_left_behind() {
+    for goal in GOALS {
+        for stopped in [false, true] {
+            let scene = with_daemon(monitoring(&[(0, -5)], |_| ()).await, true).await;
+            scene.back();
+            hours(&scene, 1).await;
+            let mut session = scene.env.session();
+            session.user_stopped = stopped;
+            scene.save(&session);
+            let scene = starts_again(scene, "boot-1", true).await;
+            leaves_an_error_behind(&scene);
+            started_by_the_user(&scene, goal).await;
+            let case = format!("{goal:?}, stopped {stopped}");
+            let core = co(0);
+            let outcomes = scene.outcomes(&core, -5);
+            assert_eq!(outcomes, [TrialOutcome::Crashed], "{case}");
+            assert_eq!(scene.lkg(&core).await, -4, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_after_the_crash_of_a_trial_leaves_the_blame_on_the_trial() {
+    for left_behind in [false, true] {
+        for goal in GOALS {
+            let scene = with_daemon(deeper_trial(TestMode::IdleOnly).await, true).await;
+            scene.bench.fault_at(0, RunFault::Crash);
+            scene.away();
+            run_until_crash(scene.spawn()).await;
+            let scene = starts_again(scene, "boot-1", true).await;
+            if left_behind {
+                leaves_an_error_behind(&scene);
+            }
+            started_by_the_user(&scene, goal).await;
+            let case = format!("{goal:?}, left behind {left_behind}");
+            let core = co(0);
+            let outcomes = scene.outcomes(&core, -10);
+            assert_eq!(outcomes, [TrialOutcome::Crashed], "{case}");
+            assert_eq!(scene.outcomes(&core, -5), [], "{case}");
+            assert_eq!(scene.lkg(&core).await, -5, "{case}");
+        }
+    }
 }
