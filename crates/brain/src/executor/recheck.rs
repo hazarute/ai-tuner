@@ -2,7 +2,8 @@
 //!
 //! A power, boost or temperature ceiling decides how much headroom each core
 //! has, so a value that was stable under the old one may not be under the
-//! new one. Once every phase is done and the user is away, each tuned core is
+//! new one. Once every phase is done, or waits for a limit trial that fits no
+//! pause of the user, and the user is away, each tuned core is
 //! driven alone under a light load, then all cores together under a heavy
 //! one. The loads are the ones that tell a wrong result, because a value that
 //! is too low can compute wrongly long before it crashes.
@@ -22,7 +23,7 @@ use super::monitor::Look;
 use super::plan::IdleWait;
 use super::progress::knob_values;
 use super::reconcile::Reconciled;
-use super::slot::Start;
+use super::slot::{Start, phase_waits_in_slot};
 use super::trial::first_cpu;
 use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
@@ -85,13 +86,25 @@ impl Executor {
                     self.waiting_start(),
                     Some(Start::WaitsForIdle | Start::HeldAfterBreak)
                 ))
-            && self.session.as_ref().is_some_and(|s| {
-                s.co_recheck
-                    && !s.co_recheck_hold.holds(self.clock.now_unix_ms())
-                    && s.is_monitoring()
-                    && (s.trial.is_none() || self.trial_stands_aside())
-                    && (s.pending_reasons.is_empty() || model_blocked)
-            })
+            && self.recheck_due()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.pending_reasons.is_empty() || model_blocked)
+    }
+
+    /// Whether the kept values are due to be tested again and no other trial
+    /// is at work: once every phase is done, or while the open one waits for
+    /// nothing but a limit trial that fits no pause of the user.
+    pub(super) fn recheck_due(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            let waiting = s.load_trial.as_ref();
+            let stuck = waiting.is_some_and(|t| t.returns.fits_none()) && phase_waits_in_slot(s);
+            s.co_recheck
+                && !s.co_recheck_hold.holds(self.clock.now_unix_ms())
+                && (s.is_monitoring() || stuck)
+                && (s.trial.is_none() || self.trial_stands_aside())
+        })
     }
 
     /// The test of the kept values when it is due, otherwise a round of

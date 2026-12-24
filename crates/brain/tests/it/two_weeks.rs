@@ -351,3 +351,114 @@ async fn a_user_with_short_pauses_gets_a_verdict_for_every_knob() {
         println!("{case}");
     }
 }
+
+/// Six days of a user who is away for four idle minutes an hour, with a limit
+/// trial whose next pattern takes five.
+async fn beside_a_trial_that_never_fits(
+    edit: impl FnOnce(&mut aituner_brain::Session),
+) -> (Weeks, String) {
+    let env = RealEnv::new(EN, |req| match req.purpose {
+        Purpose::Decision => Ok(decision_json(&[], &[], "wait").replace(
+            r#""next_consult_minutes":5"#,
+            r#""next_consult_minutes":120"#,
+        )),
+        _ => crate::executor::good_model(req),
+    });
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    for value in [-5, -10] {
+        keep_real_step(&hwd, &[(&co(0), value)]).await;
+    }
+    let mut scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
+    let long = r#"{"kind":"cpu_all_core_heavy","minutes":5}"#;
+    let mut session = scene.session(&[REAL_TDC], long).await;
+    let mut trial = waiting_ppt_trial();
+    trial.changes = vec![change(REAL_TDC, 900)];
+    trial.base = [(id(REAL_TDC), 1000)].into();
+    session.load_trial = Some(trial);
+    edit(&mut session);
+    scene.save(&session);
+    let time = Days::new(&scene, hourly(4));
+    scene.retest = Some(Duration::from_secs(600));
+    let loads: Arc<Mutex<BTreeMap<String, (u32, u32)>>> = Arc::default();
+    let (made, days) = (loads.clone(), time.clone());
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        let cut = days.cut(run);
+        if run.load {
+            let mut made = made.lock().unwrap();
+            let (finished, broken) = made.entry(run.phase_id.clone()).or_default();
+            *(if cut.is_some() { broken } else { finished }) += 1;
+        }
+        cut
+    }));
+    let tick = time.tick();
+    scene.time = Some(Arc::new(time));
+    let h = scene.spawn();
+    pass_time(&h, Duration::from_millis(6 * DAY)).await;
+    let mut note = None;
+    wait_for(|| {
+        note = h.status.borrow().limit_trial_wait.clone();
+        note.is_some()
+    })
+    .await;
+    tick.abort();
+    h.close().await;
+    let asked = vec![scene.env.consults().len()];
+    let loads = loads.lock().unwrap().clone();
+    let weeks = Weeks {
+        scene,
+        asked,
+        loads,
+    };
+    (weeks, note.unwrap())
+}
+
+/// The user is told how long a pause it takes.
+fn names_the_minutes(note: &str) -> bool {
+    note.contains("at least 5 more minutes")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_trial_that_never_fits_lets_the_due_retest_go_first() {
+    for phase in [0, 1] {
+        let (weeks, note) = beside_a_trial_that_never_fits(|s| {
+            s.co_recheck = true;
+            s.phase_index = phase;
+        })
+        .await;
+        let session = weeks.scene.env.session();
+        let case = format!("{phase}: {:?} {:?}", weeks.asked, weeks.loads);
+        assert!(!session.co_recheck, "{case}");
+        assert_eq!(session.load_trial.unwrap().changes, [change(REAL_TDC, 900)]);
+        // Told once of the pauses, and once more where one came out longer.
+        let told = weeks.scene.env.consults();
+        let told = told.iter().filter(|c| c.waiting_trial_returns.is_some());
+        assert!((1..=2).contains(&told.count()), "{case}");
+        assert!(weeks.asked[0] <= 3, "{case}");
+        assert!(names_the_minutes(&note), "{note}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
+    let (weeks, note) = beside_a_trial_that_never_fits(|s| {
+        let short = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
+        let mode = TestMode::IdleOnly;
+        let mut first = plan_with(Goal::PushLimits, mode, &[&co(1)], short);
+        let second = s.plan.take().unwrap().phases.into_iter().map(|mut p| {
+            p.id = "p2".into();
+            p
+        });
+        first.phases.extend(second);
+        s.plan = Some(first);
+        let mut trial = waiting_ppt_trial();
+        trial.limit_trial = false;
+        trial.changes = vec![change(&co(1), -5)];
+        trial.base = [(id(&co(1)), 0)].into();
+        s.trial = Some(trial);
+    })
+    .await;
+    let case = format!("{:?} {:?}", weeks.asked, weeks.loads);
+    assert!(weeks.scene.passed(&co(1), -5), "{case}");
+    assert!(weeks.scene.waiting().is_some(), "{case}");
+    assert!(names_the_minutes(&note), "{note}");
+}

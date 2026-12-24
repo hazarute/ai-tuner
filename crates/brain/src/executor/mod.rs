@@ -556,7 +556,7 @@ impl Executor {
                 }
                 // Nor does the test of the kept values. It comes last, as it
                 // may be due and not be able to run.
-                if monitoring && self.recheck_wanted(candidate_active, true) {
+                if self.recheck_wanted(candidate_active, true) {
                     return self.recheck_or_monitor(candidate_active).await;
                 }
                 self.hold_for_model(blocked).await;
@@ -580,7 +580,7 @@ impl Executor {
                 return self.make_plan(provider).await;
             }
             self.consult(provider).await;
-        } else if monitoring {
+        } else if monitoring || self.recheck_wanted(candidate_active, false) {
             return self.recheck_or_monitor(candidate_active).await;
         } else if self.look_due() {
             let due = self.consult_wanted();

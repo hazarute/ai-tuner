@@ -12,7 +12,6 @@ use aituner_schema::{KnobChange, KnobId, KnobState, Plan, Stage, TestMode, WaitR
 
 use super::model::Blocked;
 use super::slot_ends::is_unsorted_limit_trial;
-use super::trial::MAX_INTERRUPTIONS;
 use super::{Executor, add_reason, brake_refusal, has_urgent_reason, is_ceiling, is_limit_trial};
 use crate::store::{LoadDeaths, MAX_LOAD_DEATHS, PendingTrial, Session};
 
@@ -28,6 +27,9 @@ pub(super) enum Start {
     HeldAfterBreak,
     /// Its tests ended without a result a few times: the next one waits.
     Paused,
+    /// Its next run fits none of the last pauses of the user, and there is a
+    /// test that may: that one goes first.
+    GivesWay,
     WaitsForIdle,
     Now,
 }
@@ -63,11 +65,33 @@ impl Executor {
             Start::HeldAfterBreak
         } else if self.slot_pauses() {
             Start::Paused
+        } else if self.slot_gives_way() {
+            Start::GivesWay
         } else if self.gate.as_ref().is_some_and(|g| g.is_idle()) {
             Start::Now
         } else {
             Start::WaitsForIdle
         }
+    }
+
+    /// Whether the waiting trial, which fits no pause of the user, lets the
+    /// due re-test or another trial go first. Its own turn comes once they are
+    /// done, which a longer pause has time for as well.
+    fn slot_gives_way(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let waiting = session.load_trial.as_ref();
+        if !waiting.is_some_and(|t| t.returns.fits_none()) || self.gate.is_none() {
+            return false;
+        }
+        let other = session.trial.as_ref().is_some_and(|t| {
+            !t.limit_trial
+                && self.keeps_progress(t)
+                && !t.returns.fits_none()
+                && !self.trial_stands_aside()
+        });
+        other || self.recheck_due()
     }
 
     pub(super) fn slot_pauses(&self) -> bool {
@@ -466,16 +490,20 @@ impl Executor {
                 "Sınaması hiçbir şey başarısız olmadan yarıda kaldı; gittikçe uzayan, en çok altı saatlik aralarla kendiliğinden yeniden denenir. \"Şimdi test et\" onu hemen çalıştırır.",
                 "Its test was cut short although nothing failed, and is tried again by itself after longer and longer pauses of up to six hours. \"Test now\" runs it at once.",
             )
-        } else if waiting.returns.own && waiting.returns.in_a_row >= MAX_INTERRUPTIONS {
-            let minutes = waiting.returns.needs_ms.div_ceil(60_000);
+        } else if waiting.returns.fits_none() {
+            let minutes = waiting.returns.needed_minutes();
+            let what = match waiting.returns.own {
+                true => ("Programın kendi ölçümü", "The program's own measurement"),
+                false => ("Sıradaki testi", "Its next test"),
+            };
             return Some(match self.cfg.lang {
                 Lang::Tr => format!(
-                    "{} Programın kendi ölçümü, bilgisayar boşta sayıldıktan sonra en az {minutes} dakika daha kullanılmamasını gerektiriyor; son molalar buna yetmedi. \"Şimdi test et\" onu hemen çalıştırır.",
-                    state.0
+                    "{} {}, bilgisayar boşta sayıldıktan sonra en az {minutes} dakika daha kullanılmamasını gerektiriyor; son molalar buna yetmedi. \"Şimdi test et\" onu hemen çalıştırır.",
+                    state.0, what.0
                 ),
                 Lang::En => format!(
-                    "{} The program's own measurement needs the computer to stay unused for at least {minutes} more minutes once it counts as idle, and the last pauses were too short. \"Test now\" runs it at once.",
-                    state.1
+                    "{} {} needs the computer to stay unused for at least {minutes} more minutes once it counts as idle, and the last pauses were too short. \"Test now\" runs it at once.",
+                    state.1, what.1
                 ),
             });
         } else {
