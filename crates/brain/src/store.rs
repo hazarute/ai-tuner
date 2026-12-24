@@ -183,6 +183,10 @@ pub struct Session {
     /// still the present one. Unlike `running_in` it stays when the brain ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard_in: Option<String>,
+    /// The curve-optimizer values that were on in the last minutes without
+    /// being those kept now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried_co: Vec<TriedCo>,
     /// The limit trial in the slot took the daemon down again and again: none
     /// is tried until the user has been seen or asks for the test, also by a
     /// brain that starts anew.
@@ -375,6 +379,7 @@ impl Session {
             unclean_start_id: None,
             running_in: None,
             heard_in: None,
+            tried_co: Vec::new(),
             slot_held: false,
             loading: None,
             load_deaths: Vec::new(),
@@ -560,6 +565,46 @@ impl Session {
     pub(crate) fn forget_boost_gain(&mut self) {
         self.boost_best_mhz = None;
         self.boost_plateau = false;
+    }
+
+    /// The curve-optimizer values among `changes` go on the hardware of `boot`
+    /// at `now_ms`; those before them are off.
+    pub(crate) fn note_co_tried(
+        &mut self,
+        changes: &[KnobChange],
+        boot: Option<&str>,
+        now_ms: u64,
+    ) {
+        self.end_co_tried(now_ms);
+        let since = self.last_check_ms.min(now_ms);
+        self.tried_co.retain(|tried| tried.on.may_show_after(since));
+        let co = changes
+            .iter()
+            .filter(|c| c.knob.as_str().starts_with("cpu.co."));
+        self.tried_co.extend(co.map(|change| TriedCo {
+            change: change.clone(),
+            on: TimeOn {
+                boot: boot.map(str::to_owned),
+                from_ms: now_ms,
+                to_ms: None,
+            },
+            failed: false,
+        }));
+    }
+
+    /// The values of the last trial are off, or kept.
+    pub(crate) fn end_co_tried(&mut self, now_ms: u64) {
+        for tried in &mut self.tried_co {
+            tried.on.to_ms.get_or_insert(now_ms);
+        }
+    }
+
+    /// `changes` were recorded as failed: an error found late is no second
+    /// failure of them.
+    pub(crate) fn co_tried_failed(&mut self, changes: &[KnobChange]) {
+        for tried in &mut self.tried_co {
+            tried.failed |= changes.contains(&tried.change);
+        }
     }
 
     /// The limit trials that may have an attempt which is not known to be
@@ -988,7 +1033,7 @@ impl PendingTrial {
         {
             let on = &mut self.progress.on_hardware;
             // The log is not read that far back again.
-            on.retain(|time| time.to_ms.is_none_or(|to| to >= last_check_ms));
+            on.retain(|time| time.may_show_after(last_check_ms));
             on.push(TimeOn {
                 boot: self.applied_boot.take(),
                 from_ms,
@@ -1023,6 +1068,40 @@ pub struct TimeOn {
     pub boot: Option<String>,
     pub from_ms: u64,
     pub to_ms: Option<u64>,
+}
+
+/// How long after it was raised a corrected error may show in the log: the
+/// kernel looks for them at this interval (`check_interval` of the machine
+/// check code, `INITIAL_CHECK_INTERVAL` in Linux 7.4).
+pub(crate) const CHECK_INTERVAL_MS: u64 = 5 * 60 * 1000;
+
+impl TimeOn {
+    /// Whether an error that shows in the log at `at_ms` of the present `boot`
+    /// may have been raised in this time. A boot that cannot be told may be
+    /// the same.
+    pub(crate) fn covers(&self, at_ms: u64, boot: Option<&str>) -> bool {
+        let then = self.boot.as_deref();
+        let same = then.is_none() || boot.is_none() || then == boot;
+        let shows = |to: u64| at_ms <= to.saturating_add(CHECK_INTERVAL_MS);
+        same && self.from_ms <= at_ms && self.to_ms.is_none_or(shows)
+    }
+
+    /// Whether an error of this time may still show at or after `ms`.
+    fn may_show_after(&self, ms: u64) -> bool {
+        let shows = |to: u64| ms <= to.saturating_add(CHECK_INTERVAL_MS);
+        self.to_ms.is_none_or(shows)
+    }
+}
+
+/// A curve-optimizer value that is not kept any more, or was not when it was
+/// tried, and that an error may still be found of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriedCo {
+    pub change: KnobChange,
+    pub on: TimeOn,
+    /// It was recorded as failed already.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 /// What a limit trial of the slot has shown in the pauses of the user so far.
@@ -1066,14 +1145,10 @@ impl Progress {
         };
     }
 
-    /// Whether the values were on the hardware at `at_ms` of the present
-    /// `boot`. A boot that cannot be told may be the same.
+    /// Whether an error that shows at `at_ms` of the present `boot` may have
+    /// been raised while the values were on the hardware.
     pub(crate) fn was_on(&self, at_ms: u64, boot: Option<&str>) -> bool {
-        self.on_hardware.iter().any(|time| {
-            let then = time.boot.as_deref();
-            let same = then.is_none() || boot.is_none() || then == boot;
-            same && time.from_ms <= at_ms && time.to_ms.is_none_or(|to| at_ms <= to)
-        })
+        self.on_hardware.iter().any(|on| on.covers(at_ms, boot))
     }
 
     /// Starts anew unless it was made in `boot`, which must be known, and with
@@ -2167,6 +2242,18 @@ mod tests {
             unclean_start_id: Some("start".into()),
             running_in: Some("boot-1".into()),
             heard_in: Some("boot-1".into()),
+            tried_co: vec![TriedCo {
+                change: KnobChange {
+                    knob: knob(3),
+                    value: -10,
+                },
+                on: TimeOn {
+                    boot: Some("boot-1".into()),
+                    from_ms: 5,
+                    to_ms: Some(9),
+                },
+                failed: true,
+            }],
             slot_held: true,
             loading: Some(LoadMark {
                 retest: true,
@@ -3697,6 +3784,7 @@ mod tests {
             "unclean_start_id",
             "running_in",
             "heard_in",
+            "tried_co",
             "slot_held",
             "loading",
             "load_deaths",
@@ -3719,6 +3807,7 @@ mod tests {
         assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);
+        assert!(old.tried_co.is_empty());
         assert!(!old.slot_held);
         assert_eq!(old.loading, None);
         assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());

@@ -1,0 +1,284 @@
+//! Hardware errors that the kernel logs later than they were raised: those a
+//! crash left behind, logged in the next boot, and corrected ones, which it
+//! only finds when it next looks.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_brain::{Clock, ExecOutcome, PendingTrial, Session};
+use aituner_platform::{Activity, KernelError};
+use aituner_platform_linux::parse_journal_json;
+use aituner_schema::TestMode;
+
+use crate::chains::{hours, monitoring, waiting_beside_a_core};
+use crate::executor::cores;
+use crate::killed::{due, starts_again, with_daemon};
+use crate::limit_blame::*;
+use crate::limit_slot::*;
+use crate::support::{REAL_PPT, RunFault};
+
+/// A corrected machine check of `cpu` as Linux 7.4 prints it for an AMD
+/// processor of family 1Ah (`drivers/edac/mce_amd.c`), logged at `at_ms`.
+fn machine_check(at_ms: u64, cpu: u32) -> KernelError {
+    let lines = [
+        "mce: [Hardware Error]: Machine check events logged".to_owned(),
+        "[Hardware Error]: Corrected error, no action required.".to_owned(),
+        format!(
+            "[Hardware Error]: CPU:{cpu} (1a:44:0) MC5_STATUS[-|CE|MiscV|AddrV|-|TCC|SyndV|CECC|-|-|-]: 0x9c2040000001010b"
+        ),
+        "[Hardware Error]: Execution Unit Ext. Error Code: 1".to_owned(),
+    ];
+    let micros = (at_ms * 1000).to_string();
+    let line = |message: &String| {
+        serde_json::json!({"__REALTIME_TIMESTAMP": micros, "MESSAGE": message}).to_string()
+    };
+    let journal: Vec<String> = lines.iter().map(line).collect();
+    let mut errors = parse_journal_json(&journal.join("\n"));
+    assert_eq!(errors.len(), 1);
+    errors.remove(0)
+}
+
+/// Core 0 is kept at -5 and a trial of it at -10 waits for the user to leave.
+async fn deeper_trial(mode: TestMode) -> Scene {
+    let core = co(0);
+    let scene = Scene::new(mode, &[&core], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(&core, -5)]).await;
+    let mut session = scene.session(&[&core], ALL_CORE).await;
+    session.trial = Some(trial_of_core(-10, -5));
+    scene.save(&session);
+    scene
+}
+
+fn trial_of_core(value: i32, base: i32) -> PendingTrial {
+    PendingTrial {
+        changes: vec![change(&co(0), value)],
+        base: [(id(&co(0)), base)].into(),
+        limit_trial: false,
+        ..waiting_ppt_trial()
+    }
+}
+
+fn consults_for(scene: &Scene, reason: ConsultReason) -> usize {
+    let consults = scene.env.consults();
+    consults
+        .iter()
+        .filter(|c| c.reasons.contains(&reason))
+        .count()
+}
+
+/// The brain knows of every value it tried that it is off.
+fn all_off(session: &Session) -> bool {
+    let cores = session.tried_co.iter().map(|tried| &tried.on);
+    let trials = session.trial.iter().chain(&session.load_trial);
+    let limits = trials.flat_map(|trial| &trial.progress.on_hardware);
+    cores.chain(limits).all(|on| on.to_ms.is_some())
+}
+
+/// Lets the user come back half a minute after the first run under load began,
+/// and logs an error of core 0 `late` after the values were taken back. An hour
+/// later the user is away again.
+async fn cut_and_logged_late(scene: &Scene, late: Duration) {
+    let mut cut = Some(());
+    scene.bench.on_fault(Box::new(move |_, run, _| {
+        let first = run.load && cut.take().is_some();
+        first.then_some(RunFault::ReturnedAfter(MINUTE / 2))
+    }));
+    let (bench, clock) = (scene.bench.clone(), scene.env.clock.clone());
+    let user = scene.user.clone();
+    let once = Mutex::new(Some(()));
+    let hook = move || {
+        if once.lock().unwrap().take().is_some() {
+            let late = u64::try_from(late.as_millis()).unwrap();
+            bench.push_error(machine_check(clock.now_unix_ms() + late, 0));
+            user.set(Activity::Active);
+        }
+    };
+    scene.client.on_call("revert", Box::new(hook));
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| scene.client.count("revert") > 0 && all_off(&scene.env.session())).await;
+    // The wait for the user to leave has no end of its own.
+    scene.env.clock.advance(HOUR);
+    scene.away();
+    pass_time(&h, 6 * HOUR).await;
+    h.close().await;
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+// What a crash left behind.
+
+/// The kernel logs what the crash left early in the new boot, before the
+/// daemon notes the crash.
+fn leaves_an_error_behind(scene: &Scene) {
+    let clock = &scene.env.clock;
+    scene
+        .bench
+        .push_error(machine_check(clock.now_unix_ms() + 1, 0));
+    clock.advance(Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn an_error_left_over_from_the_crash_of_a_trial_is_not_blamed_on_what_is_kept() {
+    let scene = with_daemon(deeper_trial(TestMode::IdleOnly).await, true).await;
+    scene.bench.fault_at(0, RunFault::Crash);
+    scene.away();
+    let ended = run_until_crash(scene.spawn()).await;
+    assert_eq!(ended, ExecOutcome::MachineCrashed);
+    let scene = starts_again(scene, "boot-1", true).await;
+    leaves_an_error_behind(&scene);
+    hours(&scene, 6).await;
+    let core = co(0);
+    assert_eq!(scene.outcomes(&core, -10), [TrialOutcome::Crashed]);
+    assert_eq!(scene.outcomes(&core, -5), []);
+    assert_eq!(scene.lkg(&core).await, -5);
+    assert_eq!(consults_for(&scene, ConsultReason::Crash), 1);
+    assert_eq!(consults_for(&scene, ConsultReason::Monitoring), 0);
+
+    // One that is logged later is an error of what is kept.
+    let at = scene.env.clock.now_unix_ms() + 1;
+    scene.bench.push_error(machine_check(at, 0));
+    hours(&scene, 6).await;
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+#[tokio::test]
+async fn an_error_left_over_from_a_crash_at_the_kept_values_costs_no_second_step() {
+    let scene = with_daemon(monitoring(&[(0, -5)], due(false)).await, true).await;
+    scene.back();
+    hours(&scene, 1).await;
+    let scene = starts_again(scene, "boot-1", true).await;
+    leaves_an_error_behind(&scene);
+    hours(&scene, 6).await;
+    let core = co(0);
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Crashed]);
+    assert_eq!(scene.outcomes(&core, -4), [TrialOutcome::SteppedBack]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+/// A daemon that was killed while the computer went on left no error behind.
+#[tokio::test]
+async fn an_error_before_a_daemon_was_killed_stays_an_error_of_what_is_kept() {
+    let scene = with_daemon(monitoring(&[(0, -5)], |_| ()).await, true).await;
+    scene.back();
+    hours(&scene, 1).await;
+    let at = scene.env.clock.now_unix_ms() + 1;
+    scene.bench.push_error(machine_check(at, 0));
+    let scene = starts_again(scene, "boot-0", true).await;
+    hours(&scene, 6).await;
+    assert_eq!(scene.outcomes(&co(0), -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&co(0)).await, -4);
+}
+
+// What the kernel found late.
+
+#[tokio::test]
+async fn an_error_found_after_a_core_trial_was_cut_is_the_doing_of_the_trial() {
+    let scene = deeper_trial(TestMode::IdleOnly).await;
+    cut_and_logged_late(&scene, 2 * MINUTE).await;
+    let core = co(0);
+    let outcomes = scene.outcomes(&core, -10);
+    assert_eq!(outcomes.last(), Some(&TrialOutcome::Mce));
+    assert!(!outcomes.contains(&TrialOutcome::Passed));
+    assert_eq!(scene.outcomes(&core, -5), []);
+    assert_eq!(scene.lkg(&core).await, -5);
+}
+
+#[tokio::test]
+async fn an_error_found_long_after_a_core_trial_was_cut_is_that_of_the_kept_value() {
+    let scene = deeper_trial(TestMode::IdleOnly).await;
+    cut_and_logged_late(&scene, 6 * MINUTE).await;
+    let core = co(0);
+    assert!(!scene.outcomes(&core, -10).contains(&TrialOutcome::Mce));
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+}
+
+/// -10 passes and is kept, and an error logged soon after may be of either.
+#[tokio::test]
+async fn an_error_soon_after_a_value_was_kept_is_also_that_of_the_kept_value() {
+    let core = co(0);
+    for (late, both) in [(MINUTE, true), (20 * MINUTE, false)] {
+        let scene = deeper_trial(TestMode::IdleOnly).await;
+        let h = scene.spawn();
+        scene.away();
+        wait_for(|| scene.passed(&core, -10)).await;
+        h.close().await;
+        scene.env.clock.advance(late);
+        let mut session = scene.env.session();
+        session.trial = Some(trial_of_core(-15, -10));
+        session.pending_reasons.clear();
+        scene.save(&session);
+        let now = scene.env.clock.now_unix_ms();
+        let next = scene.bench.runs().len();
+        let fault = RunFault::Kernel(machine_check(now + 1000, 0));
+        scene.bench.fault_at(next, fault);
+        hours(&scene, 1).await;
+        assert_eq!(scene.outcomes(&core, -15), [TrialOutcome::Mce], "{both}");
+        let kept = scene.outcomes(&core, -10);
+        assert_eq!(kept.contains(&TrialOutcome::Mce), both, "{kept:?}");
+        assert_eq!(scene.lkg(&core).await, if both { -9 } else { -10 });
+    }
+}
+
+/// Nor does a value that was just left cost the one after it a step.
+#[tokio::test]
+async fn an_error_found_after_a_step_back_costs_no_second_step() {
+    let scene = monitoring(&[(0, -5)], |_| ()).await;
+    let core = co(0);
+    let at = scene.env.clock.now_unix_ms() + 1;
+    scene.bench.push_error(machine_check(at, 0));
+    let h = scene.spawn();
+    wait_for(|| {
+        scene
+            .outcomes(&core, -4)
+            .contains(&TrialOutcome::SteppedBack)
+    })
+    .await;
+    let stepped = scene.env.trials().iter().map(|t| t.at_unix_ms).max();
+    scene
+        .bench
+        .push_error(machine_check(stepped.unwrap() + 200_000, 0));
+    pass_time(&h, 6 * HOUR).await;
+    h.close().await;
+    assert_eq!(scene.outcomes(&core, -5), [TrialOutcome::Mce]);
+    assert_eq!(scene.lkg(&core).await, -4);
+}
+
+#[tokio::test]
+async fn an_error_found_after_a_limit_trial_was_cut_is_the_doing_of_the_trial() {
+    let scene = waiting_beside_a_core(Vec::new()).await;
+    cut_and_logged_late(&scene, 2 * MINUTE).await;
+    let outcomes = scene.outcomes(REAL_PPT, 900);
+    assert_eq!(outcomes.last(), Some(&TrialOutcome::Mce));
+    assert!(!outcomes.contains(&TrialOutcome::Passed));
+}
+
+/// The first minutes at factory show errors of the values kept until then. A
+/// core that is kept at factory has none.
+#[tokio::test]
+async fn an_error_found_as_the_reference_begins_is_that_of_the_kept_value() {
+    for (core, kept) in [(0, true), (1, false)] {
+        let scene = waiting_beside_a_core(Vec::new()).await;
+        let mut session = scene.env.session();
+        session.speed.reference = None;
+        scene.save(&session);
+        let clock = scene.env.clock.clone();
+        let cpu = cores()[core].logical_cpus[0];
+        let mut once = Some(());
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            if !run.load || once.take().is_none() {
+                return None;
+            }
+            let at = clock.now_unix_ms();
+            Some(RunFault::Kernel(machine_check(at, cpu)))
+        }));
+        scene.away();
+        hours(&scene, 6).await;
+        let outcomes = scene.outcomes(&co(0), -5);
+        assert_eq!(outcomes.contains(&TrialOutcome::Mce), kept, "{outcomes:?}");
+        let failures = scene.env.session().speed.factory_failures.len();
+        assert_eq!(failures, usize::from(!kept));
+    }
+}

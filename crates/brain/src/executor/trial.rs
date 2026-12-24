@@ -1287,10 +1287,23 @@ impl Executor {
             self.retire_unsent();
             return Err(NotApplied::Settled);
         }
+        let from_ms = self.clock.now_unix_ms();
         let applied = self
             .hwd
             .apply_reserved_candidate(candidate_id, trial.changes.clone(), expected.to_vec())
             .await;
+        let refused = |e: &ApiError| {
+            !matches!(
+                e,
+                ApiError::Hardware { .. } | ApiError::ReadbackMismatch { .. }
+            )
+        };
+        if self.real_hardware
+            && !matches!(&applied, Err(HwdError::Api(e)) if refused(e))
+            && let Some(session) = &mut self.session
+        {
+            session.note_co_tried(&trial.changes, trial.applied_boot.as_deref(), from_ms);
+        }
         let error = match applied {
             Ok(()) => {
                 // What kept its values off the hardware is over.

@@ -587,7 +587,8 @@ async fn other_failures_at_factory_count_like_a_crash_and_blame_nothing() {
         ),
         (
             "machine check",
-            RunFault::Kernel(mce(Some(3))),
+            // One of a core kept off factory may be of the kept value still.
+            RunFault::Kernel(mce(Some(2))),
             TrialOutcome::Mce,
             ConsultReason::ErrorEvent,
         ),
@@ -896,10 +897,7 @@ async fn an_error_logged_during_the_reference_is_not_the_kept_values() {
     vanish_at(&scene, |ppt| ppt == FACTORY);
     scene.away();
     run_until_crash(scene.spawn()).await;
-    scene.bench.push_error(KernelError {
-        at_unix_ms: START_MS + 20_000,
-        ..mce(Some(3))
-    });
+    log_mce_of_the_reference(&scene);
     let h = scene.spawn();
     wait_for(|| scene.passed(REAL_PPT, 900)).await;
     h.close().await;
@@ -937,6 +935,14 @@ fn log_mce(scene: &Scene) {
     });
 }
 
+/// [`log_mce`] at a time at which the kernel would have found an error of what
+/// was on before the reference.
+fn log_mce_of_the_reference(scene: &Scene) {
+    let minute = std::time::Duration::from_secs(60);
+    scene.env.clock.advance(6 * minute);
+    log_mce(scene);
+}
+
 fn hours_pass(scene: &Scene) {
     scene.env.clock.advance(3 * HOUR);
 }
@@ -964,7 +970,7 @@ async fn an_error_after_the_reference_was_off_is_the_kept_values() {
     for during in [false, true] {
         let scene = silent_at_factory(&core).await;
         if during {
-            log_mce(&scene);
+            log_mce_of_the_reference(&scene);
             scene.env.clock.advance(std::time::Duration::from_secs(60));
         }
         taken_back(&scene).await;
@@ -1027,7 +1033,7 @@ async fn a_daemon_killed_alone_during_the_reference_is_no_crash_of_the_computer(
             assert_eq!(counted_failures(&scene), [], "{case}");
         }
         if during {
-            log_mce(&scene);
+            log_mce_of_the_reference(&scene);
             scene.env.clock.advance(std::time::Duration::from_secs(60));
         }
         let scene = daemon_killed(scene).await;
@@ -1117,7 +1123,7 @@ async fn errors_before_and_during_the_reference_are_told_apart() {
             at_unix_ms: applied_ms - 1,
             ..mce(Some(2))
         });
-        log_mce(&scene);
+        log_mce_of_the_reference(&scene);
         scene.env.clock.advance(std::time::Duration::from_secs(60));
         taken_back(&scene).await;
         if lost {

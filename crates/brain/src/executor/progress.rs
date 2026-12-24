@@ -176,6 +176,7 @@ impl Executor {
     pub(super) fn note_off_hardware(&mut self) {
         let now = self.clock.now_unix_ms();
         if let Some(session) = &mut self.session {
+            session.end_co_tried(now);
             for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
                 for time in &mut trial.progress.on_hardware {
                     time.to_ms.get_or_insert(now);

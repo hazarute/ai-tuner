@@ -422,10 +422,18 @@ impl Executor {
                     self.owe_step_back_with(&knob, value, outcome, StepBackTarget::Margin);
                 }
                 for (knob, value) in blameable_kept_named {
-                    if !under_test.contains(&knob) {
+                    if !under_test.contains(&knob)
+                        && !self.all_of_left_values(&knob, knobs, mismatches, errors)
+                    {
                         self.owe_step_back(&knob, value, outcome);
                     }
                 }
+                let tested: Vec<KnobState> = knobs
+                    .iter()
+                    .filter(|k| under_test.contains(&k.spec.id))
+                    .cloned()
+                    .collect();
+                self.owe_named_cores(errors, &tested, &under_test);
             } else {
                 self.blame_limit_failure(trial, knobs, outcome);
             }
@@ -455,6 +463,9 @@ impl Executor {
                 self.owe_named_cores(errors, knobs, &under_test);
             }
         }
+        if let Some(session) = &mut self.session {
+            session.co_tried_failed(&trial.changes);
+        }
         self.note_gpu_power_failure(trial, knobs, outcome);
         self.note_verdict(trial.candidate_id.as_deref());
         self.broken_trials = 0;
@@ -469,6 +480,35 @@ impl Executor {
         {
             cleanup.failure_note = Some(note.into());
         }
+    }
+
+    /// Whether every one of `errors` that names the core of `id` is of a value
+    /// that was on before the kept one, which is blamed for it. A wrong
+    /// computation shows at once.
+    fn all_of_left_values(
+        &mut self,
+        id: &KnobId,
+        knobs: &[KnobState],
+        mismatches: u64,
+        errors: &[KernelError],
+    ) -> bool {
+        let Some(knob) = knobs.iter().find(|k| &k.spec.id == id) else {
+            return false;
+        };
+        let its: Vec<u64> = errors
+            .iter()
+            .filter(|e| {
+                self.cores_named(std::slice::from_ref(e))
+                    .iter()
+                    .any(|n| id.as_str() == format!("cpu.co.core{n}"))
+            })
+            .map(|e| e.at_unix_ms)
+            .collect();
+        let of_kept = its
+            .iter()
+            .filter(|&&at| !self.blame_left_value(knob, at))
+            .count();
+        mismatches == 0 && !its.is_empty() && of_kept == 0
     }
 
     /// Makes the candidate that passed the last-known-good setting. `measured`
@@ -556,6 +596,7 @@ impl Executor {
             }
         }
         let unfinished = self.not_to_be_finished(trial, &now_kept);
+        let now = self.clock.now_unix_ms();
         if let Some(session) = &mut self.session {
             // The daemon's report of this promote is not news to the verdict.
             session.judged_promotes.push(
@@ -647,6 +688,7 @@ impl Executor {
                         }),
                 );
             session.trial = None;
+            session.end_co_tried(now);
             add_reason(&mut session.pending_reasons, ConsultReason::TrialPassed);
             self.note_seen(&now_kept);
         }

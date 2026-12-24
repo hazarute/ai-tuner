@@ -25,8 +25,8 @@ use super::{Executor, MachineCrashed, add_reason, is_ceiling, limit_stop_message
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::HwdError;
 use crate::store::{
-    AllCoreReading, CandidateCleanup, HalfReference, PendingTrial, ReferenceRun, SpeedReference,
-    SpeedStop, StepBackTarget, TrialReadings,
+    AllCoreReading, CHECK_INTERVAL_MS, CandidateCleanup, HalfReference, PendingTrial, ReferenceRun,
+    SpeedReference, SpeedStop, StepBackTarget, TrialReadings,
 };
 
 /// What the measuring runs sample besides the speed.
@@ -562,7 +562,7 @@ impl Executor {
         self.closed_reference = None;
         self.half_read = self.half_reference(knobs);
         let end = match self.apply_factory(knobs).await {
-            Ok(()) => self.run_reference(token).await?,
+            Ok(()) => self.run_reference(token, knobs).await?,
             Err(end) => end,
         };
         Ok(self.close_reference(end, knobs).await)
@@ -697,7 +697,11 @@ impl Executor {
 
     /// The measuring runs at factory values. Their windows are not kept: the
     /// model would take them for runs of a trial.
-    async fn run_reference(&mut self, token: &CancelToken) -> Result<ReferenceEnd, MachineCrashed> {
+    async fn run_reference(
+        &mut self,
+        token: &CancelToken,
+        knobs: &[KnobState],
+    ) -> Result<ReferenceEnd, MachineCrashed> {
         let mut single_core = None;
         for (part, run) in self.measure_runs("", [self.half_read.is_some(), false]) {
             if self.inbox.is_pending() {
@@ -723,7 +727,17 @@ impl Executor {
                     0 => hardware_failure(&seen.kernel_errors),
                     _ => TrialOutcome::ComputeMismatch,
                 };
-                self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
+                let applied_ms = self.session.as_ref().and_then(|s| {
+                    let run = s.speed.reference_run.as_ref()?;
+                    Some(run.applied_ms)
+                });
+                let late = |e: &KernelError| {
+                    applied_ms.is_some_and(|applied| self.found_late(e, applied, knobs))
+                };
+                // Those are told of as the measurement is closed.
+                if seen.mismatches > 0 || !seen.kernel_errors.iter().all(late) {
+                    self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
+                }
                 return Ok(ReferenceEnd::Cut);
             }
             if self.inbox.stop_requested() {
@@ -758,6 +772,23 @@ impl Executor {
             (Some(all_core), Some(single)) => ReferenceEnd::Measured([all_core, single]),
             _ => ReferenceEnd::Broken(NotRunReason::LoadFailed),
         })
+    }
+
+    /// Whether `error`, which shows while the reference is on since
+    /// `applied_ms`, may be of the values kept until then: the kernel finds a
+    /// corrected one late, and a core that is kept off factory is more likely
+    /// to raise one than the same core at factory.
+    fn found_late(&self, error: &KernelError, applied_ms: u64, knobs: &[KnobState]) -> bool {
+        let of_kept = |n: usize| {
+            let name = format!("cpu.co.core{n}");
+            let mut kept = knobs.iter().filter(|k| k.spec.id.as_str() == name);
+            kept.any(|k| moved_away(&k.spec, k.factory, k.lkg))
+        };
+        error.at_unix_ms <= applied_ms.saturating_add(CHECK_INTERVAL_MS)
+            && self
+                .cores_named(std::slice::from_ref(error))
+                .into_iter()
+                .any(of_kept)
     }
 
     /// Takes the reference off the hardware and makes of the measurement what
@@ -918,10 +949,22 @@ impl Executor {
                 return Ok(());
             }
         };
-        let (earlier, mut later): (Vec<_>, Vec<_>) = errors
+        let (mut earlier, mut later): (Vec<_>, Vec<_>) = errors
             .into_iter()
             .partition(|e| e.at_unix_ms < run.applied_ms);
         later.retain(|e| end.is_none_or(|end| e.at_unix_ms <= end));
+        if !later.is_empty() {
+            let knobs = match self.hwd.knobs().await {
+                Ok(knobs) => knobs,
+                Err(e) => return Err(self.hwd_blocked(&e)),
+            };
+            let (kept, its) = later
+                .into_iter()
+                .partition(|e| self.found_late(e, run.applied_ms, &knobs));
+            let kept: Vec<KernelError> = kept;
+            earlier.extend(kept);
+            later = its;
+        }
         // Those of the kept values go first: the mark can only be moved past
         // all of them. Where what is kept cannot be read the reference stays
         // open, or the later ones would be blamed on it at the next look.

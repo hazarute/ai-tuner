@@ -23,6 +23,17 @@ use super::{Executor, add_reason};
 /// that waits for its knob: a core that comes back has the value on.
 const MAX_ABSENT_PAUSE: Duration = Duration::from_secs(5 * 60);
 
+/// Whose doing a hardware error of a core is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// Of the kept value, which nothing further from factory came before.
+    Kept,
+    /// It may be of the kept value too, which was itself only just tried.
+    KeptAsWell,
+    /// Of a value further from factory that was on until a short time ago.
+    Left,
+}
+
 impl Executor {
     /// Whether every phase of the plan has been gone through.
     pub(super) fn is_monitoring(&self) -> bool {
@@ -321,22 +332,86 @@ impl Executor {
     }
 
     /// Records the kept value of every core that machine checks of `errors`
-    /// name as failed and owes its step back, except for the knobs in
-    /// `except`: a value under test is blamed in its own way.
+    /// name as failed and owes its step back, unless the error is of a value
+    /// that was on before. Of the knobs in `except`, whose value under test is
+    /// blamed in its own way, only one kept a short time ago is.
     pub(super) fn owe_named_cores(
         &mut self,
         errors: &[KernelError],
         knobs: &[KnobState],
         except: &[KnobId],
     ) {
-        for n in self.cores_named(errors) {
-            let name = format!("cpu.co.core{n}");
-            if let Some(knob) = knobs
-                .iter()
-                .find(|k| k.spec.id.as_str() == name && !except.contains(&k.spec.id))
-            {
-                self.owe_kept_value(knob, TrialOutcome::Mce);
+        for error in errors {
+            for n in self.cores_named(std::slice::from_ref(error)) {
+                let name = format!("cpu.co.core{n}");
+                let Some(knob) = knobs.iter().find(|k| k.spec.id.as_str() == name) else {
+                    continue;
+                };
+                let whose = self.whose_error(knob, error.at_unix_ms);
+                let kept = match except.contains(&knob.spec.id) {
+                    true => whose == Whose::KeptAsWell,
+                    false => !self.blame_left_value(knob, error.at_unix_ms),
+                };
+                if kept {
+                    self.owe_kept_value(knob, TrialOutcome::Mce);
+                }
             }
+        }
+    }
+
+    /// Whose doing an error of the core of `knob` is that shows in the log at
+    /// `at_ms`: the kernel finds a corrected one minutes after it was raised.
+    pub(super) fn whose_error(&self, knob: &KnobState, at_ms: u64) -> Whose {
+        let boot = self.bench.boot_id();
+        let tried = self.session.iter().flat_map(|s| &s.tried_co);
+        let mut whose = Whose::Kept;
+        for tried in tried.filter(|t| t.change.knob == knob.spec.id) {
+            if !tried.on.covers(at_ms, boot.as_deref()) {
+                continue;
+            }
+            if tried.change.value == knob.lkg {
+                return Whose::KeptAsWell;
+            }
+            if moved_away(&knob.spec, knob.lkg, tried.change.value) {
+                whose = Whose::Left;
+            }
+        }
+        whose
+    }
+
+    /// Blames an error of the core of `knob` that shows at `at_ms` on the
+    /// values that were on before the kept one and are further from factory,
+    /// each recorded once. `false` if it is of what is kept.
+    pub(super) fn blame_left_value(&mut self, knob: &KnobState, at_ms: u64) -> bool {
+        let whose = self.whose_error(knob, at_ms);
+        if whose == Whose::Kept {
+            return false;
+        }
+        let boot = self.bench.boot_id();
+        let mut failed = Vec::new();
+        for tried in self.session.iter_mut().flat_map(|s| &mut s.tried_co) {
+            if tried.change.knob == knob.spec.id
+                && moved_away(&knob.spec, knob.lkg, tried.change.value)
+                && tried.on.covers(at_ms, boot.as_deref())
+                && !std::mem::replace(&mut tried.failed, true)
+            {
+                failed.push(tried.change.clone());
+            }
+        }
+        self.record_trials(&failed, TrialOutcome::Mce);
+        whose == Whose::Left
+    }
+
+    /// Notes that the kept value of `knob`, which failed, is off from now on.
+    fn note_left(&mut self, knob: &KnobState) {
+        let (boot, now) = (self.bench.boot_id(), self.clock.now_unix_ms());
+        if self.real_hardware
+            && let Some(session) = &mut self.session
+        {
+            let left = change(knob, knob.lkg);
+            session.note_co_tried(&left, boot.as_deref(), now);
+            session.end_co_tried(now);
+            session.co_tried_failed(&left);
         }
     }
 
@@ -525,6 +600,7 @@ impl Executor {
             .await
         {
             Ok(value) => {
+                self.note_left(knob);
                 // A later crash is blamed on what is kept now.
                 let mut now = knobs.clone();
                 now.retain(|k| k.spec.id == owed.knob);

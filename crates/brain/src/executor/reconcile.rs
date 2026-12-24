@@ -452,6 +452,9 @@ impl Executor {
         if casts_doubt(&event.kind) {
             self.void_progress();
         }
+        if is_crash(event) {
+            self.pass_over_left_behind(event);
+        }
         if self.take_reference_event(event) {
             return;
         }
@@ -654,6 +657,23 @@ impl Executor {
                 .len()
                 .saturating_sub(MAX_PENDING_EVENTS);
             session.pending_events.drain(..over);
+        }
+    }
+
+    /// The first look into the log of a new boot also finds what `crash` left
+    /// in the registers of the processor, which the kernel logs as it starts.
+    /// That is no second failure: the crash is blamed for it, and what is kept
+    /// now was not on yet. The daemon notes a crash before it applies anything.
+    fn pass_over_left_behind(&mut self, crash: &Event) {
+        let (boot, now) = (self.bench.boot_id(), self.clock.now_unix_ms());
+        if let Some(session) = &mut self.session
+            && self.real_hardware
+            && boot.is_some()
+            && session.heard_in.is_some()
+            && session.heard_in != boot
+        {
+            let noted = crash.at_unix_ms.min(now).saturating_add(1);
+            session.last_check_ms = session.last_check_ms.max(noted);
         }
     }
 

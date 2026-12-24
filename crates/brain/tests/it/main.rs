@@ -14,6 +14,7 @@ mod hwd_client;
 mod idle_gate;
 mod killed;
 mod known_limits;
+mod late_errors;
 mod limit_blame;
 mod limit_not_run;
 mod limit_slot;
