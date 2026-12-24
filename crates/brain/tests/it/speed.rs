@@ -1760,7 +1760,7 @@ async fn the_warm_up_is_not_counted() {
         }));
         let tried = judged(&scene).await;
         assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{at}");
-        assert_eq!(measured(&tried[0]).slowdown_pct, 2, "{at}");
+        assert_eq!(measured(&tried[0]).slowdown_pct, 3, "{at}");
     }
 }
 

@@ -1717,7 +1717,7 @@ impl HistoryStore {
         let mut rows = statement.query([])?;
         let mut trials = Vec::new();
         while let Some(row) = rows.next()? {
-            trials.push(TrialRecord {
+            let mut trial = TrialRecord {
                 at_unix_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
                 goal: from_wire_name(row.get(1)?)?,
                 knob: from_wire_name(row.get(2)?)?,
@@ -1727,7 +1727,15 @@ impl HistoryStore {
                     .get::<_, Option<String>>(5)?
                     .map(|json| serde_json::from_str::<Measured>(&json))
                     .transpose()?,
-            });
+            };
+            // An earlier version did not round the loss up.
+            if trial.outcome == TrialOutcome::TooSlow
+                && let Some(measured) = &mut trial.measured
+            {
+                let over = i32::try_from(measured.accepted_pct).map_or(i32::MAX, |pct| pct + 1);
+                measured.slowdown_pct = measured.slowdown_pct.max(over);
+            }
+            trials.push(trial);
         }
         Ok(trials)
     }
@@ -2591,6 +2599,39 @@ mod tests {
             serde_json::from_str::<DecisionReview>(&review_json).unwrap(),
             review
         );
+    }
+
+    /// An earlier version rounded a loss of 3.4 percent to 3.
+    #[test]
+    fn a_value_that_was_too_slow_is_shown_above_what_was_accepted() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        for (at, (outcome, slowdown, accepted)) in [
+            (TrialOutcome::TooSlow, 3, 3),
+            (TrialOutcome::TooSlow, 12, 3),
+            (TrialOutcome::Passed, 3, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let measured = Measured {
+                accepted_pct: accepted,
+                ..measurement(slowdown)
+            };
+            store
+                .record_trial(&TrialRecord {
+                    goal: Goal::CoolQuiet,
+                    knob: "cpu.ppt_w".parse().unwrap(),
+                    value: 65,
+                    outcome,
+                    at_unix_ms: at as u64,
+                    measured: Some(measured),
+                })
+                .unwrap();
+        }
+        let trials = store.trials().unwrap();
+        let shown = trials.iter().map(|t| t.measured.as_ref().unwrap());
+        let shown: Vec<i32> = shown.map(|m| m.slowdown_pct).collect();
+        assert_eq!(shown, [4, 12, 3]);
     }
 
     #[test]

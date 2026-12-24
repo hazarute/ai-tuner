@@ -155,7 +155,7 @@ async fn a_kept_value_nothing_is_known_of_is_tried_itself_and_then_finished() {
             assert_eq!(trials.len(), 1, "{case}");
             assert_eq!(trials[0].outcome, TrialOutcome::Passed, "{case}");
             let measured = trials[0].measured.as_ref().unwrap();
-            assert_eq!(measured.slowdown_pct, 2, "{case}");
+            assert_eq!(measured.slowdown_pct, 3, "{case}");
             assert_eq!(scene.lkg(REAL_PPT).await, 900, "{case}");
         }
     }
@@ -866,4 +866,29 @@ async fn without_an_idle_gate_a_limit_is_finished_once_the_user_asks_for_the_tes
     wait_for(|| is_done(&scene, REAL_PPT)).await;
     h.close().await;
     assert!(scene.passed(REAL_PPT, 900));
+}
+
+/// 850 W cost 3.46 percent. That is more than 3 wherever it is judged, and
+/// every figure says so.
+#[tokio::test]
+async fn a_loss_just_over_what_is_accepted_is_too_much_everywhere() {
+    let again = [propose(&[(REAL_PPT, 850)]), propose(&[(REAL_PPT, 850)])];
+    let finishes = [propose(&[(REAL_PPT, 850)]), finish(REAL_PPT, 850)];
+    let kept = [(REAL_PPT, 850)];
+    for (keeps, answers, outcome, told) in [
+        (&[][..], again, TrialOutcome::TooSlow, known_slow(850, 4, 3)),
+        (&kept, finishes, TrialOutcome::Passed, too_slow(4, 3)),
+    ] {
+        let model = scripted(answers.to_vec());
+        let mode = TestMode::IdleOnly;
+        let scene = scene_of(Goal::CoolPerformance, mode, keeps, &[REAL_PPT], model).await;
+        let h = asked(&scene, 3).await;
+        h.close().await;
+        assert_eq!(scene.outcomes(REAL_PPT, 850), [outcome]);
+        assert_eq!(refusals(&scene, REAL_PPT)[..1], [(850, told)]);
+        let history = &scene.env.consults()[2].history;
+        let shown = history.iter().find_map(|t| t.measured.as_ref()).unwrap();
+        assert_eq!((shown.slowdown_pct, shown.accepted_pct), (4, 3));
+        assert!(!is_done(&scene, REAL_PPT));
+    }
 }

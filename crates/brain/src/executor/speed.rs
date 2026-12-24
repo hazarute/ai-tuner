@@ -64,16 +64,18 @@ fn pace(reference: Speeds, trial: Speeds, accepted_pct: u32) -> Option<Pace> {
     if !is_reading(reference) || !is_reading(trial) {
         return None;
     }
-    let against = |pct: f64| {
-        let pairs = reference.into_iter().zip(trial);
-        pairs.map(move |(whole, speed)| (speed, whole * pct / 100.0))
-    };
     let fastest = 100.0 + f64::from(SLOWDOWN_ALLOWANCE_PCT);
-    let least = 100.0 - f64::from(accepted_pct);
+    let mut pairs = reference.into_iter().zip(trial);
     Some(Pace {
-        too_fast: against(fastest).any(|(speed, bound)| speed > bound * (1.0 + SAME_SPEED)),
-        too_slow: against(least).any(|(speed, bound)| speed < bound * (1.0 - SAME_SPEED)),
+        too_fast: pairs.any(|(whole, speed)| speed > whole * fastest / 100.0 * (1.0 + SAME_SPEED)),
+        too_slow: loses_more(reference, trial, f64::from(accepted_pct)),
     })
+}
+
+/// Whether one of the two runs lost more than `pct` percent.
+fn loses_more(reference: Speeds, trial: Speeds, pct: f64) -> bool {
+    let mut pairs = reference.into_iter().zip(trial);
+    pairs.any(|(whole, speed)| speed < whole * (100.0 - pct) / 100.0 * (1.0 - SAME_SPEED))
 }
 
 fn is_reading(speeds: Speeds) -> bool {
@@ -107,11 +109,16 @@ fn all_core_reading(window: &WindowSummary) -> AllCoreReading {
     }
 }
 
-/// The larger of the two losses in whole percent, to show; negative if faster.
+/// The larger of the two losses in whole percent, negative if faster. It is
+/// rounded up, so that it is above what is accepted, a whole number too, just
+/// where the loss itself is.
 fn slowdown_pct(reference: Speeds, trial: Speeds) -> i32 {
     let pairs = reference.into_iter().zip(trial);
     let losses = pairs.map(|(whole, speed)| (whole - speed) / whole * 100.0);
-    losses.fold(f64::NEG_INFINITY, f64::max).round() as i32
+    let up = losses.fold(f64::NEG_INFINITY, f64::max).ceil();
+    // A hair above a whole number is that number, as for the verdict.
+    let within = !loses_more(reference, trial, up - 1.0);
+    (if within { up - 1.0 } else { up }) as i32
 }
 
 /// How a measurement of the reference ended, as far as its own runs tell.
@@ -1149,15 +1156,36 @@ mod tests {
     }
 
     #[test]
-    fn the_shown_loss_is_the_larger_one_rounded() {
+    fn the_shown_loss_is_the_larger_one_rounded_up() {
         for (trial, shown) in [
             ([640.0, 6.4], 36),
             ([1000.0, 8.0], 20),
-            ([995.1, 10.0], 0),
+            ([1000.0, 10.0], 0),
+            ([995.1, 10.0], 1),
             ([995.0, 10.0], 1),
+            ([965.4, 10.0], 4),
             ([1100.0, 10.5], -5),
+            ([1100.0, 10.49], -4),
         ] {
             assert_eq!(slowdown_pct([1000.0, 10.0], trial), shown, "{trial:?}");
+        }
+    }
+
+    /// The whole percent say of every accepted loss what the readings do.
+    #[test]
+    fn the_shown_loss_is_above_what_is_accepted_where_the_readings_are() {
+        let whole = [1000.0, 10.0];
+        for step in 0..4000 {
+            let speed = 700.0 + f64::from(step) * 0.1;
+            for off in [-1e-3, -1e-10, 0.0, 1e-10, 1e-3] {
+                let trial = [speed + off, 10.0];
+                for accepted in [3, 5, 20, 21] {
+                    let slow = pace(whole, trial, accepted).unwrap().too_slow;
+                    let shown = slowdown_pct(whole, trial);
+                    let above = i64::from(shown) > i64::from(accepted);
+                    assert_eq!(above, slow, "{trial:?}, {accepted}: {shown}");
+                }
+            }
         }
     }
 }

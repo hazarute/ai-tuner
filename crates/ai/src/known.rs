@@ -212,7 +212,7 @@ impl Known<'_> {
         }
         let higher: BTreeSet<i32> = self
             .valid(setting)
-            .filter_map(|(_, m)| m.limits.get(knob).copied())
+            .filter_map(|m| m.limits.get(knob).copied())
             .filter(|&at| at > value)
             .collect();
         higher.into_iter().find_map(|at| {
@@ -231,10 +231,10 @@ impl Known<'_> {
     }
 
     /// The measurements under the factory values of now, newest first.
-    fn valid(&self, setting: &Setting) -> impl Iterator<Item = (&TrialRecord, &Measured)> {
+    fn valid(&self, setting: &Setting) -> impl Iterator<Item = &Measured> {
         let measured = self.trials.iter().rev();
-        let measured = measured.filter_map(|t| Some((t, t.measured.as_ref()?)));
-        measured.filter(|(_, m)| m.is_valid_for(&setting.factory))
+        let measured = measured.filter_map(|t| t.measured.as_ref());
+        measured.filter(|m| m.is_valid_for(&setting.factory))
     }
 
     /// What the newest measurement with just the limits of `setting` says that
@@ -242,15 +242,11 @@ impl Known<'_> {
     /// slower: a loss counts until one goes deeper, and that it was fast
     /// enough counts until one comes nearer to factory.
     fn verdict(&self, setting: &Setting) -> Option<Verdict> {
-        let mut same = self
-            .valid(setting)
-            .filter(|(_, m)| m.limits == setting.limits);
-        same.find_map(|(trial, measured)| {
+        let mut same = self.valid(setting).filter(|m| m.limits == setting.limits);
+        same.find_map(|measured| {
             let accepted = self.accepted(measured);
-            let slow = i64::from(measured.slowdown_pct) > i64::from(accepted)
-                // The loss is stored rounded and was judged unrounded.
-                || trial.outcome == TrialOutcome::TooSlow && accepted <= measured.accepted_pct;
-            match slow {
+            // Rounded up, the loss is above a whole number where it was itself.
+            match i64::from(measured.slowdown_pct) > i64::from(accepted) {
                 true => (!setting.deeper(&setting.co, &measured.co))
                     .then_some(Verdict::Slow(measured.slowdown_pct, accepted)),
                 false => {
@@ -472,11 +468,9 @@ mod tests {
             let knobs = kept(65, 100, 0);
             assert_eq!(known.finish_refusal(&knobs, &id(PPT)), finish, "{case}");
         }
-        // 3.4 % is stored as 3 and was too slow for 3, but not for 4.
+        // 3.4 % is stored as 4: too slow for 3, but not for 4.
         for (asked, slow) in [(None, true), (Some(3), true), (Some(4), false)] {
-            let mut trial = row(Quiet, (65, 100, 0), 3, 3);
-            trial.outcome = TrialOutcome::TooSlow;
-            let trials = [trial];
+            let trials = [row(Quiet, (65, 100, 0), 4, 3)];
             let known = known(&trials, Quiet, asked);
             let refusal = known.finish_refusal(&kept(65, 100, 0), &id(PPT));
             assert_eq!(refusal.is_some(), slow, "{asked:?}");

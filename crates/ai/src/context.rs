@@ -152,7 +152,8 @@ pub struct TrialRecord {
 /// The performance measured for a trial, and what it was measured under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Measured {
-    /// Loss against the reference in percent; negative if faster.
+    /// Loss against the reference in whole percent, rounded up; negative if
+    /// faster.
     pub slowdown_pct: i32,
     pub accepted_pct: u32,
     /// All limit knobs during the measurement. What goes to the model has
