@@ -21,7 +21,7 @@ use super::monitor::{desired_target, margin_edge_for};
 use super::progress::Needs;
 use super::reconcile::Reconciled;
 use super::trial::{Attempt, NotApplied, first_cpu};
-use super::{Executor, MachineCrashed, add_reason, is_ceiling, limit_stop_message};
+use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt};
 use crate::hwd_client::HwdError;
 use crate::store::{
@@ -448,11 +448,11 @@ impl Executor {
         speed.unmeasured_trials = speed.unmeasured_trials.saturating_add(1);
         speed.tell_unmeasured = true;
         if speed.unmeasured_trials >= MAX_UNMEASURED_TRIALS {
-            let stop = Some(SpeedStop::Unmeasured);
-            speed.stop = stop;
-            session.limit_trials_stopped = true;
-            self.last_explain = Some(limit_stop_message(self.cfg.lang, stop).to_owned());
+            self.stop_limit_trials(Some(SpeedStop::Unmeasured));
         }
+        let Some(session) = &mut self.session else {
+            return;
+        };
         let Some(trial) = session.take_trial() else {
             return;
         };
@@ -1091,9 +1091,7 @@ impl Executor {
                 true => SpeedStop::FactoryCrash,
                 false => SpeedStop::FactoryFailure,
             };
-            speed.stop = Some(stop);
-            session.limit_trials_stopped = true;
-            self.last_explain = Some(limit_stop_message(self.cfg.lang, Some(stop)).to_owned());
+            self.stop_limit_trials(Some(stop));
         }
         // A computer that fails at factory leaves it in doubt what clean runs
         // under other values are worth.

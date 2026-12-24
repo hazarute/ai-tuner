@@ -378,7 +378,7 @@ pub(crate) fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::LimitTrialsStopped => {
-            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them"
+            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; until the user starts again no CPU limit is changed and boost is not raised, and a boost kept above factory goes back to factory"
                 .to_string()
         }
         RejectReason::LoadEndsProgram => {

@@ -558,6 +558,12 @@ impl Session {
             .or_else(|| self.trial.as_ref()?.candidate_id.as_deref())
     }
 
+    /// Whether boost was raised above factory since the goal was chosen or the
+    /// last factory reset.
+    pub(crate) fn raised_boost(&self) -> bool {
+        self.boost_best_mhz.is_some() || self.boost_plateau
+    }
+
     /// Forgets what raising boost has shown. Only under a new goal or after a
     /// factory reset, which put boost back to factory. A kept value that is
     /// lowered in another way keeps it: forgetting then would let each step

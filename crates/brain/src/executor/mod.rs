@@ -301,7 +301,7 @@ impl Executor {
         let last_explain = session
             .as_ref()
             .filter(|s| s.limit_trials_stopped)
-            .map(|s| limit_stop_message(cfg.lang, s.speed.stop).to_owned());
+            .map(|s| limit_stop_message(cfg.lang, s.speed.stop, s.raised_boost()));
         let slot_held = session.as_ref().is_some_and(|s| s.slot_held);
         let mut executor = Executor {
             hwd,
@@ -475,6 +475,7 @@ impl Executor {
         }
         // A kept value that raised a machine check goes back before anything
         // else is done.
+        self.owe_raised_boost().await;
         if let Err(blocked) = self.settle_step_backs().await {
             self.hold_back(blocked).await;
             return Ok(());
@@ -874,10 +875,7 @@ impl Executor {
         // one at factory settings.
         let at_factory = nothing_to_step_back && !other_value_off_factory(trial, knobs, outcome);
         if at_factory || failures >= MAX_LIMIT_FAILURES {
-            if let Some(session) = &mut self.session {
-                session.limit_trials_stopped = true;
-            }
-            self.last_explain = Some(limit_stop_message(self.cfg.lang, None).to_owned());
+            self.stop_limit_trials(None);
         }
         if nothing_to_step_back {
             return;
@@ -904,6 +902,41 @@ impl Executor {
             } else {
                 self.owe_step_back_with(&change.knob, change.value, outcome, target);
             }
+        }
+    }
+
+    /// No limit trial is made any more until the user starts again; `stop` is
+    /// why, where it was not over the values of the trials.
+    pub(super) fn stop_limit_trials(&mut self, stop: Option<SpeedStop>) {
+        if let Some(session) = &mut self.session {
+            session.limit_trials_stopped = true;
+            if stop.is_some() {
+                session.speed.stop = stop;
+            }
+            let raised = session.raised_boost();
+            self.last_explain = Some(limit_stop_message(self.cfg.lang, stop, raised));
+        }
+    }
+
+    /// While limit trials are stopped nothing would show any more that a boost
+    /// kept above factory is what fails: it goes back to factory, without
+    /// being recorded as failed.
+    async fn owe_raised_boost(&mut self) {
+        let stopped = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.limit_trials_stopped);
+        if !self.real_hardware || !stopped {
+            return;
+        }
+        let knobs = match self.hwd.knobs().await {
+            Ok(knobs) => knobs,
+            // The next step looks again.
+            Err(e) => return eprintln!("brain: cannot look at the kept boost: {e}"),
+        };
+        let raised = |k: &&KnobState| is_boost_knob(&k.spec.id) && k.lkg > k.factory;
+        for knob in knobs.iter().filter(raised) {
+            self.queue_owed_step_back(&knob.spec.id, knob.lkg, StepBackTarget::Factory);
         }
     }
 
@@ -963,34 +996,49 @@ pub(super) const GPU_POWER_LIMIT: &str = "gpu.power_limit_w";
 const MAX_LIMIT_FAILURES: u32 = 3;
 
 /// What the user is told while limit trials are stopped; `stop` is why, where
-/// it was not over the values of the trials.
-pub(super) fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>) -> &'static str {
-    match (lang, stop) {
+/// it was not over the values of the trials, and `raised` says whether boost
+/// was above factory.
+fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>, raised: bool) -> String {
+    let why = match (lang, stop) {
         (Lang::Tr, Some(SpeedStop::FactoryCrash)) => {
-            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken bilgisayar fabrika ayarlarında iki kez çöktü; yani sorun denenen ayarlardan değil. Yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken bilgisayar fabrika ayarlarında iki kez çöktü; yani sorun denenen ayarlardan değil"
         }
         (Lang::En, Some(SpeedStop::FactoryCrash)) => {
-            "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause; start again to allow them"
+            "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause"
         }
         (Lang::Tr, Some(SpeedStop::FactoryFailure)) => {
-            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil. Boost fabrikanın üstünde korunuyorsa bunda payı olabilir. Yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil."
         }
         (Lang::En, Some(SpeedStop::FactoryFailure)) => {
-            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause; a boost kept above factory may have a part in it; start again to allow them"
+            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause"
         }
         (Lang::Tr, Some(SpeedStop::Unmeasured)) => {
-            "sınır denemeleri durduruldu: iki denemede de hız ölçülemedi, bu yüzden denenen ayarların hıza etkisi bilinemiyor. Yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: iki denemede de hız ölçülemedi, bu yüzden denenen ayarların hıza etkisi bilinemiyor"
         }
         (Lang::En, Some(SpeedStop::Unmeasured)) => {
-            "limit trials stopped: the speed could not be measured in two trials, so what the tried settings cost cannot be told; start again to allow them"
+            "limit trials stopped: the speed could not be measured in two trials, so what the tried settings cost cannot be told"
         }
         (Lang::Tr, None) => {
-            "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı); yeniden başlatana kadar izin verilmez"
+            "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı)"
         }
         (Lang::En, None) => {
-            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly); start again to allow them"
+            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly)"
         }
-    }
+    };
+    let boost = match (lang, raised) {
+        (_, false) => "",
+        (Lang::Tr, true) => {
+            " Fabrika değerinin üstüne çıkarılmış olan boost'un bunda payı olabilir; o da fabrika değerine geri alınır."
+        }
+        (Lang::En, true) => {
+            " Boost was raised above factory and may have a part in it; it goes back to factory too."
+        }
+    };
+    let again = match lang {
+        Lang::Tr => "Ayarlamayı yeniden başlattığınızda (Başlat komutu) yeniden denenir.",
+        Lang::En => "They are tried again once you start tuning anew (the start command).",
+    };
+    format!("{why}.{boost} {again}")
 }
 
 /// Whether `changes` is a limit trial: one of them changes a CPU limit knob
@@ -1078,22 +1126,22 @@ fn is_off_factory(trial: &PendingTrial, change: &KnobChange) -> bool {
 }
 
 /// Shared decision-time and apply-time brake checks for stopped limit trials
-/// and values whose loads ended the program (both real hardware only) and `gpu.power_limit_w` raises (all hardware, including
-/// the simulator).
+/// and values whose loads ended the program (both real hardware only) and
+/// `gpu.power_limit_w` raises (all hardware, including the simulator). While
+/// limit trials are stopped boost is not raised either: it would go back.
 pub(super) fn brake_refusal(
     session: &Session,
     real_hardware: bool,
     changes: &[KnobChange],
     knobs: &[KnobState],
 ) -> Vec<(KnobChange, RejectReason)> {
-    let limit_stopped =
-        real_hardware && session.limit_trials_stopped && is_limit_trial(changes, knobs);
+    let limit_stopped = real_hardware && session.limit_trials_stopped;
     let held = real_hardware && deaths::held_after_deaths(session, changes);
     let mut out = Vec::new();
     for change in changes {
         if held {
             out.push((change.clone(), RejectReason::LoadEndsProgram));
-        } else if limit_stopped && is_ceiling(&change.knob) && !is_boost_raise(change, knobs) {
+        } else if limit_stopped && is_ceiling(&change.knob) {
             out.push((change.clone(), RejectReason::LimitTrialsStopped));
         } else if session.gpu_power_return_failures >= 2
             && change.knob.as_str() == GPU_POWER_LIMIT

@@ -564,10 +564,24 @@ async fn decision_with_a_boost_raise_does_not_pass_the_stop() {
         }
     }));
     let h = env.spawn(client(&hwd), bench);
-    wait_for(|| env.trials().iter().any(|t| t.knob == id(REAL_BOOST))).await;
+    // Neither is tried: a raised boost would only go back.
+    wait_for(|| {
+        let consults = env.consults();
+        let mut told = env.session().pending_rejections;
+        told.extend(consults.into_iter().flat_map(|c| c.rejections));
+        [REAL_PPT, REAL_BOOST].iter().all(|knob| {
+            told.iter().any(|r| {
+                matches!(r, Rejected::Action { knob: refused, reason: RejectReason::LimitTrialsStopped, .. }
+                    if *refused == id(knob))
+            })
+        })
+    })
+    .await;
     h.close().await;
     assert!(!raised.load(Ordering::SeqCst));
     assert_eq!(real_lkg(&hwd, REAL_PPT).await, 90);
+    assert_eq!(real_lkg(&hwd, REAL_BOOST).await, 5550);
+    assert_eq!(env.trials(), []);
 }
 
 async fn mixed_crash(kept_co: bool) -> (RealEnv, RealHwd) {

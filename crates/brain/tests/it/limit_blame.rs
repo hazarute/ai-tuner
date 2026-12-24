@@ -2653,8 +2653,12 @@ async fn downward_boost_trial_below_factory_with_co_at_zero_stops_limit_trials()
         RealBench::new(hwd.cpu.clone(), Some(env.clock.clone())),
     );
     let st = until(&mut h, |s| s.limit_trials_stopped).await;
+    let stepped = |t: &TrialRecord| t.outcome == TrialOutcome::SteppedBack;
+    until(&mut h, |_| env.trials().iter().any(stepped)).await;
     h.close().await;
 
     assert!(st.limit_trials_stopped);
     assert!(env.session().limit_trials_stopped);
+    // No trial would lower it any more.
+    assert_eq!(real_lkg(&hwd, REAL_BOOST).await, 5550);
 }

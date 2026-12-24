@@ -31,6 +31,7 @@ mod scenario;
 mod scripted_bench;
 mod server;
 mod speed;
+mod stopped;
 mod support;
 mod testnow;
 mod trial;
