@@ -87,10 +87,10 @@ Daha düşük güç, akım ve sıcaklık sınırları (ve daha düşük bir boos
 
 - **Deneme sizin uzaklaşmanızı bekler.** Yeni değer işlemciye yalnızca bilgisayarı kullanmadığınız sırada ya da `aituner-brainctl test-now` ile testi istediğinizde yazılır. Bu iki test zamanında da böyledir. Dönerseniz değer geri alınır; bitmiş test koşuları, başka bir şey değişmedikçe yine sayılır ve kalanı bir sonraki aranızı bekler.
 - **Hız ölçülür.** Program kendi test yüklerini fabrika ayarlarında ve bir kez de yeni değerle çalıştırıp ikisini karşılaştırır.
-- **Ne kadar yavaşlamanın kabul edileceğini dil modeli söyler.** Yalnızca *Serin ve sessiz* hedefinde yüzde 3'ten fazlasını kabul edebilir; öteki hedeflerde sınır her zaman yüzde 3'tür (sabit bir tahmin; gerçek donanımda henüz ölçülmedi). Bundan fazlasına mal olan değer geri alınır ve rakamlar modele bildirilir.
+- **Ne kadar yavaşlamanın kabul edileceğini dil modeli söyler.** Yalnızca *Serin ve sessiz* hedefinde yüzde 3'ten fazlasını kabul edebilir; öteki hedeflerde sınır her zaman yüzde 3'tür (sabit bir tahmin; gerçek donanımda henüz ölçülmedi). Bundan fazlasına mal olan daha düşük bir değer geri alınır ve rakamlar modele bildirilir.
 - **Hedefi değiştirince düşük sınır yerinde kalır.** Ancak daha yüksek bir değerin denemesi geçince yeniden yükselir; o deneme de siz uzaklaşana (ya da `test-now` diyene) kadar bekler. Çünkü bir değer ancak programın yükü altında çalıştıktan sonra korunur ve daha fazla güç, korunan bir undervolt için daha fazla ısı ve akım demektir. `aituner-hwctl factory-reset` her şeyi hemen geri getirir.
 
-Tek bir Ryzen 7 9700X'te ölçülen: düşürülmüş güç sınırı yük altında tutuldu ve bir uykudan sonra yine işlemcideydi. Ölçülmeyenler: yük altında akım ve sıcaklık sınırları, yükseltilmiş bir boost sınırının ne kazandırdığı ve başka işlemciler ya da PM tablosu sürümleri. Rakamlar [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md) dosyasında. Gerçek donanımda henüz baştan sona bir ayar denemesi yapılmadı.
+Tek bir Ryzen 7 9700X'te 2026-12-22 tarihinde ölçülen: düşürülmüş güç sınırı yük altında tutuldu ve bir uykudan sonra yine işlemcideydi. Ölçülmeyenler: yük altında akım ve sıcaklık sınırları, yükseltilmiş bir boost sınırının ne kazandırdığı ve başka işlemciler ya da PM tablosu sürümleri. Rakamlar [SUPPORTED_HARDWARE.tr.md](SUPPORTED_HARDWARE.tr.md) dosyasında. Gerçek donanımda henüz baştan sona bir ayar denemesi yapılmadı.
 
 ## Desteklenen donanım
 
