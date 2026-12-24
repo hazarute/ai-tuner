@@ -12,6 +12,7 @@ use aituner_schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::context::NotRunReason;
 use crate::known::Known;
 
 pub(crate) const PHASES: (i64, i64) = (1, 20);
@@ -193,6 +194,12 @@ pub enum Rejected {
     /// have changed and that are not tried with the value it had.
     WaitingTrialDropped {
         knobs: Vec<KnobId>,
+    },
+    /// A trial, which is no limit trial, ended without having been carried
+    /// out.
+    TrialNotRun {
+        values: Vec<KnobChange>,
+        why: NotRunReason,
     },
 }
 

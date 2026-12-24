@@ -247,6 +247,9 @@ pub struct Session {
     /// the user last started. Later questions wait for their time.
     #[serde(default)]
     pub returns_asked: bool,
+    /// The trials that could not be carried out since the last one that was.
+    #[serde(default)]
+    pub untried: Untried,
     /// What the model was told of the user's returns since then: by the minutes
     /// that a run needs, the longest pause that was too short for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -407,6 +410,7 @@ impl Session {
             limit_attempt_after: None,
             limit_break_asks: 0,
             returns_asked: false,
+            untried: Untried::default(),
             returns_told: BTreeMap::new(),
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
@@ -1059,6 +1063,18 @@ impl PendingTrial {
         }
         self.applied_boot = None;
     }
+}
+
+/// Trials in a row that ended without having been carried out. Those of the
+/// slot count their own attempts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Untried {
+    pub in_a_row: u32,
+    /// What kept the last one from it.
+    pub why: Option<NotRunReason>,
+    /// What the model was asked at once over.
+    pub told: Vec<NotRunReason>,
 }
 
 /// Returns of the user in a row that each cut the same run of a trial, or of
@@ -2426,6 +2442,11 @@ mod tests {
             limit_attempt_after: None,
             limit_break_asks: 0,
             returns_asked: false,
+            untried: Untried {
+                in_a_row: 1,
+                why: Some(NotRunReason::Refused),
+                told: vec![NotRunReason::Refused],
+            },
             returns_told: [(5, 4)].into(),
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
@@ -3895,6 +3916,7 @@ mod tests {
             "co_recheck_hold",
             "returns_asked",
             "returns_told",
+            "untried",
             "unclean_start_id",
             "running_in",
             "heard_in",
@@ -3920,6 +3942,7 @@ mod tests {
         assert_eq!(old.co_recheck_runs, FinishedRuns::default());
         assert!(!old.returns_asked);
         assert!(old.returns_told.is_empty());
+        assert_eq!(old.untried, Untried::default());
         assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);

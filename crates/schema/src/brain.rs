@@ -160,6 +160,10 @@ pub struct BrainStatus {
     /// not asked again until storing works, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_trouble: Option<String>,
+    /// What keeps trials from being carried out, where that goes on, in the
+    /// user's language. A limit trial that waits has `limit_trial_wait`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_trouble: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +244,7 @@ mod tests {
             limit_trial_wait: None,
             loads_held: None,
             history_trouble: None,
+            trial_trouble: None,
         }
     }
 

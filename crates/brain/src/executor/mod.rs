@@ -20,6 +20,7 @@ mod slot_ends;
 mod speed;
 mod trial;
 mod trial_use;
+mod untried;
 mod usage;
 mod verdict;
 
@@ -749,6 +750,7 @@ impl Executor {
             limit_trial_wait: self.limit_trial_note(),
             loads_held: self.held_note(),
             history_trouble: self.history_note(),
+            trial_trouble: self.trial_trouble_note(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

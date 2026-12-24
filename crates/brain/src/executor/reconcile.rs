@@ -1,6 +1,8 @@
 //! Bringing the session in line with what the daemon says before any work.
 
-use aituner_ai::{ConsultReason, EventBrief, TrialOutcome, is_boost_knob, raises_boost};
+use aituner_ai::{
+    ConsultReason, EventBrief, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
+};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
     ApiError, CoolingEmergency, Event, EventKind, KnobChange, KnobId, KnobState, RevertReason,
@@ -813,10 +815,14 @@ impl Executor {
     /// with those that are left, and any other ends.
     fn drop_cut_trial(&mut self) {
         let trial = self.session.as_ref().and_then(|s| s.trial.clone());
-        let goes_on = |t: &PendingTrial| self.keeps_progress(t) && !t.limit_trial;
-        let Some(trial) = trial.filter(goes_on) else {
+        let trial = trial.filter(|t| self.real_hardware && !t.limit_trial);
+        let Some(trial) = trial else {
             return self.drop_trial(TrialOutcome::Interrupted);
         };
+        if !self.keeps_progress(&trial) {
+            self.tell_untried(&trial, NotRunReason::TakenBack, false);
+            return self.drop_trial(TrialOutcome::Interrupted);
+        }
         self.record_trials(&trial.changes, TrialOutcome::Interrupted);
         self.note_verdict(trial.candidate_id.as_deref());
         self.retire_attempt();

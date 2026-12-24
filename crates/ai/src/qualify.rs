@@ -311,6 +311,14 @@ fn refusal(rejected: &Rejected) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Rejected::TrialNotRun { values, .. } => format!(
+            "The trial of {} could not be carried out.",
+            values
+                .iter()
+                .map(|c| c.knob.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 

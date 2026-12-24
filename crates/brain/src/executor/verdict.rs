@@ -177,6 +177,9 @@ impl Executor {
             } else if asleep && self.return_to_slot() {
                 // The computer slept under a limit trial: nothing was learnt
                 // and nobody is asked.
+            } else if asleep && self.keeps_progress(trial) {
+                // Nor under another trial that goes on with its runs.
+                self.retire_attempt();
             } else if let Some(ended) =
                 self.daemon_ended_under(trial.candidate_id.as_deref(), &events, &status)
             {
@@ -185,7 +188,7 @@ impl Executor {
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
                 // A daemon that keeps taking the candidate back would have
                 // the model asked about every trial.
-                self.break_trial(ConsultReason::Interrupted, NotRunReason::TakenBack);
+                self.break_recorded(ConsultReason::Interrupted, NotRunReason::TakenBack);
             }
             return false;
         }
@@ -468,7 +471,7 @@ impl Executor {
         }
         self.note_gpu_power_failure(trial, knobs, outcome);
         self.note_verdict(trial.candidate_id.as_deref());
-        self.broken_trials = 0;
+        self.note_carried_out();
         self.note_limit_verdict(trial);
         self.learnt_from_trial();
         self.checked_log(look_began_ms, errors);
@@ -542,7 +545,7 @@ impl Executor {
             _ => {
                 // Matching LKG values cannot prove who promoted them.
                 self.record_trials(&trial.changes, TrialOutcome::Interrupted);
-                self.break_trial(ConsultReason::Interrupted, NotRunReason::NotKept);
+                self.break_recorded(ConsultReason::Interrupted, NotRunReason::NotKept);
             }
         }
     }
@@ -574,7 +577,7 @@ impl Executor {
         self.record_measured(&limits, TrialOutcome::TooSlow, Some(measured));
         self.record_trials(&others, TrialOutcome::Interrupted);
         self.note_verdict(trial.candidate_id.as_deref());
-        self.broken_trials = 0;
+        self.note_carried_out();
         self.note_limit_verdict(trial);
         self.learnt_from_trial();
         self.end_trial(ConsultReason::TrialTooSlow);
@@ -590,7 +593,7 @@ impl Executor {
         self.record_measured(&trial.changes, TrialOutcome::Passed, measured);
         self.forget_deaths(&trial.changes);
         self.note_verdict(trial.candidate_id.as_deref());
-        self.broken_trials = 0;
+        self.note_carried_out();
         self.note_limit_verdict(trial);
         self.learnt_from_trial();
         // Kept are now the values of the trial.

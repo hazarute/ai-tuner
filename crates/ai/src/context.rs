@@ -513,7 +513,7 @@ pub struct IdleTrialReturns {
     pub returns: WaitingTrialReturns,
 }
 
-/// What kept a limit trial from being run. It says nothing about its values.
+/// What kept a trial from being run. It says nothing about its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotRunReason {
@@ -536,6 +536,8 @@ pub enum NotRunReason {
     FailedAtFactory,
     /// The service was asked to take the values and did not answer.
     NoAnswer,
+    /// The model that proposed the values failed its exam.
+    ExamFailed,
 }
 
 /// Whether a waiting deferred trial will be tested automatically while idle.

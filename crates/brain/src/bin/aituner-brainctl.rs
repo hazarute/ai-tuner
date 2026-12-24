@@ -235,7 +235,12 @@ fn render_status(status: &BrainStatus) -> String {
     if let Some(wait) = &status.limit_trial_wait {
         lines.push(printable(wait));
     }
-    for told in [&status.loads_held, &status.history_trouble] {
+    let told = [
+        &status.trial_trouble,
+        &status.loads_held,
+        &status.history_trouble,
+    ];
+    for told in told {
         lines.extend(told.as_deref().map(printable));
     }
     if status.awake_lock_missing {
@@ -589,6 +594,7 @@ mod tests {
             limit_trial_wait: None,
             loads_held: None,
             history_trouble: None,
+            trial_trouble: None,
         }
     }
 
@@ -635,6 +641,7 @@ mod tests {
             limit_trial_wait: None,
             loads_held: None,
             history_trouble: None,
+            trial_trouble: None,
         });
         for line in [
             "stage: waiting",
@@ -1090,7 +1097,9 @@ mod tests {
             let shown = render_status(&held);
             assert!(shown.contains(&format!("{text}\n")), "{shown}");
             held.history_trouble = Some("not stored".into());
+            held.trial_trouble = Some("not run".into());
             let shown = render_status(&held);
+            assert!(shown.contains("not run\n"), "{shown}");
             assert!(shown.contains("not stored\n"), "{shown}");
         }
     }

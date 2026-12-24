@@ -139,7 +139,7 @@ fn fault_the_reference(scene: &Scene, faults: Vec<RunFault>) {
 }
 
 /// The core of the daemon, from within a hook of the bench.
-fn locked(
+pub(crate) fn locked(
     hwd: &aituner_hwd::server::Shared,
 ) -> tokio::sync::MutexGuard<'_, aituner_hwd::core::Hwd> {
     loop {

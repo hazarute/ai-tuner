@@ -206,10 +206,12 @@ impl Executor {
                 session.pending_rejections.extend(refused);
                 session.load_trial = None;
             }
-        } else if matches!(self.has_failed_exam(), Ok(true))
-            && let Some(session) = &mut self.session
-        {
-            session.load_trial = None;
+        } else if matches!(self.has_failed_exam(), Ok(true)) {
+            let trial = trial.clone();
+            self.tell_untried(&trial, NotRunReason::ExamFailed, true);
+            if let Some(session) = &mut self.session {
+                session.load_trial = None;
+            }
         }
     }
 

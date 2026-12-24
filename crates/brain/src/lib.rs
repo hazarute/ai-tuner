@@ -40,6 +40,6 @@ pub use store::{
     LimitAttempt, LoadDeaths, LoadMark, MonthCost, NotRun, OwedStepBack, PendingTrial, Progress,
     Qualification, ReferenceRun, Repeats, RetestHold, RetestTrouble, Returns, SeenCo, Session,
     SpeedReference, SpeedState, SpeedStop, StepBackTarget, StoreError, TimeOn, TrialReadings,
-    TriedCo, UnsavedCall, Verdict,
+    TriedCo, UnsavedCall, Untried, Verdict,
 };
 pub use summary::summarize;

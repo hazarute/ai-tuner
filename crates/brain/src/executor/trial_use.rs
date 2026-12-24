@@ -285,6 +285,9 @@ impl Executor {
             // learnt about its value, and it is not kept.
             eprintln!("brain: no load of the test is on a core these changes tune");
             self.record_trials(&on.trial.changes, TrialOutcome::Untested);
+            if self.real_hardware {
+                self.tell_untried(on.trial, NotRunReason::NoTest, false);
+            }
             self.leave_untried();
             return Ok(false);
         }
@@ -678,7 +681,7 @@ impl Executor {
         };
         self.record_trials(&trial.changes, TrialOutcome::Untested);
         self.note_verdict(trial.candidate_id.as_deref());
-        self.broken_trials = 0;
+        self.note_carried_out();
         self.use_meter.forget();
         trial.candidate_id = None;
         trial.applied_ms = None;
@@ -705,7 +708,7 @@ impl Executor {
     ) {
         self.record_trials(&on.trial.changes, TrialOutcome::Untested);
         self.note_verdict(on.trial.candidate_id.as_deref());
-        self.broken_trials = 0;
+        self.note_carried_out();
         // What use there is from here on is what counts for the next try.
         self.use_meter.forget();
         if let Some(session) = &mut self.session

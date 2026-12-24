@@ -642,6 +642,9 @@ impl Executor {
             if self.test_now {
                 // The user asked: nothing was learnt, and nothing is refused.
                 self.record_trials(&trial.changes, TrialOutcome::Untested);
+                if self.real_hardware {
+                    self.tell_untried(&trial, NotRunReason::NoTest, false);
+                }
                 self.leave_untried();
             } else {
                 // The model is told why, as for any value its plan cannot test.
@@ -1530,6 +1533,15 @@ impl Executor {
     /// its exam: nothing is applied, and a candidate left on the hardware is
     /// taken off. Whoever asks next is told it did not happen.
     pub(super) async fn drop_trial_of_failed_model(&mut self) {
+        let trial = self.session.as_ref().and_then(|s| s.trial.clone());
+        if self.real_hardware
+            && let Some(trial) = trial
+        {
+            self.tell_untried(&trial, NotRunReason::ExamFailed, true);
+            self.end_trial(ConsultReason::ErrorEvent);
+            self.revert_trial_candidate().await;
+            return;
+        }
         let applied = self
             .session
             .as_ref()
@@ -1572,6 +1584,16 @@ impl Executor {
     /// A limit trial is kept, and counts its own attempts; `why` is what the
     /// model is told of it.
     pub(super) fn break_trial(&mut self, reason: ConsultReason, why: NotRunReason) {
+        self.break_with(reason, why, true);
+    }
+
+    /// [`Executor::break_trial`] of a trial whose values are in the history
+    /// already.
+    pub(super) fn break_recorded(&mut self, reason: ConsultReason, why: NotRunReason) {
+        self.break_with(reason, why, false);
+    }
+
+    fn break_with(&mut self, reason: ConsultReason, why: NotRunReason, record: bool) {
         if self.running_limit_trial() {
             let mut for_good = false;
             if let Some(session) = &mut self.session
@@ -1585,6 +1607,9 @@ impl Executor {
                 }
             }
             return self.break_limit_trial(reason, why, for_good);
+        }
+        if self.real_hardware {
+            return self.end_untried(reason, why, record);
         }
         self.broken_trials = self.broken_trials.saturating_add(1);
         if self.broken_trials < MAX_BROKEN_TRIALS {

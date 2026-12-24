@@ -438,6 +438,7 @@ impl Executor {
                 self.return_to_slot();
                 self.hold_slot_back();
             }
+            (false, true) if trial.candidate_id.is_some() => self.break_recorded(reason, why),
             (false, true) => self.break_trial(reason, why),
             (false, false) => self.retire_attempt(),
         }

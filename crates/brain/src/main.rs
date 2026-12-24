@@ -147,6 +147,7 @@ async fn run(args: Args) -> Result<(), String> {
         limit_trial_wait: None,
         loads_held: None,
         history_trouble: None,
+        trial_trouble: None,
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {
