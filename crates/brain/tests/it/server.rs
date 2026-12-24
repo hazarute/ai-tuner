@@ -8,9 +8,10 @@ use std::time::Duration;
 use aituner_ai::testing::FakeProvider;
 use aituner_ai::{BoxFuture, TrialOutcome};
 use aituner_brain::{
-    BenchError, BenchRun, BrainConfig, CancelToken, Env, HwdClient, Interrupt, MAX_LINE_BYTES,
-    Observation, PaceSetting, ProviderSource, SHUTDOWN_DEADLINE, Service, SocketHwdClient,
-    TestBench, bind, provider_source, run_service, spawn_heartbeat, with_heartbeat,
+    BenchError, BenchRun, BrainConfig, CancelToken, Env, Executor, HwdClient, Interrupt,
+    MAX_LINE_BYTES, Observation, PaceSetting, ProviderSource, SHUTDOWN_DEADLINE, Service,
+    SocketHwdClient, TestBench, bind, provider_source, run_service, spawn_heartbeat,
+    with_heartbeat,
 };
 use aituner_platform::{KernelError, MemorySecretStore};
 use aituner_schema::{
@@ -35,14 +36,14 @@ const HEARTBEAT: Duration = Duration::from_millis(10);
 const SOME_BEATS: Duration = Duration::from_millis(150);
 
 /// A running service and the way to tell it to end.
-struct Running {
-    socket: PathBuf,
+pub(crate) struct Running {
+    pub(crate) socket: PathBuf,
     stops: mpsc::Sender<()>,
     task: JoinHandle<Result<(), String>>,
 }
 
 impl Running {
-    async fn end(self) -> Result<(), String> {
+    pub(crate) async fn end(self) -> Result<(), String> {
         self.stops.send(()).await.expect("the service runs");
         tokio::time::timeout(LIMIT, self.task)
             .await
@@ -61,11 +62,22 @@ fn start_with(
     providers: ProviderSource,
     shutdown_deadline: Duration,
 ) -> Running {
-    let socket = rig.dir.path().join("brain/brain.sock");
     let hwd = parts.hwd.clone();
+    let executor = rig.executor(parts, providers);
+    serve(rig.dir.path(), executor, hwd, shutdown_deadline)
+}
+
+/// A service in `dir` around `executor`.
+pub(crate) fn serve(
+    dir: &Path,
+    executor: Executor,
+    hwd: Arc<dyn HwdClient>,
+    shutdown_deadline: Duration,
+) -> Running {
+    let socket = dir.join("brain/brain.sock");
     let (listener, bound) = bind(&socket).unwrap();
     let service = Service {
-        executor: rig.executor(parts, providers),
+        executor,
         hwd,
         heartbeat_interval: HEARTBEAT,
         listener,
@@ -102,7 +114,7 @@ async fn send_line(socket: &Path, line: &[u8]) -> BrainResponseEnvelope {
         .expect("an answer")
 }
 
-async fn ask(socket: &Path, req: BrainRequest) -> BrainResponseBody {
+pub(crate) async fn ask(socket: &Path, req: BrainRequest) -> BrainResponseBody {
     let request = BrainRequestEnvelope {
         v: BRAIN_IPC_VERSION,
         id: 7,
@@ -120,7 +132,10 @@ async fn status(socket: &Path) -> BrainStatus {
     }
 }
 
-async fn status_until(socket: &Path, pred: impl Fn(&BrainStatus) -> bool) -> BrainStatus {
+pub(crate) async fn status_until(
+    socket: &Path,
+    pred: impl Fn(&BrainStatus) -> bool,
+) -> BrainStatus {
     let wait = async {
         loop {
             let now = status(socket).await;

@@ -3,7 +3,7 @@
 //! next try may end the same way: the tries are counted in the stored session,
 //! and after a few the load is not started again by itself.
 
-use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
+use aituner_ai::{ConsultReason, Lang, NotRunReason, TrialOutcome};
 use aituner_platform::KernelError;
 use aituner_schema::{KnobChange, Status};
 
@@ -279,6 +279,50 @@ impl Executor {
                 held.held = false;
             }
         }
+    }
+
+    /// What the status says of values and of the re-test that are held back
+    /// over their loads. `None` where nothing is, or tuning is stopped. A limit
+    /// trial that waits has its own sentence.
+    pub(super) fn held_note(&self) -> Option<String> {
+        let session = self.session.as_ref().filter(|s| !s.user_stopped)?;
+        let held = session.load_deaths.iter().map(|d| &d.changes);
+        let held = held.filter(|changes| held_after_deaths(session, changes));
+        let names: Vec<String> = held
+            .flatten()
+            .map(|change| format!("{} {}", change.knob, change.value))
+            .collect();
+        let mut said = Vec::new();
+        if !names.is_empty() {
+            let names = names.join(", ");
+            said.push(match self.cfg.lang {
+                Lang::Tr => format!(
+                    "Sınaması programı ya da donanım hizmetini üç kez sonlandıran değerler ({names}), siz uzakta kalıp dönene ya da \"şimdi test et\" diyene kadar yeniden denenmez."
+                ),
+                Lang::En => format!(
+                    "Values whose test ended the program or the hardware service three times ({names}) are not tried again until you have been away and are back, or say \"test now\"."
+                ),
+            });
+        }
+        let hold = &session.co_recheck_hold;
+        if self.gate.is_some() && session.co_recheck && hold.holds(self.clock.now_unix_ms()) {
+            let text = match (self.cfg.lang, hold.deaths >= MAX_LOAD_DEATHS) {
+                (Lang::Tr, true) => {
+                    "Tutulan değerlerin yeniden sınanması programı ya da donanım hizmetini üç kez sonlandırdığı için bekletiliyor; daha sonra kendiliğinden, \"şimdi test et\" derseniz uzakta olduğunuz ilk anda yeniden denenir."
+                }
+                (Lang::En, true) => {
+                    "The re-test of the kept values ended the program or the hardware service three times and is held back; it is tried again later by itself, or as soon as you are away if you say \"test now\"."
+                }
+                (Lang::Tr, false) => {
+                    "Tutulan değerlerin yeniden sınanması tamamlanamadığı için bekletiliyor; daha sonra kendiliğinden, \"şimdi test et\" derseniz uzakta olduğunuz ilk anda yeniden denenir."
+                }
+                (Lang::En, false) => {
+                    "The re-test of the kept values could not be finished and is held back; it is tried again later by itself, or as soon as you are away if you say \"test now\"."
+                }
+            };
+            said.push(text.to_owned());
+        }
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// Takes note of whether the user is there. The desktop calls them there

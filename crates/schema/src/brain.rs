@@ -34,7 +34,8 @@ pub enum BrainRequest {
     },
     /// Tests a trial that waits for the computer to be used at once, with
     /// the verified loads, instead of waiting for use. Answered with
-    /// [`BrainError::NothingToTest`] when no trial waits.
+    /// [`BrainError::NothingToTest`] when no trial waits and nothing is held
+    /// back.
     TestNow,
 }
 
@@ -112,7 +113,8 @@ pub struct BrainStatus {
     pub consult_pace: ConsultPace,
     /// A trial waits for the computer to be used: its candidate is on the
     /// hardware, or it was put off and is to be tried again. Whatever the
-    /// reason shown in `waiting`; `test_now` is answered by this.
+    /// reason shown in `waiting`; `test_now` is taken up where this or
+    /// `loads_held` says that there is something to test.
     #[serde(default)]
     pub trial_waits: bool,
     /// A test the user asked for runs (or ran) without the computer being
@@ -149,6 +151,11 @@ pub struct BrainStatus {
     /// That a limit trial waits and what runs it, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_trial_wait: Option<String>,
+    /// That values or the re-test of what is kept are held back over what
+    /// their loads did, although no trial waits, and what releases them, in
+    /// the user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads_held: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +234,7 @@ mod tests {
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
+            loads_held: None,
         }
     }
 
@@ -506,6 +514,21 @@ mod tests {
         assert!(obj.remove("limit_trials_stopped").is_some());
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.limit_trials_stopped);
+    }
+
+    #[test]
+    fn a_status_from_before_loads_were_held_says_none_is() {
+        let held = BrainStatus {
+            loads_held: Some("held".into()),
+            ..status()
+        };
+        let mut value = serde_json::to_value(held).unwrap();
+        let removed = value.as_object_mut().unwrap().remove("loads_held");
+        assert_eq!(removed, Some("held".into()));
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(older, status());
+        // Nothing new is sent where nothing is held.
+        assert!(!serde_json::to_string(&older).unwrap().contains("held"));
     }
 
     #[test]

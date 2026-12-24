@@ -6,18 +6,22 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, NotRunReason, Purpose, TrialOutcome};
-use aituner_brain::{BenchRun, Clock, Command, Interrupt};
+use aituner_ai::{ConsultReason, Lang, NotRunReason, Purpose, TrialOutcome};
+use aituner_brain::{BenchRun, Clock, Command, Interrupt, LoadDeaths, SHUTDOWN_DEADLINE};
 use aituner_platform::Activity;
-use aituner_schema::{Event, EventKind, Goal, RevertReason, TestMode};
+use aituner_schema::{
+    BrainError, BrainRequest, BrainResponse, BrainResponseBody, Event, EventKind, Goal,
+    RevertReason, TestMode,
+};
 
 use crate::chains::{hours, monitoring, waiting_beside_a_core};
-use crate::executor::good_model;
+use crate::executor::{good_model, until};
 use crate::killed::{
     core_trial, due, killed, retest_loads, starts_again, starts_with, tried, with_daemon,
 };
 use crate::limit_blame::*;
 use crate::limit_slot::*;
+use crate::server::{ask, serve, status_until};
 use crate::support::{REAL_PPT, REAL_TDC, RealHwdOptions, RunFault};
 
 const MINUTE: u64 = 60_000;
@@ -794,6 +798,117 @@ async fn values_that_ended_the_program_are_not_tried_again_when_proposed_anew() 
     wait_for(|| scene.passed(&core, -5)).await;
     h.close().await;
     assert!(scene.env.session().load_deaths.is_empty());
+}
+
+/// "Test now" is asked for over the socket, and also where only values are held
+/// that no trial waits with.
+#[tokio::test]
+async fn test_now_over_the_socket_releases_held_values() {
+    let core = co(2);
+    let answers = (0..500).map(|_| propose(&[(core.as_str(), -5)])).collect();
+    let scene = Scene::new(TestMode::IdleOnly, &[&core], answers).await;
+    let (scene, deaths) = lives(with_daemon(scene, true).await, Ends::Both, 12).await;
+    assert_eq!(deaths, 3);
+    scene.away();
+    let (dir, hwd) = (scene.env.dir.path(), scene.client.clone());
+    let service = serve(dir, scene.executor(), hwd, SHUTDOWN_DEADLINE);
+    let socket = &service.socket;
+    let start = scene.env.clock.now_unix_ms();
+    let day = 24 * 60 * MINUTE;
+    wait_for(|| scene.env.clock.now_unix_ms() > start + day).await;
+    assert!(!scene.passed(&core, -5));
+    let held = status_until(socket, |s| s.loads_held.is_some()).await;
+    assert!(!held.trial_waits);
+    let said = held.loads_held.unwrap();
+    assert!(said.contains(&format!("{core} -5")), "{said}");
+    let answer = ask(socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Ok(BrainResponse::Done));
+    wait_for(|| scene.passed(&core, -5)).await;
+    // It is told no more, and a second request finds nothing.
+    status_until(socket, |s| s.loads_held.is_none()).await;
+    let answer = ask(socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Err(BrainError::NothingToTest));
+    service.end().await.unwrap();
+}
+
+/// The re-test waits for days from now on, and time passes in small steps, so
+/// that the wait does not end by itself while a test looks at it.
+fn wait_long(scene: &mut Scene) {
+    let mut session = scene.env.session();
+    session.co_recheck_hold.since_ms = Some(scene.env.clock.now_unix_ms());
+    session.co_recheck_hold.repeats = 2;
+    scene.save(&session);
+    scene.looks = Some(Duration::from_secs(60));
+}
+
+/// The re-test is not held longer once the user asks for a test. That they come
+/// back releases nothing: the test runs in every absence.
+#[tokio::test]
+async fn test_now_ends_the_wait_of_the_retest() {
+    let (mut scene, mut deaths) = lives(due_retest().await, Ends::Both, 5).await;
+    assert_eq!(deaths, 3);
+    let h = scene.spawn();
+    scene.away();
+    pass_time(&h, HOUR).await;
+    scene.back();
+    pass_time(&h, HOUR).await;
+    h.close().await;
+    (scene, deaths) = lives(scene, Ends::Both, 2).await;
+    assert_eq!(deaths, 0);
+    wait_long(&mut scene);
+    scene.back();
+    let (dir, hwd) = (scene.env.dir.path(), scene.client.clone());
+    let service = serve(dir, scene.executor(), hwd, SHUTDOWN_DEADLINE);
+    let held = status_until(&service.socket, |s| s.loads_held.is_some()).await;
+    let said = held.loads_held.unwrap();
+    assert!(said.contains("re-test of the kept values"), "{said}");
+    let answer = ask(&service.socket, BrainRequest::TestNow).await;
+    assert_eq!(answer, BrainResponseBody::Ok(BrainResponse::Done));
+    status_until(&service.socket, |s| s.loads_held.is_none()).await;
+    let hold = scene.env.session().co_recheck_hold;
+    assert_eq!(hold.since_ms, None);
+    service.end().await.unwrap();
+    // One more try, after which it waits again, and nobody is told anew.
+    (scene, deaths) = lives(scene, Ends::Both, 5).await;
+    assert_eq!(deaths, 1);
+    assert_eq!(told_at_once(&scene), 1);
+}
+
+/// What is held is told in the user's language, and not once tuning stopped.
+#[tokio::test]
+async fn what_is_held_is_told_in_both_languages() {
+    let mut scene = lives(due_retest().await, Ends::Both, 5).await.0;
+    let mut session = scene.env.session();
+    session.load_deaths = vec![LoadDeaths {
+        changes: vec![change(&co(2), -7)],
+        deaths: 3,
+        held: true,
+        furthest: 0,
+    }];
+    scene.save(&session);
+    wait_long(&mut scene);
+    scene.away();
+    for (lang, sentences) in [
+        (Lang::En, ["Values whose test", "The re-test of the kept"]),
+        (
+            Lang::Tr,
+            ["Sınaması programı", "Tutulan değerlerin yeniden"],
+        ),
+    ] {
+        scene.env.lang = lang;
+        let mut h = scene.spawn();
+        let told = until(&mut h, |s| s.loads_held.is_some()).await;
+        let said = told.loads_held.unwrap();
+        assert!(said.contains(&format!("{} -7", co(2))), "{said}");
+        for sentence in sentences {
+            assert!(said.contains(sentence), "{said}");
+        }
+        if lang == Lang::Tr {
+            h.send(Command::Stop).await;
+            until(&mut h, |s| s.loads_held.is_none()).await;
+        }
+        h.close().await;
+    }
 }
 
 /// Whatever a load is for, it is on record before it begins.

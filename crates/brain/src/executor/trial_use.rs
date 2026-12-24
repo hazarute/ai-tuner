@@ -351,6 +351,11 @@ impl Executor {
             return;
         }
         self.release_loads();
+        // The re-test runs whenever the user is away, so only they can say
+        // that it is not to wait: seeing them come back says nothing.
+        if let Some(session) = &mut self.session {
+            session.co_recheck_hold.since_ms = None;
+        }
         if self.deferred_waits() || self.limit_trial_waits() {
             self.test_now = true;
             // The speed at factory is measured anew for it.

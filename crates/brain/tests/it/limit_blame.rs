@@ -106,6 +106,7 @@ pub(crate) fn empty_status() -> BrainStatus {
         limit_trials_stopped: false,
         missing_knobs: Vec::new(),
         limit_trial_wait: None,
+        loads_held: None,
     }
 }
 

@@ -153,11 +153,12 @@ async fn talk(socket: &Path, req: BrainRequest) -> Result<String, String> {
 }
 
 /// What `test-now` prints: the loads make the computer slow, which is said
-/// first, then what the brain answered.
+/// first, then what is held back, and then what the brain answered.
 fn after_test_now(answer: &str) -> String {
     format!(
         "the test loads make the computer slow for the minutes of the trial; \
-         it stops by itself, or with `aituner-brainctl stop`\n{answer}"
+         it stops by itself, or with `aituner-brainctl stop`\n\
+         where no trial waits, no load runs now: what was held back may be tried again\n{answer}"
     )
 }
 
@@ -233,6 +234,9 @@ fn render_status(status: &BrainStatus) -> String {
     }
     if let Some(wait) = &status.limit_trial_wait {
         lines.push(printable(wait));
+    }
+    if let Some(held) = &status.loads_held {
+        lines.push(printable(held));
     }
     if status.awake_lock_missing {
         lines.push(
@@ -583,6 +587,7 @@ mod tests {
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
+            loads_held: None,
         }
     }
 
@@ -627,6 +632,7 @@ mod tests {
             limit_trials_stopped: false,
             missing_knobs: Vec::new(),
             limit_trial_wait: None,
+            loads_held: None,
         });
         for line in [
             "stage: waiting",
@@ -1075,6 +1081,11 @@ mod tests {
             let mut waiting = status();
             waiting.limit_trial_wait = Some(text.to_owned());
             let shown = render_status(&waiting);
+            assert!(shown.contains(&format!("{text}\n")), "{shown}");
+            // So is what is held back.
+            let mut held = status();
+            held.loads_held = Some(text.to_owned());
+            let shown = render_status(&held);
             assert!(shown.contains(&format!("{text}\n")), "{shown}");
         }
     }

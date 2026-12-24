@@ -149,6 +149,10 @@ impl Scene {
     }
 
     pub(crate) fn spawn(&self) -> ExecHarness {
+        crate::support::spawn_executor(self.executor(), self.env.clock.clone())
+    }
+
+    pub(crate) fn executor(&self) -> Executor {
         let (tx, _) = watch::channel(empty_status());
         let gate = self
             .gate
@@ -160,7 +164,7 @@ impl Scene {
             Some(clock) => clock.clone(),
             None => self.env.clock.clone(),
         };
-        let exec = Executor::new(ExecutorParts {
+        Executor::new(ExecutorParts {
             hwd: self.client.clone(),
             providers: provider_source(self.env.provider.clone()),
             bench: Box::new(self.bench.clone()),
@@ -172,8 +176,7 @@ impl Scene {
             cores: self.layout.clone(),
             pace: Arc::new(PaceSetting::open(self.env.dir.path())),
             cpu_use: self.cpu_use.clone(),
-        });
-        crate::support::spawn_executor(exec, self.env.clock.clone())
+        })
     }
 
     pub(crate) fn away(&self) {

@@ -37,8 +37,9 @@ pub use server::{
 };
 pub use store::{
     AllCoreReading, FinishedRun, FinishedRuns, HalfReference, HistoryStore, KnobValues,
-    LimitAttempt, MonthCost, NotRun, OwedStepBack, PendingTrial, Progress, Qualification,
-    ReferenceRun, RetestHold, RetestTrouble, Returns, SeenCo, Session, SpeedReference, SpeedState,
-    SpeedStop, StepBackTarget, StoreError, TimeOn, TrialReadings, Verdict,
+    LimitAttempt, LoadDeaths, LoadMark, MonthCost, NotRun, OwedStepBack, PendingTrial, Progress,
+    Qualification, ReferenceRun, RetestHold, RetestTrouble, Returns, SeenCo, Session,
+    SpeedReference, SpeedState, SpeedStop, StepBackTarget, StoreError, TimeOn, TrialReadings,
+    Verdict,
 };
 pub use summary::summarize;
