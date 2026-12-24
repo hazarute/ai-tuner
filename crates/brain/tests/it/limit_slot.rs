@@ -27,7 +27,7 @@ use crate::support::{
 
 pub(crate) const EN: aituner_ai::Lang = aituner_ai::Lang::En;
 pub(crate) const ALL_CORE: &str = r#"{"kind":"cpu_all_core_heavy","minutes":1}"#;
-const IDLE: Activity = Activity::Idle { since_unix_ms: 1 };
+pub(crate) const IDLE: Activity = Activity::Idle { since_unix_ms: 1 };
 pub(crate) const BOTH_MODES: [TestMode; 2] = [TestMode::NormalUse, TestMode::IdleOnly];
 
 /// A model that gives `answers` in turn and proposes nothing after them.
@@ -673,7 +673,7 @@ async fn a_user_who_returns_sends_the_trial_back_to_wait() {
         wait_for(|| scene.outcomes(REAL_PPT, 900) == [TrialOutcome::Interrupted]).await;
         pass_time(&h, 8 * HOUR).await;
         assert_eq!(scene.applies(), 1, "{mode:?}");
-        assert_eq!(scene.waiting().unwrap().interruptions, 1, "{mode:?}");
+        assert_eq!(scene.waiting().unwrap().returns.in_a_row, 1, "{mode:?}");
         assert!(!scene.hwd.hwd.lock().await.status().candidate_active);
         scene.away();
         wait_for(|| scene.passed(REAL_PPT, 900)).await;

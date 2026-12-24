@@ -480,6 +480,9 @@ pub struct ConsultContext {
     /// phase. Not sent while they do not, or once it was told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_trial_returns: Option<WaitingTrialReturns>,
+    /// The same of another trial that is tested while the user is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_trial_returns: Option<IdleTrialReturns>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]
@@ -490,13 +493,24 @@ pub struct ConsultContext {
     pub deferred_idle_test: DeferredIdleTest,
 }
 
-/// Returns of the user in a row that each cut the same limit trial, with no
+/// Returns of the user in a row that each cut the same run of a trial, with no
 /// test run finished since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingTrialReturns {
     pub in_a_row: u32,
     /// The longest undisturbed time among them, in whole minutes.
     pub longest_minutes: u32,
+    /// The undisturbed time that the run needs.
+    #[serde(default)]
+    pub needed_minutes: u32,
+}
+
+/// [`WaitingTrialReturns`] of a trial that is no limit trial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleTrialReturns {
+    pub values: Vec<KnobChange>,
+    #[serde(flatten)]
+    pub returns: WaitingTrialReturns,
 }
 
 /// What kept a limit trial from being run. It says nothing about its values.

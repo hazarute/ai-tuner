@@ -547,14 +547,19 @@ impl Executor {
         }
     }
 
-    /// A limit trial that got a verdict shows that attempts can be carried
-    /// out again.
+    /// A trial that got a verdict shows that its runs fit the user's pauses,
+    /// and a limit trial that attempts can be carried out again.
     pub(super) fn note_limit_verdict(&mut self, trial: &PendingTrial) {
-        if self.is_slot_trial(trial)
-            && let Some(session) = &mut self.session
-        {
-            session.limit_break_asks = 0;
-            session.returns_asked = false;
+        let slot = self.is_slot_trial(trial);
+        let keeps = self.keeps_progress(trial);
+        if let Some(session) = &mut self.session {
+            if slot {
+                session.limit_break_asks = 0;
+            }
+            if keeps {
+                session.returns_asked = false;
+                session.returns_told.clear();
+            }
         }
     }
 

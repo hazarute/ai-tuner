@@ -1,5 +1,5 @@
-//! What the finished runs of a limit trial and of the re-test are worth in
-//! the next pause of the user.
+//! What the finished runs of a trial under the program's loads and of the
+//! re-test are worth in the next pause of the user.
 //!
 //! A finished run is evidence for the state of the computer it was made in.
 //! That state is compared before every use; what speaks against the runs
@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use aituner_ai::{ConsultReason, Measured};
 use aituner_platform::KernelError;
-use aituner_schema::{EventKind, KnobState, Status};
+use aituner_schema::{EventKind, KnobState, Status, TestMode};
 
-use super::trial::{MAX_INTERRUPTIONS, limits_before};
+use super::trial::limits_before;
 use super::{Executor, add_reason};
 use crate::bench::BenchRun;
 use crate::store::{FinishedRuns, KnobValues, PendingTrial, Returns, Session};
 
-/// What a run under a limit trial asks of the user's absence.
+/// What a run under a trial asks of the user's absence.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Needs {
     /// The undisturbed time until it is finished, with a warm-up before it.
@@ -47,15 +47,26 @@ pub(super) fn casts_doubt(event: &EventKind) -> bool {
 fn finished_runs(session: &mut Session) -> impl Iterator<Item = &mut FinishedRuns> {
     let trials = session.trial.iter_mut().chain(&mut session.load_trial);
     trials
+        .chain(&mut session.held_trials)
         .map(|trial| &mut trial.progress.done)
         .chain([&mut session.co_recheck_runs])
 }
 
 impl Executor {
+    /// Whether the finished runs of `trial` count over the user's returns: it
+    /// is tested by the program's loads while the user is away. A trial that is
+    /// watched in ordinary use is not.
+    pub(super) fn keeps_progress(&self, trial: &PendingTrial) -> bool {
+        let session = self.session.as_ref();
+        let idle_only = session.is_some_and(|s| s.test_mode == TestMode::IdleOnly);
+        self.real_hardware && !trial.idle_test && (trial.limit_trial || idle_only)
+    }
+
     /// No finished run counts any more.
     pub(super) fn void_progress(&mut self) {
         if let Some(session) = &mut self.session {
-            for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
+            let trials = session.trial.iter_mut().chain(&mut session.load_trial);
+            for trial in trials.chain(&mut session.held_trials) {
                 trial.progress.void();
             }
             session.co_recheck_runs = FinishedRuns::default();
@@ -118,32 +129,33 @@ impl Executor {
         self.note_run_kept(trial.progress.done.boot.is_some());
     }
 
-    /// A run was finished and, if `kept`, stored: the count of the user's
-    /// returns begins anew, and so does that of the ends of the program where
-    /// the trial got farther than ever before.
+    /// A run was finished for the trial that runs, or that went back to the
+    /// slot, and was stored if `kept`: the count of the user's returns begins
+    /// anew, and so does that of the ends of the program where the trial got
+    /// farther than ever before.
     pub(super) fn note_run_kept(&mut self, kept: bool) {
-        if kept && let Some(session) = &mut self.session {
-            let reference = session.speed.finished_runs();
-            let mut reached = Vec::new();
-            for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
-                trial.returns = Returns::default();
-                if trial.limit_trial {
-                    let far = reference + trial.progress.finished_runs();
-                    reached.push((trial.changes.clone(), far));
-                }
-            }
+        if kept
+            && let Some(session) = &mut self.session
+            && let Some(trial) = session.trial.as_mut().or(session.load_trial.as_mut())
+        {
+            trial.returns = Returns::default();
+            let reference = match trial.limit_trial {
+                true => session.speed.finished_runs(),
+                false => 0,
+            };
+            let far = reference + trial.progress.finished_runs();
+            let changes = trial.changes.clone();
             self.run_kept = true;
-            for (changes, far) in reached {
-                self.note_progress(&changes, far);
-            }
+            self.note_progress(&changes, far);
         }
     }
 
-    /// The user came back and cut a run of the trial in the slot that `needs`
-    /// more time than there was since the attempt began. The trial stays, however
-    /// often that happens. The model can only help with a run of its plan: it
-    /// is asked at once the first time, and from then on when the pace has a
-    /// question due.
+    /// The user came back and cut a run of the trial that runs, or that went
+    /// back to the slot. It `needs` more time than there was since the attempt
+    /// began. The trial stays, however often that happens. The model can only
+    /// help with a run of its plan, and is told once that it fits no pause:
+    /// at once the first time, and when the pace has a question due where
+    /// another run fits none, or a longer pause was too short as well.
     pub(super) fn note_return(&mut self, needs: Needs) {
         // Each try waits, or a broken activity source would keep the loop busy.
         self.hold_slot_back();
@@ -155,18 +167,24 @@ impl Executor {
         let Some(session) = &mut self.session else {
             return;
         };
-        let Some(trial) = &mut session.load_trial else {
+        let Some(trial) = session.trial.as_mut().or(session.load_trial.as_mut()) else {
             return;
         };
         let returns = &mut trial.returns;
+        let needs_ms = u64::try_from(needs.time.as_millis()).unwrap_or(u64::MAX);
+        if returns.needs_ms != needs_ms {
+            *returns = Returns::default();
+        }
         returns.in_a_row = returns.in_a_row.saturating_add(1);
         returns.longest_ms = returns.longest_ms.max(lasted);
-        returns.needs_ms = u64::try_from(needs.time.as_millis()).unwrap_or(u64::MAX);
+        returns.needs_ms = needs_ms;
         returns.own = needs.own;
-        if needs.own || returns.in_a_row < MAX_INTERRUPTIONS {
+        let told = session.returns_told.get(&returns.needed_minutes());
+        let news = told.is_none_or(|longest| returns.longest_minutes() > *longest);
+        returns.tell = !needs.own && returns.fits_none() && news;
+        if !returns.tell {
             return;
         }
-        returns.tell = true;
         if !std::mem::replace(&mut session.returns_asked, true) {
             add_reason(&mut session.pending_reasons, ConsultReason::Interrupted);
         }

@@ -242,11 +242,15 @@ pub struct Session {
     /// limit trial last got a verdict or the user last started.
     #[serde(default)]
     pub limit_break_asks: u32,
-    /// The model was asked at once over a limit trial that the user's returns
-    /// keep from its runs, whatever its values, since a limit trial last got a
-    /// verdict or the user last started. Later questions wait for their time.
+    /// The model was asked at once over a trial that the user's returns keep
+    /// from its runs, whatever its values, since a trial last got a verdict or
+    /// the user last started. Later questions wait for their time.
     #[serde(default)]
     pub returns_asked: bool,
+    /// What the model was told of the user's returns since then: by the minutes
+    /// that a run needs, the longest pause that was too short for it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub returns_told: BTreeMap<u32, u32>,
     /// Trials that were pending, not on the hardware, when `trial` was needed
     /// for another one. Each is taken up again when `trial` is free.
     #[serde(default)]
@@ -403,6 +407,7 @@ impl Session {
             limit_attempt_after: None,
             limit_break_asks: 0,
             returns_asked: false,
+            returns_told: BTreeMap::new(),
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: Vec::new(),
@@ -996,10 +1001,11 @@ pub struct PendingTrial {
     /// What kept this limit trial from being run, and what follows from it.
     #[serde(default)]
     pub not_run: NotRun,
-    /// What the runs of this limit trial have shown so far.
+    /// What the runs of this trial have shown so far, where they count over the
+    /// user's returns.
     #[serde(default)]
     pub progress: Progress,
-    /// The last returns of the user, if this limit trial waits in the slot.
+    /// The last returns of the user that cut it, in the same trials.
     #[serde(default)]
     pub returns: Returns,
     /// The last attempt of this limit trial, as long as the daemon's log has
@@ -1055,8 +1061,8 @@ impl PendingTrial {
     }
 }
 
-/// Returns of the user in a row that each cut a limit trial, or the
-/// measurement it needs, with no run finished since.
+/// Returns of the user in a row that each cut the same run of a trial, or of
+/// the measurement it needs, with no run finished since.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Returns {
@@ -1069,6 +1075,24 @@ pub struct Returns {
     pub own: bool,
     /// The model has yet to be told.
     pub tell: bool,
+}
+
+/// Returns in a row that show that a run fits no pause of the user.
+pub(crate) const MAX_RETURNS: u32 = 3;
+
+impl Returns {
+    /// Whether the run cut last fitted none of the last pauses.
+    pub(crate) fn fits_none(&self) -> bool {
+        self.in_a_row >= MAX_RETURNS
+    }
+
+    pub(crate) fn needed_minutes(&self) -> u32 {
+        u32::try_from(self.needs_ms.div_ceil(60_000)).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn longest_minutes(&self) -> u32 {
+        u32::try_from(self.longest_ms / 60_000).unwrap_or(u32::MAX)
+    }
 }
 
 /// When the values of an attempt were on the hardware. Without an end they
@@ -1138,7 +1162,7 @@ pub struct TriedCo {
     pub failed: bool,
 }
 
-/// What a limit trial of the slot has shown in the pauses of the user so far.
+/// What a trial has shown in the pauses of the user so far.
 /// It speaks for the state it was made under and for no other.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2402,6 +2426,7 @@ mod tests {
             limit_attempt_after: None,
             limit_break_asks: 0,
             returns_asked: false,
+            returns_told: [(5, 4)].into(),
             held_trials: Vec::new(),
             rechecked_promotes: Vec::new(),
             owed_step_backs: vec![OwedStepBack {
@@ -3869,6 +3894,7 @@ mod tests {
             "co_recheck_runs",
             "co_recheck_hold",
             "returns_asked",
+            "returns_told",
             "unclean_start_id",
             "running_in",
             "heard_in",
@@ -3893,6 +3919,7 @@ mod tests {
         let old: Session = serde_json::from_value(json).unwrap();
         assert_eq!(old.co_recheck_runs, FinishedRuns::default());
         assert!(!old.returns_asked);
+        assert!(old.returns_told.is_empty());
         assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);

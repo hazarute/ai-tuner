@@ -212,7 +212,7 @@ impl Executor {
             } else {
                 // It might have been applied or promoted before the response was
                 // lost. Neither is a passing verdict for the unfinished trial.
-                self.drop_trial(TrialOutcome::Interrupted);
+                self.drop_cut_trial();
             }
         }
         let cleanup = self
@@ -330,7 +330,7 @@ impl Executor {
             && then != now
         {
             if !trial.idle_test {
-                self.drop_trial(TrialOutcome::Interrupted);
+                self.drop_cut_trial();
             }
             return Ok(());
         }
@@ -806,6 +806,20 @@ impl Executor {
     /// for what ends it: an interruption is not its own doing.
     fn drop_trial(&mut self, outcome: TrialOutcome) {
         self.drop_trial_over(outcome, None);
+    }
+
+    /// Something orderly cut the attempt of the pending trial, as a restart of
+    /// the computer or of the brain: one that keeps its finished runs goes on
+    /// with those that are left, and any other ends.
+    fn drop_cut_trial(&mut self) {
+        let trial = self.session.as_ref().and_then(|s| s.trial.clone());
+        let goes_on = |t: &PendingTrial| self.keeps_progress(t) && !t.limit_trial;
+        let Some(trial) = trial.filter(goes_on) else {
+            return self.drop_trial(TrialOutcome::Interrupted);
+        };
+        self.record_trials(&trial.changes, TrialOutcome::Interrupted);
+        self.note_verdict(trial.candidate_id.as_deref());
+        self.retire_attempt();
     }
 
     /// [`Executor::drop_trial`] over a temperature limit that tripped.

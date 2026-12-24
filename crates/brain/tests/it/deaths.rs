@@ -679,26 +679,21 @@ async fn a_core_proven_in_an_idle_test_begins_the_count_anew() {
     assert_eq!(counted, [1]);
 }
 
-/// The loads of an ordinary trial are made anew at each try, so one that was
-/// finished before the deadly one says nothing.
+/// The load that was finished before the deadly one is progress once.
 #[tokio::test]
 async fn a_core_trial_that_ends_the_program_in_a_later_load_is_given_up_too() {
     let scene = core_trial(TestMode::IdleOnly).await;
     let mut session = scene.env.session();
-    let loads = [ALL_CORE, ALL_CORE].join(",");
+    let deadly = r#"{"kind":"cpu_single_core_heavy","core":2,"minutes":1}"#;
+    let loads = [ALL_CORE, deadly].join(",");
     let core = co(2);
     session.plan = scene.session(&[&core], &loads).await.plan;
     scene.save(&session);
     let mut scene = with_daemon(scene, true).await;
     let mut deaths = 0;
     for _ in 0..8 {
-        let mut loads = 0;
         let ended;
-        (scene, ended) = life(scene, Ends::Both, move |_| {
-            loads += 1;
-            loads == 2
-        })
-        .await;
+        (scene, ended) = life(scene, Ends::Both, |run| run.cpu.is_some()).await;
         deaths += usize::from(ended);
     }
     assert_eq!(deaths, 3);

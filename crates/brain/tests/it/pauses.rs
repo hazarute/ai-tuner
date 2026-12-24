@@ -5,16 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aituner_ai::{
-    BoxFuture, ConsultReason, EventBrief, TrialOutcome, WaitingTrialReturns, WindowBrief,
+    BoxFuture, ConsultContext, ConsultReason, EventBrief, TrialOutcome, WaitingTrialReturns,
+    WindowBrief,
 };
 use aituner_brain::{
     ActivitySource, BenchRun, Clock, Command, FinishedRun, ManualClock, Returns, Session,
-    wait_minutes,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind};
-use aituner_schema::{
-    ConsultPace, Event, EventKind, Goal, PatternKind, RISK_TEXT_VERSION, TestMode,
-};
+use aituner_schema::{Event, EventKind, Goal, PatternKind, RISK_TEXT_VERSION, TestMode};
 
 use crate::chains::monitoring;
 use crate::limit_blame::*;
@@ -653,7 +651,7 @@ async fn a_measurement_that_is_no_verdict_is_made_again_and_not_judged_again() {
 // Pauses that are too short.
 
 #[tokio::test]
-async fn pauses_too_short_for_the_test_of_the_plan_are_told_once_and_then_at_the_pace() {
+async fn pauses_too_short_for_the_test_of_the_plan_are_told_once() {
     let long = r#"{"kind":"cpu_all_core_heavy","minutes":10}"#;
     let mut scene = waiting_with(&[REAL_PPT], long, |_| ()).await;
     hourly(&mut scene, NINE_MINUTES);
@@ -665,6 +663,7 @@ async fn pauses_too_short_for_the_test_of_the_plan_are_told_once_and_then_at_the
     let told = WaitingTrialReturns {
         in_a_row: 3,
         longest_minutes: 4,
+        needed_minutes: 10,
     };
     assert_eq!(asked[0].waiting_trial_returns, Some(told));
     let session = scene.env.session();
@@ -673,18 +672,8 @@ async fn pauses_too_short_for_the_test_of_the_plan_are_told_once_and_then_at_the
     assert_eq!(session.idle_consults, 1);
     pass_time(&h, 41 * HOUR).await;
     h.close().await;
-    // Each further question came after three more returns, one an hour, and
-    // no sooner than the pace allows after so many idle ones.
-    let asked = scene.env.consults();
-    assert!(asked.len() > 2, "{}", asked.len());
-    for (idle, consult) in (1u32..).zip(&asked[1..]) {
-        let waited = consult.minutes_since_last_consult;
-        let pace = wait_minutes(ConsultPace::default(), 5, idle);
-        assert!(waited >= pace.max(120), "{idle}: {waited} {pace}");
-        let returns = consult.waiting_trial_returns.unwrap();
-        assert!(returns.in_a_row >= 3, "{returns:?}");
-        assert_eq!(returns.longest_minutes, 4);
-    }
+    // The same pauses are no news, however many there are.
+    assert_eq!(scene.env.consults().len(), 1);
     assert!(
         !scene
             .outcomes(REAL_PPT, 900)
@@ -1458,4 +1447,187 @@ async fn a_retest_with_a_core_that_cannot_be_loaded_stays_due() {
         .iter()
         .filter(|c| c.reasons.contains(&ConsultReason::ErrorEvent));
     assert_eq!(told.count(), 1);
+}
+
+// A trial of a core, which is no limit trial.
+
+/// A trial of core 1 waits, in a phase that runs `patterns`.
+async fn core_trial(patterns: &str, answers: Vec<String>) -> Scene {
+    let core = co(1);
+    let scene = Scene::new(TestMode::IdleOnly, &[&core], answers).await;
+    let mut session = scene.session(&[&core], patterns).await;
+    let mut trial = waiting_ppt_trial();
+    trial.limit_trial = false;
+    trial.changes = vec![change(&core, -5)];
+    trial.base = [(id(&core), 0)].into();
+    session.trial = Some(trial);
+    scene.save(&session);
+    scene
+}
+
+/// A user as in [`hourly`], with time that also goes on where the brain waits
+/// for nothing but them.
+struct Waited {
+    finished: Finished,
+    time: Arc<Hourly>,
+}
+
+impl Waited {
+    fn new(scene: &mut Scene, idle: (u64, u64)) -> Self {
+        let time = Arc::new(Hourly {
+            clock: scene.env.clock.clone(),
+            user: scene.user.clone(),
+            began: scene.env.clock.now_unix_ms(),
+            idle,
+        });
+        let finished = hourly(scene, idle);
+        Self { finished, time }
+    }
+
+    /// Plays until `done`, for `count` hours at most.
+    async fn hours_until(&self, scene: &Scene, count: u32, done: impl Fn() -> bool) {
+        let h = scene.spawn();
+        let end = h.clock.now_unix_ms() + u64::from(count) * 60 * MINUTE;
+        while h.clock.now_unix_ms() < end && !done() {
+            let before = h.clock.now_unix_ms();
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            if h.clock.now_unix_ms() == before {
+                let step = self
+                    .time
+                    .left()
+                    .map_or(self.time.until_change(), |_| MINUTE);
+                let step = step.min(end - before);
+                self.time.sleep(Duration::from_millis(step)).await;
+            }
+        }
+        h.close().await;
+    }
+
+    async fn hours(&self, scene: &Scene, count: u32) {
+        self.hours_until(scene, count, || false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_core_trial_keeps_its_finished_runs_over_short_absences() {
+    for restart in [false, true] {
+        let mut scene = core_trial(SIX, Vec::new()).await;
+        // Two of the six runs fit an absence.
+        let waited = Waited::new(&mut scene, (25, 27));
+        waited.hours(&scene, 2).await;
+        let before = waited.finished.patterns(FACTORY);
+        assert!(before.contains(&1) && before.contains(&0), "{before:?}");
+        if restart {
+            scene = reboot(scene, true, "boot-1").await;
+        }
+        waited.hours(&scene, 6).await;
+        assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
+        assert_eq!(waited.finished.patterns(FACTORY), [1; 6], "{restart}");
+        // Nobody was asked before the verdict.
+        let asked = scene.env.consults();
+        assert_eq!(asked[0].reasons, [ConsultReason::TrialPassed]);
+    }
+}
+
+/// The computer is started again in the middle of a run.
+#[tokio::test]
+async fn a_clean_restart_under_a_core_trial_does_not_end_it() {
+    let mut scene = core_trial(SIX, Vec::new()).await;
+    let waited = Waited::new(&mut scene, (25, 27));
+    waited.hours(&scene, 1).await;
+    let before = waited.finished.patterns(FACTORY);
+    let value = change(&co(1), -5);
+    {
+        let mut core = scene.hwd.hwd.lock().await;
+        core.apply_candidate(std::slice::from_ref(&value), Instant::now())
+            .unwrap();
+    }
+    let mut session = scene.env.session();
+    let trial = session.trial.as_mut().unwrap();
+    trial.applied_ms = Some(scene.env.clock.now_unix_ms());
+    trial.applied_boot = Some("boot-0".into());
+    trial.candidate_id = Some("shut-down".into());
+    scene.save(&session);
+    let scene = reboot(scene, true, "boot-1").await;
+    waited.hours(&scene, 6).await;
+    assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
+    assert!(before.contains(&1), "{before:?}");
+    assert_eq!(waited.finished.patterns(FACTORY), [1; 6]);
+}
+
+/// The crash ends the trial, and the same values proposed again show anew what
+/// they are worth.
+#[tokio::test]
+async fn an_unclean_restart_begins_a_core_trial_again() {
+    let mut scene = core_trial(SIX, vec![propose(&[(&co(1), -5)])]).await;
+    let waited = Waited::new(&mut scene, (25, 27));
+    waited.hours(&scene, 2).await;
+    let before = waited.finished.patterns(FACTORY);
+    assert!(before.contains(&1) && before.contains(&0), "{before:?}");
+    let scene = reboot(scene, false, "boot-1").await;
+    waited.hours(&scene, 8).await;
+    assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
+    assert_eq!(waited.finished.patterns(FACTORY), once_more(&before));
+}
+
+fn returns_told(context: &ConsultContext) -> serde_json::Value {
+    serde_json::to_value(context).unwrap()["idle_trial_returns"].clone()
+}
+
+/// The model learns once how long the pauses were and how long the run is. The
+/// trial stays, also while it is asked.
+#[tokio::test]
+async fn a_core_trial_that_fits_no_absence_is_told_once_and_stays() {
+    let long = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":10}"#;
+    let mut scene = core_trial(long, Vec::new()).await;
+    let waited = Waited::new(&mut scene, NINE_MINUTES);
+    waited.hours(&scene, 60).await;
+    let told: Vec<_> = scene.env.consults().iter().map(returns_told).collect();
+    // Again only over a pause that was longer: the four minutes come out a
+    // little shorter or longer.
+    let longest = told.iter().map(|t| t["longest_minutes"].as_u64().unwrap());
+    let longest: Vec<u64> = longest.collect();
+    assert!((1..=2).contains(&longest.len()), "{told:?}");
+    assert!(longest.is_sorted_by(|a, b| a < b), "{told:?}");
+    let values = serde_json::json!([{"knob": co(1), "value": -5}]);
+    assert_eq!(told[0]["values"], values, "{told:?}");
+    assert_eq!(told[0]["in_a_row"], 3, "{told:?}");
+    assert_eq!(told[0]["needed_minutes"], 10, "{told:?}");
+    let asked = scene.env.consults();
+    assert_eq!(asked[0].reasons, [ConsultReason::Interrupted]);
+    let session = scene.env.session();
+    assert_eq!(session.trial.unwrap().changes, [change(&co(1), -5)]);
+    assert!(waited.finished.at(FACTORY).is_empty());
+}
+
+#[tokio::test]
+async fn a_core_trial_goes_on_with_what_it_has_shown_after_the_answer() {
+    let short = r#"{"kind":"cpu_single_core_light","core":1,"minutes":1}"#;
+    let long = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":10}"#;
+    let less = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
+    let core = co(1);
+    let mode = TestMode::IdleOnly;
+    let plan = plan_with(Goal::PushLimits, mode, &[&core], &[short, less].join(","));
+    let revised = |acts: &[(&str, i32)]| {
+        let plan = serde_json::to_string(&plan).unwrap();
+        let with = format!(r#""plan_revision":{plan},"explain""#);
+        decision_json(acts, &[], "shorter").replacen(r#""explain""#, &with, 1)
+    };
+    // It may name the values again or not.
+    for answer in [revised(&[]), revised(&[(&core, -5)])] {
+        let mut scene = core_trial(&[short, long].join(","), vec![answer.clone()]).await;
+        let waited = Waited::new(&mut scene, NINE_MINUTES);
+        let passed = || scene.passed(&core, -5);
+        waited.hours_until(&scene, 12, passed).await;
+        assert!(passed(), "{answer}");
+        let runs = waited.finished.at(FACTORY);
+        let minutes: Vec<u64> = runs.iter().map(|r| r.duration.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 3], "{answer}");
+        // Between the answer and the verdict nothing was asked.
+        let asked = scene.env.consults();
+        let reasons: Vec<_> = asked.iter().take(2).map(|c| c.reasons.clone()).collect();
+        let passed = vec![ConsultReason::TrialPassed];
+        assert_eq!(reasons[0], [ConsultReason::Interrupted], "{answer}");
+        assert!(reasons.get(1).is_none_or(|r| *r == passed), "{reasons:?}");
+    }
 }

@@ -4,15 +4,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aituner_ai::{
-    AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, Gates, Known, PlanIssue,
-    Provider, Purpose, Rejected, TrialRecord, WaitingTrialReturns, WindowBrief, WindowSummary, ask,
-    check_decision, check_plan_with_cores, consult_messages, core_count, cores_of,
-    measured_factory, parse_decision,
+    AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, Gates, IdleTrialReturns,
+    Known, PlanIssue, Provider, Purpose, Rejected, TrialRecord, WaitingTrialReturns, WindowBrief,
+    WindowSummary, ask, check_decision, check_plan_with_cores, consult_messages, core_count,
+    cores_of, measured_factory, parse_decision,
 };
 use aituner_schema::{
     ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
 };
 
+use super::deaths::same_changes;
 use super::model::Blocked;
 use super::plan::HISTORY_LIMIT;
 use super::recheck::PHASE_ID as RETEST_PHASE;
@@ -199,9 +200,14 @@ impl Executor {
                 .load_trial
                 .as_ref()
                 .filter(|trial| trial.returns.tell)
-                .map(|trial| WaitingTrialReturns {
-                    in_a_row: trial.returns.in_a_row,
-                    longest_minutes: whole_minutes(trial.returns.longest_ms),
+                .map(|trial| returns_of(&trial.returns)),
+            idle_trial_returns: session
+                .trial
+                .as_ref()
+                .filter(|trial| trial.returns.tell)
+                .map(|trial| IdleTrialReturns {
+                    values: trial.changes.clone(),
+                    returns: returns_of(&trial.returns),
                 }),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
@@ -306,11 +312,18 @@ impl Executor {
         {
             trial.not_run.told |= trial.not_run.held;
         }
-        // What was told of the user's returns is told once; three more are news.
-        let told_returns = context.waiting_trial_returns.is_some();
-        if told_returns && let Some(trial) = &mut session.load_trial {
-            trial.returns = Returns::default();
+        // What was told of the user's returns is told once.
+        let idle_returns = context.idle_trial_returns.as_ref().map(|t| t.returns);
+        let returns = [context.waiting_trial_returns, idle_returns];
+        for told in returns.iter().flatten() {
+            let longest = &mut session.returns_told;
+            let longest = longest.entry(told.needed_minutes).or_default();
+            *longest = told.longest_minutes.max(*longest);
         }
+        for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
+            trial.returns.tell = false;
+        }
+        let told_returns = returns.iter().any(Option::is_some);
         // One over the returns alone counts as idle whatever comes of it: only
         // a verdict shows that it led to something.
         let only_returns = told_returns
@@ -515,12 +528,27 @@ impl Executor {
             .chain(finished)
             .cloned()
             .collect();
+        let before: Vec<PendingTrial> = session
+            .trial
+            .iter()
+            .chain(&session.held_trials)
+            .filter(|t| !t.limit_trial)
+            .cloned()
+            .collect();
         told.extend(self.drop_decided_trials(&decided, revised_the_plan, &changes));
+        let parked = self.trial_stands_aside();
         let Some(session) = &mut self.session else {
             return;
         };
         let made_trial = !changes.is_empty();
         if made_trial {
+            // The same values once more go on with what they have shown.
+            let same = |t: &&PendingTrial| same_changes(&t.changes, &changes);
+            let mut shown = before.iter().filter(same);
+            let shown = shown
+                .next()
+                .map(|t| (t.progress.clone(), t.returns.clone()));
+            let (progress, returns) = shown.unwrap_or_default();
             let base = changes
                 .iter()
                 .filter_map(|c| Some((c.knob.clone(), lkg_of(c)?)))
@@ -545,8 +573,8 @@ impl Executor {
                 retests_co: false,
                 broken_attempts: 0,
                 not_run: Default::default(),
-                progress: Default::default(),
-                returns: Default::default(),
+                progress,
+                returns,
                 attempt: None,
             };
             // A limit trial on real hardware waits for the program's loads.
@@ -583,7 +611,10 @@ impl Executor {
         let waits = only_revised && session.revision_only_consults >= MAX_REVISION_ONLY;
         // Other tests for the waiting limit trial are what it is run with: they
         // leave nothing to ask about before its verdict.
-        let settled = only_revised && phase_waits_in_slot(session);
+        // So do they for another trial, which is run before anybody is asked.
+        let runs_next = session.trial.is_some() && (made_trial || !parked);
+        let settled =
+            only_revised && phase_waits_in_slot(session) || context.real_hardware && runs_next;
         if moved && !waits && !settled {
             add_reason(&mut session.pending_reasons, ConsultReason::PhaseStart);
         }
@@ -678,8 +709,12 @@ fn join_pieces(windows: Vec<WindowSummary>, whole: u32) -> Vec<WindowSummary> {
     joined
 }
 
-fn whole_minutes(ms: u64) -> u32 {
-    u32::try_from(ms / 60_000).unwrap_or(u32::MAX)
+fn returns_of(returns: &Returns) -> WaitingTrialReturns {
+    WaitingTrialReturns {
+        in_a_row: returns.in_a_row,
+        longest_minutes: returns.longest_minutes(),
+        needed_minutes: returns.needed_minutes(),
+    }
 }
 
 /// Counts a round that ended in a refusal and asks again at once, unless

@@ -105,7 +105,8 @@ impl Executor {
             .is_some_and(|s| goal_changed || s.test_mode != test_mode || s.factory_reset_seen);
         let mut session = previous.unwrap_or_else(|| Session::new(goal, test_mode));
         session.user_stopped = false;
-        for trial in session.load_trial.iter_mut().chain(&mut session.trial) {
+        let trials = session.load_trial.iter_mut().chain(&mut session.trial);
+        for trial in trials.chain(&mut session.held_trials) {
             trial.broken_attempts = 0;
             trial.not_run = NotRun::default();
             trial.returns = Returns::default();
@@ -118,6 +119,7 @@ impl Executor {
         session.told_reports.clear();
         session.limit_break_asks = 0;
         session.returns_asked = false;
+        session.returns_told.clear();
         session.invalid_answers = 0;
         session.rejected_only_consults = 0;
         session.revision_only_consults = 0;

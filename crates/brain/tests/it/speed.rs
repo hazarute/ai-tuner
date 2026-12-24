@@ -432,7 +432,8 @@ async fn a_restart_between_the_reference_and_the_trial_measures_nothing_twice() 
     wait_for(|| !scene.outcomes(REAL_PPT, 900).is_empty()).await;
     pass_time(&h, HOUR).await;
     h.close().await;
-    assert_eq!(scene.waiting().map(|t| t.interruptions), Some(1));
+    assert!(scene.waiting().is_some());
+    assert_eq!(scene.outcomes(REAL_PPT, 900), [TrialOutcome::Interrupted]);
     scene.away();
     let h = scene.spawn();
     wait_for(|| scene.passed(REAL_PPT, 900)).await;

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{BoxFuture, KernelErrorBrief, MetricSummary, WindowSummary};
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Interrupt, ManualClock, Observation, SpeedReference,
-    TestBench,
+    BenchError, BenchRun, CancelToken, Clock as _, Interrupt, ManualClock, Observation,
+    SpeedReference, TestBench,
 };
 use aituner_hw_api::{HwError, HwModule};
 use aituner_hwd::config::HwdConfig;
@@ -645,7 +645,24 @@ impl TestBench for RealBench {
                 (speed, st.clock.clone(), fault, st.clock_mhz)
             };
             tokio::task::yield_now().await;
-            if let Some(clock) = clock {
+            // An observation ends where it is cancelled, as on the real bench.
+            let watched = clock.as_ref().filter(|_| !run.load && fault.is_none());
+            if let Some(clock) = watched {
+                let end = clock.now_unix_ms() + run.duration.as_millis() as u64;
+                while cancel.reason().is_none() {
+                    let before = clock.now_unix_ms();
+                    if before >= end {
+                        break;
+                    }
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    // Whoever counts the use meanwhile moves the time too.
+                    if clock.now_unix_ms() == before && cancel.reason().is_none() {
+                        clock.advance(Duration::from_millis((end - before).min(30_000)));
+                    }
+                }
+            } else if let Some(clock) = clock {
                 clock.advance(match &fault {
                     Some(RunFault::ReturnedAfter(ran)) => *ran,
                     Some(RunFault::WokenByTheUser { ran, slept }) => {

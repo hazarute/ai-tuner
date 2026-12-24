@@ -528,6 +528,7 @@ impl Executor {
             self.return_to_slot();
             return Ok(());
         }
+        let keeps = self.keeps_progress(&trial);
         let gated = if slot {
             !self.test_now
         } else {
@@ -898,7 +899,7 @@ impl Executor {
         // Only now, with the log read and the values that are handed to the
         // daemon, can it be told what earlier runs are worth.
         let mut trial = trial;
-        if slot {
+        if keeps {
             let boot = self.bench.boot_id();
             trial
                 .progress
@@ -907,7 +908,7 @@ impl Executor {
                 pending.progress = trial.progress.clone();
             }
             // The attempt after a measurement of the reference is of its go.
-            self.run_kept &= self.go_reference.is_some();
+            self.run_kept &= slot && self.go_reference.is_some();
         }
         let mut measured = self.known_cost(&trial);
         let measures = slot && measured.is_none();
@@ -1007,7 +1008,7 @@ impl Executor {
             else {
                 return Ok(());
             };
-            if slot {
+            if keeps {
                 self.keep_run(&mut trial, run, speed, reached);
             }
             if idle_test
@@ -1053,7 +1054,7 @@ impl Executor {
         // In normal use a trial passes only with use to judge it by. One of the
         // slot is judged by the program's own loads.
         let need = self.use_need(&trial, &runs);
-        let waits = !slot && self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
+        let waits = !keeps && self.trial_needs_use(&runs) && !self.used_enough(&need, &used_before);
         if waits
             && !self
                 .wait_for_use(on, &runs, &used_before, &mut reached)
@@ -1593,8 +1594,9 @@ impl Executor {
         }
     }
 
-    /// The user came back: the trial is begun again later, a few times. One of
-    /// the slot goes on with the runs that are left, however often it is cut.
+    /// The user came back: the trial is begun again later, a few times. One
+    /// that keeps its finished runs goes on with those that are left, however
+    /// often it is cut.
     pub(super) async fn interrupt_trial(&mut self, on: Attempt<'_>) {
         if !self.clear_of_errors(on).await {
             return;
@@ -1605,19 +1607,30 @@ impl Executor {
         }
         self.record_trials(&on.trial.changes, TrialOutcome::Interrupted);
         self.note_verdict(on.trial.candidate_id.as_deref());
+        let keeps = self.keeps_progress(on.trial);
         let Some(pending) = self.session.as_mut().and_then(|s| s.trial.as_mut()) else {
             return;
         };
-        pending.interruptions = pending.interruptions.saturating_add(1);
-        let too_often = pending.interruptions >= MAX_INTERRUPTIONS;
-        if self.return_to_slot() {
+        if keeps {
+            if !self.return_to_slot() {
+                self.retire_attempt();
+            }
             self.note_return(on.needs);
-        } else if too_often && tripped.is_some() {
-            self.end_trial(ConsultReason::Interrupted);
         } else {
-            self.retire_attempt();
+            pending.interruptions = pending.interruptions.saturating_add(1);
+            let too_often = pending.interruptions >= MAX_INTERRUPTIONS;
+            if too_often && tripped.is_some() {
+                self.end_trial(ConsultReason::Interrupted);
+            } else {
+                self.retire_attempt();
+            }
         }
         self.revert_trial_candidate().await;
+        if keeps && !on.trial.limit_trial {
+            // Keeps a broken activity source from spinning. The slot has a
+            // wait of its own.
+            self.sleep(self.cfg.hwd_retry).await;
+        }
     }
 }
 

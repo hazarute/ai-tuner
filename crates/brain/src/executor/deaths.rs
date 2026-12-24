@@ -16,7 +16,7 @@ use crate::bench::{BenchError, BenchRun, CancelToken, Observation, TestBench};
 use crate::store::{LoadDeaths, LoadMark, MAX_LOAD_DEATHS, PendingTrial, Repeats, Session};
 
 /// Whether `a` and `b` are the same values, in whatever order.
-fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
+pub(super) fn same_changes(a: &[KnobChange], b: &[KnobChange]) -> bool {
     a.len() == b.len() && a.iter().all(|change| b.contains(change))
 }
 
@@ -329,6 +329,18 @@ impl Executor {
         let tries = self.session.as_ref().map(|s| &s.load_deaths);
         let its = tries.and_then(|t| t.iter().find(|d| same_changes(&d.changes, changes)));
         its.map_or(Duration::ZERO, |tries| self.pause_left(&tries.repeats))
+    }
+
+    /// Whether the model is to be asked over the pending trial, which fits no
+    /// pause of the user, before it is tried again. It goes on where the model
+    /// cannot be asked.
+    pub(super) fn trial_asks(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let tells = session.trial.as_ref().is_some_and(|t| t.returns.tell);
+        let due = !session.pending_reasons.is_empty() || self.consult_due();
+        tells && due && self.model_still_blocked().is_none()
     }
 
     /// Whether the pending trial waits like that. It stands aside meanwhile.

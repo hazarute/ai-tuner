@@ -443,11 +443,12 @@ impl Executor {
         }
         self.note_parked_trial(read.as_deref());
         self.settle_set_aside(read.as_deref());
+        let asks = self.trial_asks();
         let Some(session) = &self.session else {
             return Ok(());
         };
         let planless = session.plan.is_none();
-        let trial = session.trial.is_some() && !self.trial_stands_aside();
+        let trial = session.trial.is_some() && !asks && !self.trial_stands_aside();
         let reasons = !session.pending_reasons.is_empty();
         let monitoring = session.is_monitoring();
         // A request to test now is spent with the trial it was for.
