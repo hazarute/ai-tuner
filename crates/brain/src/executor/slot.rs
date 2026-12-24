@@ -70,7 +70,7 @@ impl Executor {
         }
     }
 
-    fn slot_pauses(&self) -> bool {
+    pub(super) fn slot_pauses(&self) -> bool {
         let session = self.session.as_ref();
         let running = session.and_then(|s| s.trial.as_ref());
         let running = running.filter(|t| self.is_slot_trial(t));

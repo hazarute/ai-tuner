@@ -78,11 +78,13 @@ impl Executor {
     pub(super) fn recheck_wanted(&self, candidate_active: bool, model_blocked: bool) -> bool {
         !candidate_active
             && self.gate.is_some()
-            // A limit trial that waits for the user to be away goes first.
-            && !matches!(
-                self.waiting_start(),
-                Some(Start::WaitsForIdle | Start::HeldAfterBreak | Start::Paused)
-            )
+            // A limit trial that waits for the user to be away goes first, but
+            // not one that waits out a pause: that may take hours.
+            && (self.slot_pauses()
+                || !matches!(
+                    self.waiting_start(),
+                    Some(Start::WaitsForIdle | Start::HeldAfterBreak)
+                ))
             && self.session.as_ref().is_some_and(|s| {
                 s.co_recheck
                     && !s.co_recheck_hold.holds(self.clock.now_unix_ms())

@@ -1410,3 +1410,60 @@ async fn a_revision_with_a_new_value_keeps_the_limit_until_it_is_tried() {
         }
     }
 }
+
+/// The re-test of the kept values does not wait for values that wait out a
+/// pause, and those are not lost over it.
+#[tokio::test]
+async fn a_due_retest_goes_before_values_that_wait_because_of_the_heat() {
+    let core = co(2);
+    for (knob, value) in [(REAL_TDC, 700), (core.as_str(), -5)] {
+        for held in [false, true] {
+            if held && knob != REAL_TDC {
+                continue;
+            }
+            let case = format!("{knob}, held {held}");
+            let scene = crate::chains::monitoring(&[(0, -5), (1, -5)], |session| {
+                session.plan = Some(plan_with(
+                    Goal::PushLimits,
+                    TestMode::IdleOnly,
+                    &[knob],
+                    ALL_CORE,
+                ));
+                session.done_knobs = vec![id(knob)];
+                session.co_recheck = true;
+                let trial = aituner_brain::PendingTrial {
+                    changes: vec![change(knob, value)],
+                    limit_trial: knob == REAL_TDC,
+                    base: [(id(knob), if knob == REAL_TDC { 1000 } else { 0 })].into(),
+                    ..waiting_ppt_trial()
+                };
+                let slot = match knob == REAL_TDC {
+                    true => &mut session.load_trial,
+                    false => &mut session.trial,
+                };
+                *slot = Some(trial);
+                session.slot_held = held;
+                let mut tries = LoadDeaths {
+                    changes: vec![change(knob, value)],
+                    ..LoadDeaths::default()
+                };
+                // A pause of six hours.
+                tries.repeats.times = 12;
+                tries.repeats.since_ms = Some(crate::executor::START_MS);
+                tries.repeats.hot = true;
+                session.load_deaths = vec![tries];
+            })
+            .await;
+            let h = scene.spawn();
+            pass_time(&h, HOUR).await;
+            assert!(crate::killed::retest_loads(&scene) > 0, "{case}");
+            assert!(!scene.env.session().co_recheck, "{case}");
+            assert_eq!(scene.outcomes(knob, value), [], "{case}");
+            if held {
+                h.send(Command::TestNow).await;
+            }
+            wait_for(|| scene.passed(knob, value)).await;
+            h.close().await;
+        }
+    }
+}
