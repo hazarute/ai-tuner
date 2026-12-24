@@ -620,8 +620,8 @@ pub(super) fn to_be_tried(
 /// Whether the revised `plan` may be taken up: it has a phase for every
 /// offered knob of the trial that waits once the decision is taken, which is
 /// the limit trial made of the `proposed` values where there is none yet or
-/// they replace the one there is. What is kept already and what the brake
-/// refuses is in no trial. A waiting trial with a knob that is not offered and that the plan
+/// they replace the one there is. What is only named (see [`to_be_tried`]) and
+/// what the brake refuses is in no trial. A waiting trial with a knob that is not offered and that the plan
 /// leaves out is dropped. What is to be told goes into `told`.
 pub(super) fn plan_keeps_waiting(
     session: &mut Session,

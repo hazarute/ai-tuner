@@ -100,16 +100,6 @@ impl Setting {
             value.abs_diff(factory) > other.abs_diff(factory)
         })
     }
-
-    /// Whether `measured` has the same limits but for that of `knob`.
-    fn differs_only_in(&self, measured: &Measured, knob: &KnobId) -> bool {
-        let others = |limits: &BTreeMap<KnobId, i32>| {
-            let mut limits = limits.clone();
-            limits.remove(knob);
-            limits
-        };
-        others(&self.limits) == others(&measured.limits)
-    }
 }
 
 /// What a measurement that counts says.
@@ -222,7 +212,6 @@ impl Known<'_> {
         }
         let higher: BTreeSet<i32> = self
             .valid(setting)
-            .filter(|(_, m)| setting.differs_only_in(m, knob))
             .filter_map(|(_, m)| m.limits.get(knob).copied())
             .filter(|&at| at > value)
             .collect();

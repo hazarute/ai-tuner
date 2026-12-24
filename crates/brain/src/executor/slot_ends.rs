@@ -289,10 +289,11 @@ impl Executor {
         }
     }
 
-    /// Ends the running limit trial where its values are what is kept
-    /// already and there is nothing to learn of them: the promote of an earlier attempt went through unseen, or
-    /// somebody kept them by hand. No run of ours judged them, so it has not
-    /// passed, and a re-test that is due stays due. `true` if it was ended.
+    /// Ends the running limit trial where its values are what is kept already
+    /// and there is nothing to learn of them: the promote of an earlier attempt
+    /// went through unseen, or somebody kept them by hand. No run of ours
+    /// judged them, so it has not passed, and a re-test that is due stays due.
+    /// `true` if it was ended.
     pub(super) fn end_if_kept(
         &mut self,
         trial: &PendingTrial,
