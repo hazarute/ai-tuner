@@ -208,7 +208,9 @@ impl Executor {
             idle_trial_returns: session
                 .trial
                 .as_ref()
-                .filter(|trial| trial.returns.tell)
+                // With every question that is asked beside it: the model would
+                // not know otherwise that it waits.
+                .filter(|trial| trial.returns.tell || self.stuck_trial() == Some(trial))
                 .map(|trial| IdleTrialReturns {
                     values: trial.changes.clone(),
                     returns: returns_of(&trial.returns),
@@ -328,10 +330,10 @@ impl Executor {
             let longest = longest.entry(told.needed_minutes).or_default();
             *longest = told.longest_minutes.max(*longest);
         }
+        let mut told_returns = false;
         for trial in session.trial.iter_mut().chain(&mut session.load_trial) {
-            trial.returns.tell = false;
+            told_returns |= std::mem::take(&mut trial.returns.tell);
         }
-        let told_returns = returns.iter().any(Option::is_some);
         // One over the returns alone counts as idle whatever comes of it: only
         // a verdict shows that it led to something.
         let only_returns = told_returns
@@ -366,6 +368,12 @@ impl Executor {
         session.pending_events.clear();
         session.last_consult_ms = now;
         session.next_consult_minutes = review.next_consult_minutes;
+
+        // The runs of another plan may fit the pauses of the user: they are
+        // tried before the trial counts as one that fits none again.
+        if revised_the_plan && let Some(trial) = session.trial.as_mut().filter(|t| !t.limit_trial) {
+            trial.returns = Returns::default();
+        }
 
         if let Some(plan) = revision {
             session.phase_index = plan
@@ -546,7 +554,7 @@ impl Executor {
             .cloned()
             .collect();
         told.extend(self.drop_decided_trials(&decided, revised_the_plan, &changes));
-        let parked = self.trial_stands_aside();
+        let parked = self.trial_is_parked();
         let Some(session) = &mut self.session else {
             return;
         };

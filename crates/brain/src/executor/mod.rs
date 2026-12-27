@@ -233,6 +233,9 @@ pub struct Executor {
     /// What is kept was seen since the brain started, and since a value of a
     /// core was kept.
     seen_noted: bool,
+    /// No core that is offered is left for the re-test of the kept values, as
+    /// the list was last read for a trial that waits.
+    nothing_to_retest: bool,
     /// What the daemon had logged was taken up since the brain started.
     log_heard: bool,
     /// The step backs that wait for knobs not offered when the list was last
@@ -342,6 +345,7 @@ impl Executor {
             deferred_missing: Vec::new(),
             seen_noted: false,
             log_heard: false,
+            nothing_to_retest: false,
             absent_step_backs: None,
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
@@ -563,6 +567,12 @@ impl Executor {
                     if self.test_now_goes_on() {
                         return self.restart_deferred().await;
                     }
+                    if asks && !self.trial_is_parked() {
+                        // The trial needs no model and goes on until the next
+                        // try, as after a call that failed.
+                        self.model_wait = Some((blocked, self.clock.now_unix_ms()));
+                        return Ok(());
+                    }
                     self.hold_for_model(blocked).await;
                     return Ok(());
                 }
@@ -618,8 +628,31 @@ impl Executor {
 
     /// Whether the pending trial cannot go on yet, so that other work does: it
     /// waits for a knob, or for the end of a pause.
-    pub(super) fn trial_stands_aside(&self) -> bool {
+    pub(super) fn trial_is_parked(&self) -> bool {
         !self.trial_missing.is_empty() || self.trial_pauses()
+    }
+
+    /// Whether other work goes before the pending trial: it cannot go on yet,
+    /// or it fits no pause of the user and the kept values are to be tested.
+    pub(super) fn trial_stands_aside(&self) -> bool {
+        self.trial_is_parked() || self.stuck_trial().is_some() && self.retest_goes_first()
+    }
+
+    /// The pending trial, other than a limit trial, that fits no pause of the
+    /// user.
+    pub(super) fn stuck_trial(&self) -> Option<&PendingTrial> {
+        let trial = self.session.as_ref()?.trial.as_ref()?;
+        (!trial.limit_trial && self.fits_no_pause(trial)).then_some(trial)
+    }
+
+    /// Whether the last pauses of the user were all too short for the next run
+    /// of `trial`: the one rule for the slot and the pending trial. A test that
+    /// the user asked for waits for no pause.
+    pub(super) fn fits_no_pause(&self, trial: &PendingTrial) -> bool {
+        trial.returns.fits_none()
+            && self.gate.is_some()
+            && !self.test_now
+            && self.keeps_progress(trial)
     }
 
     /// Notes which knobs the trials that wait are missing, and returns the
@@ -653,6 +686,7 @@ impl Executor {
             return None;
         }
         let knobs = self.hwd.knobs().await.ok()?;
+        self.nothing_to_retest = self.cores_due(&knobs).is_empty();
         if let Some(changes) = deferred {
             self.deferred_missing = self.missing_of(&changes, &knobs);
         }

@@ -114,6 +114,17 @@ impl Executor {
         Duration::from_millis(at.saturating_sub(self.clock.now_unix_ms()))
     }
 
+    /// How long the pending trial may wait for the user to be away before the
+    /// next look. The questions go on beside one that fits no pause, so the
+    /// time of the next one ends its wait too.
+    pub(super) fn until_trial_waits_no_more(&mut self) -> Duration {
+        let look = self.until_blocked_look();
+        if self.stuck_trial().is_none() || self.trial_asks() {
+            return look;
+        }
+        self.until_next_round().map_or(look, |left| left.min(look))
+    }
+
     /// The time until the next look, which is also the time until the
     /// consultation if that comes first, or until a trial that waits out a
     /// pause may go on.

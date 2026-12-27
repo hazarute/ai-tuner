@@ -338,16 +338,22 @@ impl Executor {
         its.map_or(Duration::ZERO, |tries| self.pause_left(&tries.repeats))
     }
 
-    /// Whether the model is to be asked over the pending trial, which fits no
-    /// pause of the user, before it is tried again. It goes on where the model
-    /// cannot be asked.
+    /// Whether the model is to be asked before the pending trial, which fits no
+    /// pause of the user, is tried again: over the trial, or because the time
+    /// of a question or a reason for one has come as it would without the
+    /// trial. It goes on where the model cannot be asked.
     pub(super) fn trial_asks(&mut self) -> bool {
         let Some(session) = &self.session else {
             return false;
         };
         let tells = session.trial.as_ref().is_some_and(|t| t.returns.tell);
-        let due = !session.pending_reasons.is_empty() || self.consult_due();
-        tells && due && self.model_still_blocked().is_none()
+        let due = match tells {
+            true => self.consult_due(),
+            false => self.stuck_trial().is_some() && self.consult_wanted(),
+        };
+        let reasons = !session.pending_reasons.is_empty();
+        let reasons = reasons && (tells || self.stuck_trial().is_some());
+        (due || reasons) && self.model_still_blocked().is_none()
     }
 
     /// Whether the pending trial waits like that. It stands aside meanwhile.

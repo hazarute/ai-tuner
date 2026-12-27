@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aituner_ai::{
-    BoxFuture, ConsultContext, PlanContext, Purpose, RejectReason, Rejected, TrialOutcome,
+    BoxFuture, ConsultContext, ConsultReason, PlanContext, Purpose, RejectReason, Rejected,
+    TrialOutcome,
 };
 use aituner_brain::{Clock, Command, LoadDeaths, ManualClock};
 use aituner_platform::Activity;
@@ -355,7 +356,7 @@ async fn a_user_with_short_pauses_gets_a_verdict_for_every_knob() {
 }
 
 /// Six days of a user who is away for four idle minutes an hour, with a limit
-/// trial whose next pattern takes five.
+/// trial whose next pattern takes five, or what `edit` puts in its place.
 async fn beside_a_trial_that_never_fits(
     edit: impl FnOnce(&mut aituner_brain::Session),
 ) -> (Weeks, String) {
@@ -379,12 +380,31 @@ async fn beside_a_trial_that_never_fits(
     session.load_trial = Some(trial);
     edit(&mut session);
     scene.save(&session);
-    let time = Days::new(&scene, hourly(4));
+    let (loads, note) = live(&mut scene, hourly(4), 6, true).await;
+    let asked = vec![scene.env.consults().len()];
+    let weeks = Weeks {
+        scene,
+        asked,
+        loads,
+    };
+    (weeks, note.expect("the status names the trial"))
+}
+
+/// Lets the brain work for `days` of a user with `pauses`. Returns the loads
+/// that were finished and that were cut, by phase, and with `names_trial` what
+/// the status says of the trial that waits.
+async fn live(
+    scene: &mut Scene,
+    pauses: Vec<(u64, u64)>,
+    days: u32,
+    names_trial: bool,
+) -> (BTreeMap<String, (u32, u32)>, Option<String>) {
+    let time = Days::new(scene, pauses);
     scene.retest = Some(Duration::from_secs(600));
     let loads: Arc<Mutex<BTreeMap<String, (u32, u32)>>> = Arc::default();
-    let (made, days) = (loads.clone(), time.clone());
+    let (made, days_of) = (loads.clone(), time.clone());
     scene.bench.on_fault(Box::new(move |_, run, _| {
-        let cut = days.cut(run);
+        let cut = days_of.cut(run);
         if run.load {
             let mut made = made.lock().unwrap();
             let (finished, broken) = made.entry(run.phase_id.clone()).or_default();
@@ -395,23 +415,21 @@ async fn beside_a_trial_that_never_fits(
     let tick = time.tick();
     scene.time = Some(Arc::new(time));
     let h = scene.spawn();
-    pass_time(&h, Duration::from_millis(6 * DAY)).await;
+    pass_time(&h, days * Duration::from_millis(DAY)).await;
     let mut note = None;
-    wait_for(|| {
-        note = h.status.borrow().limit_trial_wait.clone();
-        note.is_some()
-    })
-    .await;
+    if names_trial {
+        wait_for(|| {
+            let status = h.status.borrow();
+            note = status.limit_trial_wait.clone();
+            note = note.take().or(status.trial_trouble.clone());
+            note.is_some()
+        })
+        .await;
+    }
     tick.abort();
     h.close().await;
-    let asked = vec![scene.env.consults().len()];
     let loads = loads.lock().unwrap().clone();
-    let weeks = Weeks {
-        scene,
-        asked,
-        loads,
-    };
-    (weeks, note.unwrap())
+    (loads, note)
 }
 
 /// The user is told how long a pause it takes.
@@ -497,4 +515,160 @@ async fn a_core_trial_goes_before_a_limit_trial_that_fits_no_pause() {
         h.close().await;
         assert_eq!(*first.lock().unwrap(), Some(fits_none));
     }
+}
+
+/// A trial of core 1 with a pattern of one minute and one of five, beside core
+/// 0, which is kept.
+fn core_trial_that_never_fits(session: &mut aituner_brain::Session) {
+    let patterns = [
+        r#"{"kind":"cpu_single_core_light","core":1,"minutes":1}"#,
+        r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":5}"#,
+    ];
+    let mode = TestMode::IdleOnly;
+    let plan = plan_with(Goal::PushLimits, mode, &[&co(1)], &patterns.join(","));
+    session.plan = Some(plan);
+    session.load_trial = None;
+    let mut trial = waiting_ppt_trial();
+    trial.limit_trial = false;
+    trial.changes = vec![change(&co(1), -5)];
+    trial.base = [(id(&co(1)), 0)].into();
+    session.trial = Some(trial);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_trial_that_never_fits_lets_the_due_retest_go_first() {
+    for phase in [0, 1] {
+        let (mut weeks, note) = beside_a_trial_that_never_fits(|s| {
+            core_trial_that_never_fits(s);
+            s.co_recheck = true;
+            s.phase_index = phase;
+        })
+        .await;
+        let session = weeks.scene.env.session();
+        let case = format!("{phase}: {:?} {:?}", weeks.asked, weeks.loads);
+        assert!(!session.co_recheck, "{case}");
+        assert!(names_the_minutes(&note), "{note}");
+        // The trial is still there with what it has shown, and a pause that is
+        // long enough gets it done.
+        let trial = session.trial.expect("the trial waits");
+        assert_eq!(trial.changes, [change(&co(1), -5)], "{case}");
+        assert_eq!(trial.progress.done.runs.len(), 1, "{case}");
+        assert_eq!(weeks.loads["p1"].0, 1, "{case}");
+        let (loads, _) = live(&mut weeks.scene, hourly(15), 1, false).await;
+        assert!(weeks.scene.passed(&co(1), -5), "{phase}: {loads:?}");
+        assert_eq!(loads["p1"], (1, 0), "{phase}");
+    }
+}
+
+/// The model goes on being asked as if the trial were not there, and hears of
+/// it each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_trial_that_never_fits_does_not_keep_the_model_from_being_asked() {
+    for phase in [0, 1] {
+        let mut asked = Vec::new();
+        for waits in [false, true] {
+            let env = RealEnv::new(EN, |req| match req.purpose {
+                Purpose::Decision => Ok(decision_json(&[], &[], "wait").replace(
+                    r#""next_consult_minutes":5"#,
+                    r#""next_consult_minutes":120"#,
+                )),
+                _ => crate::executor::good_model(req),
+            });
+            let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+            let mut scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
+            let mut session = scene.session(&[&co(1)], ALL_CORE).await;
+            core_trial_that_never_fits(&mut session);
+            session.phase_index = phase;
+            session.next_consult_minutes = Some(120);
+            if !waits {
+                session.trial = None;
+            }
+            scene.save(&session);
+            live(&mut scene, hourly(4), 6, false).await;
+            asked.push(scene.env.consults());
+        }
+        let [without, with] = &asked[..] else {
+            unreachable!()
+        };
+        let case = format!("phase {phase}: {} and {}", without.len(), with.len());
+        assert!(without.len() > 6, "{case}");
+        // One question was over the pauses; the pace is that of the user.
+        assert!(with.len() + 2 >= without.len(), "{case}");
+        assert!(with.len() <= without.len() + 1, "{case}");
+        assert_eq!(with[0].reasons, [ConsultReason::Interrupted], "{case}");
+        for consult in &with[1..] {
+            assert_eq!(consult.reasons, [ConsultReason::Scheduled], "{case}");
+        }
+        for consult in with {
+            let trial = consult.idle_trial_returns.as_ref();
+            let trial = trial.expect("the model knows that a trial waits");
+            assert_eq!(trial.values, [change(&co(1), -5)], "{case}");
+            assert_eq!(trial.returns.needed_minutes, 5, "{case}");
+        }
+    }
+}
+
+/// The question is due and cannot be asked: today's calls are used up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_trial_that_never_fits_goes_on_where_the_model_cannot_be_asked() {
+    for phase in [0, 1] {
+        let mut scene = Scene::new(TestMode::IdleOnly, &[&co(1)], Vec::new()).await;
+        let mut session = scene.session(&[&co(1)], ALL_CORE).await;
+        core_trial_that_never_fits(&mut session);
+        session.phase_index = phase;
+        scene.save(&session);
+        let day = START_MS / DAY;
+        let store = scene.env.store();
+        for _ in 0..48 {
+            store
+                .record_call(
+                    "openrouter",
+                    &crate::qualification::call(Purpose::Plan, 0.0),
+                    START_MS,
+                )
+                .unwrap();
+        }
+        // Three pauses are too short, and the fifth is not.
+        let mut pauses = hourly(4);
+        pauses[4].1 += 11;
+        pauses.truncate(5);
+        let time = Days::new(&scene, pauses);
+        let days = time.clone();
+        scene
+            .bench
+            .on_fault(Box::new(move |_, run, _| days.cut(run)));
+        let tick = time.tick();
+        scene.time = Some(Arc::new(time));
+        let h = scene.spawn();
+        pass_time(&h, 6 * HOUR).await;
+        tick.abort();
+        h.close().await;
+        assert_eq!(scene.env.clock.now_unix_ms() / DAY, day);
+        assert!(
+            scene.passed(&co(1), -5),
+            "{phase}: {:?}",
+            scene.env.trials()
+        );
+        assert!(scene.env.consults().is_empty(), "{phase}");
+    }
+}
+
+/// The value of core 0 is due to be tested and the core is not offered: there
+/// is nothing that the trial would have to let go first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_trial_that_never_fits_does_not_wait_for_a_retest_that_cannot_be_made() {
+    let scene = Scene::new(TestMode::IdleOnly, &[&co(1)], Vec::new()).await;
+    keep_real_step(&scene.hwd, &[(&co(0), -5)]).await;
+    let mut session = scene.session(&[&co(1)], ALL_CORE).await;
+    core_trial_that_never_fits(&mut session);
+    session.co_recheck = true;
+    session.co_recheck_kept = vec![change(&co(0), -5)];
+    let trial = session.trial.as_mut().unwrap();
+    trial.returns.in_a_row = 3;
+    trial.returns.needs_ms = 5 * MINUTE;
+    scene.save(&session);
+    let mut scene = crate::chains::boots_without(scene, true, "boot-1", Some(0)).await;
+    live(&mut scene, hourly(15), 1, false).await;
+    assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
+    assert!(scene.env.session().co_recheck);
 }

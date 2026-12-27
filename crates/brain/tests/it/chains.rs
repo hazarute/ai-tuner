@@ -35,7 +35,12 @@ async fn boots(scene: Scene, clean: bool, boot: &str) -> Scene {
 }
 
 /// [`boots`], this time without the knob of `core`.
-async fn boots_without(mut scene: Scene, clean: bool, boot: &str, core: Option<u8>) -> Scene {
+pub(crate) async fn boots_without(
+    mut scene: Scene,
+    clean: bool,
+    boot: &str,
+    core: Option<u8>,
+) -> Scene {
     if clean {
         scene.hwd.hwd.lock().await.shutdown();
     }

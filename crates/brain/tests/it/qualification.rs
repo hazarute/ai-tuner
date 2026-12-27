@@ -99,7 +99,7 @@ fn verdicts(rig: &Rig) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-fn call(purpose: Purpose, cost_usd: f64) -> CallRecord {
+pub(crate) fn call(purpose: Purpose, cost_usd: f64) -> CallRecord {
     CallRecord {
         purpose,
         model: Some("m".into()),

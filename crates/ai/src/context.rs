@@ -483,7 +483,8 @@ pub struct ConsultContext {
     /// phase. Not sent while they do not, or once it was told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_trial_returns: Option<WaitingTrialReturns>,
-    /// The same of another trial that is tested while the user is away.
+    /// The same of another trial that is tested while the user is away. Sent
+    /// with every consultation as long as they do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_trial_returns: Option<IdleTrialReturns>,
     /// What is refused whatever its value. Not sent where nothing is.

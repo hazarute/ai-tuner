@@ -95,16 +95,23 @@ impl Executor {
 
     /// Whether the kept values are due to be tested again and no other trial
     /// is at work: once every phase is done, or while the open one waits for
-    /// nothing but a limit trial that fits no pause of the user.
+    /// nothing but a trial that fits no pause of the user.
     pub(super) fn recheck_due(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
+            let pending = self.stuck_trial().is_some();
             let waiting = s.load_trial.as_ref();
-            let stuck = waiting.is_some_and(|t| t.returns.fits_none()) && phase_waits_in_slot(s);
+            let waiting = waiting.is_some_and(|t| self.fits_no_pause(t)) && phase_waits_in_slot(s);
             s.co_recheck
                 && !s.co_recheck_hold.holds(self.clock.now_unix_ms())
-                && (s.is_monitoring() || stuck)
-                && (s.trial.is_none() || self.trial_stands_aside())
+                && (s.is_monitoring() || waiting || pending)
+                && (s.trial.is_none() || pending || self.trial_is_parked())
         })
+    }
+
+    /// Whether a trial that fits no pause of the user lets the due test of the
+    /// kept values go first: one that has no core to test now holds nothing up.
+    pub(super) fn retest_goes_first(&self) -> bool {
+        self.recheck_due() && !self.nothing_to_retest
     }
 
     /// The test of the kept values when it is due, otherwise a round of
@@ -358,7 +365,7 @@ impl Executor {
     }
 
     /// The tuned cores of `knobs` that the due test is not through with.
-    fn cores_due(&self, knobs: &[KnobState]) -> Vec<u32> {
+    pub(super) fn cores_due(&self, knobs: &[KnobState]) -> Vec<u32> {
         let mut cores = tuned_cores(knobs);
         if let Some(session) = &self.session {
             cores.retain(|&core| {

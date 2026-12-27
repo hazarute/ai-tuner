@@ -82,16 +82,16 @@ impl Executor {
             return false;
         };
         let waiting = session.load_trial.as_ref();
-        if !waiting.is_some_and(|t| t.returns.fits_none()) || self.gate.is_none() {
+        if !waiting.is_some_and(|t| self.fits_no_pause(t)) {
             return false;
         }
         let other = session.trial.as_ref().is_some_and(|t| {
             !t.limit_trial
                 && self.keeps_progress(t)
                 && !t.returns.fits_none()
-                && !self.trial_stands_aside()
+                && !self.trial_is_parked()
         });
-        other || self.recheck_due()
+        other || self.retest_goes_first()
     }
 
     pub(super) fn slot_pauses(&self) -> bool {

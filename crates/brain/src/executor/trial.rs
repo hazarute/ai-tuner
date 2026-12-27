@@ -668,7 +668,7 @@ impl Executor {
                 self.hold_for_idle_test("testing a candidate").await
             } else {
                 let limit = match self.real_hardware {
-                    true => Some(self.until_blocked_look()),
+                    true => Some(self.until_trial_waits_no_more()),
                     false => monitoring.then_some(self.cfg.monitor_interval),
                 };
                 self.wait_for_idle("testing a candidate", limit).await
