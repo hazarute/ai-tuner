@@ -135,14 +135,38 @@ impl Executor {
         }
     }
 
-    /// Waits because of `blocked`. While monitoring the wait is a round of
-    /// monitoring, so that the checks go on: it ends at the next look, which
-    /// is on the interval the model asked for and at the latest after a
-    /// monitoring interval, or when the block ends if that is sooner.
+    /// Waits because of `blocked`. The checks go on meanwhile: the wait ends at
+    /// the next look, which is on the interval the model asked for and at the
+    /// latest after a monitoring interval, or when the block ends if that is
+    /// sooner.
     pub(super) async fn hold_back(&mut self, blocked: Blocked) {
-        if !self.is_monitoring() {
-            return self.wait(blocked).await;
+        let planned = self.session.as_ref().is_some_and(|s| s.plan.is_some());
+        if self.is_monitoring() || self.real_hardware && planned {
+            self.wait_and_look(blocked).await;
+        } else if self.real_hardware {
+            self.wait_without_a_plan(blocked).await;
+        } else {
+            self.wait(blocked).await;
         }
+    }
+
+    /// Waits because the model cannot be asked, with the looks of
+    /// [`Executor::hold_back`]: what they find is taken up as usual (a kept
+    /// value that raised an error is stepped back, and the model is told when
+    /// it can be asked). A retry that is due is not put off by the looks. A
+    /// limit trial that may start needs no model and goes instead of the wait.
+    pub(super) async fn hold_for_model(&mut self, blocked: Blocked) {
+        if self.start_limit_trial(true).await {
+            return;
+        }
+        if self.session.as_ref().is_some_and(|s| s.plan.is_some()) {
+            self.wait_and_look(blocked).await;
+        } else {
+            self.hold_back(blocked).await;
+        }
+    }
+
+    async fn wait_and_look(&mut self, blocked: Blocked) {
         self.publish(Stage::Waiting, Some(blocked.reason));
         let look = self.until_blocked_look();
         self.sleep(match blocked.hold {
@@ -151,39 +175,63 @@ impl Executor {
         })
         .await;
         if !self.inbox.is_pending() {
-            self.monitor_check().await;
+            self.look_while_waiting().await;
         }
     }
 
-    /// Waits because the model cannot be asked. With a phase still open the
-    /// wait is cut into the same rounds as while monitoring: the kernel log
-    /// is looked at on the interval the model asked for, and at the latest
-    /// after a monitoring interval, and what it finds is taken up as usual
-    /// (a kept value that raised an error is stepped back, and the model is
-    /// told when it can be asked). A retry that is due is not put off by the
-    /// looks. Without a plan there is nothing to watch over yet. A limit
-    /// trial that may start needs no model and goes instead of the wait.
-    pub(super) async fn hold_for_model(&mut self, blocked: Blocked) {
-        if self.start_limit_trial(true).await {
-            return;
+    /// The look at the log that a wait was cut for. With a phase open it is
+    /// made when it is due, and what it finds is told like an error in use.
+    pub(super) async fn look_while_waiting(&mut self) {
+        if self.is_monitoring() {
+            return self.monitor_check().await;
         }
-        let watching = self.session.as_ref().is_some_and(|s| s.plan.is_some());
-        if self.is_monitoring() || !watching {
-            return self.hold_back(blocked).await;
-        }
-        self.publish(Stage::Waiting, Some(blocked.reason));
-        let look = self.until_blocked_look();
-        self.sleep(match blocked.hold {
-            Hold::For(delay) => delay.min(look),
-            Hold::UntilCommand => look,
-        })
-        .await;
-        if self.inbox.is_pending() || !self.until_blocked_look().is_zero() {
+        if !self.until_blocked_look().is_zero() {
             return;
         }
         // The consultation stays unmade: its time is no reason of its own
-        // while the model cannot be asked.
+        // while something else is waited for.
         self.check_for_errors(false).await;
+        self.note_look();
+    }
+
+    /// [`Executor::wait`] with looks at the log. Without a plan the next step
+    /// would ask the model again, so the wait goes on after a look. What an
+    /// earlier plan kept is still on the hardware.
+    async fn wait_without_a_plan(&mut self, blocked: Blocked) {
+        self.publish(Stage::Waiting, Some(blocked.reason));
+        let mut left = match blocked.hold {
+            Hold::For(delay) => Some(delay),
+            Hold::UntilCommand => None,
+        };
+        while left.is_none_or(|left| !left.is_zero()) {
+            let look = self.until_blocked_look();
+            let now = left.map_or(look, |left| left.min(look));
+            self.sleep(now).await;
+            if self.inbox.is_pending() {
+                return;
+            }
+            left = left.map(|left| left - now);
+            self.look_without_a_plan().await;
+        }
+    }
+
+    /// The look at the log that is due while there is no plan. A log that was
+    /// never looked at holds errors from before there was anything to blame.
+    pub(super) async fn look_without_a_plan(&mut self) {
+        if !self.until_blocked_look().is_zero() {
+            return;
+        }
+        if self.session.as_ref().is_some_and(|s| s.last_check_ms > 0) {
+            let _ = self.look_at_log().await;
+            // One that is owed since an earlier look.
+            let _ = self.settle_step_backs().await;
+        }
+        self.note_look();
+    }
+
+    /// Notes that the log was looked at. Also where it could not be read, or
+    /// the next look would be due at once and the loop would spin.
+    fn note_look(&mut self) {
         if !self.inbox.is_pending() {
             let now = self.clock.now_unix_ms();
             if let Some(session) = &mut self.session {
@@ -209,13 +257,17 @@ impl Executor {
             }
         }
         self.look_at_log().await;
-        // Noted also when the log could not be read, or the next look would
-        // be due at once and the loop would spin.
-        if !self.inbox.is_pending() {
-            let now = self.clock.now_unix_ms();
-            if let Some(session) = &mut self.session {
-                session.last_look_ms = now;
-            }
+        self.note_look();
+    }
+
+    /// Ends a trial that still waits, over an error in the log: it is not
+    /// applied before the model has heard of that.
+    pub(super) fn end_waiting_trial(&mut self) {
+        if !self.return_to_slot()
+            && !self.end_parked_by_error()
+            && let Some(session) = &mut self.session
+        {
+            session.take_trial();
         }
     }
 
@@ -243,13 +295,8 @@ impl Executor {
         if !self.take_up_errors(started, &errors, None).await {
             return Look::Unread;
         }
-        // A trial still waiting is not applied over an error before the model
-        // has heard of it.
-        let ended = self.return_to_slot() || self.end_parked_by_error();
+        self.end_waiting_trial();
         if let Some(session) = &mut self.session {
-            if !ended {
-                session.take_trial();
-            }
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);
         }
         self.save();

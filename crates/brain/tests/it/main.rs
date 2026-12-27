@@ -43,3 +43,4 @@ mod two_weeks;
 mod unsaved_calls;
 mod untested;
 mod usage;
+mod waits;

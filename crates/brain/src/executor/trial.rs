@@ -562,7 +562,7 @@ impl Executor {
             Ok(failures) => failures,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return Ok(());
             }
         };
@@ -570,7 +570,7 @@ impl Executor {
             Ok(trials) => trials,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return Ok(());
             }
         };
@@ -662,12 +662,15 @@ impl Executor {
         }
         // Held until the candidate is kept or taken back.
         let hold = if gated {
-            // In an idle test we never wait for the user to leave; while
-            // monitoring in idle-only mode a long wait must not block checks.
+            // In an idle test we never wait for the user to leave; in
+            // idle-only mode a long wait must not block the looks at the log.
             let wait = if idle_test || slot {
                 self.hold_for_idle_test("testing a candidate").await
             } else {
-                let limit = monitoring.then_some(self.cfg.monitor_interval);
+                let limit = match self.real_hardware {
+                    true => Some(self.until_blocked_look()),
+                    false => monitoring.then_some(self.cfg.monitor_interval),
+                };
                 self.wait_for_idle("testing a candidate", limit).await
             };
             let hold = match wait {
@@ -686,9 +689,9 @@ impl Executor {
                     self.back_to_deferred();
                     return Ok(());
                 }
-                IdleWait::Failed if !monitoring => return Ok(()),
+                IdleWait::Failed if !monitoring && !self.real_hardware => return Ok(()),
                 IdleWait::Failed | IdleWait::TooLong => {
-                    self.monitor_check().await;
+                    self.look_while_waiting().await;
                     return Ok(());
                 }
             };

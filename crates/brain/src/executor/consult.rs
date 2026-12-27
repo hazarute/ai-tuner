@@ -67,7 +67,7 @@ impl Executor {
             Ok(failures) => failures,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return;
             }
         };
@@ -75,7 +75,7 @@ impl Executor {
             Ok(trials) => trials,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return;
             }
         };

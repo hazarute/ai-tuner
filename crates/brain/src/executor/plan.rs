@@ -126,15 +126,22 @@ impl Executor {
         if !pause.is_zero() {
             let mut blocked = self.bench_blocked();
             blocked.hold = Hold::For(pause.min(self.cfg.hwd_retry));
-            self.wait(blocked).await;
+            self.hold_back(blocked).await;
             return Ok(());
         }
         // A synthetic load only while the user is away.
         let load = mode == TestMode::IdleOnly;
         let hold = if load {
-            match self.wait_for_idle("measuring the baseline", None).await {
+            // What an earlier plan kept is watched over during the wait.
+            let limit = self.real_hardware.then(|| self.until_blocked_look());
+            match self.wait_for_idle("measuring the baseline", limit).await {
                 IdleWait::Held(hold) => Some(hold),
-                IdleWait::Nothing | IdleWait::Failed | IdleWait::TooLong => return Ok(()),
+                IdleWait::Nothing => return Ok(()),
+                IdleWait::Failed if !self.real_hardware => return Ok(()),
+                IdleWait::Failed | IdleWait::TooLong => {
+                    self.look_without_a_plan().await;
+                    return Ok(());
+                }
             }
         } else {
             None
@@ -350,7 +357,7 @@ impl Executor {
             }
             Err(AskFailure::Provider(e)) => self.provider_failed(&e),
         };
-        self.wait(blocked).await;
+        self.hold_back(blocked).await;
     }
 
     fn accept_plan(&mut self, plan: Plan) {

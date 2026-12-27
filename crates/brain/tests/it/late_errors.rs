@@ -20,7 +20,7 @@ use crate::support::{REAL_BOOST, REAL_PPT, RunFault};
 
 /// A corrected machine check of `cpu` as Linux 7.4 prints it for an AMD
 /// processor of family 1Ah (`drivers/edac/mce_amd.c`), logged at `at_ms`.
-fn machine_check(at_ms: u64, cpu: u32) -> KernelError {
+pub(crate) fn machine_check(at_ms: u64, cpu: u32) -> KernelError {
     let lines = [
         "mce: [Hardware Error]: Machine check events logged".to_owned(),
         "[Hardware Error]: Corrected error, no action required.".to_owned(),
@@ -40,7 +40,7 @@ fn machine_check(at_ms: u64, cpu: u32) -> KernelError {
 }
 
 /// Core 0 is kept at -5 and a trial of it at -10 waits for the user to leave.
-async fn deeper_trial(mode: TestMode) -> Scene {
+pub(crate) async fn deeper_trial(mode: TestMode) -> Scene {
     let core = co(0);
     let scene = Scene::new(mode, &[&core], Vec::new()).await;
     keep_real_step(&scene.hwd, &[(&core, -5)]).await;
