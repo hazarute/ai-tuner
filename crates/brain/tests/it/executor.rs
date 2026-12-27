@@ -280,6 +280,7 @@ impl Rig {
             history_trouble: None,
             trial_trouble: None,
             stopped_crash: None,
+            language: Default::default(),
             model_explain: None,
         });
         // Kept in the directory of the rig: the next executor finds it.

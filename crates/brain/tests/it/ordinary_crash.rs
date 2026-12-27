@@ -334,3 +334,23 @@ async fn the_status_says_what_the_crash_came_to_in_the_users_language() {
         }
     }
 }
+
+/// Whoever shows the status writes its own sentences in that language too.
+#[tokio::test]
+async fn the_status_names_the_language_of_the_user() {
+    for (lang, language) in [
+        (EN, aituner_schema::Language::En),
+        (aituner_ai::Lang::Tr, aituner_schema::Language::Tr),
+    ] {
+        let env = RealEnv::new(lang, scripted(Vec::new()));
+        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
+        let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
+        session.user_stopped = true;
+        scene.save(&session);
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().goal.is_some()).await;
+        assert_eq!(h.status.borrow().language, language);
+        h.close().await;
+    }
+}

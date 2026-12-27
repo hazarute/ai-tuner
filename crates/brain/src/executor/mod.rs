@@ -35,7 +35,7 @@ use aituner_ai::{
 use aituner_platform::{CpuUsage, KernelError, PhysicalCore};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
-    BrainStatus, Goal, KnobChange, KnobId, KnobState, Stage, TestMode, WaitReason,
+    BrainStatus, Goal, KnobChange, KnobId, KnobState, Language, Stage, TestMode, WaitReason,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -82,6 +82,16 @@ pub struct ExecConfig {
     pub monitor_interval: Duration,
     /// Length of each run of the test that follows a change of a ceiling.
     pub co_recheck: Duration,
+}
+
+impl ExecConfig {
+    /// The language of the texts for the user, as the status names it.
+    pub fn language(&self) -> Language {
+        match self.lang {
+            Lang::Tr => Language::Tr,
+            Lang::En => Language::En,
+        }
+    }
 }
 
 impl From<&BrainConfig> for ExecConfig {
@@ -777,6 +787,7 @@ impl Executor {
             history_trouble: self.history_note(),
             trial_trouble: self.trial_trouble_note(),
             stopped_crash: self.stopped_crash_note(),
+            language: self.cfg.language(),
             model_explain: self.model_explain.clone(),
         };
         self.status.send_if_modified(|current| {

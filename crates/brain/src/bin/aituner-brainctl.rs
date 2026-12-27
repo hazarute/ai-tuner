@@ -14,7 +14,7 @@ use aituner_brain::{
 use aituner_platform::SecretStore;
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
-    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, TestMode, WaitReason,
+    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, Language, TestMode, WaitReason,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -178,74 +178,105 @@ fn wire_name(value: &impl serde::Serialize) -> String {
         .unwrap_or_default()
 }
 
-/// What a wait means and what the user can do about it. `None` where the status
-/// has more to say of it.
-fn wait_sentence(why: WaitReason) -> Option<&'static str> {
+/// What a wait means and what the user can do about it, in Turkish and in
+/// English. `None` where the status has more to say of it.
+fn wait_sentence(why: WaitReason) -> Option<(&'static str, &'static str)> {
     Some(match why {
-        WaitReason::NoApiKey => {
-            "no key for the model provider is stored; store one with `aituner-brainctl set-key`"
-        }
-        WaitReason::KeyringUnavailable => {
-            "the keyring is locked or cannot be reached; unlock it, and tuning goes on by itself"
-        }
-        WaitReason::NoModel => {
-            "no model is chosen; set `model` in the configuration and start the brain again"
-        }
-        WaitReason::NoConnection => {
-            "the model provider cannot be reached; it is tried again by itself"
-        }
-        WaitReason::ProviderRefused => {
+        WaitReason::NoApiKey => (
+            "model sağlayıcısı için kayıtlı bir anahtar yok; `aituner-brainctl set-key` ile kaydedin",
+            "no key for the model provider is stored; store one with `aituner-brainctl set-key`",
+        ),
+        WaitReason::KeyringUnavailable => (
+            "anahtarlık kilitli ya da anahtarlığa erişilemiyor; kilidini açın, ayarlama kendiliğinden sürer",
+            "the keyring is locked or cannot be reached; unlock it, and tuning goes on by itself",
+        ),
+        WaitReason::NoModel => (
+            "model seçilmemiş; ayar dosyasında `model` değerini yazın ve beyni yeniden başlatın",
+            "no model is chosen; set `model` in the configuration and start the brain again",
+        ),
+        WaitReason::NoConnection => (
+            "model sağlayıcısına ulaşılamıyor; kendiliğinden yeniden denenir",
+            "the model provider cannot be reached; it is tried again by itself",
+        ),
+        WaitReason::ProviderRefused => (
+            "sağlayıcı anahtarı ya da isteği reddetti; anahtarı ve modeli gözden geçirin, ardından \
+             `aituner-brainctl start` kullanın",
             "the provider refused the key or the request; check the key and the model, then use \
-             `aituner-brainctl start`"
-        }
-        WaitReason::BudgetExhausted => {
+             `aituner-brainctl start`",
+        ),
+        WaitReason::BudgetExhausted => (
+            "aylık bütçe doldu; modele gelecek ay ya da `monthly_budget_usd` yükseltilip beyin \
+             yeniden başlatıldığında sorulur",
             "the monthly budget is used up; the model is asked again next month, or with a higher \
-             `monthly_budget_usd` once the brain was started again"
-        }
-        WaitReason::CallLimit => {
+             `monthly_budget_usd` once the brain was started again",
+        ),
+        WaitReason::CallLimit => (
+            "modele günlük soru sınırı doldu ya da sorular şu anda sayılamıyor; ayarlama \
+             kendiliğinden sürer, sınır dolduysa en geç bir sonraki UTC gününde",
             "the daily number of model calls is used up, or the calls cannot be counted now; \
-             tuning goes on by itself, on the next UTC day at the latest where it is the number"
-        }
-        WaitReason::NotIdle => "the tests run while you are away from the computer",
-        WaitReason::IdleUnsupported => {
+             tuning goes on by itself, on the next UTC day at the latest where it is the number",
+        ),
+        WaitReason::NotIdle => (
+            "testler siz bilgisayarın başında değilken yapılır",
+            "the tests run while you are away from the computer",
+        ),
+        WaitReason::IdleUnsupported => (
+            "bu sistem ne zaman uzakta olduğunuzu anlayamıyor; `aituner-brainctl start` komutunu \
+             `normal-use` moduyla kullanın",
             "this system cannot tell when you are away; use `aituner-brainctl start` with \
-             `normal-use` mode"
-        }
-        WaitReason::HwdUnavailable => {
+             `normal-use` mode",
+        ),
+        WaitReason::HwdUnavailable => (
+            "donanım servisi yanıt vermiyor ya da açılışını bitirmedi; kendiliğinden yeniden denenir",
             "the hardware service does not answer or has not finished starting; it is tried again \
-             by itself"
-        }
-        WaitReason::HwdMonitorOnly => {
+             by itself",
+        ),
+        WaitReason::HwdMonitorOnly => (
+            "donanım servisi yalnızca izliyor, hiçbir şeyi değiştirmiyor; değiştirmesi için bir kez \
+             `aituner-hwctl accept-risk` gerekir, başka nedenleri `aituner-hwctl events` gösterir",
             "the hardware service only watches and changes nothing; `aituner-hwctl accept-risk` is \
-             needed once before it does, and `aituner-hwctl events` shows other causes"
-        }
-        WaitReason::HwdGuardTripped => {
+             needed once before it does, and `aituner-hwctl events` shows other causes",
+        ),
+        WaitReason::HwdGuardTripped => (
+            "açılıştaki yinelenen çökmelerden sonra donanım servisi fabrika değerlerinde kalıyor; \
+             `aituner-hwctl ack-guard` ayarlamanın sürmesini sağlar",
             "the hardware service keeps factory values after repeated crashes at start; \
-             `aituner-hwctl ack-guard` lets tuning go on"
-        }
-        WaitReason::CandidateActive => {
+             `aituner-hwctl ack-guard` lets tuning go on",
+        ),
+        WaitReason::CandidateActive => (
+            "donanımda başkasının denediği bir ayar var; korunduğunda ya da geri alındığında \
+             ayarlama sürer",
             "a setting that somebody else is trying out is on the hardware; tuning goes on once it \
-             is kept or taken back"
-        }
-        WaitReason::LkgSettling => {
+             is kept or taken back",
+        ),
+        WaitReason::LkgSettling => (
+            "bir sonraki boost adımı, korunan değer bir süre sorunsuz kalana kadar bekler; bir şey \
+             yapmanız gerekmez",
             "the next boost step waits until the kept value has held for a while; nothing needs to \
-             be done"
-        }
-        WaitReason::InvalidAnswer => {
+             be done",
+        ),
+        WaitReason::InvalidAnswer => (
+            "model art arda birkaç kullanılamaz yanıt verdi; sürdürmek için `aituner-brainctl \
+             start` kullanın ya da başka bir model seçin",
             "the model gave several unusable answers in a row; use `aituner-brainctl start` to go \
-             on, or choose another model"
-        }
-        WaitReason::ModelNotQualified => {
+             on, or choose another model",
+        ),
+        WaitReason::ModelNotQualified => (
+            "model sınavı geçemedi; `aituner-brainctl start` sınavı bir kez daha verir, ya da başka \
+             bir model seçin",
             "the model failed the exam; `aituner-brainctl start` gives it once more, or choose \
-             another model"
-        }
-        WaitReason::BenchFailed => {
+             another model",
+        ),
+        WaitReason::BenchFailed => (
+            "bir test çalıştırılamadı, donanım günlüğü okunamadı ya da ilerleme kaydedilemedi; \
+             kendiliğinden yeniden denenir",
             "a test could not be run, the hardware log not be read or the progress not be saved; \
-             it is tried again by itself"
-        }
-        WaitReason::NotEnoughUse => {
-            "tuning needs the computer to be used; `idle-only` mode tests by itself"
-        }
+             it is tried again by itself",
+        ),
+        WaitReason::NotEnoughUse => (
+            "ayarlama için bilgisayarın kullanılması gerekiyor; `idle-only` modu kendi kendine test eder",
+            "tuning needs the computer to be used; `idle-only` mode tests by itself",
+        ),
         WaitReason::TrialNeedsUse | WaitReason::KnobNotOffered => return None,
     })
 }
@@ -253,22 +284,29 @@ fn wait_sentence(why: WaitReason) -> Option<&'static str> {
 fn render_status(status: &BrainStatus) -> String {
     // Goals and modes are shown as `start` takes them.
     let argument = |value: String| value.replace('_', "-");
+    let said = |(tr, en): (&'static str, &'static str)| match status.language {
+        Language::Tr => tr,
+        Language::En => en,
+    };
     let mut lines = vec![format!("stage: {}", wire_name(&status.stage))];
     if let Some(why) = status.waiting {
         lines.push(format!("waiting for: {}", wire_name(&why)));
-        lines.extend(wait_sentence(why).map(str::to_owned));
+        lines.extend(wait_sentence(why).map(|both| said(both).to_owned()));
         if why == WaitReason::KnobNotOffered {
             if status.missing_knobs.is_empty() {
-                lines.push(
-                    "a knob of the current phase is not offered by the hardware daemon".into(),
+                let both = (
+                    "donanım servisi bu evrenin bir ayarını şu anda sunmuyor",
+                    "a knob of the current phase is not offered by the hardware daemon",
                 );
+                lines.push(said(both).into());
             } else {
                 let names: Vec<_> = status
                     .missing_knobs
                     .iter()
                     .map(|k| printable(k.as_str()))
                     .collect();
-                lines.push(format!("missing knobs: {}", names.join(", ")));
+                let missing = said(("eksik ayarlar", "missing knobs"));
+                lines.push(format!("{missing}: {}", names.join(", ")));
             }
         }
         if why == WaitReason::TrialNeedsUse {
@@ -277,28 +315,40 @@ fn render_status(status: &BrainStatus) -> String {
                 status.idle_test_for_trial,
                 status.idle_test_after_return,
             ) {
-                (true, true, _) => {
+                (true, true, _) => (
+                    "deneme, ayarladığı çekirdeklerin kullanılmasını bekliyor; siz uzaktayken beyin onları \
+                     kendisi de test eder; hemen test etmek için `aituner-brainctl test-now` \
+                     çalıştırın ya da `idle-only` modunu seçin",
                     "the trial needs the cores it tunes to be used; the brain also tests them by \
                      itself while you are away; run `aituner-brainctl test-now` to test it at once, \
-                     or choose `idle-only` mode"
-                }
-                (false, _, _) => {
+                     or choose `idle-only` mode",
+                ),
+                (false, _, _) => (
+                    "deneme, ayarladığı çekirdeklerin kullanılmasını bekliyor; bu sistem ne zaman uzakta \
+                     olduğunuzu anlayamıyor, bu yüzden hemen test etmek için `aituner-brainctl \
+                     test-now` çalıştırın ya da `idle-only` modunu seçin",
                     "the trial needs the cores it tunes to be used; this system cannot tell when \
                      you are away, so run `aituner-brainctl test-now` to test it at once, or \
-                     choose `idle-only` mode"
-                }
-                (true, false, true) => {
+                     choose `idle-only` mode",
+                ),
+                (true, false, true) => (
+                    "deneme, ayarladığı çekirdeklerin kullanılmasını bekliyor; bilgisayara döndüğünüzü \
+                     görüp siz yeniden ayrıldığınızda beyin onları kendisi test eder; hemen test \
+                     etmek için `aituner-brainctl test-now` çalıştırın ya da `idle-only` modunu seçin",
                     "the trial needs the cores it tunes to be used; the brain tests them by \
                      itself once it has seen you back at the computer and you leave it again; run \
-                     `aituner-brainctl test-now` to test it at once, or choose `idle-only` mode"
-                }
-                (true, false, false) => {
+                     `aituner-brainctl test-now` to test it at once, or choose `idle-only` mode",
+                ),
+                (true, false, false) => (
+                    "deneme, ayarı donanımdayken bilgisayarın kullanılmasını bekliyor; siz uzaktayken beyin \
+                     bu denemeyi kendisi test etmez; hemen test etmek için `aituner-brainctl \
+                     test-now` çalıştırın ya da `idle-only` modunu seçin",
                     "the trial waits for the computer to be used while its setting is on; the brain \
                      does not test this trial by itself while you are away; run `aituner-brainctl \
-                     test-now` to test it at once, or choose `idle-only` mode"
-                }
+                     test-now` to test it at once, or choose `idle-only` mode",
+                ),
             };
-            lines.push(line.into());
+            lines.push(said(line).into());
         }
     }
     if let Some(wait) = &status.limit_trial_wait {
@@ -314,14 +364,18 @@ fn render_status(status: &BrainStatus) -> String {
         lines.extend(told.as_deref().map(printable));
     }
     if status.awake_lock_missing {
-        lines.push(
-            "the computer was not kept awake for the test; it may sleep during the loads".into(),
+        let both = (
+            "test için bilgisayarın uyanık kalması sağlanamadı; yükler sırasında uykuya geçebilir",
+            "the computer was not kept awake for the test; it may sleep during the loads",
         );
+        lines.push(said(both).into());
     }
     if status.limit_trials_stopped {
-        lines.push(
-            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them".into(),
+        let both = (
+            "yinelenen hatalardan, işlemcinin fabrika voltaj ayarlarındaki bir hatadan (bilgisayar çöktü, makine kontrolü hatası verdi, aşırı ısındı ya da yanlış hesapladı) sonra ya da hız ölçülemediği için sınır denemeleri durduruldu; yeniden izin vermek için `start` ile tekrar başlatın",
+            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them",
         );
+        lines.push(said(both).into());
     }
     if let Some(goal) = status.goal {
         lines.push(format!("goal: {}", argument(wire_name(&goal))));
@@ -677,6 +731,7 @@ mod tests {
             history_trouble: None,
             trial_trouble: None,
             stopped_crash: None,
+            language: Default::default(),
             model_explain: None,
         }
     }
@@ -726,6 +781,7 @@ mod tests {
             history_trouble: None,
             trial_trouble: None,
             stopped_crash: None,
+            language: Default::default(),
             model_explain: None,
         });
         for line in [
@@ -740,6 +796,77 @@ mod tests {
             "consult pace: rare",
         ] {
             assert!(full.lines().any(|l| l == line), "{line}: {full}");
+        }
+    }
+
+    /// Every sentence that the program itself says follows the language of the
+    /// brain; the names of the stages, the reasons and the commands do not.
+    #[test]
+    fn the_status_speaks_the_language_of_the_brain() {
+        let reasons = [
+            (WaitReason::NoApiKey, "anahtar"),
+            (WaitReason::KeyringUnavailable, "anahtarlık"),
+            (WaitReason::NoModel, "model seçilmemiş"),
+            (WaitReason::NoConnection, "ulaşılamıyor"),
+            (WaitReason::ProviderRefused, "reddetti"),
+            (WaitReason::BudgetExhausted, "bütçe"),
+            (WaitReason::CallLimit, "günlük"),
+            (WaitReason::NotIdle, "başında değilken"),
+            (WaitReason::IdleUnsupported, "anlayamıyor"),
+            (WaitReason::HwdUnavailable, "yanıt vermiyor"),
+            (WaitReason::HwdMonitorOnly, "yalnızca izliyor"),
+            (WaitReason::HwdGuardTripped, "fabrika değerlerinde"),
+            (WaitReason::CandidateActive, "başkasının"),
+            (WaitReason::LkgSettling, "boost adımı"),
+            (WaitReason::InvalidAnswer, "kullanılamaz yanıt"),
+            (WaitReason::ModelNotQualified, "sınavı geçemedi"),
+            (WaitReason::BenchFailed, "çalıştırılamadı"),
+            (WaitReason::NotEnoughUse, "kullanılması gerekiyor"),
+            (WaitReason::TrialNeedsUse, "deneme"),
+            (WaitReason::KnobNotOffered, "sunmuyor"),
+        ];
+        for (why, word) in reasons {
+            // The states of the test while idle each have a sentence.
+            for state in 0..4 {
+                let of = |language| BrainStatus {
+                    language,
+                    waiting: Some(why),
+                    idle_test_possible: state > 0,
+                    idle_test_for_trial: state == 1,
+                    idle_test_after_return: state == 2,
+                    ..status()
+                };
+                let en = render_status(&of(Language::En));
+                let tr = render_status(&of(Language::Tr));
+                let case = format!("{why:?} {state}\n{en}\n{tr}");
+                assert!(tr.contains(word), "{case}");
+                assert!(!en.contains(word), "{case}");
+                let named = format!("waiting for: {}", wire_name(&why));
+                assert!(tr.lines().any(|l| l == named), "{case}");
+                // The commands and settings that it names are the same.
+                let named = |text: &str| {
+                    let named = text.split('`').skip(1).step_by(2);
+                    let mut named: Vec<_> = named.map(str::to_owned).collect();
+                    named.sort();
+                    named
+                };
+                assert_eq!(named(&tr), named(&en), "{case}");
+            }
+        }
+        let told = |language| {
+            render_status(&BrainStatus {
+                language,
+                waiting: Some(WaitReason::KnobNotOffered),
+                missing_knobs: vec![aituner_schema::KnobId::try_from("cpu.co.core0").unwrap()],
+                awake_lock_missing: true,
+                limit_trials_stopped: true,
+                ..status()
+            })
+        };
+        let tr = told(Language::Tr);
+        for word in ["eksik ayarlar: cpu.co.core0", "uykuya", "sınır denemeleri"] {
+            assert!(tr.contains(word), "{word}: {tr}");
+            assert!(!told(Language::En).contains(word), "{word}");
         }
     }
 

@@ -1602,10 +1602,10 @@ pub(crate) fn lacking_whole_of(trial: &PendingTrial) -> bool {
     )
 }
 
-/// The history database.
 /// How long to wait for another program that writes to the file.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The history database.
 #[derive(Debug)]
 pub struct HistoryStore {
     conn: Connection,

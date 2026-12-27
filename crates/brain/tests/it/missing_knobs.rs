@@ -53,6 +53,7 @@ fn empty_status() -> BrainStatus {
         history_trouble: None,
         trial_trouble: None,
         stopped_crash: None,
+        language: Default::default(),
         model_explain: None,
     }
 }

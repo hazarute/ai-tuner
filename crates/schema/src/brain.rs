@@ -95,6 +95,15 @@ pub enum BrainError {
     NothingToTest,
 }
 
+/// The language of what the user reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    Tr,
+}
+
 /// Snapshot of what the brain is doing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrainStatus {
@@ -107,6 +116,10 @@ pub struct BrainStatus {
     pub cost_unknown_calls: u32,
     pub calls_today: u32,
     pub waiting: Option<WaitReason>,
+    /// What the brain is set to write its texts for the user in. English for a
+    /// brain that does not say so.
+    #[serde(default)]
+    pub language: Language,
     /// How the wait for the next consultation grows while consultations lead
     /// to nothing.
     #[serde(default)]
@@ -254,6 +267,7 @@ mod tests {
             history_trouble: None,
             trial_trouble: None,
             stopped_crash: None,
+            language: Default::default(),
             model_explain: None,
         }
     }
@@ -534,6 +548,19 @@ mod tests {
         assert!(obj.remove("limit_trials_stopped").is_some());
         let older: BrainStatus = serde_json::from_value(value).unwrap();
         assert!(!older.limit_trials_stopped);
+    }
+
+    #[test]
+    fn a_status_that_names_no_language_is_english() {
+        let mut value = serde_json::to_value(BrainStatus {
+            language: Language::Tr,
+            ..status()
+        })
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert_eq!(obj.remove("language"), Some("tr".into()));
+        let older: BrainStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(older.language, Language::En);
     }
 
     #[test]
