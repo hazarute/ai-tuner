@@ -109,6 +109,7 @@ pub(crate) fn empty_status() -> BrainStatus {
         loads_held: None,
         history_trouble: None,
         trial_trouble: None,
+        stopped_crash: None,
         model_explain: None,
     }
 }

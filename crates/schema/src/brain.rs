@@ -164,6 +164,10 @@ pub struct BrainStatus {
     /// user's language. A limit trial that waits has `limit_trial_wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_trouble: Option<String>,
+    /// That the computer crashed while tuning was stopped and what became of
+    /// the kept values, in the user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_crash: Option<String>,
     /// What the model said about its last decision, where `last_explain` says
     /// why limit trials are stopped instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +253,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            stopped_crash: None,
             model_explain: None,
         }
     }

@@ -305,6 +305,7 @@ fn render_status(status: &BrainStatus) -> String {
         lines.push(printable(wait));
     }
     let told = [
+        &status.stopped_crash,
         &status.trial_trouble,
         &status.loads_held,
         &status.history_trouble,
@@ -675,6 +676,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            stopped_crash: None,
             model_explain: None,
         }
     }
@@ -723,6 +725,7 @@ mod tests {
             loads_held: None,
             history_trouble: None,
             trial_trouble: None,
+            stopped_crash: None,
             model_explain: None,
         });
         for line in [

@@ -18,6 +18,7 @@ mod schedule;
 mod slot;
 mod slot_ends;
 mod speed;
+mod stopped;
 mod trial;
 mod trial_use;
 mod untried;
@@ -232,6 +233,8 @@ pub struct Executor {
     /// What is kept was seen since the brain started, and since a value of a
     /// core was kept.
     seen_noted: bool,
+    /// What the daemon had logged was taken up since the brain started.
+    log_heard: bool,
     /// The step backs that wait for knobs not offered when the list was last
     /// read, and how long to wait before the list is read for them again.
     absent_step_backs: Option<(Vec<OwedStepBack>, Duration)>,
@@ -338,6 +341,7 @@ impl Executor {
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
             seen_noted: false,
+            log_heard: false,
             absent_step_backs: None,
             slot_missing: Vec::new(),
             trial_missing: Vec::new(),
@@ -398,22 +402,6 @@ impl Executor {
                 return ExecOutcome::MachineCrashed;
             }
             self.save();
-        }
-    }
-
-    async fn stay_stopped(&mut self) {
-        if !self.return_to_slot()
-            && let Some(session) = &mut self.session
-        {
-            session.take_trial();
-        }
-        self.missing_knobs.clear();
-        let settled = self.revert_trial_candidate().await;
-        self.publish(Stage::Stopped, None);
-        if settled {
-            self.inbox.wait().await;
-        } else {
-            self.sleep(self.cfg.hwd_retry).await;
         }
     }
 
@@ -754,6 +742,7 @@ impl Executor {
             loads_held: self.held_note(),
             history_trouble: self.history_note(),
             trial_trouble: self.trial_trouble_note(),
+            stopped_crash: self.stopped_crash_note(),
             model_explain: self.model_explain.clone(),
         };
         self.status.send_if_modified(|current| {

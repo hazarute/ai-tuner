@@ -173,6 +173,9 @@ impl Executor {
         // been heard in the step before.
         let killed = self.daemon_was_killed(&status) || !self.no_crash.is_empty();
         self.no_crash.clear();
+        if rebooted {
+            self.note_stopped_crash();
+        }
         let deadly = self.take_deadly_load(rebooted, killed);
         self.carry_progress_over(&status, lost_log);
         let ended = match &deadly {
@@ -239,6 +242,8 @@ impl Executor {
         if let Err(blocked) = self.cleanup_candidate().await {
             return Reconciled::Blocked(blocked);
         }
+        // Saved with what it asks for: a crash is not heard of twice.
+        self.log_heard = true;
         if cleanup {
             status = match self.hwd.status().await {
                 Ok(status) => status,

@@ -148,6 +148,7 @@ async fn run(args: Args) -> Result<(), String> {
         loads_held: None,
         history_trouble: None,
         trial_trouble: None,
+        stopped_crash: None,
         model_explain: None,
     });
     // Carries on with the saved session, unless the user had stopped.

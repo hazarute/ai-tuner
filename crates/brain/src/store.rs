@@ -161,6 +161,10 @@ pub struct Session {
     pub goal: Goal,
     pub test_mode: TestMode,
     pub user_stopped: bool,
+    /// The computer crashed and the brain heard of it while tuning was
+    /// stopped; whether a kept value had to go back for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_crash: Option<bool>,
     #[serde(default)]
     pub goal_pending: bool,
     /// Reset identity observed when the pending Start was requested.
@@ -387,6 +391,7 @@ impl Session {
             goal,
             test_mode,
             user_stopped: false,
+            stopped_crash: None,
             goal_pending: false,
             goal_pending_reset: None,
             outdated_plan_of: None,
@@ -2356,6 +2361,7 @@ mod tests {
             goal: Goal::CoolQuiet,
             test_mode: TestMode::IdleOnly,
             user_stopped: false,
+            stopped_crash: Some(true),
             goal_pending: false,
             goal_pending_reset: None,
             outdated_plan_of: Some(Goal::CoolQuiet),
@@ -4006,6 +4012,7 @@ mod tests {
             "untried",
             "unclean_start_id",
             "outdated_plan_of",
+            "stopped_crash",
             "running_in",
             "heard_in",
             "tried_co",
@@ -4033,6 +4040,7 @@ mod tests {
         assert_eq!(old.untried, Untried::default());
         assert_eq!(old.unclean_start_id, None);
         assert_eq!(old.outdated_plan_of, None);
+        assert_eq!(old.stopped_crash, None);
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);
         assert!(old.tried_co.is_empty());
