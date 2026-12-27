@@ -67,9 +67,10 @@ fn instructions(
         }
         None => "",
     };
-    let language = match lang {
-        Lang::Tr => "Turkish",
-        Lang::En => "English",
+    // With the language, the name the user knows the third goal by.
+    let (language, goal_shown_as) = match lang {
+        Lang::Tr => ("Turkish", "En yüksek performans"),
+        Lang::En => ("English", "Highest performance"),
     };
     let (consult_min, consult_max) = CONSULT_MINUTES;
     let (interval_min, interval_max) = SAMPLING_INTERVAL_S;
@@ -168,7 +169,7 @@ These are emergencies; take them seriously and tell the user in `explain`.
 The result must be fully stable. Once you find a limit, step back from it by the margin, let that value pass its test, and then finish the knob with `mark_done`, giving `final` equal to its `lkg`.
 
 # Language
-Write `explain`, `rationale`, `strategy` and `success` in {language}; the user reads them."#
+Write `explain`, `rationale`, `strategy` and `success` in {language}; the user reads them. Where you name the goal `highest_performance` to them, call it "{goal_shown_as}"."#
     )
 }
 
@@ -411,6 +412,24 @@ mod tests {
         assert!(tr.contains("Turkish"));
         assert!(!en.contains("Turkish"));
         assert!(en.contains("in English"));
+    }
+
+    #[test]
+    fn system_prompt_names_the_third_goal_as_the_user_knows_it() {
+        let names = [
+            (Lang::Tr, "En yüksek performans"),
+            (Lang::En, "Highest performance"),
+        ];
+        for (lang, name) in names {
+            let prompt = system_prompt(lang);
+            let sentence = format!(
+                "Where you name the goal `highest_performance` to them, call it \"{name}\"."
+            );
+            assert!(prompt.contains(&sentence), "{lang:?}: {prompt}");
+            for (other, its) in names {
+                assert_eq!(prompt.contains(its), other == lang, "{lang:?}: {its}");
+            }
+        }
     }
 
     #[test]
