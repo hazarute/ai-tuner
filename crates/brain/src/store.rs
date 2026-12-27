@@ -206,6 +206,11 @@ pub struct Session {
     /// brain that starts anew.
     #[serde(default)]
     pub slot_held: bool,
+    /// A trial that fitted no pause of the user let the due re-test go first:
+    /// the re-test keeps that turn until it is made, whatever the model puts
+    /// in the place of the trial.
+    #[serde(default)]
+    pub retest_first: bool,
     /// The run under load that is being made, stored before it begins and
     /// taken away when it is over: found by a brain that starts, the program
     /// ended in it.
@@ -405,6 +410,7 @@ impl Session {
             unsaved_calls: Vec::new(),
             tried_co: Vec::new(),
             slot_held: false,
+            retest_first: false,
             loading: None,
             load_deaths: Vec::new(),
             told_reports: Vec::new(),
@@ -489,6 +495,7 @@ impl Session {
     pub(crate) fn finish_recheck(&mut self) {
         self.co_recheck_runs = FinishedRuns::default();
         self.co_recheck_hold = RetestHold::default();
+        self.retest_first = false;
         if self.co_recheck_absent.is_empty() {
             self.co_recheck = false;
         } else {
@@ -555,6 +562,7 @@ impl Session {
     /// trials stays in the history.
     pub fn drop_plan(&mut self) {
         self.outdated_plan_of = None;
+        self.retest_first = false;
         self.plan = None;
         self.phase_index = 0;
         self.done_knobs.clear();
@@ -2392,6 +2400,7 @@ mod tests {
                 failed: true,
             }],
             slot_held: true,
+            retest_first: true,
             loading: Some(LoadMark {
                 retest: true,
                 baseline: false,
@@ -4024,6 +4033,7 @@ mod tests {
             "tried_co",
             "unsaved_calls",
             "slot_held",
+            "retest_first",
             "loading",
             "load_deaths",
             "told_reports",
@@ -4052,6 +4062,7 @@ mod tests {
         assert!(old.tried_co.is_empty());
         assert!(old.unsaved_calls.is_empty());
         assert!(!old.slot_held);
+        assert!(!old.retest_first);
         assert_eq!(old.loading, None);
         assert!(old.load_deaths.is_empty() && old.told_reports.is_empty());
         assert_eq!(old.baseline_deaths, 0);

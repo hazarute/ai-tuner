@@ -487,6 +487,10 @@ pub struct ConsultContext {
     /// with every consultation as long as they do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_trial_returns: Option<IdleTrialReturns>,
+    /// The values of such a trial that waits for a due re-test of the kept
+    /// values. Empty (and not sent) when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trial_after_retest: Vec<KnobChange>,
     /// What is refused whatever its value. Not sent where nothing is.
     #[serde(flatten)]
     pub stopped: Stopped,

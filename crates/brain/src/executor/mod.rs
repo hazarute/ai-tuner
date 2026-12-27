@@ -449,6 +449,8 @@ impl Executor {
         }
         self.note_parked_trial(read.as_deref());
         self.settle_set_aside(read.as_deref());
+        // Before the model is asked: its answer may change the trial.
+        self.note_retest_turn();
         let asks = self.trial_asks();
         let Some(session) = &self.session else {
             return Ok(());
@@ -645,7 +647,33 @@ impl Executor {
     /// Whether other work goes before the pending trial: it cannot go on yet,
     /// or it fits no pause of the user and the kept values are to be tested.
     pub(super) fn trial_stands_aside(&self) -> bool {
-        self.trial_is_parked() || self.stuck_trial().is_some() && self.retest_goes_first()
+        self.trial_is_parked() || self.lets_retest_first() && self.retest_goes_first()
+    }
+
+    /// Whether the pending trial is one that lets the due re-test of the kept
+    /// values go first: it fits no pause of the user, or it is there in place
+    /// of one that did not, by another value or another plan. Otherwise a model
+    /// that changes something at each question would put the re-test off for
+    /// ever.
+    pub(super) fn lets_retest_first(&self) -> bool {
+        let kept_turn = self.session.as_ref().is_some_and(|s| {
+            let trial = s.trial.as_ref();
+            s.retest_first
+                && trial.is_some_and(|t| !t.limit_trial && self.keeps_progress(t))
+                && self.gate.is_some()
+                && !self.test_now
+        });
+        kept_turn || self.stuck_trial().is_some()
+    }
+
+    /// The re-test keeps the turn that a trial gave it until it is made.
+    fn note_retest_turn(&mut self) {
+        if self.stuck_trial().is_some()
+            && self.retest_goes_first()
+            && let Some(session) = &mut self.session
+        {
+            session.retest_first = true;
+        }
     }
 
     /// The pending trial, other than a limit trial, that fits no pause of the

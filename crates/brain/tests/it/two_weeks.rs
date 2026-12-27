@@ -690,14 +690,32 @@ enum Answer {
     OutOfRange,
     /// Finishes the knob at a value that was never kept.
     FinishesUnkept,
+    /// Another value of the trial's knob each time.
+    OtherValue,
+    /// Another plan each time.
+    OtherPlan,
 }
 
 impl Answer {
-    fn text(self) -> String {
+    fn text(self, count: usize) -> String {
         let core = co(1);
         match self {
             Self::OutOfRange => decision_json(&[(&core, -300)], &[], "too far"),
             Self::FinishesUnkept => decision_json(&[], &[(&core, -7)], "done"),
+            Self::OtherValue => {
+                let value = [-3, -4, -5][count % 3];
+                decision_json(&[(&core, value)], &[], "try")
+            }
+            Self::OtherPlan => {
+                let minutes = 5 + count % 2;
+                let long =
+                    format!(r#"{{"kind":"cpu_single_core_heavy","core":1,"minutes":{minutes}}}"#);
+                let mode = TestMode::IdleOnly;
+                let plan = plan_with(Goal::PushLimits, mode, &[&core], &long);
+                let plan = serde_json::to_string(&plan).unwrap();
+                let with = format!(r#""plan_revision":{plan},"explain""#);
+                decision_json(&[], &[], "revise").replacen(r#""explain""#, &with, 1)
+            }
         }
     }
 }
@@ -711,10 +729,12 @@ async fn six_days_of(
     waits: bool,
     edit: impl FnOnce(&mut aituner_brain::Session),
 ) -> Weeks {
+    let count = std::sync::atomic::AtomicUsize::new(0);
     let env = RealEnv::new(EN, move |req| match req.purpose {
         Purpose::Decision => {
+            let count = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let next = format!(r#""next_consult_minutes":{minutes}"#);
-            let text = answer.text();
+            let text = answer.text(count + 1);
             Ok(text.replace(r#""next_consult_minutes":5"#, &next))
         }
         _ => crate::executor::good_model(req),
@@ -771,6 +791,50 @@ async fn refusals_beside_a_core_trial_that_never_fits_bring_no_more_questions() 
             assert_eq!(repeats(1), 2, "{case}");
             assert!(asked[1].len() <= asked[0].len() + 1, "{case}");
         }
+    }
+}
+
+/// The question that is due comes at the very moment the trial counts as one
+/// that fits no pause, and its answer changes the trial or the plan.
+async fn the_due_retest_is_made(answer: Answer, pace: &str) {
+    for (minutes, phase) in [(30, 0), (120, 1)] {
+        let weeks = six_days_of(answer, (pace, minutes), true, |s| {
+            s.co_recheck = true;
+            s.phase_index = phase;
+        })
+        .await;
+        let session = weeks.scene.env.session();
+        let case = format!(
+            "{answer:?}, {pace} {minutes}, phase {phase}: {:?} {:?}",
+            weeks.asked, weeks.loads
+        );
+        assert!(!session.co_recheck, "{case}");
+        assert!(session.trial.is_some(), "{case}");
+        // The model knows of the trial with every question, and
+        // hears of returns only where the trial itself was cut.
+        let asked = weeks.scene.env.consults();
+        let after = asked.iter().filter(|c| !c.trial_after_retest.is_empty());
+        assert!(after.count() > 0, "{case}");
+        for c in &asked {
+            let returns = c.idle_trial_returns.is_some();
+            assert_eq!(returns, c.trial_after_retest.is_empty(), "{case}");
+        }
+        // The trial has its turn again after it.
+        assert!(weeks.loads["p1"].1 > 6, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_retest_is_made_though_the_model_gives_another_value_each_time() {
+    for pace in ["frequent", "gradual", "rare"] {
+        the_due_retest_is_made(Answer::OtherValue, pace).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_retest_is_made_though_the_model_gives_another_plan_each_time() {
+    for pace in ["frequent", "gradual", "rare"] {
+        the_due_retest_is_made(Answer::OtherPlan, pace).await;
     }
 }
 

@@ -215,6 +215,13 @@ impl Executor {
                     values: trial.changes.clone(),
                     returns: returns_of(&trial.returns),
                 }),
+            trial_after_retest: session
+                .trial
+                .as_ref()
+                .filter(|_| self.stuck_trial().is_none() && self.lets_retest_first())
+                .filter(|_| self.retest_goes_first())
+                .map(|trial| trial.changes.clone())
+                .unwrap_or_default(),
             stopped: self.what_is_stopped(session),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,

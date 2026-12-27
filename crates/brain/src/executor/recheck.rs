@@ -98,7 +98,7 @@ impl Executor {
     /// nothing but a trial that fits no pause of the user.
     pub(super) fn recheck_due(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            let pending = self.stuck_trial().is_some();
+            let pending = self.lets_retest_first();
             let waiting = s.load_trial.as_ref();
             let waiting = waiting.is_some_and(|t| self.fits_no_pause(t)) && phase_waits_in_slot(s);
             s.co_recheck

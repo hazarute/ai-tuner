@@ -590,6 +590,7 @@ fn consult_context(
         waiting_trial_not_run: None,
         waiting_trial_returns: None,
         idle_trial_returns: None,
+        trial_after_retest: Vec::new(),
         stopped: Default::default(),
         minutes_since_last_consult: 30,
         real_hardware: false,
