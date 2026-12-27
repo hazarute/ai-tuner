@@ -543,8 +543,17 @@ impl Executor {
                 let held = self.missing_holds_phase(&missing, &offered);
                 self.missing_knobs = missing;
                 if held && !urgent {
+                    // No question is asked meanwhile, which stops no work
+                    // that needs none.
                     let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
-                    self.hold_for_model(blocked).await;
+                    let goes_on = self.model_still_blocked().is_some()
+                        || self.goes_on_unasked(blocked, asks, candidate_active);
+                    if goes_on && self.recheck_wanted(candidate_active, true) {
+                        return self.recheck_or_monitor(candidate_active).await;
+                    }
+                    if !(goes_on && asks) {
+                        self.hold_for_model(blocked).await;
+                    }
                     return Ok(());
                 }
             } else {
@@ -579,20 +588,16 @@ impl Executor {
                     if self.test_now_goes_on() {
                         return self.restart_deferred().await;
                     }
-                    if asks && !self.trial_is_parked() {
-                        // The trial needs no model and goes on until the next
-                        // try, as after a call that failed.
-                        self.model_wait = Some((blocked, self.clock.now_unix_ms()));
-                        return Ok(());
+                    if planless || !self.goes_on_unasked(blocked, asks, candidate_active) {
+                        self.hold_for_model(blocked).await;
                     }
-                    self.hold_for_model(blocked).await;
                     return Ok(());
                 }
             };
             if planless {
                 return self.make_plan(provider).await;
             }
-            self.consult(provider).await;
+            self.consult(provider, asks, candidate_active).await;
         } else if monitoring || self.recheck_wanted(candidate_active, false) {
             return self.recheck_or_monitor(candidate_active).await;
         } else if self.look_due() {
@@ -602,6 +607,20 @@ impl Executor {
             return self.wait_until_consult().await;
         }
         Ok(())
+    }
+
+    /// Whether work that needs no model goes on though a question is due that
+    /// cannot be asked, because of `blocked`: the trial that was to be asked
+    /// beside (`asks`), or the due test of the kept values. The question then
+    /// waits for the end of the block without holding that work up: the next
+    /// step sees to it.
+    fn goes_on_unasked(&mut self, blocked: Blocked, asks: bool, candidate_active: bool) -> bool {
+        let trial = asks && !self.trial_is_parked();
+        let retest = self.real_hardware && self.recheck_wanted(candidate_active, true);
+        if trial || retest {
+            self.model_wait = Some((blocked, self.clock.now_unix_ms()));
+        }
+        trial || retest
     }
 
     /// Refreshes `self.missing_knobs` from the latest `offered` knobs on real
@@ -650,16 +669,16 @@ impl Executor {
         self.trial_is_parked() || self.lets_retest_first() && self.retest_goes_first()
     }
 
-    /// Whether the pending trial is one that lets the due re-test of the kept
-    /// values go first: it fits no pause of the user, or it is there in place
-    /// of one that did not, by another value or another plan. Otherwise a model
-    /// that changes something at each question would put the re-test off for
-    /// ever.
+    /// Whether the due re-test of the kept values goes before the pending
+    /// trial: that fits no pause of the user, or the re-test was given its turn
+    /// by one that did not. It keeps the turn whatever became of that trial:
+    /// a model that changes something at each question would put the re-test
+    /// off for ever otherwise.
     pub(super) fn lets_retest_first(&self) -> bool {
         let kept_turn = self.session.as_ref().is_some_and(|s| {
             let trial = s.trial.as_ref();
             s.retest_first
-                && trial.is_some_and(|t| !t.limit_trial && self.keeps_progress(t))
+                && trial.is_none_or(|t| !t.limit_trial && self.keeps_progress(t))
                 && self.gate.is_some()
                 && !self.test_now
         });

@@ -67,6 +67,8 @@ pub(crate) struct Scene {
     pub(crate) source: Option<Arc<dyn aituner_brain::ActivitySource>>,
     /// What answers that request, where not `awake`.
     pub(crate) lock: Option<Arc<dyn aituner_brain::AwakeLock>>,
+    /// What hands out the model, where not the provider of `env`.
+    pub(crate) models: Option<aituner_brain::ProviderSource>,
     /// Whether the brain can tell when the user is away.
     pub(crate) gate: bool,
     pub(crate) mode: TestMode,
@@ -133,6 +135,7 @@ impl Scene {
             awake: Arc::default(),
             source: None,
             lock: None,
+            models: None,
             gate: true,
             mode,
             cpu_use: None,
@@ -172,13 +175,14 @@ impl Scene {
         let mut cfg = cfg_for(self.env.lang);
         cfg.co_recheck = self.retest.unwrap_or(cfg.co_recheck);
         cfg.monitor_interval = self.looks.unwrap_or(cfg.monitor_interval);
+        let model = provider_source(self.env.provider.clone());
         let clock: Arc<dyn Clock> = match &self.time {
             Some(clock) => clock.clone(),
             None => self.env.clock.clone(),
         };
         Executor::new(ExecutorParts {
             hwd: self.client.clone(),
-            providers: provider_source(self.env.provider.clone()),
+            providers: self.models.clone().unwrap_or(model),
             bench: Box::new(self.bench.clone()),
             store: self.env.store(),
             clock,

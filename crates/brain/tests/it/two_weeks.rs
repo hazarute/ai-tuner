@@ -20,7 +20,7 @@ use crate::support::*;
 use crate::usage::{FakeUse, Reading};
 
 pub(crate) const MINUTE: u64 = 60_000;
-const DAY: u64 = 24 * 60 * MINUTE;
+pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
 /// The computer sleeps for the rest of the day.
 const HOURS_AWAKE: u64 = 15;
 
@@ -396,7 +396,7 @@ type Note = fn(&aituner_schema::BrainStatus) -> Option<String>;
 /// Lets the brain work for `days` of a user with `pauses`. Returns the loads
 /// that were finished and that were cut, by phase, and the note of the status
 /// that `names` picks, once it is there.
-async fn live(
+pub(crate) async fn live(
     scene: &mut Scene,
     pauses: Vec<(u64, u64)>,
     days: u32,
@@ -526,7 +526,7 @@ async fn a_core_trial_goes_before_a_limit_trial_that_fits_no_pause() {
 
 /// A trial of core 1 with a pattern of one minute and one of five, beside core
 /// 0, which is kept.
-fn core_trial_that_never_fits(session: &mut aituner_brain::Session) {
+pub(crate) fn core_trial_that_never_fits(session: &mut aituner_brain::Session) {
     let patterns = [
         r#"{"kind":"cpu_single_core_light","core":1,"minutes":1}"#,
         r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":5}"#,

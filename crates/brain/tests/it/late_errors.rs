@@ -346,7 +346,7 @@ async fn an_error_of_a_trial_that_a_new_goal_drops_is_its_own() {
 
 /// Starts the brain and has the user choose `goal` before it has looked at
 /// anything.
-async fn started_by_the_user(scene: &Scene, goal: Goal) {
+pub(crate) async fn started_by_the_user(scene: &Scene, goal: Goal) {
     let h = scene.spawn();
     let test_mode = scene.env.session().test_mode;
     h.send(Command::Start { goal, test_mode }).await;

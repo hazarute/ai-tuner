@@ -207,8 +207,8 @@ pub struct Session {
     #[serde(default)]
     pub slot_held: bool,
     /// A trial that fitted no pause of the user let the due re-test go first:
-    /// the re-test keeps that turn until it is made, whatever the model puts
-    /// in the place of the trial.
+    /// the re-test keeps that turn until it is made, whatever became of the
+    /// trial.
     #[serde(default)]
     pub retest_first: bool,
     /// The run under load that is being made, stored before it begins and

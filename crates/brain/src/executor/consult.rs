@@ -39,7 +39,14 @@ const MAX_REJECTED_ONLY: u32 = 3;
 const MAX_REVISION_ONLY: u32 = 3;
 
 impl Executor {
-    pub(super) async fn consult(&mut self, provider: Arc<dyn Provider>) {
+    /// Asks the model. Where that cannot be done, what needs no model goes on
+    /// (see [`Executor::goes_on_unasked`]).
+    pub(super) async fn consult(
+        &mut self,
+        provider: Arc<dyn Provider>,
+        asks: bool,
+        candidate_active: bool,
+    ) {
         let knobs = match self.hwd.knobs().await {
             Ok(knobs) => knobs,
             Err(e) => {
@@ -67,7 +74,10 @@ impl Executor {
             Ok(failures) => failures,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.hold_back(self.bench_blocked()).await;
+                let blocked = self.bench_blocked();
+                if !self.goes_on_unasked(blocked, asks, candidate_active) {
+                    self.hold_back(blocked).await;
+                }
                 return;
             }
         };
@@ -75,7 +85,10 @@ impl Executor {
             Ok(trials) => trials,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.hold_back(self.bench_blocked()).await;
+                let blocked = self.bench_blocked();
+                if !self.goes_on_unasked(blocked, asks, candidate_active) {
+                    self.hold_back(blocked).await;
+                }
                 return;
             }
         };
@@ -118,7 +131,9 @@ impl Executor {
             }
         };
         self.model_wait = Some((blocked, self.clock.now_unix_ms()));
-        self.hold_for_model(blocked).await;
+        if !self.goes_on_unasked(blocked, asks, candidate_active) {
+            self.hold_for_model(blocked).await;
+        }
     }
 
     /// What the model is told. `None` without a plan.

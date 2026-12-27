@@ -21,6 +21,7 @@ mod limit_not_run;
 mod limit_slot;
 mod limit_slot_ends;
 mod missing_knobs;
+mod model_shut;
 mod monitor;
 mod not_tried;
 mod nothing_tried;
