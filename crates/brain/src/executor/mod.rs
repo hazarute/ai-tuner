@@ -548,12 +548,15 @@ impl Executor {
                     let blocked = Blocked::after(WaitReason::KnobNotOffered, self.cfg.hwd_retry);
                     let goes_on = self.model_still_blocked().is_some()
                         || self.goes_on_unasked(blocked, asks, candidate_active);
+                    // The next step, in which the trial no longer asks, tells
+                    // whether it or the re-test goes on.
+                    if goes_on && asks {
+                        return Ok(());
+                    }
                     if goes_on && self.recheck_wanted(candidate_active, true) {
                         return self.recheck_or_monitor(candidate_active).await;
                     }
-                    if !(goes_on && asks) {
-                        self.hold_for_model(blocked).await;
-                    }
+                    self.hold_for_model(blocked).await;
                     return Ok(());
                 }
             } else {

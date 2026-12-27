@@ -311,3 +311,23 @@ async fn work_goes_on_while_a_knob_of_the_phase_is_missing() {
     }
     assert!(stalled.is_empty(), "{stalled:#?}");
 }
+
+/// The missing knob is the core that is due to be tested again: there is
+/// nothing to test, and the trial goes on instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_goes_on_while_the_core_of_the_due_retest_is_missing() {
+    for trial in [Trial::Stuck, Trial::Changed] {
+        let env = RealEnv::new(EN, crate::executor::good_model);
+        let scene = due(env, trial, |s| {
+            let mut plan = s.plan.take().unwrap();
+            plan.phases[0].knobs.push(id(&co(0)));
+            s.plan = Some(plan);
+            s.co_recheck_kept = vec![change(&co(0), -10)];
+        })
+        .await;
+        let mut scene = crate::chains::boots_without(scene, true, "boot-1", Some(0)).await;
+        let (loads, _) = live(&mut scene, longer_in_the_end(), 1, None).await;
+        assert!(scene.passed(&co(1), -5), "{trial:?}: {loads:?}");
+        assert!(scene.env.session().co_recheck, "{trial:?}: {loads:?}");
+    }
+}
