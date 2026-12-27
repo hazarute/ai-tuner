@@ -118,7 +118,7 @@ fn check_fractional_bios_limits() {
             };
             assert!(writes.iter().all(|&v| v <= ceiling), "{name}: {writes:?}");
         }
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         for (name, _, _, base, _) in inputs {
             assert!(matches!(
                 h.apply_candidate(&[ch(name, base + 1)], now),
@@ -373,7 +373,7 @@ fn ryzen_factory_is_read_before_any_write() {
 fn ryzen_without_consent_writes_nothing() {
     let mut r = Rig::new(1000.0, 95.0, Some(Verified::all()), false, 0, false);
     assert!(write_calls(&r.handle).is_empty());
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(r.apply(CO, -5), Err(ApiError::ConsentRequired));
     assert!(write_calls(&r.handle).is_empty());
 }
@@ -381,7 +381,11 @@ fn ryzen_without_consent_writes_nothing() {
 #[test]
 fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
     let mut r = Rig::standard();
-    for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
+    for goal in [
+        Goal::CoolQuiet,
+        Goal::CoolPerformance,
+        Goal::HighestPerformance,
+    ] {
         r.goal(goal);
         r.apply(PPT, 90).unwrap();
         assert_eq!(r.ppt(), as_the_smu_shows(90));
@@ -398,7 +402,7 @@ fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
     r.h.factory_reset().unwrap();
     assert_eq!(r.ppt(), as_the_smu_shows(1000));
     let mut r = Rig::new(120.0, 95.0, Some(Verified::all()), true, 0, false);
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(
         r.apply(PPT, 121),
         Err(ApiError::KnobRejected {
@@ -411,7 +415,7 @@ fn ryzen_power_lowers_freely_and_never_exceeds_factory() {
 #[test]
 fn ryzen_temp_limit_only_down() {
     let mut r = Rig::standard();
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     r.apply(TEMP, 90).unwrap();
     assert!(matches!(
         r.apply(TEMP, 96),
@@ -421,7 +425,7 @@ fn ryzen_temp_limit_only_down() {
         })
     ));
     let mut r = Rig::new(1000.0, 90.0, Some(Verified::all()), true, 0, false);
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(
         r.apply(TEMP, 91),
         Err(ApiError::KnobRejected {
@@ -434,7 +438,7 @@ fn ryzen_temp_limit_only_down() {
 #[test]
 fn ryzen_boost_climbs_one_proven_step_at_a_time() {
     let mut r = Rig::standard();
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     r.apply(BOOST, 5425).unwrap();
     assert_eq!(
         r.apply(BOOST, 5450),
@@ -462,7 +466,7 @@ fn ryzen_boost_climbs_one_proven_step_at_a_time() {
         ..Verified::for_family(Family::GraniteRidge)
     };
     let mut r = Rig::new(1000.0, 95.0, Some(closed), true, 0, false);
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(
         r.apply(BOOST, 5425),
         Err(ApiError::KnobRejected {
@@ -488,7 +492,11 @@ fn ryzen_default_table_holds_power_current_and_temperature_at_factory() {
             "{name} is not offered"
         );
     }
-    for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
+    for goal in [
+        Goal::CoolQuiet,
+        Goal::CoolPerformance,
+        Goal::HighestPerformance,
+    ] {
         r.goal(goal);
         for (name, factory) in limits {
             assert_eq!(
@@ -506,7 +514,7 @@ fn ryzen_default_table_holds_power_current_and_temperature_at_factory() {
 }
 
 #[test]
-fn ryzen_default_table_raises_boost_only_under_push_limits_by_one_step() {
+fn ryzen_default_table_raises_boost_only_under_highest_performance_by_one_step() {
     let mut r = Rig::new(1000.0, 95.0, None, true, 0, false);
     for goal in [Goal::CoolQuiet, Goal::CoolPerformance] {
         r.goal(goal);
@@ -519,7 +527,7 @@ fn ryzen_default_table_raises_boost_only_under_push_limits_by_one_step() {
             "{goal:?}"
         );
     }
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(
         r.apply(BOOST, 5450),
         Err(ApiError::KnobRejected {
@@ -646,7 +654,7 @@ fn ryzen_factory_reset_restores_every_knob() {
             .into_iter()
             .map(|k| (k.spec.id, k.factory))
             .collect();
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     let mut changes = vec![
         ch(BOOST, 5425),
         ch(PPT, 90),
@@ -753,7 +761,7 @@ fn ryzen_without_driver_is_monitor_only() {
     assert!(r.h.status().monitor_only);
     assert!(!r.h.status().real_hardware);
     assert!(r.h.knobs().is_empty());
-    r.goal(Goal::PushLimits);
+    r.goal(Goal::HighestPerformance);
     assert_eq!(r.apply(CO, -5), Err(ApiError::MonitorOnly));
     assert!(write_calls(&r.handle).is_empty());
 }
@@ -1149,19 +1157,19 @@ fn ryzen_bios_lowered_boost_limit_holds_under_cool_quiet() {
 }
 
 #[test]
-fn ryzen_bios_lowered_boost_limit_replaces_the_kept_old_factory_under_push_limits() {
-    assert_lowered_bios_limit_holds(Goal::PushLimits, 0);
+fn ryzen_bios_lowered_boost_limit_replaces_the_kept_old_factory_under_highest_performance() {
+    assert_lowered_bios_limit_holds(Goal::HighestPerformance, 0);
 }
 
 #[test]
 fn ryzen_bios_lowered_boost_limit_drops_a_raise_proven_over_the_old_one() {
-    assert_lowered_bios_limit_holds(Goal::PushLimits, 25);
+    assert_lowered_bios_limit_holds(Goal::HighestPerformance, 25);
 }
 
 #[test]
 fn ryzen_restart_in_the_same_boot_keeps_a_raise_proven_over_the_lowered_limit() {
     let dir = tempfile::tempdir().unwrap();
-    keep_under_5750(&dir, Goal::PushLimits, 25);
+    keep_under_5750(&dir, Goal::HighestPerformance, 25);
     let cfg = plain_cfg(&dir, 2);
     let (fake, _) = bios_boost(5550);
     let mut chip = fake.clone();
@@ -1183,7 +1191,7 @@ fn ryzen_restart_in_the_same_boot_keeps_a_raise_proven_over_the_lowered_limit() 
 
 /// Boot 1 has factory 5750; Boot 2 sees BIOS 5550 and proves 5575 on top of it.
 fn prove_5575_under_lowered_5550(dir: &TempDir) {
-    keep_under_5750(dir, Goal::PushLimits, 25);
+    keep_under_5750(dir, Goal::HighestPerformance, 25);
     let cfg = plain_cfg(dir, 2);
     let (fake, _) = bios_boost(5550);
     let mut h = plain_start(&cfg, fake);
@@ -1263,7 +1271,7 @@ fn ryzen_reboot_drops_a_raise_with_damaged_previous_boot_file() {
 #[test]
 fn ryzen_restart_in_the_same_boot_keeps_a_proven_raise() {
     let dir = tempfile::tempdir().unwrap();
-    keep_under_5750(&dir, Goal::PushLimits, 25);
+    keep_under_5750(&dir, Goal::HighestPerformance, 25);
     let (fake, _) = bios_boost(5775);
     let mut chip = fake.clone();
     // The same boot as the one that raised it: its runtime directory.
@@ -1374,7 +1382,7 @@ fn ryzen_pm_table_that_stays_empty_at_start_leaves_the_limits_out() {
 #[test]
 fn ryzen_restart_in_the_same_boot_after_lowering_boost_is_no_bios_change() {
     let dir = tempfile::tempdir().unwrap();
-    keep_under_5750(&dir, Goal::PushLimits, -25);
+    keep_under_5750(&dir, Goal::HighestPerformance, -25);
     let (fake, _) = bios_boost(5725);
     let h = plain_start(&plain_cfg(&dir, 1), fake);
     assert_eq!(state_of(&h, BOOST).factory, 5750);

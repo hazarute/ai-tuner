@@ -198,7 +198,7 @@ async fn automatic_boost_rejects_intervening_manual_decrease() {
     let f = serve_default().await;
     let mut brain = Client::connect(&f.path).await;
     let mut manual = Client::connect(&f.path).await;
-    brain.ok(set_goal("push_limits")).await;
+    brain.ok(set_goal("highest_performance")).await;
     manual.ok(apply(BOOST, json!(25))).await;
     manual.ok(json!({"type": "promote_candidate"})).await;
     let snapshot = brain.ok(json!({"type": "list_knobs"})).await;
@@ -221,7 +221,7 @@ async fn reset_guarded_goal_change_passes_a_candidate_and_lowers_what_was_raised
     let f = serve_default().await;
     let mut brain = Client::connect(&f.path).await;
     let mut manual = Client::connect(&f.path).await;
-    brain.ok(set_goal("push_limits")).await;
+    brain.ok(set_goal("highest_performance")).await;
     manual.ok(apply(BOOST, json!(25))).await;
     manual.ok(json!({"type": "promote_candidate"})).await;
     manual.ok(apply(C3, json!(-5))).await;

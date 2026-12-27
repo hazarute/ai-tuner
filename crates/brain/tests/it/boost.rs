@@ -1,6 +1,6 @@
-//! Raising boost: only under `push_limits`, only while the user is away, only
-//! with one core under a light load, and only as long as the clock the core
-//! reaches keeps rising.
+//! Raising boost: only under `highest_performance`, only while the user is
+//! away, only with one core under a light load, and only as long as the clock
+//! the core reaches keeps rising.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,13 +44,13 @@ fn light_core_3() -> PlannedPattern {
     }
 }
 
-/// Makes `session` one that tunes boost under `push_limits` while the user is
-/// away.
-fn pushing(mut session: Session) -> Session {
-    session.goal = Goal::PushLimits;
+/// Makes `session` one that tunes boost under `highest_performance` while the
+/// user is away.
+fn under_highest(mut session: Session) -> Session {
+    session.goal = Goal::HighestPerformance;
     session.test_mode = TestMode::IdleOnly;
     let plan = session.plan.as_mut().unwrap();
-    plan.goal = Goal::PushLimits;
+    plan.goal = Goal::HighestPerformance;
     plan.phases[0].test.mode = TestMode::IdleOnly;
     plan.phases[0].test.patterns = vec![light_core_3()];
     session
@@ -58,12 +58,12 @@ fn pushing(mut session: Session) -> Session {
 
 /// A trial of `value` on the boost knob called `knob`.
 pub(crate) fn boost_trial(seq: u64, knob: &str, value: i32) -> Session {
-    pushing(with_trial(seq, &[(knob, value)]))
+    under_highest(with_trial(seq, &[(knob, value)]))
 }
 
 /// No trial yet: the model is asked first.
 fn boost_question(seq: u64) -> Session {
-    let mut session = pushing(planned(seq, &[SIM]));
+    let mut session = under_highest(planned(seq, &[SIM]));
     session.pending_reasons = vec![ConsultReason::Scheduled];
     session
 }
@@ -72,9 +72,9 @@ fn raise(value: i32) -> Answer {
     Ok(decision(&format!("[{}]", set(SIM, value)), ""))
 }
 
-pub(crate) async fn push_goal(hwd: &SimHwd) -> u64 {
+pub(crate) async fn set_highest_goal(hwd: &SimHwd) -> u64 {
     let mut core = hwd.hwd.lock().await;
-    core.set_goal(Goal::PushLimits).unwrap();
+    core.set_goal(Goal::HighestPerformance).unwrap();
     core.status().last_event_seq
 }
 
@@ -177,7 +177,7 @@ fn told(rig: &Rig) -> Vec<Rejected> {
 #[tokio::test]
 async fn boost_gain_updates_best() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     rig.store()
         .save_session(&boost_trial(seq, SIM, 25))
         .unwrap();
@@ -195,7 +195,7 @@ async fn boost_gain_updates_best() {
 #[tokio::test]
 async fn boost_plateau_stops_climb() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 25);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -214,7 +214,7 @@ async fn boost_plateau_stops_climb() {
 #[tokio::test]
 async fn boost_gain_of_the_threshold_keeps_climbing() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 25);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -235,7 +235,7 @@ async fn boost_without_clock_reading_stops() {
         ScriptedBench::new(vec![Ok(reading(f64::NAN))]),
     ] {
         let (rig, hwd) = Rig::new(consulting(vec![raise(50)])).await;
-        let seq = push_goal(&hwd).await;
+        let seq = set_highest_goal(&hwd).await;
         rig.store()
             .save_session(&boost_trial(seq, SIM, 25))
             .unwrap();
@@ -256,7 +256,7 @@ async fn boost_without_clock_reading_stops() {
 #[tokio::test]
 async fn boost_run_samples_the_clock_the_plan_left_out() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 25);
     session.plan.as_mut().unwrap().phases[0].sampling.metrics = vec!["cpu.temp_c".parse().unwrap()];
     rig.store().save_session(&session).unwrap();
@@ -275,10 +275,10 @@ async fn boost_run_samples_the_clock_the_plan_left_out() {
 
 #[tokio::test]
 async fn plateau_resets_on_goal_change() {
-    for (goal, kept) in [(Goal::CoolQuiet, false), (Goal::PushLimits, true)] {
+    for (goal, kept) in [(Goal::CoolQuiet, false), (Goal::HighestPerformance, true)] {
         let (rig, hwd) = Rig::new(consulting(vec![])).await;
-        let seq = push_goal(&hwd).await;
-        let mut session = pushing(planned(seq, &[SIM]));
+        let seq = set_highest_goal(&hwd).await;
+        let mut session = under_highest(planned(seq, &[SIM]));
         session.user_stopped = true;
         session.boost_best_mhz = Some(5_505);
         session.boost_plateau = true;
@@ -302,8 +302,8 @@ async fn plateau_resets_on_goal_change() {
 #[tokio::test]
 async fn boost_gain_is_forgotten_after_a_factory_reset() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
-    let mut session = pushing(planned(seq, &[SIM]));
+    let seq = set_highest_goal(&hwd).await;
+    let mut session = under_highest(planned(seq, &[SIM]));
     session.boost_best_mhz = Some(5_505);
     session.boost_plateau = true;
     rig.store().save_session(&session).unwrap();
@@ -348,7 +348,7 @@ fn keep_by_hand_after_the_promotion(client: &CountingHwd, hwd: &SimHwd, value: i
 #[tokio::test]
 async fn boost_gain_stays_after_a_lowering_by_hand() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 25);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -370,7 +370,7 @@ async fn boost_gain_stays_after_a_lowering_by_hand() {
 #[tokio::test]
 async fn boost_gain_stays_for_a_waiting_step_after_a_drop() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, REAL, 25);
     session.boost_best_mhz = Some(5_505);
     session.boost_plateau = true;
@@ -389,7 +389,7 @@ async fn boost_gain_stays_for_a_waiting_step_after_a_drop() {
 #[tokio::test]
 async fn boost_lowered_by_a_trial_keeps_the_gain() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(0)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 25);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -409,7 +409,7 @@ async fn boost_lowered_by_a_trial_keeps_the_gain() {
 #[tokio::test]
 async fn boost_lowering_is_not_judged_for_gain() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep_boost(&hwd, 25).await;
     // The raise to 25 was kept and judged before this session's last look.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
@@ -432,7 +432,7 @@ async fn boost_lowering_is_not_judged_for_gain() {
 async fn boost_does_not_ratchet_past_the_plateau() {
     let steps = [25, 50, 75, 50, 75, 100].map(raise).to_vec();
     let (rig, hwd) = Rig::new(consulting(steps)).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     keep_boost(&hwd, 25).await;
     let mut session = boost_trial(seq, SIM, 50);
     session.trial.as_mut().unwrap().base = [(id(SIM), 25)].into();
@@ -455,7 +455,7 @@ async fn boost_does_not_ratchet_past_the_plateau() {
 #[tokio::test]
 async fn boost_back_to_factory_is_not_a_step_of_the_climb() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(75)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_trial(seq, SIM, 50);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -477,7 +477,7 @@ async fn boost_back_to_factory_is_not_a_step_of_the_climb() {
 #[tokio::test]
 async fn boost_kept_at_factory_by_hand_does_not_stop_the_climb() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(75)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_question(seq);
     session.boost_best_mhz = Some(5_505);
     rig.store().save_session(&session).unwrap();
@@ -498,7 +498,7 @@ async fn boost_kept_at_factory_by_hand_does_not_stop_the_climb() {
 async fn lowered_by_hand_and_kept(base: i32, value: i32, by_hand: i32) -> Real {
     let nothing = || Ok(decision("[]", ""));
     let (rig, hwd) = Rig::new(consulting((0..200).map(|_| nothing()).collect())).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep_boost(&hwd, base).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut session = boost_trial(seq, REAL, value);
@@ -567,7 +567,7 @@ async fn real_boost_below_the_hand_lowered_one_is_still_tried() {
 #[tokio::test]
 async fn boost_raise_in_normal_use_is_refused_at_the_decision() {
     let (rig, hwd) = Rig::new(consulting(vec![raise(25)])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = boost_question(seq);
     session.test_mode = TestMode::NormalUse;
     session.plan.as_mut().unwrap().phases[0].test.mode = TestMode::NormalUse;
@@ -586,7 +586,7 @@ async fn boost_raise_in_normal_use_is_refused_at_the_decision() {
 #[tokio::test]
 async fn boost_step_waits_for_stable_lkg() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     rig.store()
         .save_session(&boost_trial(seq, SIM, 25))
         .unwrap();
@@ -626,7 +626,7 @@ impl Real {
     /// is met; `kept` is the boost value the daemon keeps beforehand.
     async fn new(kept: i32, value: i32, change: impl FnOnce(&mut Session)) -> Self {
         let (rig, hwd) = Rig::new(consulting(vec![])).await;
-        push_goal(&hwd).await;
+        set_highest_goal(&hwd).await;
         if kept != 0 {
             keep_boost(&hwd, kept).await;
         }
@@ -685,7 +685,7 @@ async fn real_boost_step_is_tried_when_every_condition_holds() {
 }
 
 #[tokio::test]
-async fn real_boost_raise_stays_refused_outside_push_limits() {
+async fn real_boost_raise_stays_refused_outside_highest_performance() {
     let real = Real::new(0, 25, |s| s.goal = Goal::CoolPerformance).await;
     real.assert_refused(25, RejectReason::RealHardwareAutomaticBoostIncrease)
         .await;
@@ -787,10 +787,10 @@ async fn real_co_undervolt_in_normal_use_is_refused_at_the_decision() {
     for real in [false, true] {
         let answer = Ok(decision(&format!("[{}]", set(C0, -5)), ""));
         let (rig, hwd) = Rig::new(consulting(vec![answer])).await;
-        let seq = push_goal(&hwd).await;
+        let seq = set_highest_goal(&hwd).await;
         let mut session = planned(seq, &[C0]);
-        session.goal = Goal::PushLimits;
-        session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+        session.goal = Goal::HighestPerformance;
+        session.plan.as_mut().unwrap().goal = Goal::HighestPerformance;
         session.pending_reasons = vec![ConsultReason::Scheduled];
         rig.store().save_session(&session).unwrap();
         let client = settled(&hwd);
@@ -812,7 +812,7 @@ async fn real_co_undervolt_in_normal_use_is_refused_at_the_decision() {
 
 #[test]
 fn session_without_boost_fields_loads() {
-    let session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let session = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     let mut json = serde_json::to_value(&session).unwrap();
     let fields = json.as_object_mut().unwrap();
     for name in ["boost_best_mhz", "boost_plateau"] {
@@ -825,7 +825,7 @@ fn session_without_boost_fields_loads() {
 /// A session stored by an earlier version names a field that is gone.
 #[test]
 fn session_with_the_former_boost_field_loads() {
-    let session = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let session = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     let mut json = serde_json::to_value(&session).unwrap();
     json["boost_measured_at"] = 25.into();
     let loaded: Session = serde_json::from_value(json).unwrap();

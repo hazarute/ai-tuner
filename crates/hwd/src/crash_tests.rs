@@ -313,7 +313,7 @@ fn goal_switch_blames_only_own_changes_at_every_step() {
     // candidate, which changes core 4. The goal switch lowers it in both.
     Scenario {
         setup: |h, _| {
-            h.set_goal(Goal::PushLimits).unwrap();
+            h.set_goal(Goal::HighestPerformance).unwrap();
             let now = Instant::now();
             h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
             h.promote_candidate(now).unwrap();
@@ -339,7 +339,7 @@ fn goal_switch_lowering_a_raised_candidate_value_blames_no_inherited_value() {
     // both are its own changes; afterwards only core 4 is.
     Scenario {
         setup: |h, _| {
-            h.set_goal(Goal::PushLimits).unwrap();
+            h.set_goal(Goal::HighestPerformance).unwrap();
             h.apply_candidate(&[ch(BOOST, 50), ch(C4, -5)], Instant::now())
                 .unwrap();
         },

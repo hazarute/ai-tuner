@@ -86,7 +86,7 @@ async fn setup(env: &RealEnv, cooling: &Option<Cooling>, row: &Row) -> RealHwd {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, std::time::Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
     }
     for value in [-5, -10] {
         let names: Vec<String> = row.cores_kept.iter().map(|&n| co(n)).collect();
@@ -144,9 +144,9 @@ async fn crashes_in_a_day(row: Row) -> u32 {
         names.push(FAN.into());
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &names,
         row.pattern,

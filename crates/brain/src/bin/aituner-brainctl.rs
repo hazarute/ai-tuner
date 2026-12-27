@@ -74,7 +74,9 @@ enum Cmd {
 enum GoalArg {
     CoolQuiet,
     CoolPerformance,
-    PushLimits,
+    // Also taken, not shown: the former name and `aituner-hwctl`'s spelling.
+    #[value(aliases(["push-limits", "push_limits", "highest_performance"]))]
+    HighestPerformance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,7 +106,7 @@ fn request_for(cmd: &Cmd) -> Option<BrainRequest> {
             goal: match goal {
                 GoalArg::CoolQuiet => Goal::CoolQuiet,
                 GoalArg::CoolPerformance => Goal::CoolPerformance,
-                GoalArg::PushLimits => Goal::PushLimits,
+                GoalArg::HighestPerformance => Goal::HighestPerformance,
             },
             test_mode: match mode {
                 ModeArg::IdleOnly => TestMode::IdleOnly,
@@ -592,6 +594,49 @@ mod tests {
     }
 
     #[test]
+    fn the_third_goal_is_started_as_highest_performance() {
+        let args = [
+            "start",
+            "--goal",
+            "highest-performance",
+            "--mode",
+            "idle-only",
+        ];
+        assert_eq!(
+            parse(&args).map(|args| args.command),
+            Ok(Cmd::Start {
+                goal: GoalArg::HighestPerformance,
+                mode: ModeArg::IdleOnly
+            })
+        );
+    }
+
+    /// The former name and the spelling of `aituner-hwctl` are taken, but
+    /// neither help nor an error names them.
+    #[test]
+    fn other_spellings_of_the_third_goal_are_taken_and_not_shown() {
+        for name in ["push-limits", "push_limits", "highest_performance"] {
+            let args = ["start", "--goal", name, "--mode", "idle-only"];
+            assert_eq!(
+                parse(&args).map(|args| args.command),
+                Ok(Cmd::Start {
+                    goal: GoalArg::HighestPerformance,
+                    mode: ModeArg::IdleOnly
+                }),
+                "{name}"
+            );
+        }
+        for args in [&["start", "--help"][..], &["start", "--goal", "nothing"]] {
+            let line = std::iter::once("aituner-brainctl").chain(args.iter().copied());
+            let shown = Args::try_parse_from(line).unwrap_err().to_string();
+            assert!(shown.contains("highest-performance"), "{shown}");
+            for hidden in ["push", "highest_performance"] {
+                assert!(!shown.contains(hidden), "{shown}");
+            }
+        }
+    }
+
+    #[test]
     fn command_names() {
         let command = |args: &[&str]| parse(args).unwrap().command;
         assert_eq!(command(&["status"]), Cmd::Status);
@@ -607,7 +652,7 @@ mod tests {
         for (goal_name, goal) in [
             ("cool-quiet", Goal::CoolQuiet),
             ("cool-performance", Goal::CoolPerformance),
-            ("push-limits", Goal::PushLimits),
+            ("highest-performance", Goal::HighestPerformance),
         ] {
             for (mode_name, test_mode) in [
                 ("idle-only", TestMode::IdleOnly),
@@ -1106,7 +1151,7 @@ mod tests {
         let shown = talk(&socket, BrainRequest::GetStatus).await.unwrap();
         assert_eq!(shown, render_status(&status()));
         let start = BrainRequest::Start {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             test_mode: TestMode::IdleOnly,
         };
         talk(&socket, start).await.unwrap();
@@ -1122,7 +1167,7 @@ mod tests {
         assert_eq!(
             inbox.recv().await,
             Some(Command::Start {
-                goal: Goal::PushLimits,
+                goal: Goal::HighestPerformance,
                 test_mode: TestMode::IdleOnly
             })
         );

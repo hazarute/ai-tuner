@@ -140,7 +140,11 @@ impl Known<'_> {
         let known = match lowered {
             true => learnt && self.verdict(&kept).is_some(),
             // That goal gains nothing from a lower limit.
-            false => learnt || self.goal == Goal::PushLimits || !self.can_be_lowered(knobs, state),
+            false => {
+                learnt
+                    || self.goal == Goal::HighestPerformance
+                    || !self.can_be_lowered(knobs, state)
+            }
         };
         (!known).then_some(RejectReason::NeverTried)
     }
@@ -382,7 +386,7 @@ mod tests {
                     Direction::Increase
                 },
                 min_margin_steps: 1,
-                above_factory_requires_push_limits: false,
+                above_factory_requires_highest_performance: false,
                 never_above_factory: limit,
                 factory_on_overheat: false,
                 label: None,
@@ -458,7 +462,7 @@ mod tests {
     }
 
     const NEVER: Option<RejectReason> = Some(RejectReason::NeverTried);
-    use Goal::{CoolPerformance as Performance, CoolQuiet as Quiet, PushLimits as Push};
+    use Goal::{CoolPerformance as Performance, CoolQuiet as Quiet, HighestPerformance as Highest};
 
     /// Finishing 65 W, measured once: slow or fast enough, with a kept
     /// curve-optimizer value that is the one of then, deeper or shallower.
@@ -532,7 +536,7 @@ mod tests {
             (Quiet, Some(0), true),
             (Performance, None, true),
             (Performance, Some(15), true),
-            (Push, Some(15), true),
+            (Highest, Some(15), true),
         ] {
             let case = format!("{goal:?}, {asked:?}");
             let trials = [row(goal, (65, 100, 0), 12, 15)];
@@ -647,7 +651,7 @@ mod tests {
             }
         }
         // That goal gains nothing from less power.
-        let none = known(&[], Push, None);
+        let none = known(&[], Highest, None);
         assert_eq!(none.finish_refusal(&knobs, &id(PPT)), None);
         assert_eq!(none.finish_refusal(&kept(90, 100, 0), &id(PPT)), NEVER);
     }

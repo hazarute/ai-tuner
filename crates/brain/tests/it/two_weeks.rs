@@ -327,7 +327,7 @@ async fn a_user_with_short_pauses_gets_a_verdict_for_every_knob() {
     let cases = [
         (Goal::CoolQuiet, TestMode::IdleOnly, 2),
         (Goal::CoolQuiet, TestMode::IdleOnly, 3),
-        (Goal::PushLimits, TestMode::NormalUse, 3),
+        (Goal::HighestPerformance, TestMode::NormalUse, 3),
     ];
     for (goal, mode, core_minutes) in cases {
         let weeks = play(goal, mode, hourly(8), core_minutes, 14).await;
@@ -368,7 +368,7 @@ async fn beside_a_trial_that_never_fits(
         )),
         _ => crate::executor::good_model(req),
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     for value in [-5, -10] {
         keep_real_step(&hwd, &[(&co(0), value)]).await;
     }
@@ -470,7 +470,7 @@ async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
     let (weeks, note) = beside_a_trial_that_never_fits(of_the_slot, |s| {
         let short = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
         let mode = TestMode::IdleOnly;
-        let mut first = plan_with(Goal::PushLimits, mode, &[&co(1)], short);
+        let mut first = plan_with(Goal::HighestPerformance, mode, &[&co(1)], short);
         let second = s.plan.take().unwrap().phases.into_iter().map(|mut p| {
             p.id = "p2".into();
             p
@@ -532,7 +532,12 @@ pub(crate) fn core_trial_that_never_fits(session: &mut aituner_brain::Session) {
         r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":5}"#,
     ];
     let mode = TestMode::IdleOnly;
-    let plan = plan_with(Goal::PushLimits, mode, &[&co(1)], &patterns.join(","));
+    let plan = plan_with(
+        Goal::HighestPerformance,
+        mode,
+        &[&co(1)],
+        &patterns.join(","),
+    );
     session.plan = Some(plan);
     session.load_trial = None;
     let mut trial = waiting_ppt_trial();
@@ -584,7 +589,7 @@ async fn a_core_trial_that_never_fits_does_not_keep_the_model_from_being_asked()
                 )),
                 _ => crate::executor::good_model(req),
             });
-            let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+            let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
             let mut scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
             let mut session = scene.session(&[&co(1)], ALL_CORE).await;
             core_trial_that_never_fits(&mut session);
@@ -711,7 +716,7 @@ impl Answer {
                 let long =
                     format!(r#"{{"kind":"cpu_single_core_heavy","core":1,"minutes":{minutes}}}"#);
                 let mode = TestMode::IdleOnly;
-                let plan = plan_with(Goal::PushLimits, mode, &[&core], &long);
+                let plan = plan_with(Goal::HighestPerformance, mode, &[&core], &long);
                 let plan = serde_json::to_string(&plan).unwrap();
                 let with = format!(r#""plan_revision":{plan},"explain""#);
                 decision_json(&[], &[], "revise").replacen(r#""explain""#, &with, 1)
@@ -740,7 +745,7 @@ async fn six_days_of(
         _ => crate::executor::good_model(req),
     });
     std::fs::write(env.dir.path().join("consult_pace"), pace).unwrap();
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     for value in [-5, -10] {
         keep_real_step(&hwd, &[(&co(0), value)]).await;
     }

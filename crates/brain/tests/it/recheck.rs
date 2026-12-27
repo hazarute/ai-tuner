@@ -17,7 +17,7 @@ use aituner_schema::{
     TestMode, WaitReason,
 };
 
-use crate::boost::{SIM, boost_trial, clocked, keep_boost, push_goal, settled, spawn_away};
+use crate::boost::{SIM, boost_trial, clocked, keep_boost, set_highest_goal, settled, spawn_away};
 use crate::executor::{
     Key, Parts, Rig, START_MS, cores, outcomes, until, until_planned, until_stopped, until_waiting,
 };
@@ -254,7 +254,7 @@ impl Kept {
 #[tokio::test]
 async fn ceiling_pass_sets_recheck() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     rig.store()
         .save_session(&boost_trial(seq, SIM, 25))
         .unwrap();
@@ -270,7 +270,7 @@ async fn ceiling_pass_sets_recheck() {
 #[tokio::test]
 async fn a_kept_ceiling_whose_reply_was_lost_sets_recheck_and_the_plateau() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep(&hwd, C3, -10).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     rig.store()
@@ -291,7 +291,7 @@ async fn a_kept_ceiling_whose_reply_was_lost_sets_recheck_and_the_plateau() {
 #[tokio::test]
 async fn a_kept_ceiling_that_was_judged_does_not_set_the_plateau() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep(&hwd, C3, -10).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     rig.store()
@@ -310,7 +310,7 @@ async fn a_kept_ceiling_that_was_judged_does_not_set_the_plateau() {
 #[tokio::test]
 async fn a_ceiling_promoted_by_hand_sets_recheck() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep(&hwd, C3, -10).await;
     // Long enough for the kept values to count as stable.
     hwd.hwd
@@ -347,7 +347,7 @@ async fn a_passed_curve_optimizer_trial_does_not_set_recheck() {
 #[tokio::test]
 async fn snap_event_sets_recheck() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
-    push_goal(&hwd).await;
+    set_highest_goal(&hwd).await;
     keep_boost(&hwd, 25).await;
     let seq = {
         let mut core = hwd.hwd.lock().await;
@@ -1247,7 +1247,7 @@ fn trial_records(rig: &Rig) -> Vec<(String, i32, TrialOutcome)> {
 async fn a_ceiling_found_out_of_range_sets_recheck() {
     let k = Kept::new(&[(C3, -10)]).await;
     // Under another goal the daemon would lower the value as a raised one.
-    push_goal(&k.hwd).await;
+    set_highest_goal(&k.hwd).await;
     // Saved by an earlier run: a boost value that is no longer within range.
     let path = k.rig.dir.path().join("state/lkg.json");
     let mut saved: serde_json::Map<String, serde_json::Value> =
@@ -1618,15 +1618,15 @@ async fn recheck_crash_does_not_blame_factory_cores() {
 #[tokio::test]
 async fn recheck_crash_later_ceiling_snap_rearms_recheck() {
     let mut k = Kept::new(&[(C3, -10)]).await;
-    push_goal(&k.hwd).await;
+    set_highest_goal(&k.hwd).await;
     k.hwd
         .hwd
         .lock()
         .await
         .tick(Instant::now() + Duration::from_secs(3_600));
     keep_boost(&k.hwd, 25).await;
-    k.session.goal = Goal::PushLimits;
-    k.session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+    k.session.goal = Goal::HighestPerformance;
+    k.session.plan.as_mut().unwrap().goal = Goal::HighestPerformance;
     k.session.last_event_seq = Some(k.hwd.hwd.lock().await.status().last_event_seq);
 
     let mut k = crash_reboot(k).await;

@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn plan_defaults_fill_optional_fields() {
         let plan: Plan = serde_json::from_str(
-            r#"{"schema":"aituner.plan/1","goal":"push_limits","phases":[{"id":"a","knobs":[],
+            r#"{"schema":"aituner.plan/1","goal":"highest_performance","phases":[{"id":"a","knobs":[],
                 "test":{"mode":"normal_use","patterns":[{"kind":"idle","minutes":1}]}}]}"#,
         )
         .unwrap();

@@ -15,7 +15,7 @@ use aituner_schema::{
     ConsultPace, CoreSelector, Goal, PatternKind, Phase, PlannedPattern, TestMode,
 };
 
-use crate::boost::{REAL_BOOST, push_goal, settled};
+use crate::boost::{REAL_BOOST, set_highest_goal, settled};
 use crate::executor::{C0, Parts, Rig, START_MS, decision};
 use crate::support::{ExecHarness, FakeActivity, FakeAwake};
 use crate::trial::{act, consulting, planned};
@@ -163,17 +163,17 @@ async fn values_of_two_phases_proposed_while_monitoring_do_not_make_the_model_as
 
 #[tokio::test]
 async fn a_value_refused_before_the_apply_does_not_make_the_model_ask_for_ever() {
-    // What looks like real hardware, under push_limits in idle-only mode. The
-    // phase was saved without a single-core light load: a boost raise passes
-    // the decision and is refused just before it would be applied.
+    // What looks like real hardware, under highest_performance in idle-only
+    // mode. The phase was saved without a single-core light load: a boost raise
+    // passes the decision and is refused just before it would be applied.
     let (rig, hwd) = Rig::new(stepping_down_on(&[REAL_BOOST], 25)).await;
-    let seq = push_goal(&hwd).await;
+    let seq = set_highest_goal(&hwd).await;
     let mut session = planned(seq, &[REAL_BOOST]);
-    session.goal = Goal::PushLimits;
+    session.goal = Goal::HighestPerformance;
     session.test_mode = TestMode::IdleOnly;
     session.next_consult_minutes = Some(ASKED);
     let plan = session.plan.as_mut().unwrap();
-    plan.goal = Goal::PushLimits;
+    plan.goal = Goal::HighestPerformance;
     plan.phases[0].test.mode = TestMode::IdleOnly;
     rig.store().save_session(&session).unwrap();
     let client = settled(&hwd);

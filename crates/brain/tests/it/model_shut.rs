@@ -69,7 +69,7 @@ impl Shut {
                 .unwrap()
                 .execute_batch(
                     "INSERT INTO trials (at_ms, goal, knob, value, outcome)
-                        VALUES (1, 'push_limits', 'cpu.co.core1', -5, 'x');",
+                        VALUES (1, 'highest_performance', 'cpu.co.core1', -5, 'x');",
                 )
                 .unwrap(),
             _ => {}
@@ -105,7 +105,7 @@ enum Trial {
 /// A brain whose kept values are due to be tested again, with a question that
 /// is due soon.
 async fn due(env: RealEnv, trial: Trial, edit: impl FnOnce(&mut Session)) -> Scene {
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     for value in [-5, -10] {
         keep_real_step(&hwd, &[(&co(0), value)]).await;
     }
@@ -247,7 +247,7 @@ async fn work_goes_on_after_a_start_with_the_calls_used_up() {
         let env = RealEnv::new(EN, crate::executor::good_model);
         let mut scene = due(env, Trial::Stuck, |s| s.user_stopped = stopped).await;
         use_calls_up(&scene, 48);
-        started_by_the_user(&scene, Goal::PushLimits).await;
+        started_by_the_user(&scene, Goal::HighestPerformance).await;
         let session = scene.env.session();
         assert!(session.retest_first && session.co_recheck, "{stopped}");
         let returns = session.trial.map(|t| t.returns.in_a_row);

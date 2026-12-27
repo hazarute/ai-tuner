@@ -21,7 +21,7 @@ mod tests {
             max_delta_per_change: 5,
             stable_direction: Direction::Increase,
             min_margin_steps: 3,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -42,7 +42,7 @@ mod tests {
             max_delta_per_change: 50,
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: true,
+            above_factory_requires_highest_performance: true,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -63,7 +63,7 @@ mod tests {
             max_delta_per_change: 30,
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: true,
+            above_factory_requires_highest_performance: true,
             never_above_factory: true,
             factory_on_overheat: false,
             label: None,
@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_boost_needs_push() {
+    fn guard_boost_needs_highest_performance() {
         assert_eq!(
             check_change(&boost(), 0, 0, 0, Some(Goal::CoolQuiet), 25),
             Err(Rejection::GoalForbidsAboveFactory { factory: 0 })
@@ -106,11 +106,11 @@ mod tests {
             Err(Rejection::GoalForbidsAboveFactory { factory: 0 })
         );
         assert_eq!(
-            check_change(&boost(), 0, 0, 0, Some(Goal::PushLimits), 25),
+            check_change(&boost(), 0, 0, 0, Some(Goal::HighestPerformance), 25),
             Ok(())
         );
         assert_eq!(
-            check_change(&boost(), 0, 0, 0, Some(Goal::PushLimits), 30),
+            check_change(&boost(), 0, 0, 0, Some(Goal::HighestPerformance), 30),
             Err(Rejection::NotStepMultiple { step: 25 })
         );
     }
@@ -122,7 +122,7 @@ mod tests {
             Err(Rejection::NeverAboveFactory { factory: 285 })
         );
         assert_eq!(
-            check_change(&power(), 285, 285, 285, Some(Goal::PushLimits), 300),
+            check_change(&power(), 285, 285, 285, Some(Goal::HighestPerformance), 300),
             Err(Rejection::NeverAboveFactory { factory: 285 })
         );
         // Lowering power is toward stability and bypasses the delta cap.
@@ -148,7 +148,7 @@ mod tests {
             Bounds { min: 100, max: 285 }
         );
         assert_eq!(
-            effective_bounds(&power(), 285, Some(Goal::PushLimits)),
+            effective_bounds(&power(), 285, Some(Goal::HighestPerformance)),
             Bounds { min: 100, max: 285 }
         );
         assert_eq!(
@@ -156,7 +156,7 @@ mod tests {
             Bounds { min: 0, max: 0 }
         );
         assert_eq!(
-            effective_bounds(&boost(), 0, Some(Goal::PushLimits)),
+            effective_bounds(&boost(), 0, Some(Goal::HighestPerformance)),
             Bounds { min: 0, max: 200 }
         );
     }
@@ -216,7 +216,7 @@ mod tests {
                 0,
                 i32::MAX,
                 i32::MAX,
-                Some(Goal::PushLimits),
+                Some(Goal::HighestPerformance),
                 i32::MIN
             ),
             Err(Rejection::DeltaTooLarge { max: 5 })
@@ -226,7 +226,14 @@ mod tests {
             ..wide.clone()
         };
         assert_eq!(
-            check_change(&wide_step, i32::MAX, 0, 0, Some(Goal::PushLimits), i32::MIN),
+            check_change(
+                &wide_step,
+                i32::MAX,
+                0,
+                0,
+                Some(Goal::HighestPerformance),
+                i32::MIN
+            ),
             Err(Rejection::NotStepMultiple { step: 7 })
         );
         assert_eq!(

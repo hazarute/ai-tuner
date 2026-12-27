@@ -89,7 +89,7 @@ impl Scene {
     /// about to be asked about.
     pub(crate) async fn new(mode: TestMode, knobs: &[&str], answers: Vec<String>) -> Self {
         let env = RealEnv::new(EN, scripted(answers));
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         Self::on(env, hwd, mode, knobs).await
     }
 
@@ -105,7 +105,7 @@ impl Scene {
             let mut core = hwd.hwd.lock().await;
             core.accept_risk(aituner_schema::RISK_TEXT_VERSION, std::time::Instant::now())
                 .unwrap();
-            core.set_goal(Goal::PushLimits).unwrap();
+            core.set_goal(Goal::HighestPerformance).unwrap();
         }
         Self::on(env, hwd, mode, knobs).await
     }
@@ -149,8 +149,13 @@ impl Scene {
     /// A session with a plan over `knobs` that runs `pattern`, caught up with
     /// the daemon's events.
     pub(crate) async fn session(&self, knobs: &[&str], pattern: &str) -> Session {
-        let mut s = Session::new(Goal::PushLimits, self.mode);
-        s.plan = Some(plan_with(Goal::PushLimits, self.mode, knobs, pattern));
+        let mut s = Session::new(Goal::HighestPerformance, self.mode);
+        s.plan = Some(plan_with(
+            Goal::HighestPerformance,
+            self.mode,
+            knobs,
+            pattern,
+        ));
         s.last_event_seq = Some(self.hwd.hwd.lock().await.status().last_event_seq);
         s.last_check_ms = START_MS;
         s.last_look_ms = START_MS;
@@ -331,7 +336,7 @@ async fn the_waiting_trial_keeps_what_the_decision_accepts_as_slowdown() {
 
 pub(crate) fn saved_limit_trial() -> PendingTrial {
     make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         0,
         &[],
@@ -562,7 +567,7 @@ async fn a_trial_that_is_no_limit_trial_runs_past_the_waiting_one() {
 // A new plan while a limit trial waits.
 
 pub(crate) fn revision(mode: TestMode, phases: &[&str]) -> String {
-    let one = plan_with(Goal::PushLimits, mode, &[REAL_PPT], ALL_CORE);
+    let one = plan_with(Goal::HighestPerformance, mode, &[REAL_PPT], ALL_CORE);
     let mut plan = one.clone();
     plan.phases = phases
         .iter()
@@ -753,7 +758,7 @@ async fn a_stop_keeps_the_running_limit_trial_waiting_until_the_next_start() {
     assert_eq!(scene.applies(), 1);
     assert!(!scene.passed(REAL_PPT, 900));
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::NormalUse,
     })
     .await;
@@ -1105,7 +1110,7 @@ async fn a_co_trial_that_waits_for_a_knob_does_not_hold_the_retest() {
     let scene = monitoring_scene(&[&co(0), &co1], |s| {
         s.trial = Some(
             make_trial_session(
-                Goal::PushLimits,
+                Goal::HighestPerformance,
                 TestMode::IdleOnly,
                 0,
                 &[],
@@ -1137,7 +1142,7 @@ async fn a_trial_that_waits_for_a_knob_does_not_hold_the_rest_of_the_phase() {
     session.pending_reasons = vec![ConsultReason::PhaseStart];
     session.trial = Some(
         make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             0,
             &[],
@@ -1194,8 +1199,8 @@ async fn stopped_limit_trials_drop_the_waiting_one_and_leave_no_dead_end() {
 /// A two-phase plan: the CPU cores first, under `first`, then PPT under
 /// `second`.
 fn two_phases(mode: TestMode, first: &str, second: &str) -> aituner_schema::Plan {
-    let mut plan = plan_with(Goal::PushLimits, mode, &[&co(0)], first);
-    let mut limits = plan_with(Goal::PushLimits, mode, &[REAL_PPT], second)
+    let mut plan = plan_with(Goal::HighestPerformance, mode, &[&co(0)], first);
+    let mut limits = plan_with(Goal::HighestPerformance, mode, &[REAL_PPT], second)
         .phases
         .remove(0);
     limits.id = "limits".to_owned();
@@ -1252,7 +1257,7 @@ async fn the_limit_trial_goes_before_another_that_waits_for_the_user_to_leave() 
     session.load_trial = Some(waiting_ppt_trial());
     session.trial = Some(
         make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             0,
             &[],
@@ -1460,7 +1465,7 @@ pub(crate) async fn unreachable_model(reason: ConsultReason) -> Scene {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
     let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
     session.load_trial = Some(waiting_ppt_trial());

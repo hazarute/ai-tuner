@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn knob_table_matches_spec() {
         let (mut mods, _) = build(&SimConfig::default());
-        // id, unit, step, hw, safe, max_delta, stable, margin, push, never_above, readback, factory
+        // id, unit, step, hw, safe, max_delta, stable, margin, highest_only, never_above, readback, factory
         let table = [
             (
                 "cpu.co.core0",
@@ -293,8 +293,20 @@ mod tests {
             ),
         ];
         let specs: Vec<_> = mods.iter().flat_map(|m| m.knobs()).collect();
-        for (id, unit, step, hw, safe, delta, dir, margin, push, never_above, readback, factory) in
-            table
+        for (
+            id,
+            unit,
+            step,
+            hw,
+            safe,
+            delta,
+            dir,
+            margin,
+            highest_only,
+            never_above,
+            readback,
+            factory,
+        ) in table
         {
             let s = specs
                 .iter()
@@ -307,7 +319,10 @@ mod tests {
             assert_eq!(s.max_delta_per_change, delta, "{id}");
             assert_eq!(s.stable_direction, dir, "{id}");
             assert_eq!(s.min_margin_steps, margin, "{id}");
-            assert_eq!(s.above_factory_requires_push_limits, push, "{id}");
+            assert_eq!(
+                s.above_factory_requires_highest_performance, highest_only,
+                "{id}"
+            );
             assert_eq!(s.never_above_factory, never_above, "{id}");
             assert!(!s.factory_on_overheat, "{id}");
             assert_eq!(s.label, None, "{id}");

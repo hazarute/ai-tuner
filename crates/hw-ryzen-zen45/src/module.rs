@@ -321,7 +321,7 @@ fn co_spec(id: KnobId, label: String) -> KnobSpec {
         max_delta_per_change: 5,
         stable_direction: Direction::Increase,
         min_margin_steps: 3,
-        above_factory_requires_push_limits: false,
+        above_factory_requires_highest_performance: false,
         never_above_factory: false,
         factory_on_overheat: false,
         label: Some(label),
@@ -341,7 +341,7 @@ fn boost_spec(never_above_factory: bool) -> KnobSpec {
         max_delta_per_change: 25,
         stable_direction: Direction::Decrease,
         min_margin_steps: 2,
-        above_factory_requires_push_limits: true,
+        above_factory_requires_highest_performance: true,
         never_above_factory,
         factory_on_overheat: false,
         label: None,
@@ -361,7 +361,7 @@ fn pm_spec(def: &PmKnobDef) -> KnobSpec {
         max_delta_per_change: def.max_delta,
         stable_direction: Direction::Decrease,
         min_margin_steps: def.margin,
-        above_factory_requires_push_limits: false,
+        above_factory_requires_highest_performance: false,
         never_above_factory: true,
         factory_on_overheat: false,
         label: None,
@@ -1188,7 +1188,7 @@ mod tests {
             .find(|k| k.id.as_str() == "cpu.boost_limit_mhz")
             .unwrap();
         assert!(!boost.never_above_factory);
-        assert!(boost.above_factory_requires_push_limits);
+        assert!(boost.above_factory_requires_highest_performance);
     }
 
     #[test]
@@ -1328,7 +1328,7 @@ mod tests {
         assert_eq!(co0.max_delta_per_change, 5);
         assert_eq!(co0.stable_direction, Direction::Increase);
         assert_eq!(co0.min_margin_steps, 3);
-        assert!(!co0.above_factory_requires_push_limits);
+        assert!(!co0.above_factory_requires_highest_performance);
         assert!(!co0.never_above_factory);
         assert!(!co0.factory_on_overheat);
         assert!(co0.readback);
@@ -1342,7 +1342,7 @@ mod tests {
         assert_eq!(boost.max_delta_per_change, 25);
         assert_eq!(boost.stable_direction, Direction::Decrease);
         assert_eq!(boost.min_margin_steps, 2);
-        assert!(boost.above_factory_requires_push_limits);
+        assert!(boost.above_factory_requires_highest_performance);
         assert!(!boost.never_above_factory);
         assert!(!boost.factory_on_overheat);
         assert!(boost.readback);
@@ -1356,7 +1356,7 @@ mod tests {
         assert_eq!(ppt.max_delta_per_change, 25);
         assert_eq!(ppt.stable_direction, Direction::Decrease);
         assert_eq!(ppt.min_margin_steps, 5);
-        assert!(!ppt.above_factory_requires_push_limits);
+        assert!(!ppt.above_factory_requires_highest_performance);
         assert!(ppt.never_above_factory);
         assert!(!ppt.factory_on_overheat);
         assert!(ppt.readback);
@@ -1370,7 +1370,7 @@ mod tests {
         assert_eq!(tdc.max_delta_per_change, 15);
         assert_eq!(tdc.stable_direction, Direction::Decrease);
         assert_eq!(tdc.min_margin_steps, 5);
-        assert!(!tdc.above_factory_requires_push_limits);
+        assert!(!tdc.above_factory_requires_highest_performance);
         assert!(tdc.never_above_factory);
         assert!(!tdc.factory_on_overheat);
         assert!(tdc.readback);
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(edc.max_delta_per_change, 20);
         assert_eq!(edc.stable_direction, Direction::Decrease);
         assert_eq!(edc.min_margin_steps, 5);
-        assert!(!edc.above_factory_requires_push_limits);
+        assert!(!edc.above_factory_requires_highest_performance);
         assert!(edc.never_above_factory);
         assert!(!edc.factory_on_overheat);
         assert!(edc.readback);
@@ -1398,7 +1398,7 @@ mod tests {
         assert_eq!(temp.max_delta_per_change, 5);
         assert_eq!(temp.stable_direction, Direction::Decrease);
         assert_eq!(temp.min_margin_steps, 2);
-        assert!(!temp.above_factory_requires_push_limits);
+        assert!(!temp.above_factory_requires_highest_performance);
         assert!(temp.never_above_factory);
         assert!(!temp.factory_on_overheat);
         assert!(temp.readback);

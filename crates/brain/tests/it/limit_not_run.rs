@@ -249,7 +249,7 @@ async fn a_plan_whose_loads_are_on_no_core_there_is_is_named() {
     let on_no_core = r#"{"kind":"cpu_single_core_heavy","core":99,"minutes":1}"#;
     let scene = with_questions_left(|s| {
         s.plan = Some(plan_with(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             &[REAL_PPT],
             on_no_core,
@@ -463,7 +463,7 @@ async fn a_start_by_the_user_has_it_told_anew() {
     h.send(Command::Stop).await;
     wait_for(|| scene.env.session().user_stopped).await;
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -558,7 +558,7 @@ async fn asked_out_and_unreachable() -> (Scene, Model) {
         answered.lock().unwrap().push(embedded(req));
         Ok(decision_json(&[], &[], "wait"))
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let knobs = [REAL_PPT];
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
     save_asked_out(&scene, &knobs, |_| ()).await;
@@ -683,7 +683,7 @@ async fn the_status_says_so_where_nobody_can_tell_who_is_away() {
                 );
                 h.send(Command::Stop).await;
                 h.send(Command::Start {
-                    goal: Goal::PushLimits,
+                    goal: Goal::HighestPerformance,
                     test_mode: TestMode::NormalUse,
                 })
                 .await;

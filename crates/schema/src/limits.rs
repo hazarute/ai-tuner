@@ -18,11 +18,12 @@ pub struct Bounds {
 /// Range allowed for `spec` given its factory value and the active goal.
 ///
 /// Starts as the safe range. If `never_above_factory` is set, or the knob may
-/// exceed factory only under `push_limits` and that goal is not active, the
-/// upper bound drops to `min(safe_max, factory)`.
+/// exceed factory only under `highest_performance` and that goal is not active,
+/// the upper bound drops to `min(safe_max, factory)`.
 pub fn effective_bounds(spec: &KnobSpec, factory: i32, goal: Option<Goal>) -> Bounds {
     let max = if spec.never_above_factory
-        || (spec.above_factory_requires_push_limits && goal != Some(Goal::PushLimits))
+        || (spec.above_factory_requires_highest_performance
+            && goal != Some(Goal::HighestPerformance))
     {
         spec.safe_max.min(factory)
     } else {
@@ -41,9 +42,10 @@ pub fn is_cpu_limit(id: &KnobId) -> bool {
     id.starts_with("cpu.") && !id.starts_with("cpu.co.")
 }
 
-/// Whether factory is a ceiling of `spec`, at least outside `push_limits`.
+/// Whether factory is a ceiling of `spec`, at least outside
+/// `highest_performance`.
 fn factory_is_ceiling(spec: &KnobSpec) -> bool {
-    spec.never_above_factory || spec.above_factory_requires_push_limits
+    spec.never_above_factory || spec.above_factory_requires_highest_performance
 }
 
 /// Checks a requested change from `current` (with last kept `lkg`) to `value`.
@@ -89,7 +91,7 @@ pub fn check_change(
             max: spec.max_delta_per_change,
         });
     }
-    if spec.above_factory_requires_push_limits
+    if spec.above_factory_requires_highest_performance
         && !spec.never_above_factory
         && value > factory
         && i64::from(value) - i64::from(lkg.max(factory)) > i64::from(spec.max_delta_per_change)
@@ -182,12 +184,43 @@ mod tests {
             max_delta_per_change: 5,
             stable_direction: direction,
             min_margin_steps: 3,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
             readback: true,
         }
+    }
+
+    #[test]
+    fn a_knob_description_is_written_with_the_name_of_the_goal() {
+        let json = serde_json::to_value(spec(Direction::Increase)).unwrap();
+        assert_eq!(
+            json["above_factory_requires_highest_performance"],
+            serde_json::json!(false),
+            "{json}"
+        );
+    }
+
+    /// The field guards factory, so its former name is read and a description
+    /// with neither name is refused rather than taken as unguarded.
+    #[test]
+    fn a_knob_description_with_the_former_field_name_still_guards_factory() {
+        let mut json = serde_json::to_value(spec(Direction::Increase)).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("above_factory_requires_highest_performance");
+        let neither = serde_json::from_value::<KnobSpec>(json.clone());
+        assert!(neither.is_err(), "{neither:?}");
+
+        json["above_factory_requires_push_limits"] = true.into();
+        let old: KnobSpec = serde_json::from_value(json).expect("the former name is read");
+
+        assert!(old.above_factory_requires_highest_performance);
+        assert_eq!(effective_bounds(&old, 0, Some(Goal::CoolQuiet)).max, 0);
+        assert_eq!(
+            effective_bounds(&old, 0, Some(Goal::HighestPerformance)).max,
+            old.safe_max
+        );
     }
 
     #[test]
@@ -214,7 +247,7 @@ mod tests {
             max_delta_per_change: 25,
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: true,
             factory_on_overheat: false,
             label: None,
@@ -234,7 +267,7 @@ mod tests {
             max_delta_per_change: 25,
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: true,
+            above_factory_requires_highest_performance: true,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -245,7 +278,11 @@ mod tests {
     #[test]
     fn never_above_factory_in_every_goal() {
         let ppt = ppt_spec();
-        for goal in [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits] {
+        for goal in [
+            Goal::CoolQuiet,
+            Goal::CoolPerformance,
+            Goal::HighestPerformance,
+        ] {
             assert_eq!(check_change(&ppt, 1000, 1000, 1000, Some(goal), 90), Ok(()));
             assert_eq!(
                 check_change(&ppt, 1000, 1000, 1000, Some(goal), 1000),
@@ -257,7 +294,7 @@ mod tests {
             );
         }
         assert_eq!(
-            check_change(&ppt, 120, 120, 120, Some(Goal::PushLimits), 121),
+            check_change(&ppt, 120, 120, 120, Some(Goal::HighestPerformance), 121),
             Err(Rejection::NeverAboveFactory { factory: 120 })
         );
     }
@@ -285,7 +322,11 @@ mod tests {
         );
     }
 
-    const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+    const GOALS: [Goal; 3] = [
+        Goal::CoolQuiet,
+        Goal::CoolPerformance,
+        Goal::HighestPerformance,
+    ];
 
     #[test]
     fn a_limit_returns_to_factory_in_one_step() {
@@ -312,7 +353,14 @@ mod tests {
             );
         }
         assert_eq!(
-            check_change(&boost, 5550, 4000, 4000, Some(Goal::PushLimits), 5575),
+            check_change(
+                &boost,
+                5550,
+                4000,
+                4000,
+                Some(Goal::HighestPerformance),
+                5575
+            ),
             Err(Rejection::DeltaTooLarge { max: 25 })
         );
     }
@@ -347,15 +395,36 @@ mod tests {
     fn climb_above_factory_needs_proven_step() {
         let boost = boost_spec();
         assert_eq!(
-            check_change(&boost, 5400, 5400, 5400, Some(Goal::PushLimits), 5425),
+            check_change(
+                &boost,
+                5400,
+                5400,
+                5400,
+                Some(Goal::HighestPerformance),
+                5425
+            ),
             Ok(())
         );
         assert_eq!(
-            check_change(&boost, 5400, 5425, 5400, Some(Goal::PushLimits), 5450),
+            check_change(
+                &boost,
+                5400,
+                5425,
+                5400,
+                Some(Goal::HighestPerformance),
+                5450
+            ),
             Err(Rejection::StepNotProven { lkg: 5400, max: 25 })
         );
         assert_eq!(
-            check_change(&boost, 5400, 5425, 5425, Some(Goal::PushLimits), 5450),
+            check_change(
+                &boost,
+                5400,
+                5425,
+                5425,
+                Some(Goal::HighestPerformance),
+                5450
+            ),
             Ok(())
         );
         for goal in [Some(Goal::CoolQuiet), Some(Goal::CoolPerformance), None] {

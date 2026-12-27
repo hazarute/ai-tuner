@@ -466,7 +466,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     // Another goal, with the user back: the low limit stays until a test.
     scene.back();
     let (applied, ran_before) = (trial_applies(), loads().len());
-    h.send(start(Goal::PushLimits)).await;
+    h.send(start(Goal::HighestPerformance)).await;
     wait_for(|| asked().len() >= 7).await;
     pass_time(&h, 8 * HOUR).await;
     assert_eq!(trial_applies(), applied, "applied while the user was there");
@@ -480,7 +480,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     assert_eq!(
         plan_request(&asked()[5]),
         Shown {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             reasons: vec![ConsultReason::GoalChanged],
             monitoring: false,
             kept: (MILDER, KEPT_CO),
@@ -495,7 +495,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     assert_eq!(
         consultation(&asked()[6]),
         Shown {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             reasons: vec![ConsultReason::PhaseStart],
             monitoring: false,
             kept: (MILDER, KEPT_CO),
@@ -512,7 +512,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     pass_time(&h, 8 * HOUR).await;
     h.close().await;
     let back = record(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         REAL_PPT_FACTORY,
         TrialOutcome::Passed,
         (0, 3),
@@ -525,7 +525,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     assert_eq!(
         consultation(&asked()[7]),
         Shown {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             reasons: vec![ConsultReason::TrialPassed],
             monitoring: false,
             kept: (REAL_PPT_FACTORY, KEPT_CO),
@@ -537,7 +537,7 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
     assert_eq!(
         consultation(&asked()[8]),
         Shown {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             reasons: vec![ConsultReason::PhaseStart],
             monitoring: true,
             kept: (REAL_PPT_FACTORY, KEPT_CO),

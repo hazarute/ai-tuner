@@ -31,7 +31,7 @@ struct SpecDef {
     max_delta: i32,
     stable: Direction,
     margin: u32,
-    push: bool,
+    highest_only: bool,
     never_above_factory: bool,
 }
 
@@ -48,7 +48,7 @@ impl SpecDef {
             max_delta_per_change: self.max_delta,
             stable_direction: self.stable,
             min_margin_steps: self.margin,
-            above_factory_requires_push_limits: self.push,
+            above_factory_requires_highest_performance: self.highest_only,
             never_above_factory: self.never_above_factory,
             factory_on_overheat: false,
             label: None,
@@ -70,7 +70,7 @@ pub(crate) fn cpu_knobs(cores: u8) -> Vec<(KnobSpec, i32)> {
                 max_delta: 5,
                 stable: Direction::Increase,
                 margin: 3,
-                push: false,
+                highest_only: false,
                 never_above_factory: false,
             }
             .build();
@@ -87,7 +87,7 @@ pub(crate) fn cpu_knobs(cores: u8) -> Vec<(KnobSpec, i32)> {
             max_delta: 50,
             stable: Direction::Decrease,
             margin: 1,
-            push: true,
+            highest_only: true,
             never_above_factory: false,
         }
         .build(),
@@ -109,7 +109,7 @@ pub(crate) fn gpu_knobs() -> Vec<(KnobSpec, i32)> {
                 max_delta: 30,
                 stable: Direction::Decrease,
                 margin: 1,
-                push: true,
+                highest_only: true,
                 never_above_factory: true,
             }
             .build(),
@@ -125,7 +125,7 @@ pub(crate) fn gpu_knobs() -> Vec<(KnobSpec, i32)> {
                 max_delta: 60,
                 stable: Direction::Decrease,
                 margin: 2,
-                push: false,
+                highest_only: false,
                 never_above_factory: false,
             }
             .build(),

@@ -394,7 +394,7 @@ async fn test_now_goes_before_a_due_retest_that_cannot_run() {
     let mut scene = monitoring(&[(0, -5), (2, -5)], |s| {
         s.test_mode = TestMode::NormalUse;
         s.plan = Some(plan_with(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             s.test_mode,
             &[&co(2)],
             ALL_CORE,
@@ -429,7 +429,7 @@ async fn test_now_runs_a_limit_trial_before_a_due_retest_that_waits_for_the_user
     for reason in [ConsultReason::Scheduled, ConsultReason::ErrorEvent] {
         let mut scene = monitoring(&[(0, -5)], |s| {
             s.plan = Some(plan_with(
-                Goal::PushLimits,
+                Goal::HighestPerformance,
                 s.test_mode,
                 &[REAL_PPT],
                 ALL_CORE,

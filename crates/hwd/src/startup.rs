@@ -70,8 +70,8 @@ impl Hwd {
     ///    and records its machine-check and GPU driver errors once per
     ///    previous boot. A failing scan is only logged.
     /// 6. Clears the shutdown and stability markers for this run. Unless
-    ///    the goal is `push_limits`, brings raised limits in LKG back to
-    ///    factory and saves it.
+    ///    the goal is `highest_performance`, brings raised limits in LKG back
+    ///    to factory and saves it.
     /// 7. Unless monitor-only, writes LKG (factory if the guard is tripped)
     ///    to every knob and verifies it, falling back to factory. LKG is
     ///    judged by the modules first (see [`Hwd::reapply`]).
@@ -178,7 +178,7 @@ impl Hwd {
 
         if !h.factory_unknown() {
             h.lower_lkg_over_bios_limit(&bios_lowered)?;
-            if h.goal != Some(Goal::PushLimits) {
+            if h.goal != Some(Goal::HighestPerformance) {
                 h.lower_raised_lkg_at_boot()
                     .map_err(|e| io::Error::other(e.to_string()))?;
             }
@@ -486,10 +486,10 @@ impl Hwd {
     }
 
     /// Caps the limits of `real_hardware()` modules, knobs that never exceed
-    /// factory or only under `push_limits`, to `min(stored_factory,
+    /// factory or only under `highest_performance`, to `min(stored_factory,
     /// boot_value)` for this run without modifying `factory.json`.
     ///
-    /// Returns the capped `push_limits` knobs whose boot value is in
+    /// Returns the capped `highest_performance` knobs whose boot value is in
     /// `read_now` and lower than the previous boot's saved value (or absent
     /// from it): their saved values were proven under the old limit. A later
     /// start of the same boot takes the boot value from `boot.json`, so what
@@ -502,7 +502,7 @@ impl Hwd {
         let mut lowered = Vec::new();
         let mut unproven = Vec::new();
         for (id, (index, spec)) in &self.knobs {
-            let limit = spec.never_above_factory || spec.above_factory_requires_push_limits;
+            let limit = spec.never_above_factory || spec.above_factory_requires_highest_performance;
             if !limit || !self.modules[*index].real_hardware() {
                 continue;
             }
@@ -2554,11 +2554,11 @@ mod tests {
         assert_eq!(knob(&h, C3).lkg, -5);
     }
 
-    /// LKG with the CPU boost override raised to 50 under `push_limits`,
-    /// followed by a clean shutdown.
+    /// LKG with the CPU boost override raised to 50 under
+    /// `highest_performance`, followed by a clean shutdown.
     fn raised_lkg_then_clean_shutdown(dir: &TempDir) {
         let (mut h, _sim) = boot(dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         let now = Instant::now();
         h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         h.promote_candidate(now).unwrap();
@@ -2595,11 +2595,11 @@ mod tests {
     }
 
     #[test]
-    fn push_limits_goal_keeps_raised_lkg() {
+    fn highest_performance_goal_keeps_raised_lkg() {
         let dir = tempfile::tempdir().unwrap();
         raised_lkg_then_clean_shutdown(&dir);
         let (h, sim) = boot(&dir);
-        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+        assert_eq!(h.status().goal, Some(Goal::HighestPerformance));
         assert_eq!(sim.value(&k(BOOST)), 50);
         assert_eq!(knob(&h, BOOST).lkg, 50);
         assert!(
@@ -2607,6 +2607,28 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EventKind::LimitsSnappedToFactory { .. }))
         );
+    }
+
+    /// The goal file of an earlier version: what was raised stays raised.
+    #[test]
+    fn a_goal_file_with_the_former_name_keeps_raised_lkg() {
+        let dir = tempfile::tempdir().unwrap();
+        raised_lkg_then_clean_shutdown(&dir);
+        fs::write(state(&dir).path(store::GOAL), "\"push_limits\"").unwrap();
+
+        let (h, sim) = boot(&dir);
+
+        assert_eq!(h.status().goal, Some(Goal::HighestPerformance));
+        assert_eq!(sim.value(&k(BOOST)), 50);
+        assert_eq!(knob(&h, BOOST).lkg, 50);
+        assert_eq!(
+            file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(BOOST)],
+            50
+        );
+        assert!(!kinds(&h).iter().any(|e| matches!(
+            e,
+            EventKind::LimitsSnappedToFactory { .. } | EventKind::StateCorrupt { .. }
+        )));
     }
 
     /// Every write a [`Recording`] module received, in order.
@@ -2710,11 +2732,11 @@ mod tests {
     fn tripped_guard_goal_switch_never_restores_lkg() {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _sim) = boot(&dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.shutdown();
         drop(h);
-        // A crash-looping LKG with a raised limit under `push_limits`, and a
-        // tripped guard.
+        // A crash-looping LKG with a raised limit under `highest_performance`,
+        // and a tripped guard.
         let mut lkg = sim_factory();
         lkg.insert(k(C3), -20);
         lkg.insert(k(BOOST), 50);
@@ -2740,11 +2762,11 @@ mod tests {
             .collect();
         let mut h = Hwd::start(&cfg(&dir), modules, &NoKernelLog, Instant::now()).unwrap();
         assert!(h.status().guard_tripped);
-        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+        assert_eq!(h.status().goal, Some(Goal::HighestPerformance));
         writes.lock().unwrap().clear();
 
-        // Leaving push_limits lowers the boost override; that write fails once,
-        // which sends hwd through its recovery.
+        // Leaving highest_performance lowers the boost override; that write
+        // fails once, which sends hwd through its recovery.
         fail_power.store(1, Ordering::SeqCst);
         let result = h.set_goal(Goal::CoolQuiet);
         assert!(
@@ -2772,7 +2794,7 @@ mod tests {
     fn tripped_guard_goal_snap_does_not_certify_unapplied_lkg() {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _) = boot(&dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.shutdown();
         drop(h);
         let mut lkg = sim_factory();
@@ -3290,7 +3312,7 @@ mod tests {
             max_delta_per_change: 30,
             stable_direction: aituner_schema::Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: true,
             factory_on_overheat: false,
             label: None,
@@ -3310,7 +3332,7 @@ mod tests {
             max_delta_per_change: 5,
             stable_direction: aituner_schema::Direction::Increase,
             min_margin_steps: 3,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -3443,7 +3465,7 @@ mod tests {
     fn lkg_off_step_resets_to_factory() {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, _sim) = boot(&dir);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.shutdown();
         drop(h);
 
@@ -3721,7 +3743,7 @@ mod tests {
             max_delta_per_change: 25,
             stable_direction: aituner_schema::Direction::Decrease,
             min_margin_steps: 2,
-            above_factory_requires_push_limits: true,
+            above_factory_requires_highest_performance: true,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -3749,7 +3771,7 @@ mod tests {
             vec![(ppt_spec(), 1000), (boost(), 5750)],
         );
         let mut h = start(vec![ppt_spec(), boost()], &values, "boot-1");
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch("cpu.ppt_w", 970)], Instant::now())
             .unwrap();
         h.promote_candidate(Instant::now()).unwrap();
@@ -3783,7 +3805,7 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.shutdown();
         drop(h);
 
@@ -4408,7 +4430,7 @@ mod tests {
                 max_delta_per_change: 25,
                 stable_direction: Direction::Decrease,
                 min_margin_steps: 2,
-                above_factory_requires_push_limits: true,
+                above_factory_requires_highest_performance: true,
                 never_above_factory: false,
                 factory_on_overheat: false,
                 label: None,
@@ -4430,7 +4452,7 @@ mod tests {
                 max_delta_per_change: 64,
                 stable_direction: Direction::Increase,
                 min_margin_steps: 13,
-                above_factory_requires_push_limits: false,
+                above_factory_requires_highest_performance: false,
                 never_above_factory: false,
                 factory_on_overheat: true,
                 label: None,
@@ -4893,14 +4915,15 @@ mod tests {
             let knobs = || vec![(boost_spec(), 5400), (fan_spec(), 150)];
             let rig = busy(knobs());
             let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
-            h.set_goal(Goal::PushLimits).unwrap();
+            h.set_goal(Goal::HighestPerformance).unwrap();
             h.apply_candidate(&[ch("cpu.boost_limit_mhz", 5425)], t0)
                 .unwrap();
             h.promote_candidate(t0).unwrap();
             h.shutdown();
             drop(h);
 
-            // The goal is no longer push_limits when the knob is missing ...
+            // The goal is no longer highest_performance when the knob is
+            // missing ...
             let rig = busy(vec![(fan_spec(), 150)]);
             let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(2), t0).unwrap();
             h.set_goal(Goal::CoolPerformance).unwrap();
@@ -4932,7 +4955,7 @@ mod tests {
                 (co_spec(C4), 0),
             ]);
             let mut h = Hwd::start(&fast_cfg(&dir), vec![rig.module], &boot_id(1), t0).unwrap();
-            h.set_goal(Goal::PushLimits).unwrap();
+            h.set_goal(Goal::HighestPerformance).unwrap();
             h.apply_candidate(&[ch("cpu.boost_limit_mhz", 5425), ch(C3, -5)], t0)
                 .unwrap();
             h.promote_candidate(t0).unwrap();

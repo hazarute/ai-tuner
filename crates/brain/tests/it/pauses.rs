@@ -420,7 +420,7 @@ async fn a_stop_and_a_start_keep_the_finished_runs() {
     h.send(Command::Stop).await;
     wait_for(|| scene.env.session().user_stopped).await;
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -766,7 +766,7 @@ async fn a_limit_trial_that_fails_begins_the_retest_again() {
     let mut session = scene.env.session();
     assert!(!session.co_recheck_runs.runs.is_empty());
     session.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         ALL_CORE,
@@ -1358,7 +1358,12 @@ async fn the_time_that_a_cut_reference_had_is_counted_from_its_own_start() {
 #[tokio::test]
 async fn shorter_tests_for_the_waiting_trial_bring_no_second_question() {
     let short = r#"{"kind":"cpu_all_core_heavy","minutes":3}"#;
-    let plan = plan_with(Goal::PushLimits, TestMode::IdleOnly, &[REAL_PPT], short);
+    let plan = plan_with(
+        Goal::HighestPerformance,
+        TestMode::IdleOnly,
+        &[REAL_PPT],
+        short,
+    );
     let plan = serde_json::to_string(&plan).unwrap();
     let answer = decision_json(&[], &[], "revise").replace(
         r#""explain""#,
@@ -1408,7 +1413,7 @@ async fn an_error_is_not_blamed_on_a_trial_whose_values_were_never_sent() {
     wait_for(|| scene.env.session().user_stopped).await;
     assert_eq!(scene.applies(), applies);
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -1613,7 +1618,12 @@ async fn a_core_trial_goes_on_with_what_it_has_shown_after_the_answer() {
     let less = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
     let core = co(1);
     let mode = TestMode::IdleOnly;
-    let plan = plan_with(Goal::PushLimits, mode, &[&core], &[short, less].join(","));
+    let plan = plan_with(
+        Goal::HighestPerformance,
+        mode,
+        &[&core],
+        &[short, less].join(","),
+    );
     let revised = |acts: &[(&str, i32)]| {
         let plan = serde_json::to_string(&plan).unwrap();
         let with = format!(r#""plan_revision":{plan},"explain""#);

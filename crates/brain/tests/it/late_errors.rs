@@ -287,7 +287,7 @@ async fn an_error_found_as_the_reference_begins_is_that_of_the_kept_value() {
 /// another goal, and are blamed all the same.
 #[tokio::test]
 async fn an_error_logged_before_the_goal_changes_is_not_lost() {
-    for goal in [Goal::PushLimits, Goal::CoolQuiet] {
+    for goal in [Goal::HighestPerformance, Goal::CoolQuiet] {
         let scene = Scene::new(TestMode::IdleOnly, &[REAL_PPT], Vec::new()).await;
         let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
         session.load_trial = Some(waiting_ppt_trial());
@@ -354,7 +354,7 @@ pub(crate) async fn started_by_the_user(scene: &Scene, goal: Goal) {
     h.close().await;
 }
 
-const GOALS: [Goal; 2] = [Goal::PushLimits, Goal::CoolQuiet];
+const GOALS: [Goal; 2] = [Goal::HighestPerformance, Goal::CoolQuiet];
 
 /// The start is taken up before the brain hears of the crash.
 #[tokio::test]
@@ -426,7 +426,7 @@ async fn chosen_after_the_crash(scene: Scene, goal: Goal, starts: Starts) -> Sce
             vec![
                 Command::Stop,
                 Command::Start {
-                    goal: Goal::PushLimits,
+                    goal: Goal::HighestPerformance,
                     test_mode,
                 },
             ],
@@ -463,8 +463,8 @@ async fn a_start_after_the_crash_of_a_limit_trial_steps_back_what_was_kept() {
             // It was tried for the goal there was then.
             let mut trials = scene.env.trials().into_iter();
             let crashed = trials.find(|t| t.outcome == TrialOutcome::Crashed);
-            assert_eq!(crashed.unwrap().goal, Goal::PushLimits, "{case}");
-            if goal != Goal::PushLimits {
+            assert_eq!(crashed.unwrap().goal, Goal::HighestPerformance, "{case}");
+            if goal != Goal::HighestPerformance {
                 // The plan for the other goal is gone all the same.
                 assert_eq!(session.goal, goal, "{case}");
                 assert_eq!(session.load_trial, None, "{case}");

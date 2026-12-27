@@ -286,14 +286,14 @@ async fn safety_real_ryzen_boost_at_lkg_but_above_current_is_refused() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
     let seq = {
         let mut core = hwd.hwd.lock().await;
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.apply_candidate(&changes(&[("cpu.boost_override_mhz", 25)]), Instant::now())
             .unwrap();
         core.promote_candidate(Instant::now()).unwrap();
         core.status().last_event_seq
     };
     let mut session = with_trial(seq, &[("cpu.boost_limit_mhz", 25)]);
-    session.goal = Goal::PushLimits;
+    session.goal = Goal::HighestPerformance;
     rig.store().save_session(&session).unwrap();
     let client = counting(&hwd);
     client.pretend_real_hardware();
@@ -366,12 +366,12 @@ async fn safety_simulator_ryzen_named_boost_up_is_allowed() {
     let (rig, hwd) = Rig::new(consulting(vec![])).await;
     let seq = {
         let mut core = hwd.hwd.lock().await;
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.status().last_event_seq
     };
     let mut session = with_trial(seq, &[("cpu.boost_limit_mhz", 25)]);
-    session.goal = Goal::PushLimits;
-    session.plan.as_mut().unwrap().goal = Goal::PushLimits;
+    session.goal = Goal::HighestPerformance;
+    session.plan.as_mut().unwrap().goal = Goal::HighestPerformance;
     rig.store().save_session(&session).unwrap();
     let client = counting(&hwd);
     client.pretend_ryzen_boost();

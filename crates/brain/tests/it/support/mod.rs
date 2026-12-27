@@ -189,7 +189,7 @@ impl HwModule for Cooling {
             max_delta_per_change: 64,
             stable_direction: Direction::Increase,
             min_margin_steps: 13,
-            above_factory_requires_push_limits: false,
+            above_factory_requires_highest_performance: false,
             never_above_factory: false,
             factory_on_overheat: true,
             label: None,

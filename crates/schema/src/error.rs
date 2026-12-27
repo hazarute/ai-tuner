@@ -12,7 +12,8 @@ pub enum Rejection {
     OutOfSafeRange { min: i32, max: i32 },
     /// Knob never allows values above its factory setting in any goal.
     NeverAboveFactory { factory: i32 },
-    /// Value is above factory and the current goal is not `push_limits`.
+    /// Value is above factory and the current goal is not
+    /// `highest_performance`.
     GoalForbidsAboveFactory { factory: i32 },
     /// Value is not a multiple of the knob step.
     NotStepMultiple { step: i32 },

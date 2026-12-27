@@ -179,7 +179,7 @@ pub(crate) async fn known_fast(env: &RealEnv, hwd: &RealHwd, watts: &[i32]) {
             let co = factory.iter().filter(|(id, _)| is_co(id));
             env.store()
                 .record_trial(&TrialRecord {
-                    goal: Goal::PushLimits,
+                    goal: Goal::HighestPerformance,
                     knob: id(REAL_PPT),
                     value: ppt,
                     outcome: TrialOutcome::Passed,
@@ -366,7 +366,7 @@ pub(crate) async fn run_until_crash(h: ExecHarness) -> ExecOutcome {
 #[tokio::test]
 async fn rig_exposes_real_knobs_and_ppt_speed_and_faults() {
     let dir = tempfile::tempdir().unwrap();
-    let hwd = setup_real_hwd(dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(dir.path(), Goal::HighestPerformance).await;
     let client = SocketHwdClient::new(&hwd.socket);
     let status = client.status().await.unwrap();
     assert!(status.real_hardware);
@@ -477,14 +477,14 @@ async fn rig_exposes_real_knobs_and_ppt_speed_and_faults() {
 #[tokio::test]
 async fn first_limit_crash_steps_back_kept_co_and_boost_by_margin_and_records_limit() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -537,13 +537,13 @@ async fn first_limit_crash_steps_back_kept_co_and_boost_by_margin_and_records_li
 #[tokio::test]
 async fn downward_limit_trial_crash_blames_kept_co_and_boost_by_margin() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(2), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(2), -10)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -578,14 +578,14 @@ async fn downward_limit_trial_crash_blames_kept_co_and_boost_by_margin() {
 #[tokio::test]
 async fn limit_trial_unattributed_mce_steps_back_kept_values_by_margin() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -624,14 +624,14 @@ async fn limit_trial_unattributed_mce_steps_back_kept_values_by_margin() {
 #[tokio::test]
 async fn limit_trial_unattributed_mismatch_steps_back_kept_values_by_margin() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(3), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(3), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -662,14 +662,14 @@ async fn limit_trial_unattributed_mismatch_steps_back_kept_values_by_margin() {
 #[tokio::test]
 async fn limit_trial_named_core_mce_steps_back_that_core_alone() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(3), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(3), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -707,14 +707,14 @@ async fn limit_trial_named_core_mce_steps_back_that_core_alone() {
 #[tokio::test]
 async fn limit_trial_named_core_mismatch_steps_back_that_core_alone() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(4), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(4), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -748,14 +748,14 @@ async fn limit_trial_named_core_mismatch_steps_back_that_core_alone() {
 #[tokio::test]
 async fn limit_trial_changing_co_blames_it_at_trial_value() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(1), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT, &co(0)],
@@ -804,13 +804,13 @@ async fn limit_trial_changing_co_blames_it_at_trial_value() {
 #[tokio::test]
 async fn limit_trial_crash_uses_stored_kept_values_when_daemon_hides_knobs() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -878,14 +878,14 @@ async fn limit_trial_crash_uses_stored_kept_values_when_daemon_hides_knobs() {
 #[tokio::test]
 async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[80, 90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -913,7 +913,7 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     // Passing a limit trial resets the streak.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[REAL_PPT],
@@ -933,7 +933,7 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -960,7 +960,7 @@ async fn second_limit_crash_puts_all_to_factory_and_pass_resets_streak() {
     // Second crash without a passed limit trial -> straight to factory (0).
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[REAL_PPT],
@@ -1008,12 +1008,12 @@ async fn limit_crash_at_factory_stops_limit_trials_until_start() {
             }
             finish_all_model(req)
         });
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
         let seq = hwd.hwd.lock().await.status().last_event_seq;
         env.store()
             .save_session(&make_trial_session(
-                Goal::PushLimits,
+                Goal::HighestPerformance,
                 TestMode::IdleOnly,
                 seq,
                 &[REAL_PPT],
@@ -1075,7 +1075,7 @@ async fn limit_crash_at_factory_stops_limit_trials_until_start() {
 
         // Starting again clears the stop.
         h2.send(Command::Start {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             test_mode: TestMode::IdleOnly,
         })
         .await;
@@ -1091,13 +1091,13 @@ async fn limit_crash_at_factory_stops_limit_trials_until_start() {
 #[tokio::test]
 async fn limit_crash_with_empty_event_values_uses_stored_trial() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut session = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[REAL_PPT],
@@ -1142,13 +1142,13 @@ async fn limit_crash_with_empty_event_values_uses_stored_trial() {
 #[tokio::test]
 async fn to_factory_respects_barred_factory_and_keeps_safer_co() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(1), 5)]).await;
     // Failure at -2 bars -4..=0 (margin 3), so nearest allowed safer value is +1.
     env.store()
         .record_trial(&TrialRecord {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             knob: real_co_id(0),
             value: -2,
             outcome: TrialOutcome::Mce,
@@ -1157,9 +1157,9 @@ async fn to_factory_respects_barred_factory_and_keeps_safer_co() {
         })
         .unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1196,13 +1196,13 @@ async fn to_factory_respects_barred_factory_and_keeps_safer_co() {
 #[tokio::test]
 async fn unclean_boot_at_lkg_while_co_recheck_set_blames_kept_values() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1249,13 +1249,13 @@ async fn at_most_three_crashes_in_24_simulated_hours() {
         }
         good_model(req)
     });
-    let mut hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let mut hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1330,7 +1330,7 @@ async fn gpu_power_limit_brake_in_simulator_stops_after_two_failures() {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.apply_candidate(
             &[KnobChange {
                 knob: id(GPU_PWR),
@@ -1357,9 +1357,9 @@ async fn gpu_power_limit_brake_in_simulator_stops_after_two_failures() {
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[GPU_PWR],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1499,7 +1499,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.apply_candidate(
             &[KnobChange {
                 knob: id(GPU_PWR),
@@ -1575,7 +1575,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     store
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[GPU_PWR],
@@ -1611,7 +1611,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
     // 2) A passed raise of the GPU power limit resets count to 0.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[GPU_PWR],
@@ -1634,7 +1634,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     store
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[GPU_PWR],
@@ -1670,7 +1670,7 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
     // 4) Crash failure -> count = 2.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[GPU_PWR],
@@ -1755,11 +1755,11 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
 #[tokio::test]
 async fn unjudged_promote_of_unknown_boost_knob_stops_climb() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1796,7 +1796,7 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
     }
     let db = dir.path().join("history.db");
     let store = HistoryStore::open(&db).unwrap();
@@ -1805,9 +1805,9 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
         .unwrap();
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::NormalUse);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::NormalUse);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::NormalUse,
         &["cpu.boost_override_mhz"],
         r#"{"kind":"cpu_single_core_light","minutes":1}"#,
@@ -1885,13 +1885,13 @@ async fn deferred_trial_keeps_old_base_only_on_real_hardware() {
 #[tokio::test]
 async fn deferred_trial_replaces_base_when_user_raised_limit() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     // User starts at 80, then raises to 90 while deferred trial targets 100.
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::NormalUse);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::NormalUse);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::NormalUse,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -1949,14 +1949,14 @@ async fn deferred_trial_replaces_base_when_user_raised_limit() {
 #[tokio::test]
 async fn limit_trial_mismatch_naming_core_at_factory_steps_back_boost() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5600), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -1985,12 +1985,12 @@ async fn limit_trial_mismatch_naming_core_at_factory_steps_back_boost() {
 #[tokio::test]
 async fn limit_trial_mismatch_naming_core_at_factory_stops_when_all_at_factory() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT],
@@ -2025,7 +2025,7 @@ async fn passed_gpu_power_lowering_does_not_clear_tripped_brake() {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.apply_candidate(
             &[KnobChange {
                 knob: id(GPU_PWR),
@@ -2044,7 +2044,7 @@ async fn passed_gpu_power_lowering_does_not_clear_tripped_brake() {
     store.save_baseline(true, &[], START_MS).unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[GPU_PWR],
@@ -2128,7 +2128,7 @@ async fn gpu_power_limit_trial_mce_with_cpu_number_does_not_blame_cpu_core() {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         core.apply_candidate(
             &[
                 KnobChange {
@@ -2154,7 +2154,7 @@ async fn gpu_power_limit_trial_mce_with_cpu_number_does_not_blame_cpu_core() {
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     store
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[GPU_PWR],
@@ -2227,13 +2227,13 @@ async fn gpu_power_limit_trial_mce_with_cpu_number_does_not_blame_cpu_core() {
 #[tokio::test]
 async fn unclean_boot_at_lkg_with_same_batch_co_recheck_trigger_blames_kept_values() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -2279,13 +2279,13 @@ async fn unclean_boot_at_lkg_with_same_batch_co_recheck_trigger_blames_kept_valu
 #[tokio::test]
 async fn unclean_boot_at_lkg_blocks_when_knobs_read_fails_without_losing_event() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[REAL_PPT],
         r#"{"kind":"cpu_all_core_heavy","minutes":1}"#,
@@ -2341,12 +2341,12 @@ async fn unclean_boot_at_lkg_blocks_when_knobs_read_fails_without_losing_event()
 #[tokio::test]
 async fn mixed_limit_and_co_at_factory_stops_when_all_else_at_factory() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT, &co(0)],
@@ -2390,13 +2390,13 @@ async fn mixed_limit_and_co_at_factory_stops_when_all_else_at_factory() {
 #[tokio::test]
 async fn mixed_limit_and_co_restoring_only_off_factory_core_stops_at_factory() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT, &co(0)],
@@ -2434,14 +2434,14 @@ async fn mixed_limit_and_co_restoring_only_off_factory_core_stops_at_factory() {
 #[tokio::test]
 async fn mixed_limit_and_co_crash_one_queues_margin_debt_when_trial_deeper() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (&co(1), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT, &co(0)],
@@ -2477,14 +2477,14 @@ async fn mixed_limit_and_co_crash_one_queues_margin_debt_when_trial_deeper() {
 #[tokio::test]
 async fn mixed_limit_and_co_crash_one_leaves_kept_when_trial_much_deeper() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_PPT, &co(0)],
@@ -2519,13 +2519,13 @@ async fn mixed_limit_and_co_crash_one_leaves_kept_when_trial_much_deeper() {
 #[tokio::test]
 async fn downward_boost_trial_to_5575_steps_boost_back_without_stopping() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5600)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_BOOST],
@@ -2558,7 +2558,7 @@ async fn downward_boost_trial_to_5575_steps_boost_back_without_stopping() {
 #[tokio::test]
 async fn downward_boost_trial_with_co_off_factory_steps_boost_back_on_both_crashes() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(&co(0), -10), (REAL_BOOST, 5600)]).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5625)]).await;
@@ -2566,7 +2566,7 @@ async fn downward_boost_trial_with_co_off_factory_steps_boost_back_on_both_crash
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_BOOST],
@@ -2594,14 +2594,14 @@ async fn downward_boost_trial_with_co_off_factory_steps_boost_back_on_both_crash
     // Crash 2 (without a passed limit trial in between) puts both straight to
     // factory even when the trial lowers boost from 5650 to 5625.
     let env2 = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd2 = setup_real_hwd(env2.dir.path(), Goal::PushLimits).await;
+    let hwd2 = setup_real_hwd(env2.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd2, &[(&co(0), -5), (REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd2, &[(&co(0), -10), (REAL_BOOST, 5600)]).await;
     keep_real_step(&hwd2, &[(REAL_BOOST, 5625)]).await;
     keep_real_step(&hwd2, &[(REAL_BOOST, 5650)]).await;
     let seq = hwd2.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         seq,
         &[REAL_BOOST],
@@ -2633,13 +2633,13 @@ async fn downward_boost_trial_with_co_off_factory_steps_boost_back_on_both_crash
 #[tokio::test]
 async fn downward_boost_trial_below_factory_with_co_at_zero_stops_limit_trials() {
     let env = RealEnv::new(aituner_ai::Lang::En, finish_all_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5575)]).await;
     keep_real_step(&hwd, &[(REAL_BOOST, 5600)]).await;
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     env.store()
         .save_session(&make_trial_session(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             seq,
             &[REAL_BOOST],

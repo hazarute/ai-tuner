@@ -613,8 +613,8 @@ impl Hwd {
     }
 
     /// Selects a goal and lets tuning continue after a stop. Leaving
-    /// `push_limits` brings every knob that may exceed factory only under
-    /// that goal back to factory: on the hardware, in LKG and in the
+    /// `highest_performance` brings every knob that may exceed factory only
+    /// under that goal back to factory: on the hardware, in LKG and in the
     /// candidate. The lowered values are saved before the goal, so no raised
     /// value is left on disk under the new goal. If the hardware does not
     /// take the lowered values, the goal is still saved and the hardware
@@ -622,7 +622,7 @@ impl Hwd {
     /// marker cannot be removed; that error is returned too.
     pub fn set_goal(&mut self, goal: Goal) -> Result<(), ApiError> {
         self.reserved_candidate_id = None;
-        let snap = if goal == Goal::PushLimits {
+        let snap = if goal == Goal::HighestPerformance {
             Snap::default()
         } else {
             self.snap_raised_limits()?
@@ -1292,7 +1292,7 @@ impl Hwd {
                     rejection,
                 }
             })?;
-            if spec.above_factory_requires_push_limits
+            if spec.above_factory_requires_highest_performance
                 && change.value > factory
                 && change.value > lkg
                 && !self.lkg_is_factory()
@@ -1320,14 +1320,14 @@ impl Hwd {
         Ok(next)
     }
 
-    /// At boot under a goal other than `push_limits` (or none): lowers
+    /// At boot under a goal other than `highest_performance` (or none): lowers
     /// raised limits in LKG to factory, in memory and in `lkg.json`, and
     /// records which knobs moved. Writes nothing to hardware; the boot
     /// write that follows puts every knob on the hardware. Fails only if
     /// the lowered LKG cannot be saved.
     pub(crate) fn lower_raised_lkg_at_boot(&mut self) -> Result<(), ApiError> {
         let raised: Vec<(KnobId, i32)> = self
-            .push_only_factory()
+            .highest_only_factory()
             .into_iter()
             .filter(|(id, factory)| self.lkg.get(id).is_some_and(|v| v > factory))
             .collect();
@@ -1344,18 +1344,18 @@ impl Hwd {
         Ok(())
     }
 
-    /// Each knob that may exceed factory only under `push_limits`, with its
-    /// factory value.
-    fn push_only_factory(&self) -> Vec<(KnobId, i32)> {
+    /// Each knob that may exceed factory only under `highest_performance`, with
+    /// its factory value.
+    fn highest_only_factory(&self) -> Vec<(KnobId, i32)> {
         self.knobs
             .iter()
-            .filter(|(_, (_, spec))| spec.above_factory_requires_push_limits)
+            .filter(|(_, (_, spec))| spec.above_factory_requires_highest_performance)
             .filter_map(|(id, _)| Some((id.clone(), *self.factory.get(id)?)))
             .collect()
     }
 
-    /// Brings knobs that may exceed factory only under `push_limits` back to
-    /// factory wherever they are above it: in LKG, in the candidate or on
+    /// Brings knobs that may exceed factory only under `highest_performance`
+    /// back to factory wherever they are above it: in LKG, in the candidate or on
     /// the hardware. A knob whose hardware value cannot be read is brought
     /// back too. While a boot or resume retry is pending only LKG (and a
     /// manual candidate) is lowered and saved; the hardware is left to the
@@ -1364,7 +1364,7 @@ impl Hwd {
     /// stays active with the lowered LKG as the base of its updated marker.
     /// A hardware failure is carried in the result.
     fn snap_raised_limits(&mut self) -> Result<Snap, ApiError> {
-        let limited = self.push_only_factory();
+        let limited = self.highest_only_factory();
         let mut target = Values::new();
         for (id, factory) in limited {
             let above = |values: Option<&Values>| {
@@ -1923,7 +1923,7 @@ mod tests {
     fn climb_needs_stable_lkg() {
         let (mut h, sim, dir) = ready();
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         assert_eq!(h.status().lkg_stable_in_s, None);
         h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         h.promote_candidate(now).unwrap();
@@ -1936,7 +1936,7 @@ mod tests {
             rejection: Rejection::LkgNotStable,
         };
         assert_eq!(
-            h.check_changes(&h.lkg, Goal::PushLimits, &[ch(BOOST, 100)]),
+            h.check_changes(&h.lkg, Goal::HighestPerformance, &[ch(BOOST, 100)]),
             Err(expected.clone())
         );
         assert_eq!(h.apply_candidate(&[ch(BOOST, 100)], now), Err(expected));
@@ -2087,7 +2087,7 @@ mod tests {
     fn above_factory_requires_proven_step_from_lkg() {
         let (mut h, _sim, _dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         // Stacking another 50 MHz on top of an unpromoted candidate exceeds
         // max_delta_per_change above LKG (0).
@@ -2428,7 +2428,7 @@ mod tests {
     fn goal_switch_snaps_raised_limits() {
         let (mut h, sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 25)], now).unwrap();
         h.promote_candidate(now).unwrap();
         let stable = now + Duration::from_secs(h.cfg.boot_loop_window_s);
@@ -2455,7 +2455,7 @@ mod tests {
             new,
             vec![
                 EventKind::GoalChanged {
-                    from: Some(Goal::PushLimits),
+                    from: Some(Goal::HighestPerformance),
                     to: Goal::CoolQuiet
                 },
                 EventKind::LimitsSnappedToFactory {
@@ -2476,7 +2476,7 @@ mod tests {
 
         let (mut h, sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
             .unwrap();
         h.promote_candidate(now).unwrap();
@@ -2524,7 +2524,7 @@ mod tests {
     fn goal_snap_invalidates_stability_for_remaining_nonfactory_lkg() {
         let (mut h, _sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
             .unwrap();
         h.promote_candidate(now).unwrap();
@@ -2534,7 +2534,7 @@ mod tests {
         assert!(!state_store(&dir).exists(store::LKG_STABLE));
         assert_eq!(h.lkg_applied_at(), None);
         assert!(h.lkg_restart_pending);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         assert_eq!(
             h.apply_candidate(&[ch(BOOST, 25)], now),
             Err(ApiError::KnobRejected {
@@ -2554,7 +2554,7 @@ mod tests {
     fn goal_snap_refuses_when_stable_marker_cannot_be_removed() {
         let (mut h, sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
             .unwrap();
         h.promote_candidate(now).unwrap();
@@ -2563,14 +2563,14 @@ mod tests {
         assert!(h.set_goal(Goal::CoolQuiet).is_err());
         assert_eq!(knob(&h, BOOST).lkg, 25);
         assert_eq!(sim.value(&k(BOOST)), 25);
-        assert_eq!(h.status().goal, Some(Goal::PushLimits));
+        assert_eq!(h.status().goal, Some(Goal::HighestPerformance));
     }
 
     #[test]
     fn goal_snap_save_failure_cannot_reuse_old_stability() {
         let (mut h, _sim, dir) = rig(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 25), ch(C3, -5)], now)
             .unwrap();
         h.promote_candidate(now).unwrap();
@@ -2593,14 +2593,14 @@ mod tests {
     #[test]
     fn goal_switch_without_raised_limits_snaps_nothing() {
         let (mut h, _sim, _dir) = rig(SimConfig::default());
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         let seq = h.status().last_event_seq;
         h.set_goal(Goal::CoolQuiet).unwrap();
         let new: Vec<_> = h.events_since(seq).into_iter().map(|e| e.kind).collect();
         assert_eq!(
             new,
             vec![EventKind::GoalChanged {
-                from: Some(Goal::PushLimits),
+                from: Some(Goal::HighestPerformance),
                 to: Goal::CoolQuiet
             }]
         );
@@ -2613,7 +2613,7 @@ mod tests {
         assert_eq!((p.factory, p.lkg, p.current), (285, 285, 285));
         assert_eq!((p.effective_min, p.effective_max), (100, 285));
         assert_eq!(knob(&h, BOOST).effective_max, 0);
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         assert_eq!(knob(&h, POWER).effective_max, 285);
         assert_eq!(knob(&h, BOOST).effective_max, 200);
         assert_eq!(h.knobs().len(), 11);
@@ -3231,7 +3231,7 @@ mod tests {
     fn goal_saved_even_if_snap_fails() {
         let (mut h, sim, faults, dir) = rig_faulty(SimConfig::default());
         let now = Instant::now();
-        h.set_goal(Goal::PushLimits).unwrap();
+        h.set_goal(Goal::HighestPerformance).unwrap();
         h.apply_candidate(&[ch(BOOST, 50)], now).unwrap();
         h.promote_candidate(now).unwrap();
         faults.add(BOOST, 0, Fault::Fail);
@@ -3250,7 +3250,7 @@ mod tests {
         assert!(h.status().monitor_only);
         let new = new_kinds(&h, seq);
         assert!(new.contains(&EventKind::GoalChanged {
-            from: Some(Goal::PushLimits),
+            from: Some(Goal::HighestPerformance),
             to: Goal::CoolQuiet
         }));
         assert!(new.contains(&EventKind::LimitsSnappedToFactory {

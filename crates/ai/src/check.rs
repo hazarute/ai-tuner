@@ -38,7 +38,7 @@ pub fn accepted_slowdown(goal: Goal, asked: Option<u32>) -> u32 {
         Goal::CoolQuiet => asked
             .unwrap_or(SLOWDOWN_ALLOWANCE_PCT)
             .clamp(SLOWDOWN_ALLOWANCE_PCT, 100),
-        Goal::CoolPerformance | Goal::PushLimits => SLOWDOWN_ALLOWANCE_PCT,
+        Goal::CoolPerformance | Goal::HighestPerformance => SLOWDOWN_ALLOWANCE_PCT,
     }
 }
 
@@ -219,7 +219,7 @@ pub enum RejectReason {
     #[serde(alias = "real_hardware_normal_co_away_from_stability")]
     CoNeedsTestLoad,
     /// A boost raise on real hardware that is no proven step under
-    /// `push_limits`.
+    /// `highest_performance`.
     RealHardwareAutomaticBoostIncrease,
     /// On real hardware: a CPU limit was lowered after the value was decided,
     /// and the value would put it back above what is kept now.
@@ -445,10 +445,10 @@ fn check_phase(
     }
 }
 
-/// Under `push_limits` a phase with a boost knob has to drive one core to its
-/// highest clock.
+/// Under `highest_performance` a phase with a boost knob has to drive one core
+/// to its highest clock.
 fn check_boost_phase(issues: &mut Vec<PlanIssue>, phase: &Phase, goal: Goal) {
-    let boosts = goal == Goal::PushLimits && phase.knobs.iter().any(is_boost_knob);
+    let boosts = goal == Goal::HighestPerformance && phase.knobs.iter().any(is_boost_knob);
     let tested = phase
         .test
         .patterns
@@ -721,7 +721,7 @@ mod tests {
                 max_delta_per_change: 5,
                 stable_direction: Direction::Increase,
                 min_margin_steps: 3,
-                above_factory_requires_push_limits: false,
+                above_factory_requires_highest_performance: false,
                 never_above_factory: false,
                 factory_on_overheat: false,
                 label: None,
@@ -750,7 +750,7 @@ mod tests {
             max_delta_per_change: 50,
             stable_direction: Direction::Decrease,
             min_margin_steps: 1,
-            above_factory_requires_push_limits: true,
+            above_factory_requires_highest_performance: true,
             never_above_factory: false,
             factory_on_overheat: false,
             label: None,
@@ -814,6 +814,32 @@ mod tests {
 
     fn check(p: &Plan) -> Result<(), Vec<PlanIssue>> {
         check_plan(p, &knobs(), Goal::CoolPerformance, TestMode::IdleOnly)
+    }
+
+    #[test]
+    fn a_plan_answered_with_the_former_name_of_a_goal_is_of_that_goal() {
+        let old = Plan {
+            goal: Goal::HighestPerformance,
+            ..plan_over_boost()
+        };
+        let text = serde_json::to_string(&old)
+            .unwrap()
+            .replace("\"highest_performance\"", "\"push_limits\"");
+        assert!(text.contains("\"push_limits\""), "{text}");
+
+        let plan = crate::parse::parse_plan(&text).expect("the answer is read");
+
+        assert_eq!(plan.goal, Goal::HighestPerformance);
+        let issues = check_plan(
+            &plan,
+            &knobs(),
+            Goal::HighestPerformance,
+            TestMode::IdleOnly,
+        );
+        assert!(
+            !format!("{issues:?}").contains("GoalMismatch"),
+            "{issues:?}"
+        );
     }
 
     fn out_of_range(field: &str, value: i64, min: i64, max: i64) -> PlanIssue {
@@ -1158,7 +1184,7 @@ mod tests {
     #[test]
     fn every_issue_is_returned() {
         let mut p = plan();
-        p.goal = Goal::PushLimits;
+        p.goal = Goal::HighestPerformance;
         p.phases.push(phase("p1"));
         p.phases[1].knobs.clear();
         p.phases[1].consult.after_minutes = 0;
@@ -1249,7 +1275,7 @@ mod tests {
                 quiet,
                 "{asked:?}"
             );
-            for goal in [Goal::CoolPerformance, Goal::PushLimits] {
+            for goal in [Goal::CoolPerformance, Goal::HighestPerformance] {
                 assert_eq!(accepted_slowdown(goal, asked), 3, "{goal:?} {asked:?}");
             }
         }
@@ -1323,7 +1349,7 @@ mod tests {
         let r = check_decision(
             &d,
             &knobs(),
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             &[id(BOOST)],
             &[],
             &BTreeMap::new(),
@@ -1529,13 +1555,13 @@ mod tests {
             }
         }
 
-        /// Reviews `d` under `push_limits` with every knob allowed.
+        /// Reviews `d` under `highest_performance` with every knob allowed.
         fn gated(d: &Decision, knobs: &[KnobState], gate: BoostGate) -> DecisionReview {
             let allowed: Vec<KnobId> = knobs.iter().map(|k| k.spec.id.clone()).collect();
             check_decision(
                 d,
                 knobs,
-                Goal::PushLimits,
+                Goal::HighestPerformance,
                 &allowed,
                 &[],
                 &BTreeMap::new(),
@@ -1563,9 +1589,9 @@ mod tests {
             for name in [BOOST, LIMIT] {
                 let knobs = knobs_with_boost_named(name);
                 for kind in [PatternKind::Idle, PatternKind::CpuSingleCoreHeavy] {
-                    let p = boost_plan(name, Goal::PushLimits, kind);
+                    let p = boost_plan(name, Goal::HighestPerformance, kind);
                     assert_eq!(
-                        check_plan(&p, &knobs, Goal::PushLimits, TestMode::IdleOnly),
+                        check_plan(&p, &knobs, Goal::HighestPerformance, TestMode::IdleOnly),
                         Err(vec![PlanIssue::BoostWithoutSingleCoreLight {
                             phase: "p1".into()
                         }]),
@@ -1582,14 +1608,19 @@ mod tests {
         #[test]
         fn boost_phase_ok_with_single_core_light() {
             for name in [BOOST, LIMIT] {
-                let p = boost_plan(name, Goal::PushLimits, PatternKind::CpuSingleCoreLight);
+                let p = boost_plan(
+                    name,
+                    Goal::HighestPerformance,
+                    PatternKind::CpuSingleCoreLight,
+                );
                 let knobs = knobs_with_boost_named(name);
                 assert_eq!(
-                    check_plan(&p, &knobs, Goal::PushLimits, TestMode::IdleOnly),
+                    check_plan(&p, &knobs, Goal::HighestPerformance, TestMode::IdleOnly),
                     Ok(())
                 );
             }
-            // Outside `push_limits` boost cannot go above factory anyway.
+            // Outside `highest_performance` boost cannot go above factory
+            // anyway.
             let p = boost_plan(BOOST, Goal::CoolPerformance, PatternKind::Idle);
             assert_eq!(check(&p), Ok(()));
         }

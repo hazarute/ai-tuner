@@ -87,7 +87,9 @@ enum Cmd {
 enum GoalArg {
     CoolQuiet,
     CoolPerformance,
-    PushLimits,
+    // Also taken, not shown: the former name and `aituner-brainctl`'s spelling.
+    #[value(aliases(["push_limits", "push-limits", "highest-performance"]))]
+    HighestPerformance,
 }
 
 /// The two values of `watchdog`.
@@ -102,7 +104,7 @@ impl From<GoalArg> for Goal {
         match g {
             GoalArg::CoolQuiet => Goal::CoolQuiet,
             GoalArg::CoolPerformance => Goal::CoolPerformance,
-            GoalArg::PushLimits => Goal::PushLimits,
+            GoalArg::HighestPerformance => Goal::HighestPerformance,
         }
     }
 }
@@ -238,6 +240,41 @@ mod tests {
             .expect("arguments parse")
             .command
             .into_request()
+    }
+
+    #[test]
+    fn the_third_goal_is_set_as_highest_performance() {
+        assert_eq!(
+            request(&["goal", "highest_performance"]),
+            Request::SetGoal {
+                goal: Goal::HighestPerformance
+            }
+        );
+    }
+
+    /// The former name and the spelling of `aituner-brainctl` are taken, but
+    /// neither help nor an error names them.
+    #[test]
+    fn other_spellings_of_the_third_goal_are_taken_and_not_shown() {
+        for name in ["push_limits", "push-limits", "highest-performance"] {
+            let cli = Cli::try_parse_from(["aituner-hwctl", "goal", name]);
+            assert_eq!(
+                cli.ok().map(|cli| cli.command.into_request()),
+                Some(Request::SetGoal {
+                    goal: Goal::HighestPerformance
+                }),
+                "{name}"
+            );
+        }
+        for value in ["--help", "nothing"] {
+            let shown = Cli::try_parse_from(["aituner-hwctl", "goal", value])
+                .unwrap_err()
+                .to_string();
+            assert!(shown.contains("highest_performance"), "{shown}");
+            for hidden in ["push", "highest-performance"] {
+                assert!(!shown.contains(hidden), "{shown}");
+            }
+        }
     }
 
     #[test]

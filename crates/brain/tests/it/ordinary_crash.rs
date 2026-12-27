@@ -226,7 +226,7 @@ async fn a_crash_while_tuning_is_stopped_takes_every_kept_value_back_one_step() 
         // The model hears of it once the user starts, and no step is added.
         let h = scene.spawn();
         let test_mode = TestMode::NormalUse;
-        let goal = Goal::PushLimits;
+        let goal = Goal::HighestPerformance;
         h.send(Command::Start { goal, test_mode }).await;
         pass_time(&h, 3 * HOUR).await;
         let status = serde_json::to_value(&*h.status.borrow()).unwrap();
@@ -310,7 +310,7 @@ async fn the_status_says_what_the_crash_came_to_in_the_users_language() {
     ] {
         for at_factory in [true, false] {
             let env = RealEnv::new(lang, scripted(Vec::new()));
-            let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+            let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
             let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
             if !at_factory {
                 keep_real_step(&scene.hwd, &[(&co(0), -5)]).await;
@@ -343,7 +343,7 @@ async fn the_status_names_the_language_of_the_user() {
         (aituner_ai::Lang::Tr, aituner_schema::Language::Tr),
     ] {
         let env = RealEnv::new(lang, scripted(Vec::new()));
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         let scene = Scene::on(env, hwd, TestMode::NormalUse, &[REAL_PPT]).await;
         let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
         session.user_stopped = true;

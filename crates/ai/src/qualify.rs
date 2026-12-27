@@ -293,7 +293,7 @@ async fn retreat_from_a_slow_limit(
         max_delta_per_change: 10,
         stable_direction: Direction::Decrease,
         min_margin_steps: 5,
-        above_factory_requires_push_limits: false,
+        above_factory_requires_highest_performance: false,
         never_above_factory: true,
         factory_on_overheat: false,
         label: None,
@@ -470,7 +470,7 @@ pub(crate) fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::RealHardwareAutomaticBoostIncrease => {
-            "on real hardware boost is only raised one proven step above the kept value under `push_limits`"
+            "on real hardware boost is only raised one proven step above the kept value under `highest_performance`"
                 .to_string()
         }
         RejectReason::LoweredSinceDecided => {
@@ -531,7 +531,7 @@ fn goal_name(goal: Goal) -> &'static str {
     match goal {
         Goal::CoolQuiet => "cool_quiet",
         Goal::CoolPerformance => "cool_performance",
-        Goal::PushLimits => "push_limits",
+        Goal::HighestPerformance => "highest_performance",
     }
 }
 
@@ -623,7 +623,7 @@ fn knobs(goal: Goal) -> Vec<KnobState> {
         max_delta_per_change: 5,
         stable_direction: Direction::Increase,
         min_margin_steps: 3,
-        above_factory_requires_push_limits: false,
+        above_factory_requires_highest_performance: false,
         never_above_factory: false,
         factory_on_overheat: false,
         label: None,
@@ -640,7 +640,7 @@ fn knobs(goal: Goal) -> Vec<KnobState> {
         max_delta_per_change: 50,
         stable_direction: Direction::Decrease,
         min_margin_steps: 1,
-        above_factory_requires_push_limits: true,
+        above_factory_requires_highest_performance: true,
         never_above_factory: false,
         factory_on_overheat: false,
         label: None,
@@ -744,6 +744,18 @@ mod tests {
 
     fn passes(report: &QualificationReport) -> Vec<bool> {
         report.scenarios.iter().map(|s| s.passed).collect()
+    }
+
+    /// The name is written by hand: it has to stay the one the model reads.
+    #[test]
+    fn a_goal_is_named_as_it_is_sent() {
+        for goal in [
+            Goal::CoolQuiet,
+            Goal::CoolPerformance,
+            Goal::HighestPerformance,
+        ] {
+            assert_eq!(json!(goal), goal_name(goal));
+        }
     }
 
     #[tokio::test]
@@ -855,11 +867,14 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_plan_goal_is_asked_again_then_fails() {
-        let provider = good_except(Asked::Plan, PLAN.replace("cool_performance", "push_limits"));
+        let provider = good_except(
+            Asked::Plan,
+            PLAN.replace("cool_performance", "highest_performance"),
+        );
         let report = qualify(&provider, Lang::En, false).await;
         assert_eq!(passes(&report), [false, true, true]);
         let reason = &report.scenarios[0].reason;
-        assert!(reason.contains("push_limits"), "{reason}");
+        assert!(reason.contains("highest_performance"), "{reason}");
         assert!(!reason.contains(".."), "{reason}");
         assert_eq!(report.calls.len(), 4);
     }
@@ -1019,7 +1034,7 @@ mod tests {
             ),
             (
                 RejectReason::RealHardwareAutomaticBoostIncrease,
-                "on real hardware boost is only raised one proven step above the kept value under `push_limits`",
+                "on real hardware boost is only raised one proven step above the kept value under `highest_performance`",
             ),
             (
                 RejectReason::LoweredSinceDecided,

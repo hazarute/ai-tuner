@@ -865,9 +865,9 @@ async fn manual_candidate_is_left_untouched_without_a_trial() {
     assert_eq!(counting.count("apply_candidate"), 0);
 }
 
-/// Leaving push-limits must lower what was raised, also while a candidate
-/// the brain did not put on is being tried: by a new start, and by one the
-/// daemon had not taken yet.
+/// Leaving highest-performance must lower what was raised, also while a
+/// candidate the brain did not put on is being tried: by a new start, and by one
+/// the daemon had not taken yet.
 #[tokio::test]
 async fn a_new_goal_reaches_the_daemon_past_the_candidate_of_somebody_else() {
     for left_pending in [false, true] {
@@ -876,7 +876,7 @@ async fn a_new_goal_reaches_the_daemon_past_the_candidate_of_somebody_else() {
         let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
         let status = {
             let mut core = hwd.hwd.lock().await;
-            core.set_goal(Goal::PushLimits).unwrap();
+            core.set_goal(Goal::HighestPerformance).unwrap();
             let raised = [KnobChange {
                 knob: boost.clone(),
                 value: 25,
@@ -888,7 +888,7 @@ async fn a_new_goal_reaches_the_daemon_past_the_candidate_of_somebody_else() {
         };
         let mut session = session_with_trial(status.last_event_seq);
         session.trial = None;
-        session.goal = Goal::PushLimits;
+        session.goal = Goal::HighestPerformance;
         if left_pending {
             session.goal = Goal::CoolQuiet;
             session.goal_pending = true;

@@ -309,7 +309,12 @@ async fn saved_values_not_offered_limit_knob_sets_co_recheck() {
 async fn lkg_out_of_range_for_boost_forgets_gain_but_bios_limit_lowered_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("brain.db");
-    let hwd = setup_real_hwd(dir.path(), Goal::PushLimits, RealHwdOptions::default()).await;
+    let hwd = setup_real_hwd(
+        dir.path(),
+        Goal::HighestPerformance,
+        RealHwdOptions::default(),
+    )
+    .await;
     let store = HistoryStore::open(&db).unwrap();
     store
         .record_qualification("openrouter", "model", true, true, "ok", START_MS)
@@ -317,10 +322,10 @@ async fn lkg_out_of_range_for_boost_forgets_gain_but_bios_limit_lowered_does_not
     store
         .save_baseline(true, &[], START_MS)
         .expect("baseline saved");
-    let mut session = Session::new(Goal::PushLimits, TestMode::NormalUse);
+    let mut session = Session::new(Goal::HighestPerformance, TestMode::NormalUse);
     session.user_stopped = false;
     session.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::NormalUse,
         &[REAL_BOOST],
         r#"{"kind":"idle","minutes":1}"#,

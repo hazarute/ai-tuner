@@ -200,7 +200,7 @@ async fn an_error_is_seen_while_the_history_cannot_be_read_for_a_plan() {
     for damage in [
         "UPDATE baseline SET json = 'x';",
         "INSERT INTO trials (at_ms, goal, knob, value, outcome)
-            VALUES (1, 'push_limits', 'cpu.co.core1', -5, 'x');",
+            VALUES (1, 'highest_performance', 'cpu.co.core1', -5, 'x');",
     ] {
         let scene = monitoring(&[(0, -5)], |s| {
             s.plan = None;

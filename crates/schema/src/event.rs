@@ -124,8 +124,8 @@ pub enum EventKind {
         reason: String,
     },
     /// BIOS lowered a limit (a knob that never exceeds factory, or only under
-    /// `push_limits`) below the stored factory value; this run takes `now` as
-    /// its factory value.
+    /// `highest_performance`) below the stored factory value; this run takes
+    /// `now` as its factory value.
     BiosLimitLowered {
         knob: KnobId,
         factory: i32,

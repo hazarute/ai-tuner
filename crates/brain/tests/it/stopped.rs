@@ -15,7 +15,7 @@ const FACTORY: i32 = 5550;
 /// and a core kept.
 async fn stopped(lang: Lang, answers: Vec<String>, edit: impl FnOnce(&mut Session)) -> Scene {
     let env = RealEnv::new(lang, scripted(answers));
-    let hwd = setup_real_hwd(env.dir.path(), aituner_schema::Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), aituner_schema::Goal::HighestPerformance).await;
     let knobs = [REAL_BOOST, REAL_PPT];
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
     keep_real_step(&scene.hwd, &[(&co(0), -5)]).await;
@@ -107,7 +107,8 @@ async fn the_stop_names_boost_only_where_it_was_raised() {
             Some(SpeedStop::FactoryFailure),
         ] {
             let env = RealEnv::new(lang, scripted(Vec::new()));
-            let hwd = setup_real_hwd(env.dir.path(), aituner_schema::Goal::PushLimits).await;
+            let hwd =
+                setup_real_hwd(env.dir.path(), aituner_schema::Goal::HighestPerformance).await;
             let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
             let mut session = scene.session(&[REAL_PPT], ALL_CORE).await;
             session.limit_trials_stopped = true;

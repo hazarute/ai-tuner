@@ -21,7 +21,11 @@ use crate::support::{
     RunFault, ppt_speed_pct,
 };
 
-const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+const GOALS: [Goal; 3] = [
+    Goal::CoolQuiet,
+    Goal::CoolPerformance,
+    Goal::HighestPerformance,
+];
 
 /// A user who is away from a computer that keeps `kept`, and a phase over
 /// `knobs` under `goal` that `model` is about to be asked about.
@@ -148,14 +152,14 @@ async fn a_limit_is_not_finished_at_factory_without_being_tried() {
             h.close().await;
             // That goal gains nothing from a lower limit.
             let expected = match goal {
-                Goal::PushLimits => Vec::new(),
+                Goal::HighestPerformance => Vec::new(),
                 _ => vec![(1000, RejectReason::NeverTried)],
             };
             assert_eq!(refusals(&scene, REAL_PPT), expected, "{case}");
             let tried = scene.outcomes(REAL_PPT, 65);
             assert_eq!(tried.len(), expected.len(), "{case}");
             // Asked again at once, as over any refusal.
-            if goal != Goal::PushLimits {
+            if goal != Goal::HighestPerformance {
                 let reasons = &scene.env.consults()[1].reasons;
                 assert_eq!(*reasons, [ConsultReason::Rejected], "{case}");
             }
@@ -538,7 +542,7 @@ async fn a_revision_keeps_the_knob_whose_kept_value_is_proposed() {
         let mode = TestMode::IdleOnly;
         let kept = [(REAL_PPT, 900)];
         let model = scripted(vec![first, new]);
-        let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+        let scene = scene_of(Goal::HighestPerformance, mode, &kept, &knobs, model).await;
         let h = asked(&scene, 3).await;
         h.close().await;
         let plan = scene.env.session().plan.unwrap();
@@ -568,7 +572,7 @@ async fn a_limit_whose_loads_end_the_program_can_be_left_out_of_the_plan() {
             true => answers[1..].to_vec(),
             false => answers,
         });
-        let scene = scene_of(Goal::PushLimits, mode, &[], &knobs, model).await;
+        let scene = scene_of(Goal::HighestPerformance, mode, &[], &knobs, model).await;
         scene.back();
         let mut session = scene.env.session();
         session.load_deaths = vec![LoadDeaths {
@@ -890,7 +894,7 @@ async fn a_limit_whose_waiting_trial_is_dropped_is_not_finished_untried() {
     let knobs = [REAL_PPT, REAL_TDC];
     let kept = [(REAL_PPT, 900)];
     let model = scripted(vec![new]);
-    let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+    let scene = scene_of(Goal::HighestPerformance, mode, &kept, &knobs, model).await;
     scene.back();
     let mut session = scene.env.session();
     session.pending_reasons = vec![ConsultReason::ErrorEvent];
@@ -1227,7 +1231,7 @@ async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried()
     let performance = Goal::CoolPerformance;
     for (how, accepted) in [
         (How::Fast, true),
-        (How::AtFactory(Goal::PushLimits), true),
+        (How::AtFactory(Goal::HighestPerformance), true),
         (How::AtFactory(Goal::CoolQuiet), false),
         (How::AtFactory(performance), false),
         (How::Stopped, true),
@@ -1549,8 +1553,8 @@ async fn heat_in_long_tests_ends_the_trials_under_cool_performance() {
 }
 
 #[tokio::test]
-async fn heat_in_long_tests_ends_the_trials_under_push_limits() {
-    the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::PushLimits).await;
+async fn heat_in_long_tests_ends_the_trials_under_highest_performance() {
+    the_heat_of_long_tests_is_not_asked_about_for_ever(Goal::HighestPerformance).await;
 }
 
 /// A boost kept above factory has a phase of its own, so that the power limit
@@ -1566,7 +1570,7 @@ async fn heat_in_long_tests_ends_the_trials_beside_a_kept_boost_raise() {
                 false => [REAL_PPT, REAL_BOOST],
             };
             let model = follows_the_refusals;
-            let scene = scene_of(Goal::PushLimits, mode, &kept, &knobs, model).await;
+            let scene = scene_of(Goal::HighestPerformance, mode, &kept, &knobs, model).await;
             let trips = too_hot_in_long_runs(&scene, &knobs, |ppt| ppt > 65);
             let mut session = scene.env.session();
             let phases = &mut session.plan.as_mut().unwrap().phases;
@@ -1679,7 +1683,7 @@ async fn a_due_retest_goes_before_values_that_wait_because_of_the_heat() {
             let case = format!("{knob}, held {held}");
             let scene = crate::chains::monitoring(&[(0, -5), (1, -5)], |session| {
                 session.plan = Some(plan_with(
-                    Goal::PushLimits,
+                    Goal::HighestPerformance,
                     TestMode::IdleOnly,
                     &[knob],
                     ALL_CORE,
@@ -1760,11 +1764,11 @@ async fn new_values_that_overheat_do_not_each_have_factory_measured_anew() {
     assert!(again());
     let h = scene.spawn();
     let start = Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: mode,
     };
     h.send(start).await;
-    wait_for(|| scene.env.session().goal == Goal::PushLimits).await;
+    wait_for(|| scene.env.session().goal == Goal::HighestPerformance).await;
     h.close().await;
     assert!(!again());
 }

@@ -32,7 +32,7 @@ async fn stubborn(pattern: &str) -> Scene {
         )),
         _ => good_model(req),
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
     let mut session = scene.session(&[&co(0)], pattern).await;
     session.pending_reasons = vec![ConsultReason::PhaseStart];

@@ -78,8 +78,8 @@ fn mce(at_unix_ms: u64, cpu: Option<u32>) -> KernelError {
 /// A session with a plan over `knobs` that runs `pattern`, caught up with the
 /// daemon's events.
 async fn open_session(hwd: &RealHwd, mode: TestMode, knobs: &[&str], pattern: &str) -> Session {
-    let mut s = Session::new(Goal::PushLimits, mode);
-    s.plan = Some(plan_with(Goal::PushLimits, mode, knobs, pattern));
+    let mut s = Session::new(Goal::HighestPerformance, mode);
+    s.plan = Some(plan_with(Goal::HighestPerformance, mode, knobs, pattern));
     s.last_event_seq = Some(hwd.hwd.lock().await.status().last_event_seq);
     s.last_check_ms = START_MS;
     s.last_look_ms = START_MS;
@@ -89,7 +89,14 @@ async fn open_session(hwd: &RealHwd, mode: TestMode, knobs: &[&str], pattern: &s
 }
 
 fn pending(changes: &[(&str, i32)], base: &[(&str, i32)]) -> PendingTrial {
-    let session = make_trial_session(Goal::PushLimits, TestMode::IdleOnly, 0, &[], changes, base);
+    let session = make_trial_session(
+        Goal::HighestPerformance,
+        TestMode::IdleOnly,
+        0,
+        &[],
+        changes,
+        base,
+    );
     session.trial.unwrap()
 }
 
@@ -122,7 +129,7 @@ struct Waiting {
 /// A CO trial, pending or deferred, whose knob the daemon does not offer.
 async fn missing_co_scene(deferred: bool, phase_index: usize) -> Waiting {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     // Only in normal use is a trial put off, and there a value may only move
     // toward stability without a test load.
@@ -281,7 +288,7 @@ async fn test_the_waiting_trial_now(env: &RealEnv, h: &ExecHarness) {
 /// A kept `-10` on core 0 and a monitoring session with a re-test due.
 async fn recheck_scene(co_recheck: bool) -> (RealEnv, RealHwd, Session) {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10)]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
@@ -390,7 +397,7 @@ async fn passed_limit_trial_stores_the_kept_values() {
     s.phase_index = 0;
     s.test_mode = TestMode::NormalUse;
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::NormalUse,
         &[REAL_PPT],
         ALL_CORE,
@@ -414,7 +421,7 @@ async fn passed_co_trial_updates_the_stored_values() {
     s.phase_index = 0;
     s.test_mode = TestMode::NormalUse;
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::NormalUse,
         &[&co0],
         ALL_CORE,
@@ -452,7 +459,7 @@ async fn value_stepped_back_is_what_a_later_crash_blames() {
 
 async fn named_core_softened_in_the_trial(fault: RunFault) {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -5)]).await;
     keep_real_step(&hwd, &[(&co0, -10), (REAL_PPT, 90)]).await;
@@ -490,7 +497,7 @@ async fn core_named_by_a_mismatch_steps_back_from_its_trial_value() {
 
 async fn mixed_boost_scene(stopped: bool, kept_co: bool) -> (RealEnv, RealHwd, Session) {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     if kept_co {
         keep_real_step(&hwd, &[(&co(0), -5)]).await;
     }
@@ -628,7 +635,7 @@ async fn fan_scene(cooling: &Cooling) -> (RealEnv, RealHwd) {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
     }
     (env, hwd)
 }
@@ -748,7 +755,7 @@ async fn failure_at_factory_is_told_as_more_than_a_crash() {
         (aituner_ai::Lang::Tr, "yanlış hesap"),
     ] {
         let env = RealEnv::new(lang, good_model);
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
         let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
         s.trial = Some(pending(&[(REAL_PPT, 1000)], &[(REAL_PPT, 90)]));
@@ -774,7 +781,7 @@ async fn failure_at_factory_is_told_as_more_than_a_crash() {
 #[tokio::test]
 async fn saved_trial_is_not_applied_while_limit_trials_are_stopped() {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
     s.limit_trials_stopped = true;
@@ -812,7 +819,7 @@ async fn brake_at_the_decision_lets_the_rest_of_the_answer_be_tried() {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     let co0 = co(0);
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT, &co0], ALL_CORE).await;
@@ -838,7 +845,7 @@ async fn sim_gpu_scene(dir: &std::path::Path) -> (SimHwd, HistoryStore) {
         let mut core = hwd.hwd.lock().await;
         core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
             .unwrap();
-        core.set_goal(Goal::PushLimits).unwrap();
+        core.set_goal(Goal::HighestPerformance).unwrap();
         for changes in [vec![change(GPU_PWR, 200)], vec![change(&co(0), -5)]] {
             core.apply_candidate(&changes, Instant::now()).unwrap();
             core.promote_candidate(Instant::now()).unwrap();
@@ -876,9 +883,9 @@ async fn sim_trial_with(
     prepare: fn(&CountingHwd),
 ) -> (usize, Vec<Rejected>) {
     let mut s = store.load_session().unwrap().unwrap_or_else(|| {
-        let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+        let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
         s.plan = Some(plan_with(
-            Goal::PushLimits,
+            Goal::HighestPerformance,
             TestMode::IdleOnly,
             &[GPU_PWR],
             ALL_CORE,
@@ -1009,7 +1016,7 @@ async fn gpu_brake_counts_raises_that_stop_short_of_factory() {
     });
     let h = crate::support::spawn_executor(exec, clock);
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -1027,9 +1034,9 @@ async fn gpu_brake_counts_raises_that_stop_short_of_factory() {
 async fn saved_gpu_raise_is_not_applied_while_the_brake_is_on() {
     let dir = tempfile::tempdir().unwrap();
     let (hwd, store) = sim_gpu_scene(dir.path()).await;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &[GPU_PWR],
         ALL_CORE,
@@ -1062,9 +1069,9 @@ async fn saved_gpu_raise_is_not_applied_while_the_brake_is_on() {
 async fn failed_gpu_clock_trial_still_blames_the_core_named() {
     let dir = tempfile::tempdir().unwrap();
     let (hwd, store) = sim_gpu_scene(dir.path()).await;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.plan = Some(plan_with(
-        Goal::PushLimits,
+        Goal::HighestPerformance,
         TestMode::IdleOnly,
         &["gpu.clock_offset_mhz"],
         ALL_CORE,
@@ -1092,7 +1099,7 @@ async fn failed_gpu_clock_trial_still_blames_the_core_named() {
 
 fn core_plan(core: u32) -> String {
     format!(
-        r#"{{"schema":"aituner.plan/1","goal":"push_limits","rationale":"r","phases":[{{"id":"p1","knobs":["cpu.ppt_w"],"strategy":"s","test":{{"mode":"idle_only","patterns":[{{"kind":"cpu_single_core_light","core":{core},"minutes":1}}]}},"sampling":{{"interval_s":1,"metrics":[]}},"watch_logs":["mce","nvidia_xid","compute_mismatch"],"success":"ok","consult":{{"after_minutes":5,"on":["phase_end","error_event"]}}}}]}}"#
+        r#"{{"schema":"aituner.plan/1","goal":"highest_performance","rationale":"r","phases":[{{"id":"p1","knobs":["cpu.ppt_w"],"strategy":"s","test":{{"mode":"idle_only","patterns":[{{"kind":"cpu_single_core_light","core":{core},"minutes":1}}]}},"sampling":{{"interval_s":1,"metrics":[]}},"watch_logs":["mce","nvidia_xid","compute_mismatch"],"success":"ok","consult":{{"after_minutes":5,"on":["phase_end","error_event"]}}}}]}}"#
     )
 }
 
@@ -1105,7 +1112,7 @@ async fn hidden_co_scene(dir: &std::path::Path) -> RealHwd {
     let mut core = hwd.hwd.lock().await;
     core.accept_risk(aituner_schema::RISK_TEXT_VERSION, Instant::now())
         .unwrap();
-    core.set_goal(Goal::PushLimits).unwrap();
+    core.set_goal(Goal::HighestPerformance).unwrap();
     drop(core);
     hwd
 }
@@ -1123,7 +1130,7 @@ async fn new_plan_over_eight_cores_without_co_knobs_is_accepted() {
         good_model(req)
     });
     let hwd = hidden_co_scene(env.dir.path()).await;
-    let mut s = Session::new(Goal::PushLimits, TestMode::IdleOnly);
+    let mut s = Session::new(Goal::HighestPerformance, TestMode::IdleOnly);
     s.last_event_seq = Some(hwd.hwd.lock().await.status().last_event_seq);
     s.last_check_ms = START_MS;
     env.store().save_session(&s).unwrap();
@@ -1164,7 +1171,7 @@ async fn plan_revision_over_eight_cores_without_co_knobs_is_accepted() {
 #[tokio::test]
 async fn start_with_unreadable_knobs_still_drops_a_plan_with_a_missing_knob() {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[&co0], ALL_CORE).await;
     s.user_stopped = true;
@@ -1174,7 +1181,7 @@ async fn start_with_unreadable_knobs_still_drops_a_plan_with_a_missing_knob() {
     client.set_failing("knobs", true);
     let h = env.spawn(client.clone(), bench(&hwd, &env));
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -1198,7 +1205,7 @@ async fn start_with_unreadable_knobs_still_drops_a_plan_with_a_missing_knob() {
 #[tokio::test]
 async fn missing_knob_that_is_finished_does_not_hold_the_phase() {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[&co0, REAL_PPT], ALL_CORE).await;
     s.done_knobs = vec![real_co_id(0)].into_iter().collect();
@@ -1214,7 +1221,7 @@ async fn missing_knob_that_is_finished_does_not_hold_the_phase() {
 #[tokio::test]
 async fn out_of_range_power_limit_keeps_the_boost_gain() {
     let env = RealEnv::new(EN, good_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
     s.boost_best_mhz = Some(5400);
     s.boost_plateau = true;
@@ -1297,7 +1304,7 @@ async fn crash_with_a_fan_value_raised_part_of_the_way_stops_limit_trials() {
 
 async fn consults_over_a_day(model: fn(&CompletionRequest) -> Result<String, AiError>) -> usize {
     let env = RealEnv::new(EN, model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -5)]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[&co0], ALL_CORE).await;
@@ -1340,7 +1347,7 @@ async fn a_model_that_proposes_the_kept_value_is_asked_at_the_usual_pace() {
 /// computer does not offer.
 async fn deferred_fan_scene(phase_index: usize, deferred: bool) -> (RealEnv, RealHwd, Session) {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5)]).await;
     keep_real_step(&hwd, &[(&co(0), -10)]).await;
     let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT], ALL_CORE).await;
@@ -1426,7 +1433,7 @@ async fn a_passed_lowering_does_not_reset_the_gpu_brake() {
 
 async fn named_core_at_factory_in_the_trial(fault: RunFault) {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -5)]).await;
     keep_real_step(&hwd, &[(&co0, -10), (REAL_PPT, 90)]).await;
@@ -1474,7 +1481,7 @@ async fn a_core_at_factory_named_by_a_mismatch_leaves_its_kept_value() {
 #[tokio::test]
 async fn knob_that_goes_away_just_before_the_apply_keeps_the_trial() {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -5)]).await;
     // A step toward stability in normal use is applied without a wait for
@@ -1618,7 +1625,7 @@ async fn the_stop_is_told_with_both_of_its_causes() {
         ),
     ] {
         let env = RealEnv::new(lang, waiting_model);
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
         s.limit_trials_stopped = true;
         env.store().save_session(&s).unwrap();
@@ -1635,7 +1642,7 @@ async fn the_stop_is_told_with_both_of_its_causes() {
 #[tokio::test]
 async fn the_third_failure_still_steps_the_kept_value_back() {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -5)]).await;
     keep_real_step(&hwd, &[(&co0, -10), (REAL_PPT, 90)]).await;
@@ -1662,14 +1669,14 @@ async fn the_third_failure_still_steps_the_kept_value_back() {
 #[tokio::test]
 async fn a_start_sets_the_count_of_failures_back() {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
     s.limit_failures = 3;
     s.limit_trials_stopped = true;
     env.store().save_session(&s).unwrap();
     let h = env.spawn(client(&hwd), bench(&hwd, &env));
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -1688,7 +1695,7 @@ async fn test_now_does_not_start_a_deferred_trial_that_misses_its_knob() {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let mut s = open_session(&hwd, TestMode::NormalUse, &[REAL_PPT], ALL_CORE).await;
     s.pending_reasons = vec![ConsultReason::PhaseStart];
     s.deferred_trial = Some(pending(&[(FAN, 100)], &[(FAN, 150)]));
@@ -1724,7 +1731,7 @@ async fn deferred_ppt_answered_with(actions: fn() -> Vec<(String, i32)>) -> (usi
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(REAL_PPT, 90)]).await;
     known_fast(&env, &hwd, &[90]).await;
     let co0 = co(0);
@@ -1814,7 +1821,7 @@ async fn a_core_that_failed_at_factory_near_factory_ends_at_an_allowed_value() {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let co0 = co(0);
     keep_real_step(&hwd, &[(&co0, -2), (REAL_PPT, 90)]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT, &co0], ALL_CORE).await;
@@ -1853,7 +1860,7 @@ async fn a_core_that_failed_at_factory_near_factory_ends_at_an_allowed_value() {
 /// Cores 0 and 1 kept at -5 with their re-test due; core 0 is hidden.
 async fn absent_core_scene() -> (RealEnv, RealHwd) {
     let env = RealEnv::new(EN, waiting_model);
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     keep_real_step(&hwd, &[(&co(0), -5), (&co(1), -5)]).await;
     let mut s = open_session(&hwd, TestMode::IdleOnly, &[REAL_PPT], ALL_CORE).await;
     s.phase_index = 1;

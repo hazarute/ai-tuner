@@ -269,7 +269,7 @@ fn reached_mhz(window: &WindowSummary, cores: &[PhysicalCore]) -> Option<i32> {
 }
 
 /// Why real hardware does not take `value` for the boost knob in `state`.
-/// Nothing but one step up from the kept value, under `push_limits` and
+/// Nothing but one step up from the kept value, under `highest_performance` and
 /// tested with a single core under a light load, raises it above factory.
 fn real_boost_refusal(
     session: &Session,
@@ -282,7 +282,7 @@ fn real_boost_refusal(
     }
     // Where the hardware does not hold the kept value, as after it was
     // lowered by hand, there is nothing to step from.
-    if session.goal != Goal::PushLimits || state.current != state.lkg {
+    if session.goal != Goal::HighestPerformance || state.current != state.lkg {
         Some(RejectReason::RealHardwareAutomaticBoostIncrease)
     } else if session.test_mode != TestMode::IdleOnly {
         Some(RejectReason::BoostNeedsTestLoad)
@@ -1702,7 +1702,7 @@ mod tests {
                 max_delta_per_change: 25,
                 stable_direction: Direction::Decrease,
                 min_margin_steps: 1,
-                above_factory_requires_push_limits: true,
+                above_factory_requires_highest_performance: true,
                 never_above_factory: false,
                 factory_on_overheat: false,
                 label: None,

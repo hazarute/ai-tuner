@@ -30,7 +30,7 @@ fn told(scene: &Scene, knob: &str, value: i32) -> Vec<RejectReason> {
 /// A trial of `changes`, of values that are all kept at zero.
 fn co_trial(mode: TestMode, changes: &[(&str, i32)]) -> PendingTrial {
     let base: Vec<_> = changes.iter().map(|&(knob, _)| (knob, 0)).collect();
-    make_trial_session(Goal::PushLimits, mode, 0, &[], changes, &base)
+    make_trial_session(Goal::HighestPerformance, mode, 0, &[], changes, &base)
         .trial
         .unwrap()
 }
@@ -373,7 +373,7 @@ async fn a_trip_after_a_stop_that_came_before_the_apply_is_not_blamed_on_the_tri
     scene.away();
     wait_for(|| scene.env.session().user_stopped).await;
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::NormalUse,
     })
     .await;
@@ -996,7 +996,7 @@ async fn an_error_seen_while_monitoring_ends_the_parked_trial_openly() {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
     let mut session = scene.session(&knobs, ALL_CORE).await;
     // Every phase is done, so the brain is monitoring.
@@ -1074,7 +1074,7 @@ async fn a_stop_ends_a_trial_set_aside_like_the_pending_one() {
         }
         good_model(req)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
     let mut session = scene.session(&knobs, ALL_CORE).await;
     session.held_trials = vec![co_trial(TestMode::IdleOnly, &[(&co0, -5)])];
@@ -1095,7 +1095,7 @@ async fn a_stop_ends_a_trial_set_aside_like_the_pending_one() {
         "{stopped:?}"
     );
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::IdleOnly,
     })
     .await;
@@ -1116,7 +1116,7 @@ async fn a_new_start_tries_a_trial_that_could_not_be_run_again() {
     assert_eq!(scene.applies(), 3);
     h.send(Command::Stop).await;
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::NormalUse,
     })
     .await;
@@ -1317,7 +1317,7 @@ async fn another_value_each_time_does_not_keep_the_asking_going() {
         // A start by the user does.
         h.send(Command::Stop).await;
         h.send(Command::Start {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             test_mode: TestMode::NormalUse,
         })
         .await;
@@ -1414,7 +1414,7 @@ async fn a_start_by_the_user_lets_the_refused_trial_ask_again() {
     assert_eq!(error_consults(&scene), 2);
     h.send(Command::Stop).await;
     h.send(Command::Start {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         test_mode: TestMode::NormalUse,
     })
     .await;

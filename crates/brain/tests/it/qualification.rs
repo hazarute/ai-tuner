@@ -161,9 +161,9 @@ async fn a_model_that_passed_is_not_examined_again_even_after_a_restart() {
     // And so does an executor that takes over from a stopped one.
     h.close().await;
     let mut next = rig.spawn(rig.parts(&hwd));
-    next.send(start(Goal::PushLimits)).await;
+    next.send(start(Goal::HighestPerformance)).await;
     until(&mut next, |s| {
-        s.goal == Some(Goal::PushLimits) && s.stage == Stage::Monitoring
+        s.goal == Some(Goal::HighestPerformance) && s.stage == Stage::Monitoring
     })
     .await;
     assert_eq!(rig.plans(), 3);
@@ -218,7 +218,7 @@ async fn another_model_or_another_provider_is_examined_again() {
     assert_eq!(exam_requests(&rig), 3);
     run(using(&base, "openrouter", "two"), Goal::CoolPerformance).await;
     assert_eq!(exam_requests(&rig), 6);
-    run(using(&base, "groq", "two"), Goal::PushLimits).await;
+    run(using(&base, "groq", "two"), Goal::HighestPerformance).await;
     assert_eq!(exam_requests(&rig), 9);
     // The first one has its verdict still.
     run(using(&base, "openrouter", "one"), Goal::CoolQuiet).await;

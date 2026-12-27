@@ -981,7 +981,7 @@ pub(crate) async fn no_baseline() -> (Scene, PlanRequests) {
         }
         good_model(request)
     });
-    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
     rusqlite::Connection::open(&scene.env.db)
         .unwrap()

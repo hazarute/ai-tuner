@@ -458,7 +458,7 @@ async fn a_crash_during_the_reference_blames_nothing_and_the_second_stops_limit_
     for lang in [aituner_ai::Lang::En, aituner_ai::Lang::Tr] {
         let core = co(3);
         let env = RealEnv::new(lang, scripted(Vec::new()));
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         let kept = [(REAL_PPT, 45), (REAL_BOOST, 5000), (core.as_str(), -5)];
         keep_real_step(&hwd, &kept).await;
         let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
@@ -525,7 +525,7 @@ async fn a_crash_during_the_reference_blames_nothing_and_the_second_stops_limit_
         let h = scene.spawn();
         assert_eq!(h.status.borrow().last_explain.as_ref(), Some(&text));
         h.send(Command::Start {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             test_mode: TestMode::IdleOnly,
         })
         .await;
@@ -1219,7 +1219,7 @@ async fn an_error_while_the_reference_could_not_be_closed_is_the_kept_values() {
         calls.for_each(|call| scene.client.set_failing(call, false));
         if stop {
             h.send(Command::Start {
-                goal: Goal::PushLimits,
+                goal: Goal::HighestPerformance,
                 test_mode: TestMode::IdleOnly,
             })
             .await;
@@ -1425,7 +1425,7 @@ async fn a_slow_fan_is_at_factory_during_the_reference_and_a_fast_one_stays() {
 async fn a_fan_value_that_failed_near_factory_does_not_keep_a_slow_fan_from_it() {
     let scene = with_fan(&[(FAN, 100)], &[(REAL_PPT, 900)]).await;
     let failed = TrialRecord {
-        goal: Goal::PushLimits,
+        goal: Goal::HighestPerformance,
         knob: id(FAN),
         value: 145,
         outcome: TrialOutcome::Overheated,
@@ -1631,7 +1631,11 @@ fn measured(record: &TrialRecord) -> &Measured {
     record.measured.as_ref().expect("a measurement")
 }
 
-const GOALS: [Goal; 3] = [Goal::CoolQuiet, Goal::CoolPerformance, Goal::PushLimits];
+const GOALS: [Goal; 3] = [
+    Goal::CoolQuiet,
+    Goal::CoolPerformance,
+    Goal::HighestPerformance,
+];
 
 #[tokio::test]
 async fn a_limit_that_costs_too_much_speed_is_taken_back_in_every_goal() {
@@ -1669,7 +1673,7 @@ async fn the_accepted_loss_is_the_edge_and_only_cool_quiet_moves_it() {
         (Goal::CoolQuiet, 20, TrialOutcome::TooSlow, 20),
         (Goal::CoolQuiet, 21, TrialOutcome::Passed, 21),
         (Goal::CoolPerformance, 21, TrialOutcome::TooSlow, 3),
-        (Goal::PushLimits, 21, TrialOutcome::TooSlow, 3),
+        (Goal::HighestPerformance, 21, TrialOutcome::TooSlow, 3),
     ] {
         let case = format!("{goal:?} {accepted}");
         let scene = accepting(goal, &[], &[(REAL_PPT, 90)], accepted).await;
@@ -1743,7 +1747,7 @@ async fn a_measurement_says_what_it_was_taken_under() {
 #[tokio::test]
 async fn the_slower_of_the_two_runs_decides() {
     for single in [true, false] {
-        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
         scene.bench.on_window(Box::new(move |cpu, window| {
             let slow = cpu.value_of(REAL_PPT) == 900 && window.cpu.is_some() == single;
             window.iterations_per_s = if slow { 88.0 } else { 101.0 };
@@ -1757,7 +1761,7 @@ async fn the_slower_of_the_two_runs_decides() {
 #[tokio::test]
 async fn the_warm_up_is_not_counted() {
     for at in [FACTORY, 900] {
-        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
         let warm = AtomicBool::new(false);
         scene.bench.on_window(Box::new(move |cpu, window| {
             let here = window.load && cpu.value_of(REAL_PPT) == at;
@@ -1788,7 +1792,13 @@ async fn the_other_values_of_a_slow_trial_are_only_interrupted() {
 #[tokio::test]
 async fn a_limit_moved_toward_factory_is_measured_but_never_too_slow() {
     for (value, slowdown) in [(65, 36), (1000, 0)] {
-        let scene = accepting(Goal::PushLimits, &[(REAL_PPT, 45)], &[(REAL_PPT, value)], 0).await;
+        let scene = accepting(
+            Goal::HighestPerformance,
+            &[(REAL_PPT, 45)],
+            &[(REAL_PPT, value)],
+            0,
+        )
+        .await;
         let tried = judged(&scene).await;
         assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{value}");
         assert_eq!(measured(&tried[0]).slowdown_pct, slowdown, "{value}");
@@ -1797,7 +1807,7 @@ async fn a_limit_moved_toward_factory_is_measured_but_never_too_slow() {
     // One limit away from it is enough to be judged.
     let kept = [(REAL_PPT, 45)];
     let values = [(REAL_PPT, 65), (REAL_TDC, 500)];
-    let scene = accepting(Goal::PushLimits, &kept, &values, 0).await;
+    let scene = accepting(Goal::HighestPerformance, &kept, &values, 0).await;
     let tried = judged(&scene).await;
     assert!(tried.iter().all(|t| t.outcome == TrialOutcome::TooSlow));
     assert_eq!(scene.lkg(REAL_PPT).await, 45);
@@ -1807,7 +1817,7 @@ async fn a_limit_moved_toward_factory_is_measured_but_never_too_slow() {
 async fn an_undervolt_may_pay_for_a_lower_limit() {
     let core = co(0);
     let values = [(REAL_PPT, 90), (core.as_str(), -5)];
-    let scene = accepting(Goal::PushLimits, &[], &values, 0).await;
+    let scene = accepting(Goal::HighestPerformance, &[], &values, 0).await;
     scene.bench.on_window(Box::new(|cpu, window| {
         if cpu.value_of("cpu.co.core0") < 0 {
             window.iterations_per_s += 25.0;
@@ -1895,7 +1905,7 @@ async fn a_measurement_that_cannot_be_right_is_no_verdict() {
         ("no reference", 0.0, |ppt, _| ppt == FACTORY),
     ];
     for (case, speed, at) in cases {
-        let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+        let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
         show(&scene, speed, at);
         let loads = note_loads(&scene);
         let h = scene.spawn();
@@ -1929,7 +1939,7 @@ async fn values_that_were_never_on_are_not_said_to_be_taken_back() {
         (Lang::Tr, "kalıcı yapılmadı", "geri alındı"),
     ] {
         let env = RealEnv::new(lang, scripted(Vec::new()));
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
         save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
         show(&scene, 0.0, |ppt, _| ppt == FACTORY);
@@ -1947,7 +1957,7 @@ async fn values_that_were_never_on_are_not_said_to_be_taken_back() {
 
 #[tokio::test]
 async fn a_speed_within_the_allowance_above_factory_is_a_verdict() {
-    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
     show(&scene, 103.0, |ppt, _| ppt == 900);
     let tried = judged(&scene).await;
     assert_eq!(tried[0].outcome, TrialOutcome::Passed);
@@ -1958,7 +1968,13 @@ async fn a_speed_within_the_allowance_above_factory_is_a_verdict() {
 async fn a_kept_undervolt_or_boost_explains_a_higher_speed() {
     let core = co(3);
     for (kept, value) in [(core.as_str(), -5), (REAL_BOOST, REAL_BOOST_FACTORY + 25)] {
-        let scene = accepting(Goal::PushLimits, &[(kept, value)], &[(REAL_PPT, 900)], 0).await;
+        let scene = accepting(
+            Goal::HighestPerformance,
+            &[(kept, value)],
+            &[(REAL_PPT, 900)],
+            0,
+        )
+        .await;
         show(&scene, 110.0, |ppt, _| ppt == 900);
         let tried = judged(&scene).await;
         assert_eq!(tried[0].outcome, TrialOutcome::Passed, "{kept}");
@@ -1968,7 +1984,7 @@ async fn a_kept_undervolt_or_boost_explains_a_higher_speed() {
 
 #[tokio::test]
 async fn a_measurement_that_comes_right_ends_the_row() {
-    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
     let made = Mutex::new(0);
     // Two attempts of three runs show nothing.
     scene.bench.on_window(Box::new(move |cpu, window| {
@@ -1987,7 +2003,7 @@ async fn a_measurement_that_comes_right_ends_the_row() {
 
 #[tokio::test]
 async fn test_now_tries_an_unclear_measurement_again_by_itself() {
-    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
     scene.back();
     show(&scene, 0.0, |ppt, _| ppt == 900);
     let h = scene.spawn();
@@ -2006,7 +2022,7 @@ async fn a_second_trial_that_cannot_be_measured_stops_limit_trials() {
         (aituner_ai::Lang::Tr, "hız ölçülemedi"),
     ] {
         let env = RealEnv::new(lang, scripted(vec![propose(&[(REAL_PPT, 880)])]));
-        let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
         let scene = Scene::on(env, hwd, TestMode::IdleOnly, &[REAL_PPT]).await;
         save_waiting(&scene, &[(REAL_PPT, 900)], |_| ()).await;
         show(&scene, 0.0, |ppt, _| ppt < FACTORY);
@@ -2026,7 +2042,7 @@ async fn a_second_trial_that_cannot_be_measured_stops_limit_trials() {
         assert_eq!(scene.applies(), applied);
         assert_eq!(unmeasured(&scene), 2);
         h.send(Command::Start {
-            goal: Goal::PushLimits,
+            goal: Goal::HighestPerformance,
             test_mode: TestMode::IdleOnly,
         })
         .await;
@@ -2041,7 +2057,7 @@ async fn a_second_trial_that_cannot_be_measured_stops_limit_trials() {
 
 #[tokio::test]
 async fn that_a_trial_could_not_be_run_is_not_told_once_its_values_are_on() {
-    let scene = accepting(Goal::PushLimits, &[], &[(REAL_PPT, 900)], 0).await;
+    let scene = accepting(Goal::HighestPerformance, &[], &[(REAL_PPT, 900)], 0).await;
     let mut session = scene.env.session();
     session.speed.reference = Some(crate::support::known_reference());
     session.load_trial.as_mut().unwrap().not_run.why = Some(NotRunReason::LoadFailed);
