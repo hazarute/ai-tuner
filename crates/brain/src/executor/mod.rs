@@ -821,7 +821,7 @@ impl Executor {
         let at_unix_ms = self.clock.now_unix_ms();
         for change in changes {
             self.trial_records.push(TrialRecord {
-                goal: session.goal,
+                goal: session.outdated_plan_of.unwrap_or(session.goal),
                 knob: change.knob.clone(),
                 value: change.value,
                 outcome,

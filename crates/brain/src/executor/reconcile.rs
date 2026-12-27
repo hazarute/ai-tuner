@@ -224,6 +224,12 @@ impl Executor {
                 self.drop_cut_trial();
             }
         }
+        // What the daemon had to say of the plan's trials is taken up now.
+        if let Some(session) = &mut self.session
+            && session.outdated_plan_of.is_some()
+        {
+            session.drop_plan();
+        }
         let cleanup = self
             .session
             .as_ref()

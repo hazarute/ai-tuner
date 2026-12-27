@@ -401,3 +401,90 @@ async fn a_start_after_the_crash_of_a_trial_leaves_the_blame_on_the_trial() {
         }
     }
 }
+
+/// How often the user starts before the brain can hear of the crash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Starts {
+    Once,
+    /// The service cannot tell yet what happened. The user takes the choice
+    /// back meanwhile, or stops and starts, and the brain is started anew.
+    AgainBeforeItIsHeard,
+}
+
+/// The computer crashes under the first load and the user chooses `goal`
+/// before the brain has heard of it.
+async fn chosen_after_the_crash(scene: Scene, goal: Goal, starts: Starts) -> Scene {
+    scene.bench.fault_at(0, RunFault::Crash);
+    scene.away();
+    run_until_crash(scene.spawn()).await;
+    let scene = starts_again(scene, "boot-1", true).await;
+    if starts == Starts::AgainBeforeItIsHeard {
+        let test_mode = scene.env.session().test_mode;
+        scene.client.set_failing("events_since", true);
+        for commands in [
+            vec![Command::Start { goal, test_mode }],
+            vec![
+                Command::Stop,
+                Command::Start {
+                    goal: Goal::PushLimits,
+                    test_mode,
+                },
+            ],
+        ] {
+            let h = scene.spawn();
+            for command in commands {
+                h.send(command).await;
+            }
+            pass_time(&h, MINUTE).await;
+            h.close().await;
+        }
+        assert!(scene.outcomes(&co(0), -5).is_empty());
+        scene.client.set_failing("events_since", false);
+    }
+    started_by_the_user(&scene, goal).await;
+    scene
+}
+
+/// A limit trial is blamed with the values kept beside it, and those can only
+/// be told while the trial is there.
+#[tokio::test]
+async fn a_start_after_the_crash_of_a_limit_trial_steps_back_what_was_kept() {
+    for starts in [Starts::Once, Starts::AgainBeforeItIsHeard] {
+        for goal in GOALS {
+            let scene = with_daemon(waiting_beside_a_core(Vec::new()).await, true).await;
+            let scene = chosen_after_the_crash(scene, goal, starts).await;
+            let case = format!("{goal:?}, {starts:?}");
+            let core = co(0);
+            let outcomes = scene.outcomes(&core, -5);
+            assert_eq!(outcomes, [TrialOutcome::Crashed], "{case}");
+            assert_eq!(scene.lkg(&core).await, -2, "{case}");
+            let session = scene.env.session();
+            assert_eq!(session.limit_failures, 1, "{case}");
+            // It was tried for the goal there was then.
+            let mut trials = scene.env.trials().into_iter();
+            let crashed = trials.find(|t| t.outcome == TrialOutcome::Crashed);
+            assert_eq!(crashed.unwrap().goal, Goal::PushLimits, "{case}");
+            if goal != Goal::PushLimits {
+                // The plan for the other goal is gone all the same.
+                assert_eq!(session.goal, goal, "{case}");
+                assert_eq!(session.load_trial, None, "{case}");
+                let plan = session.plan.expect("a new plan");
+                assert_eq!(plan.goal, goal, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_after_the_crash_of_a_core_trial_steps_nothing_else_back() {
+    for goal in GOALS {
+        let scene = with_daemon(deeper_trial(TestMode::IdleOnly).await, true).await;
+        let starts = Starts::AgainBeforeItIsHeard;
+        let scene = chosen_after_the_crash(scene, goal, starts).await;
+        let core = co(0);
+        let outcomes = scene.outcomes(&core, -10);
+        assert_eq!(outcomes, [TrialOutcome::Crashed], "{goal:?}");
+        assert_eq!(scene.outcomes(&core, -5), [], "{goal:?}");
+        assert_eq!(scene.lkg(&core).await, -5, "{goal:?}");
+    }
+}

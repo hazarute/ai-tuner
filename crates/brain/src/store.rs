@@ -166,6 +166,11 @@ pub struct Session {
     /// Reset identity observed when the pending Start was requested.
     #[serde(default)]
     pub goal_pending_reset: Option<String>,
+    /// The user has chosen anew, and the plan is only still there because the
+    /// daemon may have a crash to tell of: that is blamed by what the plan's
+    /// trials say. This is the goal they were made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outdated_plan_of: Option<Goal>,
     pub plan: Option<Plan>,
     pub phase_index: usize,
     pub done_knobs: Vec<KnobId>,
@@ -384,6 +389,7 @@ impl Session {
             user_stopped: false,
             goal_pending: false,
             goal_pending_reset: None,
+            outdated_plan_of: None,
             plan: None,
             phase_index: 0,
             done_knobs: Vec::new(),
@@ -543,6 +549,7 @@ impl Session {
     /// Forgets the plan and the progress made on it. What was learned from
     /// trials stays in the history.
     pub fn drop_plan(&mut self) {
+        self.outdated_plan_of = None;
         self.plan = None;
         self.phase_index = 0;
         self.done_knobs.clear();
@@ -2351,6 +2358,7 @@ mod tests {
             user_stopped: false,
             goal_pending: false,
             goal_pending_reset: None,
+            outdated_plan_of: Some(Goal::CoolQuiet),
             plan: Some(plan()),
             phase_index: 0,
             done_knobs: vec![knob(1)],
@@ -3997,6 +4005,7 @@ mod tests {
             "returns_told",
             "untried",
             "unclean_start_id",
+            "outdated_plan_of",
             "running_in",
             "heard_in",
             "tried_co",
@@ -4023,6 +4032,7 @@ mod tests {
         assert!(old.returns_told.is_empty());
         assert_eq!(old.untried, Untried::default());
         assert_eq!(old.unclean_start_id, None);
+        assert_eq!(old.outdated_plan_of, None);
         assert_eq!(old.running_in, None);
         assert_eq!(old.heard_in, None);
         assert!(old.tried_co.is_empty());

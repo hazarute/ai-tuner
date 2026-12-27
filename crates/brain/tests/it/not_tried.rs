@@ -251,7 +251,11 @@ async fn a_waiting_trial_that_something_else_ends_leaves_a_record_and_its_reason
         wait_for(|| !scene.env.consults().is_empty()).await;
         h.close().await;
         let core = co(0);
-        assert_eq!(scene.outcomes(&core, -10), [TrialOutcome::Untested], "{case}");
+        assert_eq!(
+            scene.outcomes(&core, -10),
+            [TrialOutcome::Untested],
+            "{case}"
+        );
         let asked = scene.env.consults();
         assert_eq!(asked.len(), 1, "{case}");
         assert_eq!(asked[0].reasons, [reason], "{case}");

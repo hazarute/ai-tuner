@@ -96,6 +96,7 @@ impl Executor {
         self.trial_missing.clear();
         self.release_slot();
         self.use_meter.forget();
+        let heard = self.heard_in_this_boot();
         let previous = self.session.take();
         // Unreadable knobs leave the plan to be checked by the reconciliation.
         let mut plan_unchecked = false;
@@ -165,9 +166,15 @@ impl Executor {
         if goal_changed || session.factory_reset_seen {
             session.forget_boost_gain();
         }
-        if start_over || missing_plan_knob {
+        // Where the daemon may have a crash to tell of, that is taken up first:
+        // its trials say what it is blamed on.
+        let heard = heard || !self.real_hardware;
+        if (start_over || missing_plan_knob) && heard {
             session.drop_plan();
+        } else if start_over || missing_plan_knob {
+            session.outdated_plan_of.get_or_insert(session.goal);
         }
+        let outdated = session.outdated_plan_of.is_some();
         session.goal = goal;
         session.goal_pending = true;
         session.goal_pending_reset = reset_id.clone();
@@ -179,6 +186,7 @@ impl Executor {
         // Also lets a stopped daemon go on. Reconciliation retries a goal
         // change the daemon did not take here.
         if self.revert_trial_candidate().await
+            && !outdated
             && let Some(reset_id) = reset_id
             && self
                 .hwd

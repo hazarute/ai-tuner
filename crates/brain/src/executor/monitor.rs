@@ -260,7 +260,6 @@ impl Executor {
         self.note_look();
     }
 
-
     /// Reads what the kernel logged since the last look and takes up what it
     /// finds: kept values that raised a machine check are owed a step back
     /// and the model is to be consulted.
