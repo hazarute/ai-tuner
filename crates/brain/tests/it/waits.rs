@@ -3,8 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, TrialOutcome};
-use aituner_brain::Clock;
+use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
+use aituner_brain::{AwakeLock, Clock};
+use aituner_platform::PlatformError;
 use aituner_schema::TestMode;
 
 use crate::chains::monitoring;
@@ -12,6 +13,7 @@ use crate::executor::START_MS;
 use crate::late_errors::{deeper_trial, machine_check};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
+use crate::recheck::BrokenAwake;
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -130,5 +132,50 @@ async fn an_error_is_seen_while_there_is_no_plan() {
         stays(&scene, 15 * MINUTE).await;
         assert_stepped_back_once(&scene, &format!("examined {examined}")).await;
         assert_eq!(scene.env.provider.requests().len(), 0, "{examined}");
+    }
+}
+
+/// A system that never answers the request to stay awake.
+struct SilentAwake;
+
+impl AwakeLock for SilentAwake {
+    fn acquire<'a>(&'a self, _why: &'a str) -> BoxFuture<'a, Result<Box<dyn Send>, PlatformError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The user is away and the test cannot begin, as the computer may go to sleep
+/// under it. That goes on for good.
+#[tokio::test]
+async fn an_error_is_seen_while_the_computer_cannot_be_kept_awake() {
+    let locks: [(&str, Arc<dyn AwakeLock>); 2] = [
+        ("refused", Arc::new(BrokenAwake)),
+        ("no answer", Arc::new(SilentAwake)),
+    ];
+    for (answer, lock) in locks {
+        for limit_trial in [false, true] {
+            let mut scene = deeper_trial(TestMode::IdleOnly).await;
+            scene.lock = Some(lock.clone());
+            let mut session = scene.env.session();
+            // The first look is due, as each try takes real time.
+            session.last_consult_ms = 0;
+            session.last_look_ms = 0;
+            if limit_trial {
+                session.trial = None;
+                session.load_trial = Some(waiting_ppt_trial());
+            }
+            scene.save(&session);
+            scene.away();
+            raises_an_error(&scene);
+            let h = scene.spawn();
+            let limit = std::time::Instant::now() + Duration::from_secs(20);
+            while scene.lkg(&co(0)).await != -4 && std::time::Instant::now() < limit {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            h.close().await;
+            let case = format!("{answer}, limit trial {limit_trial}");
+            assert_stepped_back_once(&scene, &case).await;
+            assert!(scene.bench.runs().iter().all(|r| !r.load), "{case}");
+        }
     }
 }

@@ -63,6 +63,8 @@ pub(crate) struct Scene {
     pub(crate) user: Arc<FakeActivity>,
     /// The request that keeps the computer awake during a test.
     pub(crate) awake: Arc<FakeAwake>,
+    /// What answers that request, where not `awake`.
+    pub(crate) lock: Option<Arc<dyn aituner_brain::AwakeLock>>,
     /// Whether the brain can tell when the user is away.
     pub(crate) gate: bool,
     pub(crate) mode: TestMode,
@@ -127,6 +129,7 @@ impl Scene {
             bench,
             user: Arc::new(FakeActivity::new(Activity::Active)),
             awake: Arc::default(),
+            lock: None,
             gate: true,
             mode,
             cpu_use: None,
@@ -160,9 +163,10 @@ impl Scene {
 
     pub(crate) fn executor(&self) -> Executor {
         let (tx, _) = watch::channel(empty_status());
-        let gate = self
-            .gate
-            .then(|| IdleGate::new(self.user.clone(), self.awake.clone()));
+        let gate = self.gate.then(|| match &self.lock {
+            Some(lock) => IdleGate::new(self.user.clone(), lock.clone()),
+            None => IdleGate::new(self.user.clone(), self.awake.clone()),
+        });
         let mut cfg = cfg_for(self.env.lang);
         cfg.co_recheck = self.retest.unwrap_or(cfg.co_recheck);
         cfg.monitor_interval = self.looks.unwrap_or(cfg.monitor_interval);

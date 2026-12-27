@@ -104,15 +104,11 @@ impl Executor {
                 _ => return IdleWait::TooLong,
             }
         }
-        match self.inbox.unless_command(gate.hold(why)).await {
-            None => IdleWait::Nothing,
-            Some(Ok(hold)) => IdleWait::Held(hold),
-            Some(Err(e)) => {
-                eprintln!("brain: cannot keep the computer awake: {e}");
-                self.wait(self.bench_blocked()).await;
-                IdleWait::Failed
-            }
+        let wait = self.take_hold(&gate, why).await;
+        if matches!(wait, IdleWait::Failed) {
+            self.wait(self.bench_blocked()).await;
         }
+        wait
     }
 
     /// Measures how the computer behaves as it is. Nothing is kept unless

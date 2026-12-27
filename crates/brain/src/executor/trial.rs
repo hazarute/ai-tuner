@@ -682,7 +682,8 @@ impl Executor {
                 }
                 IdleWait::Failed if slot => {
                     self.return_to_slot();
-                    self.wait(self.bench_blocked()).await;
+                    // It is tried again and again, before any other work.
+                    self.hold_back(self.bench_blocked()).await;
                     return Ok(());
                 }
                 IdleWait::TooLong | IdleWait::Failed if idle_test => {

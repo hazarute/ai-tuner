@@ -545,11 +545,23 @@ impl Executor {
         if !gate.is_idle() {
             return IdleWait::TooLong;
         }
-        match self.inbox.unless_command(gate.hold(why)).await {
+        self.take_hold(&gate, why).await
+    }
+
+    /// Asks the system to keep the computer awake while the user is away. A
+    /// request without an answer counts as refused: nothing else is done while
+    /// it is waited for, not even a look at the log.
+    pub(super) async fn take_hold(&mut self, gate: &IdleGate, why: &str) -> IdleWait {
+        let request = tokio::time::timeout(AWAKE_LOCK_TIMEOUT, gate.hold(why));
+        match self.inbox.unless_command(request).await {
             None => IdleWait::Nothing,
-            Some(Ok(hold)) => IdleWait::Held(hold),
-            Some(Err(e)) => {
+            Some(Ok(Ok(hold))) => IdleWait::Held(hold),
+            Some(Ok(Err(e))) => {
                 eprintln!("brain: cannot keep the computer awake: {e}");
+                IdleWait::Failed
+            }
+            Some(Err(_)) => {
+                eprintln!("brain: the request to keep the computer awake got no answer");
                 IdleWait::Failed
             }
         }
