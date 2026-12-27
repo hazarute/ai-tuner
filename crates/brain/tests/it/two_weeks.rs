@@ -358,6 +358,7 @@ async fn a_user_with_short_pauses_gets_a_verdict_for_every_knob() {
 /// Six days of a user who is away for four idle minutes an hour, with a limit
 /// trial whose next pattern takes five, or what `edit` puts in its place.
 async fn beside_a_trial_that_never_fits(
+    names: Note,
     edit: impl FnOnce(&mut aituner_brain::Session),
 ) -> (Weeks, String) {
     let env = RealEnv::new(EN, |req| match req.purpose {
@@ -380,7 +381,7 @@ async fn beside_a_trial_that_never_fits(
     session.load_trial = Some(trial);
     edit(&mut session);
     scene.save(&session);
-    let (loads, note) = live(&mut scene, hourly(4), 6, true).await;
+    let (loads, note) = live(&mut scene, hourly(4), 6, Some(names)).await;
     let asked = vec![scene.env.consults().len()];
     let weeks = Weeks {
         scene,
@@ -390,14 +391,16 @@ async fn beside_a_trial_that_never_fits(
     (weeks, note.expect("the status names the trial"))
 }
 
+type Note = fn(&aituner_schema::BrainStatus) -> Option<String>;
+
 /// Lets the brain work for `days` of a user with `pauses`. Returns the loads
-/// that were finished and that were cut, by phase, and with `names_trial` what
-/// the status says of the trial that waits.
+/// that were finished and that were cut, by phase, and the note of the status
+/// that `names` picks, once it is there.
 async fn live(
     scene: &mut Scene,
     pauses: Vec<(u64, u64)>,
     days: u32,
-    names_trial: bool,
+    names: Option<Note>,
 ) -> (BTreeMap<String, (u32, u32)>, Option<String>) {
     let time = Days::new(scene, pauses);
     scene.retest = Some(Duration::from_secs(600));
@@ -417,11 +420,10 @@ async fn live(
     let h = scene.spawn();
     pass_time(&h, days * Duration::from_millis(DAY)).await;
     let mut note = None;
-    if names_trial {
+    if let Some(names) = names {
         wait_for(|| {
             let status = h.status.borrow();
-            note = status.limit_trial_wait.clone();
-            note = note.take().or(status.trial_trouble.clone());
+            note = names(&status);
             note.is_some()
         })
         .await;
@@ -432,6 +434,11 @@ async fn live(
     (loads, note)
 }
 
+/// The note of the limit trial that waits.
+fn of_the_slot(status: &aituner_schema::BrainStatus) -> Option<String> {
+    status.limit_trial_wait.clone()
+}
+
 /// The user is told how long a pause it takes.
 fn names_the_minutes(note: &str) -> bool {
     note.contains("at least 5 more minutes")
@@ -440,7 +447,7 @@ fn names_the_minutes(note: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_trial_that_never_fits_lets_the_due_retest_go_first() {
     for phase in [0, 1] {
-        let (weeks, note) = beside_a_trial_that_never_fits(|s| {
+        let (weeks, note) = beside_a_trial_that_never_fits(of_the_slot, |s| {
             s.co_recheck = true;
             s.phase_index = phase;
         })
@@ -460,7 +467,7 @@ async fn a_limit_trial_that_never_fits_lets_the_due_retest_go_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
-    let (weeks, note) = beside_a_trial_that_never_fits(|s| {
+    let (weeks, note) = beside_a_trial_that_never_fits(of_the_slot, |s| {
         let short = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
         let mode = TestMode::IdleOnly;
         let mut first = plan_with(Goal::PushLimits, mode, &[&co(1)], short);
@@ -538,11 +545,14 @@ fn core_trial_that_never_fits(session: &mut aituner_brain::Session) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_core_trial_that_never_fits_lets_the_due_retest_go_first() {
     for phase in [0, 1] {
-        let (mut weeks, note) = beside_a_trial_that_never_fits(|s| {
-            core_trial_that_never_fits(s);
-            s.co_recheck = true;
-            s.phase_index = phase;
-        })
+        let (mut weeks, note) = beside_a_trial_that_never_fits(
+            |status| status.trial_trouble.clone(),
+            |s| {
+                core_trial_that_never_fits(s);
+                s.co_recheck = true;
+                s.phase_index = phase;
+            },
+        )
         .await;
         let session = weeks.scene.env.session();
         let case = format!("{phase}: {:?} {:?}", weeks.asked, weeks.loads);
@@ -554,7 +564,7 @@ async fn a_core_trial_that_never_fits_lets_the_due_retest_go_first() {
         assert_eq!(trial.changes, [change(&co(1), -5)], "{case}");
         assert_eq!(trial.progress.done.runs.len(), 1, "{case}");
         assert_eq!(weeks.loads["p1"].0, 1, "{case}");
-        let (loads, _) = live(&mut weeks.scene, hourly(15), 1, false).await;
+        let (loads, _) = live(&mut weeks.scene, hourly(15), 1, None).await;
         assert!(weeks.scene.passed(&co(1), -5), "{phase}: {loads:?}");
         assert_eq!(loads["p1"], (1, 0), "{phase}");
     }
@@ -584,7 +594,7 @@ async fn a_core_trial_that_never_fits_does_not_keep_the_model_from_being_asked()
                 session.trial = None;
             }
             scene.save(&session);
-            live(&mut scene, hourly(4), 6, false).await;
+            live(&mut scene, hourly(4), 6, None).await;
             asked.push(scene.env.consults());
         }
         let [without, with] = &asked[..] else {
@@ -668,7 +678,7 @@ async fn a_core_trial_that_never_fits_does_not_wait_for_a_retest_that_cannot_be_
     trial.returns.needs_ms = 5 * MINUTE;
     scene.save(&session);
     let mut scene = crate::chains::boots_without(scene, true, "boot-1", Some(0)).await;
-    live(&mut scene, hourly(15), 1, false).await;
+    live(&mut scene, hourly(15), 1, None).await;
     assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
     assert!(scene.env.session().co_recheck);
 }

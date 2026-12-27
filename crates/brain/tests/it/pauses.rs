@@ -1581,24 +1581,25 @@ async fn a_core_trial_that_fits_no_absence_is_told_once_and_stays() {
     let mut scene = core_trial(long, Vec::new()).await;
     let waited = Waited::new(&mut scene, NINE_MINUTES);
     waited.hours(&scene, 60).await;
-    // The questions whose time came go on beside it, and each names it.
-    let all = scene.env.consults();
-    let (scheduled, over_it): (Vec<_>, Vec<_>) = all
-        .iter()
-        .partition(|c| c.reasons == [ConsultReason::Scheduled]);
-    assert!(scheduled.iter().all(|c| c.idle_trial_returns.is_some()));
-    let told: Vec<_> = over_it.into_iter().map(returns_told).collect();
-    // Again only over a pause that was longer: the four minutes come out a
-    // little shorter or longer.
+    let asked = scene.env.consults();
+    // At once only one time. The questions whose time came go on beside it at
+    // their pace, which is four hours after the first few, and each names it.
+    let told: Vec<_> = asked.iter().map(returns_told).collect();
+    let at_once = |c: &&aituner_ai::ConsultContext| c.reasons != [ConsultReason::Scheduled];
+    assert_eq!(asked.iter().filter(at_once).count(), 1, "{told:?}");
+    assert!(asked.len() <= 60 / 4 + 6, "{}: {told:?}", asked.len());
+    // The four minutes come out a little shorter or longer.
     let longest = told.iter().map(|t| t["longest_minutes"].as_u64().unwrap());
     let longest: Vec<u64> = longest.collect();
-    assert!((1..=2).contains(&longest.len()), "{told:?}");
-    assert!(longest.is_sorted_by(|a, b| a < b), "{told:?}");
+    assert!(longest.is_sorted(), "{told:?}");
+    assert!(
+        longest.iter().all(|minutes| (3..=5).contains(minutes)),
+        "{told:?}"
+    );
     let values = serde_json::json!([{"knob": co(1), "value": -5}]);
     assert_eq!(told[0]["values"], values, "{told:?}");
     assert_eq!(told[0]["in_a_row"], 3, "{told:?}");
     assert_eq!(told[0]["needed_minutes"], 10, "{told:?}");
-    let asked = scene.env.consults();
     assert_eq!(asked[0].reasons, [ConsultReason::Interrupted]);
     let session = scene.env.session();
     assert_eq!(session.trial.unwrap().changes, [change(&co(1), -5)]);
