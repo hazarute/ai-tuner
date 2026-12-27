@@ -11,6 +11,8 @@ use aituner_schema::{ApiError, BrainStatus, Goal, RevertReason, TestMode};
 use serde_json::Value;
 
 use crate::executor::{START_MS, good_model};
+use crate::killed::{starts_again, with_daemon};
+use crate::late_errors::{deeper_trial, machine_check};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::limit_slot_ends::refuse_applies;
@@ -215,4 +217,50 @@ async fn a_sleep_under_a_core_trial_asks_nobody() {
     assert_eq!(reasons[0], [ConsultReason::PhaseStart]);
     let after = reasons.get(1).cloned().unwrap_or_default();
     assert!(!after.contains(&ConsultReason::Interrupted), "{after:?}");
+}
+
+/// Something else ends a trial that waits for the user to leave. Its values
+/// are left as untested, the model reads why, and nothing more is asked.
+#[tokio::test]
+async fn a_waiting_trial_that_something_else_ends_leaves_a_record_and_its_reason() {
+    use ConsultReason::{Crash, ErrorEvent, Monitoring};
+    for (name, phase, away, crash, reason) in [
+        ("error_logged", 0, true, false, ErrorEvent),
+        ("error_logged", 0, false, false, ErrorEvent),
+        ("error_logged", 1, false, false, Monitoring),
+        ("computer_crashed", 0, false, true, Crash),
+    ] {
+        let case = format!("{name}, phase {phase}, away {away}");
+        let scene = with_daemon(deeper_trial(TestMode::IdleOnly).await, true).await;
+        let mut session = scene.env.session();
+        session.phase_index = phase;
+        session.last_event_seq = Some(scene.hwd.hwd.lock().await.status().last_event_seq);
+        scene.save(&session);
+        let scene = if crash {
+            starts_again(scene, "boot-1", true).await
+        } else {
+            let at = scene.env.clock.now_unix_ms() + 1;
+            scene.bench.push_error(machine_check(at, 0));
+            scene.env.clock.advance(Duration::from_secs(5));
+            scene
+        };
+        if away {
+            scene.away();
+        }
+        let h = scene.spawn();
+        wait_for(|| !scene.env.consults().is_empty()).await;
+        h.close().await;
+        let core = co(0);
+        assert_eq!(scene.outcomes(&core, -10), [TrialOutcome::Untested], "{case}");
+        let asked = scene.env.consults();
+        assert_eq!(asked.len(), 1, "{case}");
+        assert_eq!(asked[0].reasons, [reason], "{case}");
+        let told = serde_json::to_value(&asked[0].rejections).unwrap();
+        let values = [change(&core, -10)];
+        let expected = serde_json::json!([
+            {"kind": "trial_not_run", "values": values, "why": name}
+        ]);
+        assert_eq!(told, expected, "{case}");
+        assert_eq!(scene.env.session().trial, None, "{case}");
+    }
 }

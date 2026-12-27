@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aituner_ai::{CONSULT_MINUTES, ConsultReason, EventBrief};
+use aituner_ai::{CONSULT_MINUTES, ConsultReason, EventBrief, NotRunReason};
 use aituner_schema::{PatternKind, RevertReason, Stage, TestMode};
 
 use super::deaths::LoadOf;
@@ -155,7 +155,7 @@ impl Executor {
                     self.sleep(self.cfg.hwd_retry).await;
                     return;
                 }
-                self.end_waiting_trial();
+                self.end_waiting_trial(NotRunReason::ErrorLogged);
                 Some(ConsultReason::ErrorEvent)
             }
             Err(e) => {

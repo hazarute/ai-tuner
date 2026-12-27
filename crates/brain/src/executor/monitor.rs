@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{ConsultReason, NotRunReason, TrialOutcome};
 use aituner_platform::{KernelError, KernelErrorKind};
 use aituner_schema::limits::moved_away;
 use aituner_schema::{
@@ -260,16 +260,6 @@ impl Executor {
         self.note_look();
     }
 
-    /// Ends a trial that still waits, over an error in the log: it is not
-    /// applied before the model has heard of that.
-    pub(super) fn end_waiting_trial(&mut self) {
-        if !self.return_to_slot()
-            && !self.end_parked_by_error()
-            && let Some(session) = &mut self.session
-        {
-            session.take_trial();
-        }
-    }
 
     /// Reads what the kernel logged since the last look and takes up what it
     /// finds: kept values that raised a machine check are owed a step back
@@ -295,7 +285,9 @@ impl Executor {
         if !self.take_up_errors(started, &errors, None).await {
             return Look::Unread;
         }
-        self.end_waiting_trial();
+        // A trial still waiting is not applied over an error before the model
+        // has heard of it.
+        self.end_waiting_trial(NotRunReason::ErrorLogged);
         if let Some(session) = &mut self.session {
             add_reason(&mut session.pending_reasons, ConsultReason::Monitoring);
         }

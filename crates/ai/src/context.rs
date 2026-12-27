@@ -560,6 +560,10 @@ pub enum NotRunReason {
     NoAnswer,
     /// The model that proposed the values failed its exam.
     ExamFailed,
+    /// A hardware error was logged while the trial waited.
+    ErrorLogged,
+    /// The computer crashed or lost power while the trial waited.
+    ComputerCrashed,
 }
 
 /// Whether a waiting deferred trial will be tested automatically while idle.

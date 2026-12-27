@@ -55,6 +55,27 @@ impl Executor {
         }
     }
 
+    /// Ends the pending trial over something that is not its doing, and that
+    /// the model is told of anyway: it is recorded as not tried. A limit trial
+    /// of the slot waits again.
+    pub(super) fn end_waiting_trial(&mut self, why: NotRunReason) {
+        if self.return_to_slot() || self.end_parked_by_error() {
+            return;
+        }
+        let trial = self.session.as_mut().and_then(|s| s.take_trial());
+        let Some(trial) = trial.filter(|_| self.real_hardware) else {
+            return;
+        };
+        // What just failed late is no value that was not tried.
+        let failed = self.session.as_ref().is_some_and(|s| {
+            let mut tried = s.tried_co.iter().filter(|tried| tried.failed);
+            tried.any(|tried| trial.changes.contains(&tried.change))
+        });
+        if !failed {
+            self.tell_untried(&trial, why, true);
+        }
+    }
+
     /// A trial was carried out.
     pub(super) fn note_carried_out(&mut self) {
         self.broken_trials = 0;
@@ -139,6 +160,14 @@ fn cause(why: NotRunReason) -> (&'static str, &'static str) {
         NotRunReason::ExamFailed => (
             "değerleri öneren yapay zekâ modeli sınavını geçemedi",
             "the model that proposed the values failed its exam",
+        ),
+        NotRunReason::ErrorLogged => (
+            "deneme beklerken bir donanım hatası kaydedildi",
+            "a hardware error was logged while the trial waited",
+        ),
+        NotRunReason::ComputerCrashed => (
+            "deneme beklerken bilgisayar çöktü ya da elektrik kesildi",
+            "the computer crashed or lost power while the trial waited",
         ),
     }
 }

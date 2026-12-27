@@ -157,17 +157,6 @@ impl Executor {
         true
     }
 
-    /// Cuts the pending trial short over something that is not its own doing
-    /// and that the model is to hear of: a limit trial of the slot waits
-    /// again, any other ends.
-    pub(super) fn cut_trial(&mut self, reason: ConsultReason) {
-        if !self.return_to_slot() {
-            self.end_trial(reason);
-        } else if let Some(session) = &mut self.session {
-            add_reason(&mut session.pending_reasons, reason);
-        }
-    }
-
     /// An attempt of the limit trial could not be carried out: it waits again
     /// and is not repeated at once, and after a few in a row not before the
     /// user has been seen or asks for the test. `held` like that, it gives no

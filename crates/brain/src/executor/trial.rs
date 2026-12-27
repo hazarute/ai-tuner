@@ -1101,9 +1101,15 @@ impl Executor {
     /// Ends the pending trial over `errors` found in a look that began at
     /// `began`, before its values were applied.
     async fn end_before_apply(&mut self, began: u64, errors: &[aituner_platform::KernelError]) {
-        self.cut_trial(ConsultReason::ErrorEvent);
+        // A limit trial may turn out to be to blame for what is logged late.
+        self.return_to_slot();
         // As in a round of monitoring, whatever phase is open.
-        if self.take_up_errors(began, errors, None).await {
+        let taken_up = self.take_up_errors(began, errors, None).await;
+        self.end_waiting_trial(NotRunReason::ErrorLogged);
+        if let Some(session) = &mut self.session {
+            add_reason(&mut session.pending_reasons, ConsultReason::ErrorEvent);
+        }
+        if taken_up {
             let _ = self.settle_step_backs().await;
         }
     }

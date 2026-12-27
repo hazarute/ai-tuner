@@ -1,5 +1,7 @@
 //! Bringing the session in line with what the daemon says before any work.
 
+use std::collections::BTreeMap;
+
 use aituner_ai::{
     ConsultReason, EventBrief, NotRunReason, TrialOutcome, is_boost_knob, raises_boost,
 };
@@ -540,7 +542,7 @@ impl Executor {
                 {
                     session.take_trial();
                 } else {
-                    self.forget_trial();
+                    self.forget_trial(values);
                 }
                 Some(ConsultReason::Crash)
             }
@@ -554,7 +556,7 @@ impl Executor {
                 if blame_recheck && self.real_hardware {
                     self.blame_kept_values(knobs, testing);
                 }
-                self.forget_trial();
+                self.forget_trial(&BTreeMap::new());
                 Some(ConsultReason::Crash)
             }
             // Also seen here when the daemon was not stopped any more by the
@@ -798,10 +800,18 @@ impl Executor {
         }
     }
 
-    /// The pending trial is gone with no verdict of its own here; a limit
-    /// trial of the slot waits again.
-    fn forget_trial(&mut self) {
-        if !self.return_to_slot()
+    /// The pending trial is gone over a crash that is not its own; a limit
+    /// trial of the slot waits again. `crashed` are the values the crash is
+    /// recorded for: a trial of nothing else has its record.
+    fn forget_trial(&mut self, crashed: &BTreeMap<KnobId, i32>) {
+        let its_own = self.session.as_ref().and_then(|s| s.trial.as_ref());
+        let its_own = its_own.is_some_and(|t| {
+            let mut changes = t.changes.iter();
+            changes.all(|c| crashed.get(&c.knob) == Some(&c.value))
+        });
+        if !its_own {
+            self.end_waiting_trial(NotRunReason::ComputerCrashed);
+        } else if !self.return_to_slot()
             && let Some(session) = &mut self.session
         {
             session.take_trial();
