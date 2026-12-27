@@ -87,8 +87,8 @@ enum Cmd {
 enum GoalArg {
     CoolQuiet,
     CoolPerformance,
-    // Also taken, not shown: the former name and `aituner-brainctl`'s spelling.
-    #[value(aliases(["push_limits", "push-limits", "highest-performance"]))]
+    // Also taken, not shown: `aituner-brainctl`'s spelling.
+    #[value(alias("highest-performance"))]
     HighestPerformance,
 }
 
@@ -252,28 +252,22 @@ mod tests {
         );
     }
 
-    /// The former name and the spelling of `aituner-brainctl` are taken, but
-    /// neither help nor an error names them.
+    /// The spelling of `aituner-brainctl` is taken, but neither help nor an
+    /// error names it.
     #[test]
-    fn other_spellings_of_the_third_goal_are_taken_and_not_shown() {
-        for name in ["push_limits", "push-limits", "highest-performance"] {
-            let cli = Cli::try_parse_from(["aituner-hwctl", "goal", name]);
-            assert_eq!(
-                cli.ok().map(|cli| cli.command.into_request()),
-                Some(Request::SetGoal {
-                    goal: Goal::HighestPerformance
-                }),
-                "{name}"
-            );
-        }
+    fn the_other_tools_spelling_of_the_third_goal_is_taken_and_not_shown() {
+        assert_eq!(
+            request(&["goal", "highest-performance"]),
+            Request::SetGoal {
+                goal: Goal::HighestPerformance
+            }
+        );
         for value in ["--help", "nothing"] {
             let shown = Cli::try_parse_from(["aituner-hwctl", "goal", value])
                 .unwrap_err()
                 .to_string();
             assert!(shown.contains("highest_performance"), "{shown}");
-            for hidden in ["push", "highest-performance"] {
-                assert!(!shown.contains(hidden), "{shown}");
-            }
+            assert!(!shown.contains("highest-performance"), "{shown}");
         }
     }
 

@@ -445,30 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_and_a_status_with_the_former_name_of_a_goal_are_read() {
-        let start: BrainRequest = serde_json::from_str(
-            r#"{"type":"start","goal":"push_limits","test_mode":"idle_only"}"#,
-        )
-        .expect("start");
-        assert_eq!(
-            start,
-            BrainRequest::Start {
-                goal: Goal::HighestPerformance,
-                test_mode: TestMode::IdleOnly
-            }
-        );
-
-        let written = BrainStatus {
-            goal: Some(Goal::HighestPerformance),
-            ..status()
-        };
-        let mut old = serde_json::to_value(&written).unwrap();
-        old["goal"] = "push_limits".into();
-        let read: BrainStatus = serde_json::from_value(old).expect("status");
-        assert_eq!(read, written);
-    }
-
-    #[test]
     fn status_and_enums_round_trip() {
         let env = BrainResponseEnvelope {
             v: 4,

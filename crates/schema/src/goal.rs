@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 pub enum Goal {
     CoolQuiet,
     CoolPerformance,
-    /// Stored and sent as `push_limits` by earlier versions: still read.
-    #[serde(alias = "push_limits")]
     HighestPerformance,
 }
 
@@ -24,14 +22,6 @@ pub enum TestMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_former_name_of_a_goal_is_still_read() {
-        assert_eq!(
-            serde_json::from_str::<Goal>("\"push_limits\"").unwrap(),
-            Goal::HighestPerformance
-        );
-    }
 
     #[test]
     fn goal_wire_names() {

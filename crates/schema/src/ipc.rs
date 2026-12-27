@@ -172,49 +172,6 @@ fn default_real_hardware() -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Messages as an earlier version wrote them.
-    #[test]
-    fn messages_with_the_former_name_of_a_goal_are_read() {
-        use super::{Request, RequestEnvelope, Response, ResponseBody, ResponseEnvelope};
-        let goal = crate::Goal::HighestPerformance;
-
-        for (request, expected) in [
-            (
-                r#"{"type":"set_goal","goal":"push_limits"}"#,
-                Request::SetGoal { goal },
-            ),
-            (
-                r#"{"type":"set_goal_if_no_candidate","goal":"push_limits"}"#,
-                Request::SetGoalIfNoCandidate { goal },
-            ),
-            (
-                r#"{"type":"set_goal_if_reset_unchanged","goal":"push_limits","factory_reset_id":"r"}"#,
-                Request::SetGoalIfResetUnchanged {
-                    goal,
-                    factory_reset_id: "r".into(),
-                },
-            ),
-        ] {
-            let line = format!(r#"{{"v":1,"id":2,"req":{request}}}"#);
-            let envelope: RequestEnvelope = serde_json::from_str(&line).expect(request);
-            assert_eq!(envelope.req, expected);
-        }
-
-        let status = r#"{"v":1,"id":2,"ok":{"type":"status","goal":"push_limits","monitor_only":false,"guard_tripped":false,"stopped":false,"candidate_active":false,"hardware_id":"old","last_event_seq":0}}"#;
-        let envelope: ResponseEnvelope = serde_json::from_str(status).expect("status");
-        let ResponseBody::Ok(Response::Status(status)) = envelope.result else {
-            panic!("{envelope:?}");
-        };
-        assert_eq!(status.goal, Some(goal));
-
-        let knobs = r#"{"v":1,"id":2,"ok":{"type":"knobs","knobs":[{"spec":{"id":"cpu.boost_limit_mhz","unit":"mhz","step":25,"hw_min":0,"hw_max":6000,"safe_min":0,"safe_max":6000,"max_delta_per_change":25,"stable_direction":"decrease","min_margin_steps":1,"above_factory_requires_push_limits":true,"readback":true},"factory":5000,"lkg":5000,"current":5000,"effective_min":0,"effective_max":6000}]}}"#;
-        let envelope: ResponseEnvelope = serde_json::from_str(knobs).expect("knobs");
-        let ResponseBody::Ok(Response::Knobs { knobs }) = envelope.result else {
-            panic!("{envelope:?}");
-        };
-        assert!(knobs[0].spec.above_factory_requires_highest_performance);
-    }
-
     #[test]
     fn status_old_json_defaults_safely() {
         let status: super::Status = serde_json::from_str(

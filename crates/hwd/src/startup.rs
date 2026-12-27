@@ -2609,28 +2609,6 @@ mod tests {
         );
     }
 
-    /// The goal file of an earlier version: what was raised stays raised.
-    #[test]
-    fn a_goal_file_with_the_former_name_keeps_raised_lkg() {
-        let dir = tempfile::tempdir().unwrap();
-        raised_lkg_then_clean_shutdown(&dir);
-        fs::write(state(&dir).path(store::GOAL), "\"push_limits\"").unwrap();
-
-        let (h, sim) = boot(&dir);
-
-        assert_eq!(h.status().goal, Some(Goal::HighestPerformance));
-        assert_eq!(sim.value(&k(BOOST)), 50);
-        assert_eq!(knob(&h, BOOST).lkg, 50);
-        assert_eq!(
-            file::<BTreeMap<KnobId, i32>>(&dir, store::LKG)[&k(BOOST)],
-            50
-        );
-        assert!(!kinds(&h).iter().any(|e| matches!(
-            e,
-            EventKind::LimitsSnappedToFactory { .. } | EventKind::StateCorrupt { .. }
-        )));
-    }
-
     /// Every write a [`Recording`] module received, in order.
     type WriteLog = Arc<Mutex<Vec<(KnobId, i32)>>>;
 

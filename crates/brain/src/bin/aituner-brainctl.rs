@@ -74,8 +74,8 @@ enum Cmd {
 enum GoalArg {
     CoolQuiet,
     CoolPerformance,
-    // Also taken, not shown: the former name and `aituner-hwctl`'s spelling.
-    #[value(aliases(["push-limits", "push_limits", "highest_performance"]))]
+    // Also taken, not shown: `aituner-hwctl`'s spelling.
+    #[value(alias("highest_performance"))]
     HighestPerformance,
 }
 
@@ -611,28 +611,29 @@ mod tests {
         );
     }
 
-    /// The former name and the spelling of `aituner-hwctl` are taken, but
-    /// neither help nor an error names them.
+    /// The spelling of `aituner-hwctl` is taken, but neither help nor an error
+    /// names it.
     #[test]
-    fn other_spellings_of_the_third_goal_are_taken_and_not_shown() {
-        for name in ["push-limits", "push_limits", "highest_performance"] {
-            let args = ["start", "--goal", name, "--mode", "idle-only"];
-            assert_eq!(
-                parse(&args).map(|args| args.command),
-                Ok(Cmd::Start {
-                    goal: GoalArg::HighestPerformance,
-                    mode: ModeArg::IdleOnly
-                }),
-                "{name}"
-            );
-        }
+    fn the_other_tools_spelling_of_the_third_goal_is_taken_and_not_shown() {
+        let args = [
+            "start",
+            "--goal",
+            "highest_performance",
+            "--mode",
+            "idle-only",
+        ];
+        assert_eq!(
+            parse(&args).map(|args| args.command),
+            Ok(Cmd::Start {
+                goal: GoalArg::HighestPerformance,
+                mode: ModeArg::IdleOnly
+            })
+        );
         for args in [&["start", "--help"][..], &["start", "--goal", "nothing"]] {
             let line = std::iter::once("aituner-brainctl").chain(args.iter().copied());
             let shown = Args::try_parse_from(line).unwrap_err().to_string();
             assert!(shown.contains("highest-performance"), "{shown}");
-            for hidden in ["push", "highest_performance"] {
-                assert!(!shown.contains(hidden), "{shown}");
-            }
+            assert!(!shown.contains("highest_performance"), "{shown}");
         }
     }
 

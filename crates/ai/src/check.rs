@@ -816,32 +816,6 @@ mod tests {
         check_plan(p, &knobs(), Goal::CoolPerformance, TestMode::IdleOnly)
     }
 
-    #[test]
-    fn a_plan_answered_with_the_former_name_of_a_goal_is_of_that_goal() {
-        let old = Plan {
-            goal: Goal::HighestPerformance,
-            ..plan_over_boost()
-        };
-        let text = serde_json::to_string(&old)
-            .unwrap()
-            .replace("\"highest_performance\"", "\"push_limits\"");
-        assert!(text.contains("\"push_limits\""), "{text}");
-
-        let plan = crate::parse::parse_plan(&text).expect("the answer is read");
-
-        assert_eq!(plan.goal, Goal::HighestPerformance);
-        let issues = check_plan(
-            &plan,
-            &knobs(),
-            Goal::HighestPerformance,
-            TestMode::IdleOnly,
-        );
-        assert!(
-            !format!("{issues:?}").contains("GoalMismatch"),
-            "{issues:?}"
-        );
-    }
-
     fn out_of_range(field: &str, value: i64, min: i64, max: i64) -> PlanIssue {
         PlanIssue::OutOfRange {
             field: field.into(),

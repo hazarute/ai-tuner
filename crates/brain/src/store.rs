@@ -2836,59 +2836,6 @@ mod tests {
     }
 
     #[test]
-    fn a_history_with_the_former_and_the_new_name_of_a_goal_is_one_goal() {
-        let store = store();
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO trials (at_ms, goal, knob, value, outcome)
-                    VALUES (1, 'push_limits', 'cpu.co.core0', -5, 'passed');
-                 INSERT INTO trials (at_ms, goal, knob, value, outcome)
-                    VALUES (2, 'highest_performance', 'cpu.co.core0', -6, 'passed');",
-            )
-            .unwrap();
-
-        let trials = store.trials().expect("old and new rows are read");
-
-        let goals: Vec<_> = trials.iter().map(|t| t.goal).collect();
-        assert_eq!(goals, [Goal::HighestPerformance; 2]);
-    }
-
-    #[test]
-    fn a_session_saved_with_the_former_name_of_a_goal_is_read() {
-        let store = store();
-        let saved = Session {
-            goal: Goal::HighestPerformance,
-            outdated_plan_of: Some(Goal::HighestPerformance),
-            plan: Some(Plan {
-                goal: Goal::HighestPerformance,
-                ..plan()
-            }),
-            ..session()
-        };
-        store.save_session(&saved).unwrap();
-        let expected = store.load_session().unwrap();
-        let renamed = store
-            .conn
-            .execute(
-                "UPDATE session SET json =
-                    replace(json, '\"highest_performance\"', '\"push_limits\"')",
-                [],
-            )
-            .unwrap();
-        assert_eq!(renamed, 1);
-        let json: String = store
-            .conn
-            .query_row("SELECT json FROM session", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(json.matches("\"push_limits\"").count(), 3, "{json}");
-
-        let old = store.load_session().expect("the old session is read");
-
-        assert_eq!(old, expected);
-    }
-
-    #[test]
     fn plan_decision_and_review_round_trip() {
         let store = store();
         let plan = plan();

@@ -202,25 +202,17 @@ mod tests {
         );
     }
 
-    /// The field guards factory, so its former name is read and a description
-    /// with neither name is refused rather than taken as unguarded.
     #[test]
-    fn a_knob_description_with_the_former_field_name_still_guards_factory() {
+    fn a_knob_description_without_the_guard_of_factory_is_refused() {
         let mut json = serde_json::to_value(spec(Direction::Increase)).unwrap();
         let fields = json.as_object_mut().unwrap();
-        fields.remove("above_factory_requires_highest_performance");
-        let neither = serde_json::from_value::<KnobSpec>(json.clone());
-        assert!(neither.is_err(), "{neither:?}");
-
-        json["above_factory_requires_push_limits"] = true.into();
-        let old: KnobSpec = serde_json::from_value(json).expect("the former name is read");
-
-        assert!(old.above_factory_requires_highest_performance);
-        assert_eq!(effective_bounds(&old, 0, Some(Goal::CoolQuiet)).max, 0);
-        assert_eq!(
-            effective_bounds(&old, 0, Some(Goal::HighestPerformance)).max,
-            old.safe_max
+        assert!(
+            fields
+                .remove("above_factory_requires_highest_performance")
+                .is_some()
         );
+        let read = serde_json::from_value::<KnobSpec>(json);
+        assert!(read.is_err(), "{read:?}");
     }
 
     #[test]
@@ -448,7 +440,7 @@ mod tests {
             "max_delta_per_change": 5,
             "stable_direction": "increase",
             "min_margin_steps": 3,
-            "above_factory_requires_push_limits": false,
+            "above_factory_requires_highest_performance": false,
             "readback": true
         }"#;
         let parsed: KnobSpec = serde_json::from_str(raw).unwrap();

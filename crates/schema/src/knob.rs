@@ -38,9 +38,7 @@ pub struct KnobSpec {
     pub max_delta_per_change: i32,
     pub stable_direction: Direction,
     pub min_margin_steps: u32,
-    /// Also read under the name earlier versions wrote. It has no default: a
-    /// missing guard is never taken as off.
-    #[serde(alias = "above_factory_requires_push_limits")]
+    /// It has no default: a missing guard is never taken as off.
     pub above_factory_requires_highest_performance: bool,
     #[serde(default)]
     pub never_above_factory: bool,

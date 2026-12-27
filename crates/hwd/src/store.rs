@@ -650,35 +650,6 @@ mod tests {
         assert_eq!(store.read_json(CONSENT), ReadOutcome::Ok(consent));
     }
 
-    /// A goal change of an earlier version, last in the log: it is kept and the
-    /// next event is numbered after it.
-    #[test]
-    fn a_goal_change_with_the_former_name_is_kept_in_the_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        fs::write(
-            store.path(EVENTS),
-            concat!(
-                r#"{"seq":7,"at_unix_ms":1,"type":"goal_changed","from":"push_limits","to":"push_limits"}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-
-        let mut log = EventLog::open(&store).unwrap();
-
-        let events = log.since(0);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(
-            events[0].kind,
-            EventKind::GoalChanged {
-                from: Some(aituner_schema::Goal::HighestPerformance),
-                to: aituner_schema::Goal::HighestPerformance
-            }
-        );
-        assert_eq!(log.push(reverted()).unwrap().seq, 8);
-    }
-
     #[test]
     fn open_creates_missing_dir() {
         let dir = tempfile::tempdir().unwrap();
