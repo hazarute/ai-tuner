@@ -187,7 +187,7 @@ impl Executor {
         if hold.cancel_token().reason().is_some() {
             drop(hold);
             // Also keeps a broken activity source from spinning.
-            self.sleep(self.cfg.hwd_retry).await;
+            self.pause_and_look().await;
             return Ok(());
         }
         // What is tested is what is kept after the wait.

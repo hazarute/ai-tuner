@@ -366,7 +366,7 @@ impl Executor {
             .unwrap_or_default();
         self.refresh_missing_knobs(&knobs);
         if self.misses_knob(&changes, &knobs) {
-            self.wait(Blocked::after(
+            self.hold_back(Blocked::after(
                 WaitReason::KnobNotOffered,
                 self.cfg.hwd_retry,
             ))

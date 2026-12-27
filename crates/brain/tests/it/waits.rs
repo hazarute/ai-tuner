@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
-use aituner_brain::{AwakeLock, Clock};
-use aituner_platform::PlatformError;
+use aituner_brain::{ActivitySource, AwakeLock, Clock};
+use aituner_platform::{Activity, PlatformError};
 use aituner_schema::TestMode;
 
 use crate::chains::monitoring;
@@ -177,5 +177,113 @@ async fn an_error_is_seen_while_the_computer_cannot_be_kept_awake() {
             assert_stepped_back_once(&scene, &case).await;
             assert!(scene.bench.runs().iter().all(|r| !r.load), "{case}");
         }
+    }
+}
+
+/// Lets the brain work until core 0 went back, and no longer than some hours
+/// of its own time.
+async fn works_on(scene: &Scene) {
+    let h = scene.spawn();
+    let end = h.clock.now_unix_ms() + 6 * 60 * 60_000;
+    while scene.lkg(&co(0)).await != -4 && h.clock.now_unix_ms() < end {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if scene.user.is_waited_for(&*h.clock).await {
+            h.clock.advance(MINUTE);
+        }
+    }
+    h.close().await;
+}
+
+/// No plan can be asked for, as what it needs cannot be read.
+#[tokio::test]
+async fn an_error_is_seen_while_the_history_cannot_be_read_for_a_plan() {
+    for damage in [
+        "UPDATE baseline SET json = 'x';",
+        "INSERT INTO trials (at_ms, goal, knob, value, outcome)
+            VALUES (1, 'push_limits', 'cpu.co.core1', -5, 'x');",
+    ] {
+        let scene = monitoring(&[(0, -5)], |s| {
+            s.plan = None;
+            s.phase_index = 0;
+        })
+        .await;
+        scene.back();
+        let sql = rusqlite::Connection::open(&scene.env.db).unwrap();
+        sql.execute_batch(damage).unwrap();
+        raises_an_error(&scene);
+        works_on(&scene).await;
+        assert_eq!(scene.lkg(&co(0)).await, -4, "{damage}");
+        assert_eq!(scene.env.provider.requests().len(), 0, "{damage}");
+    }
+}
+
+/// Says that the user is away, and takes it back as soon as a test begins.
+struct ComesAndGoes;
+
+impl ActivitySource for ComesAndGoes {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Activity> {
+        tokio::sync::watch::channel(IDLE).1
+    }
+}
+
+#[tokio::test]
+async fn an_error_is_seen_while_the_user_seems_to_come_and_go() {
+    for what in ["core trial", "limit trial", "re-test", "baseline"] {
+        let mut scene = deeper_trial(TestMode::IdleOnly).await;
+        scene.source = Some(Arc::new(ComesAndGoes));
+        let mut session = scene.env.session();
+        if what != "core trial" {
+            session.trial = None;
+        }
+        match what {
+            "limit trial" => session.load_trial = Some(waiting_ppt_trial()),
+            "re-test" => {
+                session.phase_index = 1;
+                session.co_recheck = true;
+            }
+            "baseline" => {
+                session.plan = None;
+                let sql = rusqlite::Connection::open(&scene.env.db).unwrap();
+                sql.execute_batch("DELETE FROM baseline;").unwrap();
+            }
+            _ => {}
+        }
+        scene.save(&session);
+        raises_an_error(&scene);
+        works_on(&scene).await;
+        assert_stepped_back_once(&scene, what).await;
+    }
+}
+
+/// Somebody else tries a value: the trial waits, and nothing is written over
+/// that. The error is on record at once and the step back is owed.
+#[tokio::test]
+async fn an_error_is_seen_while_somebody_else_tries_a_value() {
+    for limit_trial in [false, true] {
+        let scene = deeper_trial(TestMode::IdleOnly).await;
+        if limit_trial {
+            let mut session = scene.env.session();
+            session.trial = None;
+            session.load_trial = Some(waiting_ppt_trial());
+            scene.save(&session);
+        }
+        let theirs = [change(&co(1), -3)];
+        let now = std::time::Instant::now();
+        let mut core = scene.hwd.hwd.lock().await;
+        core.apply_candidate(&theirs, now).unwrap();
+        drop(core);
+        scene.away();
+        raises_an_error(&scene);
+        let h = scene.spawn();
+        let end = h.clock.now_unix_ms() + 6 * 60 * 60_000;
+        let on_record = || !scene.outcomes(&co(0), -5).is_empty();
+        while !on_record() && h.clock.now_unix_ms() < end {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let case = format!("limit trial {limit_trial}");
+        assert_eq!(scene.outcomes(&co(0), -5), [TrialOutcome::Mce], "{case}");
+        assert_eq!(scene.lkg(&co(0)).await, -5, "{case}");
+        assert_eq!(scene.applies(), 0, "{case}");
+        h.close().await;
     }
 }

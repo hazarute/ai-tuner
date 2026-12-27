@@ -729,7 +729,7 @@ impl Executor {
                     self.return_to_slot();
                 }
                 // Also keeps a broken activity source from spinning.
-                self.sleep(self.cfg.hwd_retry).await;
+                self.pause_and_look().await;
                 return Ok(());
             }
             // A knob can go away during the wait too.
@@ -879,13 +879,13 @@ impl Executor {
             if idle_test && !self.inbox.is_pending() {
                 drop(hold);
                 self.back_to_deferred();
-                self.sleep(self.cfg.hwd_retry).await;
+                self.pause_and_look().await;
             }
             return Ok(());
         }
         if candidate_active {
             drop(hold);
-            self.wait(self.hwd_blocked(&HwdError::Api(ApiError::StateChanged)))
+            self.hold_back(self.hwd_blocked(&HwdError::Api(ApiError::StateChanged)))
                 .await;
             return Ok(());
         }
@@ -1120,7 +1120,7 @@ impl Executor {
     async fn leave_for_knob(&mut self) {
         self.return_to_slot();
         // A knob that comes and goes must not keep the loop busy.
-        self.sleep(self.cfg.hwd_retry).await;
+        self.pause_and_look().await;
     }
 
     /// A command comes first: the candidate goes and the trial is begun again

@@ -194,6 +194,20 @@ impl Executor {
         self.note_look();
     }
 
+    /// A short pause before the next try, with the look at the log if it is due:
+    /// what is tried again and again must not put it off.
+    pub(super) async fn pause_and_look(&mut self) {
+        self.sleep(self.cfg.hwd_retry).await;
+        if !self.real_hardware || self.inbox.is_pending() || !self.until_blocked_look().is_zero() {
+            return;
+        }
+        if self.session.as_ref().is_some_and(|s| s.plan.is_some()) {
+            self.look_while_waiting().await;
+        } else {
+            self.look_without_a_plan().await;
+        }
+    }
+
     /// [`Executor::wait`] with looks at the log. Without a plan the next step
     /// would ask the model again, so the wait goes on after a look. What an
     /// earlier plan kept is still on the hardware.

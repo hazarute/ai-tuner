@@ -56,7 +56,7 @@ impl Executor {
             Ok(_) => self.measure_baseline().await,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 Ok(())
             }
         }
@@ -151,7 +151,7 @@ impl Executor {
         };
         let Some(&cpu) = self.cores.first().and_then(|c| c.logical_cpus.first()) else {
             eprintln!("brain: no CPU core is known");
-            self.wait(self.bench_blocked()).await;
+            self.hold_back(self.bench_blocked()).await;
             return Ok(());
         };
 
@@ -180,7 +180,7 @@ impl Executor {
                 load,
             };
             let Some(marked) = self.begin_load(&run, LoadOf::Baseline) else {
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return Ok(());
             };
             let (clock, meter) = (self.clock.clone(), self.use_meter.clone());
@@ -228,7 +228,7 @@ impl Executor {
                 (Ok(_), Some(Interrupt::UserReturned)) => {
                     drop(hold);
                     // Also keeps a broken activity source from spinning.
-                    self.sleep(self.cfg.hwd_retry).await;
+                    self.pause_and_look().await;
                     return Ok(());
                 }
                 (result, _) => {
@@ -236,7 +236,7 @@ impl Executor {
                         eprintln!("brain: baseline run failed: {e}");
                         self.note_baseline_repeat();
                     }
-                    self.wait(self.bench_blocked()).await;
+                    self.hold_back(self.bench_blocked()).await;
                     return Ok(());
                 }
             }
@@ -244,7 +244,7 @@ impl Executor {
         let now = self.clock.now_unix_ms();
         if let Err(e) = self.store.save_baseline(at_factory, &windows, now) {
             eprintln!("brain: cannot save the baseline: {e}");
-            self.wait(self.bench_blocked()).await;
+            self.hold_back(self.bench_blocked()).await;
         } else if let Some(session) = &mut self.session {
             session.baseline_deaths = 0;
             session.baseline_repeats = Repeats::default();
@@ -277,7 +277,7 @@ impl Executor {
             Ok(trials) => trials,
             Err(e) => {
                 eprintln!("brain: {e}");
-                self.wait(self.bench_blocked()).await;
+                self.hold_back(self.bench_blocked()).await;
                 return;
             }
         };
