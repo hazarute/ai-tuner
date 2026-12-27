@@ -51,18 +51,8 @@ impl Executor {
     /// Whether a limit trial may start now: the one rule for taking it out of
     /// the slot, for the waits that watch for it and for the apply.
     pub(super) fn may_start(&self) -> Start {
-        let untold = self
-            .session
-            .as_ref()
-            .is_some_and(|s| has_urgent_reason(&s.pending_reasons));
-        if !self.slot_missing.is_empty() {
-            Start::MissingKnob
-        } else if untold && !(self.test_now && self.model_is_shut()) {
-            Start::ErrorUntold
-        } else if self.test_now {
-            Start::Now
-        } else if self.slot_held {
-            Start::HeldAfterBreak
+        if let Some(start) = self.start_whatever_else() {
+            start
         } else if self.slot_pauses() {
             Start::Paused
         } else if self.slot_gives_way() {
@@ -72,6 +62,35 @@ impl Executor {
         } else {
             Start::WaitsForIdle
         }
+    }
+
+    /// The part of [`Executor::may_start`] that other work has no say in.
+    fn start_whatever_else(&self) -> Option<Start> {
+        let untold = self
+            .session
+            .as_ref()
+            .is_some_and(|s| has_urgent_reason(&s.pending_reasons));
+        if !self.slot_missing.is_empty() {
+            Some(Start::MissingKnob)
+        } else if untold && !(self.test_now && self.model_is_shut()) {
+            Some(Start::ErrorUntold)
+        } else if self.test_now {
+            Some(Start::Now)
+        } else if self.slot_held {
+            Some(Start::HeldAfterBreak)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a limit trial waits until the user was seen. The re-test of the
+    /// kept values waits behind it, but not where its next try is put off.
+    pub(super) fn slot_holds_retest(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.load_trial.is_some())
+            && self.start_whatever_else() == Some(Start::HeldAfterBreak)
+            && !self.slot_pauses()
     }
 
     /// Whether the waiting trial, which fits no pause of the user, lets the

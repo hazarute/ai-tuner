@@ -773,3 +773,34 @@ async fn refusals_beside_a_core_trial_that_never_fits_bring_no_more_questions() 
         }
     }
 }
+
+/// A limit trial that is held until the user was seen holds the re-test of the
+/// kept values up, but not a core trial that lets the re-test go first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_limit_trial_does_not_block_a_core_trial_that_never_fitted() {
+    for retest in [false, true] {
+        let scene = Scene::new(TestMode::IdleOnly, &[&co(1)], Vec::new()).await;
+        keep_real_step(&scene.hwd, &[(&co(0), -5)]).await;
+        let mut session = scene.session(&[&co(1)], ALL_CORE).await;
+        core_trial_that_never_fits(&mut session);
+        let mut plan = session.plan.take().unwrap();
+        plan.phases[0].knobs.push(id(REAL_PPT));
+        session.plan = Some(plan);
+        session.co_recheck = retest;
+        session.load_trial = Some(waiting_ppt_trial());
+        session.slot_held = true;
+        let trial = session.trial.as_mut().unwrap();
+        trial.returns.in_a_row = 3;
+        trial.returns.needs_ms = 5 * MINUTE;
+        scene.save(&session);
+        scene.away();
+        let h = scene.spawn();
+        pass_time(&h, 10 * HOUR).await;
+        h.close().await;
+        let session = scene.env.session();
+        assert!(scene.passed(&co(1), -5), "re-test due {retest}");
+        // It is still held, and the re-test waits for it as before.
+        assert!(session.slot_held && session.load_trial.is_some());
+        assert_eq!(session.co_recheck, retest);
+    }
+}

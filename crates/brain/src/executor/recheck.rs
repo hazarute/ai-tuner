@@ -109,9 +109,10 @@ impl Executor {
     }
 
     /// Whether a trial that fits no pause of the user lets the due test of the
-    /// kept values go first: one that has no core to test now holds nothing up.
+    /// kept values go first. One that has no core to test now holds nothing up,
+    /// nor does one that itself waits behind a limit trial that is held.
     pub(super) fn retest_goes_first(&self) -> bool {
-        self.recheck_due() && !self.nothing_to_retest
+        self.recheck_due() && !self.nothing_to_retest && !self.slot_holds_retest()
     }
 
     /// The test of the kept values when it is due, otherwise a round of
