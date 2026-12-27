@@ -682,3 +682,94 @@ async fn a_core_trial_that_never_fits_does_not_wait_for_a_retest_that_cannot_be_
     assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
     assert!(scene.env.session().co_recheck);
 }
+
+/// What a model answers to every question.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer {
+    /// A value that the knob does not have.
+    OutOfRange,
+    /// Finishes the knob at a value that was never kept.
+    FinishesUnkept,
+}
+
+impl Answer {
+    fn text(self) -> String {
+        let core = co(1);
+        match self {
+            Self::OutOfRange => decision_json(&[(&core, -300)], &[], "too far"),
+            Self::FinishesUnkept => decision_json(&[], &[(&core, -7)], "done"),
+        }
+    }
+}
+
+/// Six days of pauses of four minutes with a model that always answers like
+/// `answer` and asks to be asked again after `minutes`, beside a core trial
+/// that fits none of them if one `waits`.
+async fn six_days_of(
+    answer: Answer,
+    (pace, minutes): (&str, u32),
+    waits: bool,
+    edit: impl FnOnce(&mut aituner_brain::Session),
+) -> Weeks {
+    let env = RealEnv::new(EN, move |req| match req.purpose {
+        Purpose::Decision => {
+            let next = format!(r#""next_consult_minutes":{minutes}"#);
+            let text = answer.text();
+            Ok(text.replace(r#""next_consult_minutes":5"#, &next))
+        }
+        _ => crate::executor::good_model(req),
+    });
+    std::fs::write(env.dir.path().join("consult_pace"), pace).unwrap();
+    let hwd = setup_real_hwd(env.dir.path(), Goal::PushLimits).await;
+    for value in [-5, -10] {
+        keep_real_step(&hwd, &[(&co(0), value)]).await;
+    }
+    let mut scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
+    let mut session = scene.session(&[&co(1)], ALL_CORE).await;
+    core_trial_that_never_fits(&mut session);
+    session.next_consult_minutes = Some(minutes);
+    if !waits {
+        session.trial = None;
+    }
+    edit(&mut session);
+    scene.save(&session);
+    let (loads, _) = live(&mut scene, hourly(4), 6, None).await;
+    let asked = vec![scene.env.consults().len()];
+    Weeks {
+        scene,
+        asked,
+        loads,
+    }
+}
+
+/// A refused answer is asked again at once a few times, and then only when the
+/// next question is due. The trial that goes on in every pause is no progress
+/// that begins the count anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_beside_a_core_trial_that_never_fits_bring_no_more_questions() {
+    for answer in [Answer::OutOfRange, Answer::FinishesUnkept] {
+        for pace in ["gradual", "frequent"] {
+            let mut asked = Vec::new();
+            for waits in [false, true] {
+                let weeks = six_days_of(answer, (pace, 120), waits, |_| ()).await;
+                asked.push(weeks.scene.env.consults());
+            }
+            let repeats = |i: usize| {
+                let asked: &Vec<ConsultContext> = &asked[i];
+                let at_once = |c: &&ConsultContext| c.reasons.contains(&ConsultReason::Rejected);
+                asked.iter().filter(at_once).count()
+            };
+            let case = format!(
+                "{answer:?}, {pace}: {} with {} repeats, and {} with {}",
+                asked[0].len(),
+                repeats(0),
+                asked[1].len(),
+                repeats(1)
+            );
+            assert!(asked[0].len() > 6, "{case}");
+            assert_eq!(repeats(0), 2, "{case}");
+            assert_eq!(repeats(1), 2, "{case}");
+            assert!(asked[1].len() <= asked[0].len() + 1, "{case}");
+        }
+    }
+}

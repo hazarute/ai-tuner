@@ -1327,7 +1327,12 @@ impl Executor {
                     trial.broken_attempts = 0;
                 }
                 if let Some(session) = &mut self.session {
-                    session.rejected_only_consults = 0;
+                    // Its first go is what an answer led to. Going on after
+                    // the user was back is no progress: questions are asked
+                    // beside it, and their refusals are counted on.
+                    if !trial.was_cut() {
+                        session.rejected_only_consults = 0;
+                    }
                     session.trial = Some(trial.clone());
                 }
                 return if self.save() {

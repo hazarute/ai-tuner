@@ -372,7 +372,8 @@ impl Executor {
         // The runs of another plan may fit the pauses of the user: they are
         // tried before the trial counts as one that fits none again.
         if revised_the_plan && let Some(trial) = session.trial.as_mut().filter(|t| !t.limit_trial) {
-            trial.returns = Returns::default();
+            trial.returns.in_a_row = 0;
+            trial.returns.longest_ms = 0;
         }
 
         if let Some(plan) = revision {

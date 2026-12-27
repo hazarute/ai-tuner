@@ -1059,6 +1059,12 @@ impl LimitAttempt {
 }
 
 impl PendingTrial {
+    /// Whether it was tried before and a return of the user cut it, where its
+    /// runs count over the returns.
+    pub(crate) fn was_cut(&self) -> bool {
+        self.returns.needs_ms > 0 || self.progress.finished_runs() > 0
+    }
+
     /// The attempt is over: its values go off the hardware. When they were on
     /// is kept for a limit trial, for errors that show in the log later.
     pub(crate) fn end_attempt(&mut self, last_check_ms: u64) {
