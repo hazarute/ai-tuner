@@ -96,7 +96,7 @@ The user chose the goal and the test mode; you cannot change either.
 - `highest_performance`: performance first, with temperatures inside the safety limits.
 Test modes: `idle_only` (test only while the user is away) and `normal_use` (test while the user works).
 {own_load} The windows in the context are of two kinds.
-- A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.
+- A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run. In such a window a true `load_crashed` means that the load itself crashed, which is a failure of the values that were on; there, and beside `mismatches`, `iterations_per_s` of 0 means that the speed is not known.
 - A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used. These observations of real use are the evidence to decide on in `normal_use` mode.
 - An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.
 {use_rule} The program leaves the candidate on the hardware for a long while for that use to come; when it does not, the candidate is taken back and the values get the history outcome `untested`: they were not tested for lack of use, which is no failure. They need no margin and say nothing for or against the values, and you may propose them again.
@@ -159,7 +159,7 @@ A value that breaks a rule is rejected, never clamped. The reason comes back to 
 - A change that moves away from `stable_direction` (lower for `increase`, higher for `decrease`) is at most `max_delta_per_change` from `current`; a change toward `stable_direction` may be of any size. Exception: for a knob with `never_above_factory` or `above_factory_requires_highest_performance`, a change that ends at or below `factory` may be of any size.
 - Above `factory`, a value may be at most `max_delta_per_change` above `lkg`: each step must pass a trial and be kept before the next one.
 - Raise `cpu.boost_limit_mhz` only with `highest_performance` in `idle_only` mode, one step per trial, with a `cpu_single_core_light` pattern; when the reached clock stops rising the service stops further raises. A lowered boost limit may come back to `factory` under any goal and test mode.{co_rule}{proof_rule}
-- When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated unless a limit changed while it ran.
+- When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, or a load in it crashes or computes wrongly and nothing tells on which core, every such core is stepped back once and the re-test is not repeated unless a limit changed while it ran.
 - Keep a margin from every value that failed (history outcome `mce`, `nvidia_xid`, `compute_mismatch`, `load_crashed`, `crashed` or `overheated`): at least `min_margin_steps` times `step` away from it, toward `stable_direction`. For a knob whose `factory_on_overheat` is true, `factory` and any value beyond it toward `stable_direction` is always allowed. For a knob with `never_above_factory` or `above_factory_requires_highest_performance`, the margin rule always allows `factory` (and for a CPU power, current, temperature or boost limit, every value below it), unless raises or limit trials have been stopped.
 - After two failed trials (crash, machine check, wrong computation, crash of the load or GPU error) that raised `gpu.power_limit_w` above its `lkg`, without a passed trial of that knob in between, every further raise of it is rejected with `gpu_power_limit_raise_stopped` until the user starts again; lowering it stays free, and the knob may be finished at its `lkg` with `mark_done`.
 - `final` equal to the knob's `lkg` (last known good value) finishes it as it is; {finish_rule}. Any other `final` must pass all rules and is tested first.
@@ -521,6 +521,7 @@ mod tests {
             for sentence in [
                 "In `normal_use` mode the service runs no artificial load of its own.",
                 "A window with a `pattern` is the run of a load: `load`, `iterations_per_s` and `mismatches` describe that run.",
+                "In such a window a true `load_crashed` means that the load itself crashed, which is a failure of the values that were on; there, and beside `mismatches`, `iterations_per_s` of 0 means that the speed is not known.",
                 "A window with `observation` set to `normal_use` is the computer watched as the user used it, with no load of ours, and has no `pattern`, no `iterations_per_s` and no `load`: `minutes` is how long it was watched and `busy_minutes`, when present, how many of those minutes the computer was in use; without `busy_minutes` it is not known how much it was used.",
                 "An observation with little or no `busy_minutes` tested nothing: it is no evidence for or against a value, so do not judge a setting by it.",
             ] {
@@ -864,7 +865,7 @@ mod tests {
     #[test]
     fn prompt_states_co_recheck_rule() {
         let prompt = system_prompt(Lang::En);
-        let sentence = "When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, every such core is stepped back once and the re-test is not repeated unless a limit changed while it ran.";
+        let sentence = "When a cpu power, boost or temperature limit is kept or snapped back, the service re-tests every non-factory curve optimizer value with verified loads while idle and steps back a core that fails; if the computer crashes during that re-test, or a load in it crashes or computes wrongly and nothing tells on which core, every such core is stepped back once and the re-test is not repeated unless a limit changed while it ran.";
         assert!(prompt.contains(sentence), "{prompt}");
     }
 
