@@ -738,16 +738,26 @@ impl Answer {
 
 /// Six days of pauses of four minutes with a model that always answers like
 /// `answer` and asks to be asked again after `minutes`, beside a core trial
-/// that fits none of them if one `waits`.
+/// that fits none of them if one `waits`. On a busy computer the time runs on
+/// before the brain is stopped, so `asked` counts the questions of the six days
+/// alone.
 async fn six_days_of(
     answer: Answer,
     (pace, minutes): (&str, u32),
     waits: bool,
     edit: impl FnOnce(&mut aituner_brain::Session),
 ) -> Weeks {
+    const DAYS: u32 = 6;
     let count = std::sync::atomic::AtomicUsize::new(0);
+    let clock = Arc::new(std::sync::OnceLock::<Arc<ManualClock>>::new());
+    let in_time = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (time, asked) = (clock.clone(), in_time.clone());
     let env = RealEnv::new(EN, move |req| match req.purpose {
         Purpose::Decision => {
+            let now = time.get().map_or(0, |clock| clock.now_unix_ms());
+            if now < START_MS + u64::from(DAYS) * DAY {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let count = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let next = format!(r#""next_consult_minutes":{minutes}"#);
             let text = answer.text(count + 1);
@@ -755,6 +765,7 @@ async fn six_days_of(
         }
         _ => crate::executor::good_model(req),
     });
+    clock.set(env.clock.clone()).ok().unwrap();
     std::fs::write(env.dir.path().join("consult_pace"), pace).unwrap();
     let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
     for value in [-5, -10] {
@@ -769,8 +780,8 @@ async fn six_days_of(
     }
     edit(&mut session);
     scene.save(&session);
-    let (loads, _) = live(&mut scene, hourly(4), 6, None).await;
-    let asked = vec![scene.env.consults().len()];
+    let (loads, _) = live(&mut scene, hourly(4), DAYS, None).await;
+    let asked = vec![in_time.load(std::sync::atomic::Ordering::SeqCst)];
     Weeks {
         scene,
         asked,
@@ -788,7 +799,9 @@ async fn refusals_beside_a_core_trial_that_never_fits_bring_no_more_questions() 
             let mut asked = Vec::new();
             for waits in [false, true] {
                 let weeks = six_days_of(answer, (pace, 120), waits, |_| ()).await;
-                asked.push(weeks.scene.env.consults());
+                let mut its = weeks.scene.env.consults();
+                its.truncate(weeks.asked[0]);
+                asked.push(its);
             }
             let repeats = |i: usize| {
                 let asked: &Vec<ConsultContext> = &asked[i];
