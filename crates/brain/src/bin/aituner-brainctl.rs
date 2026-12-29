@@ -375,8 +375,8 @@ fn render_status(status: &BrainStatus) -> String {
     }
     if status.limit_trials_stopped {
         let both = (
-            "yinelenen hatalardan, işlemcinin fabrika voltaj ayarlarındaki bir hatadan (bilgisayar çöktü, makine kontrolü hatası verdi, aşırı ısındı ya da yanlış hesapladı) sonra ya da hız ölçülemediği için sınır denemeleri durduruldu; yeniden izin vermek için `start` ile tekrar başlatın",
-            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; start again to allow them",
+            "yinelenen hatalardan, işlemcinin fabrika voltaj ayarlarındaki bir hatadan (bilgisayar çöktü, makine kontrolü hatası verdi, aşırı ısındı, yanlış hesapladı ya da test yükü çöktü) sonra ya da hız ölçülemediği için sınır denemeleri durduruldu; yeniden izin vermek için `start` ile tekrar başlatın",
+            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly, or a test load crashed), or because the speed could not be measured; start again to allow them",
         );
         lines.push(said(both).into());
     }
@@ -1605,7 +1605,14 @@ mod tests {
         });
         assert!(shown.contains("factory voltage settings"), "{shown}");
         assert!(shown.contains("computed wrongly"), "{shown}");
+        assert!(shown.contains("test load crashed"), "{shown}");
         assert!(shown.contains("repeated failures"), "{shown}");
         assert!(shown.contains("speed could not be measured"), "{shown}");
+        let shown = render_status(&BrainStatus {
+            limit_trials_stopped: true,
+            language: Language::Tr,
+            ..status()
+        });
+        assert!(shown.contains("test yükü çöktü"), "{shown}");
     }
 }

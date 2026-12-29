@@ -947,9 +947,9 @@ impl Executor {
         }
     }
 
-    /// Blames an unattributed failure (crash, MCE or wrong computation) of a
-    /// limit trial on kept curve-optimizer and raised boost values, using the
-    /// values stored before apply.
+    /// Blames an unattributed failure (crash, MCE, wrong computation or crash
+    /// of the load) of a limit trial on kept curve-optimizer and raised boost
+    /// values, using the values stored before apply.
     pub(super) fn blame_limit_failure(
         &mut self,
         trial: &PendingTrial,
@@ -1131,10 +1131,10 @@ fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>, raised: bool) -> Stri
             "limit trials stopped: the computer crashed twice at factory settings, while its speed was measured there, so the tried settings are not the cause"
         }
         (Lang::Tr, Some(SpeedStop::FactoryFailure)) => {
-            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi ya da yanlış hesap yaptı); yani sorun denenen ayarlardan değil"
+            "sınır denemeleri durduruldu: hız fabrika değerlerinde ölçülürken ya da sınırlar fabrika değerindeyken denenirken bilgisayar fabrika ayarlarında iki kez başarısız oldu (çöktü, aşırı ısındı, donanım hatası verdi, yanlış hesap yaptı ya da test yükü çöktü); yani sorun denenen ayarlardan değil"
         }
         (Lang::En, Some(SpeedStop::FactoryFailure)) => {
-            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly), so the tried settings are not the cause"
+            "limit trials stopped: the computer failed twice at factory settings, while its speed was measured there or while limits were tried at their factory value (it crashed, overheated, raised a hardware error or computed wrongly, or the test load crashed), so the tried settings are not the cause"
         }
         (Lang::Tr, Some(SpeedStop::Unmeasured)) => {
             "sınır denemeleri durduruldu: iki denemede de hız ölçülemedi, bu yüzden denenen ayarların hıza etkisi bilinemiyor"
@@ -1143,10 +1143,10 @@ fn limit_stop_message(lang: Lang, stop: Option<SpeedStop>, raised: bool) -> Stri
             "limit trials stopped: the speed could not be measured in two trials, so what the tried settings cost cannot be told"
         }
         (Lang::Tr, None) => {
-            "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi ya da yanlış hesap yaptı)"
+            "sınır denemeleri durduruldu: denemeler birkaç kez başarısız oldu ya da biri işlemcinin fabrika gerilim ayarlarında başarısız oldu (bilgisayar çöktü, donanım hatası verdi, yanlış hesap yaptı ya da test yükü çöktü)"
         }
         (Lang::En, None) => {
-            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly)"
+            "limit trials stopped after repeated failures, or after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check or computed wrongly, or the test load crashed)"
         }
     };
     let boost = match (lang, raised) {

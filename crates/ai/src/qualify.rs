@@ -478,7 +478,7 @@ pub(crate) fn why(reason: &RejectReason) -> String {
                 .to_string()
         }
         RejectReason::LimitTrialsStopped => {
-            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; until the user starts again no CPU limit is changed and boost is not raised, and a boost kept above factory goes back to factory"
+            "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly, or a test load crashed), or because the speed could not be measured; until the user starts again no CPU limit is changed and boost is not raised, and a boost kept above factory goes back to factory"
                 .to_string()
         }
         RejectReason::NeverJudged { at } => format!(
@@ -1094,6 +1094,7 @@ mod tests {
     fn brake_refusals_say_what_stopped_them() {
         let stopped = why(&RejectReason::LimitTrialsStopped);
         assert!(stopped.contains("computed wrongly"), "{stopped}");
+        assert!(stopped.contains("test load crashed"), "{stopped}");
         assert!(stopped.contains("repeated failures"), "{stopped}");
         assert!(stopped.contains("speed could not be measured"), "{stopped}");
         let gpu = why(&RejectReason::GpuPowerLimitRaiseStopped);

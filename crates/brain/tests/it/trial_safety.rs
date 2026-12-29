@@ -752,8 +752,8 @@ async fn named_core_mismatch_records_the_fan_value_too() {
 #[tokio::test]
 async fn failure_at_factory_is_told_as_more_than_a_crash() {
     for (lang, words) in [
-        (EN, "computed wrongly"),
-        (aituner_ai::Lang::Tr, "yanlış hesap"),
+        (EN, ["computed wrongly", "test load crashed"]),
+        (aituner_ai::Lang::Tr, ["yanlış hesap", "test yükü çöktü"]),
     ] {
         let env = RealEnv::new(lang, good_model);
         let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
@@ -773,7 +773,9 @@ async fn failure_at_factory_is_told_as_more_than_a_crash() {
         let status = until(&mut h, |s| s.limit_trials_stopped).await;
         h.close().await;
         let told = status.last_explain.unwrap_or_default();
-        assert!(told.contains(words), "{told}");
+        for words in words {
+            assert!(told.contains(words), "{told}");
+        }
     }
 }
 
