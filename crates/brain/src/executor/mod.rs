@@ -252,6 +252,8 @@ pub struct Executor {
     /// What is kept was seen since the brain started, and since a value of a
     /// core was kept.
     seen_noted: bool,
+    /// A candidate was on the hardware when this step began.
+    candidate_seen: bool,
     /// No core that is offered is left for the re-test of the kept values, as
     /// the list was last read for a trial that waits.
     nothing_to_retest: bool,
@@ -365,6 +367,7 @@ impl Executor {
             missing_knobs: Vec::new(),
             deferred_missing: Vec::new(),
             seen_noted: false,
+            candidate_seen: false,
             log_heard: false,
             nothing_to_retest: false,
             absent_step_backs: None,
@@ -440,6 +443,7 @@ impl Executor {
                 return Ok(());
             }
         };
+        self.candidate_seen = candidate_active;
         let read = self.note_waiting_knobs().await;
         if self.real_hardware {
             if let Some(knobs) = &read {

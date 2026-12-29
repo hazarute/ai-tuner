@@ -135,7 +135,7 @@ impl Executor {
         let blocked = self.model_still_blocked().is_some();
         if !self.recheck_wanted(candidate_active, blocked) {
             let away = self.gate.as_ref().is_some_and(|gate| gate.is_idle());
-            if away && !candidate_active && self.gain_due() {
+            if away && self.gain_due() {
                 return self.measure_gain().await;
             }
             self.monitor().await;

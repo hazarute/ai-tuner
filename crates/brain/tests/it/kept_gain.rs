@@ -7,15 +7,17 @@ use std::time::Duration;
 use aituner_ai::{
     ConsultReason, Difference, KeptGain, Lang, LoadGain, MetricSummary, NoDifference, TrialOutcome,
 };
-use aituner_brain::{BenchRun, Clock, ExecOutcome, GainState, Interrupt, Session};
-use aituner_schema::{EventKind, Goal, KnobChange, PatternKind, TestMode};
+use aituner_brain::{BenchRun, Clock, Command, ExecOutcome, GainState, Interrupt, Session};
+use aituner_schema::{EventKind, Goal, KnobChange, PatternKind, RevertReason, Stage, TestMode};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::monitor::mce_at;
+use crate::recheck::BrokenAwake;
 use crate::speed::locked;
 use crate::support::{
-    FAN, REAL_BOOST, REAL_PPT, RealCpuHandle, RealHwdOptions, RunFault, restart_real_hwd,
+    ExecHarness, FAN, REAL_BOOST, REAL_PPT, RealCpuHandle, RealHwdOptions, RunFault,
+    restart_real_hwd,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -642,4 +644,101 @@ async fn only_the_core_values_go_to_factory() {
         .collect();
     let expected = [(id(&co(1)), 0), (id(&co(2)), 0)];
     assert_eq!(applied.last().unwrap(), &expected.into());
+}
+
+// It waits: without a loop that does not pause, and saying what for.
+
+/// [`done`] by a brain that has seen what is kept, with the user still there.
+async fn seen() -> Scene {
+    let scene = done().await;
+    scene.back();
+    let h = scene.spawn();
+    wait_for(|| !scene.env.session().co_seen.is_empty()).await;
+    h.close().await;
+    scene.away();
+    scene
+}
+
+/// Somebody else tries a value out.
+fn try_by_hand(scene: &Scene) {
+    locked(&scene.hwd.hwd)
+        .apply_candidate(&[change(REAL_PPT, 850)], std::time::Instant::now())
+        .unwrap();
+}
+
+/// Lets half a day pass. The clock goes on only while the brain sleeps, and
+/// each of its rounds asks the daemon.
+async fn passes_calmly(scene: &Scene, h: &ExecHarness, case: &str) {
+    let before = scene.client.count("status");
+    pass_time(h, 12 * HOUR).await;
+    // A look every five minutes, or a try every ten seconds where the
+    // re-test cannot begin.
+    let asked = scene.client.count("status") - before;
+    assert!((1..5000).contains(&asked), "{case}: {asked}");
+}
+
+#[tokio::test]
+async fn the_brain_pauses_while_somebody_else_tries_a_value_out() {
+    let scene = seen().await;
+    try_by_hand(&scene);
+    let loads = note_loads(&scene);
+    let h = scene.spawn();
+    passes_calmly(&scene, &h, "by hand").await;
+    assert!(shape(&loads).is_empty());
+    assert_eq!(scene.hwd.cpu.value_of(REAL_PPT), 850);
+    // It is made once the other one is done.
+    locked(&scene.hwd.hwd)
+        .revert_to_lkg(RevertReason::Requested)
+        .unwrap();
+    wait_for(|| gain(&scene).result.is_some()).await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_brain_pauses_whatever_keeps_the_gain_from_being_measured() {
+    let cases = [
+        "no lock",
+        "no core",
+        "no log",
+        "cut",
+        "failed",
+        "retest first",
+        "stopped",
+    ];
+    for case in cases {
+        let mut scene = seen().await;
+        match case {
+            "no lock" => scene.lock = Some(Arc::new(BrokenAwake)),
+            "no core" => scene.client.hide_knob(&co(1)),
+            "no log" => scene.bench.on_log(Box::new(|_| true)),
+            "cut" => fault_at(
+                &scene,
+                0,
+                RunFault::Cut(Interrupt::UserReturned),
+                usize::MAX,
+            ),
+            "failed" => fault_at(&scene, 0, RunFault::Error("no bench".into()), usize::MAX),
+            "retest first" => {
+                let mut session = scene.env.session();
+                session.co_recheck = true;
+                scene.save(&session);
+                scene.lock = Some(Arc::new(BrokenAwake));
+            }
+            _ => {}
+        }
+        let h = scene.spawn();
+        if case == "stopped" {
+            h.commands.send(Command::Stop).await.unwrap();
+            wait_for(|| h.status.borrow().stage == Stage::Stopped).await;
+            // It waits for a command and for nothing else.
+            let asked = scene.client.count("status");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(scene.client.count("status"), asked);
+        } else {
+            passes_calmly(&scene, &h, case).await;
+        }
+        h.close().await;
+        assert_eq!(gain(&scene).result, None, "{case}");
+        assert_eq!(co_on(&scene), [-5, -5], "{case}");
+    }
 }

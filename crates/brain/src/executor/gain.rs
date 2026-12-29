@@ -216,8 +216,10 @@ fn load_text(gain: &LoadGain, factory: &GainReading, kept: &GainReading, lang: L
 
 impl Executor {
     /// Whether the gain is to be measured as soon as the user is away: every
-    /// phase is done, nothing else is owed, and no question comes due before
-    /// it would be over.
+    /// phase is done, nothing else is owed, nobody else's candidate is on the
+    /// hardware, and no question comes due before it would be over. The idle
+    /// gate ends a wait over this, so it holds only where the next step begins
+    /// the measurement.
     pub(super) fn gain_due(&self) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -232,7 +234,8 @@ impl Executor {
             && session.held_trials.is_empty()
             && session.owed_step_backs.is_empty()
             && session.pending_reasons.is_empty()
-            && !self.reference_is_open();
+            && !self.reference_is_open()
+            && !self.candidate_seen;
         // Six runs, and something for what is between them.
         let length = u64::try_from(self.cfg.baseline.as_millis()).unwrap_or(u64::MAX);
         let over = now.saturating_add(length.saturating_mul(7));
