@@ -677,6 +677,7 @@ impl Executor {
             .iter()
             .any(|r| r.kind == PatternKind::CpuSingleCoreLight && r.cpu.is_some());
         let mut runs = self.all_runs(planned, &tested_changes);
+        self.trial_runs = (trial.changes.clone(), runs.clone());
         // Held until the candidate is kept or taken back.
         let hold = if gated {
             // In an idle test we never wait for the user to leave; in
@@ -966,6 +967,7 @@ impl Executor {
         };
         self.note_core_loads(&runs, &tested_changes);
         runs.extend(retest);
+        self.trial_runs.1.clone_from(&runs);
         let runs = trial.progress.done.left_of(runs, |run| run);
         let mut trial = PendingTrial {
             // What is kept may have moved since the trial was decided.
@@ -1032,6 +1034,8 @@ impl Executor {
             };
             if keeps {
                 self.keep_run(&mut trial, run, speed, reached);
+                // Says how much of the trial is done.
+                self.publish(Stage::Testing, None);
             }
             if idle_test
                 && let Some(cpu) = run.cpu

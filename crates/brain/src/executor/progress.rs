@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use aituner_ai::{ConsultReason, Measured};
 use aituner_platform::KernelError;
-use aituner_schema::{EventKind, KnobState, Status, TestMode};
+use aituner_schema::{EventKind, KnobState, Status, TestMode, TrialMinutes};
 
+use super::deaths::same_changes;
 use super::trial::limits_before;
 use super::{Executor, add_reason};
 use crate::bench::BenchRun;
@@ -113,6 +114,28 @@ impl Executor {
     pub(super) fn known_cost(&self, trial: &PendingTrial) -> Option<Measured> {
         let measured = trial.progress.measured.as_ref()?;
         (measured.accepted_pct == self.accepted_pct(trial)).then(|| measured.clone())
+    }
+
+    /// How long the tests of the trial take that is under way or waits for the
+    /// user to be away, and how much of that is finished. `None` where the
+    /// runs are not known yet, or do not count over the user's returns.
+    pub(super) fn trial_minutes(&self) -> Option<TrialMinutes> {
+        let (changes, runs) = &self.trial_runs;
+        let session = self.session.as_ref()?;
+        let mut trials = session.trial.iter().chain(&session.load_trial);
+        let trial = trials.find(|t| same_changes(&t.changes, changes))?;
+        if runs.is_empty() || !self.keeps_progress(trial) {
+            return None;
+        }
+        let done = &trial.progress.done;
+        let planned: Duration = runs.iter().map(|r| r.duration).sum();
+        let left = done.left_of(runs.iter().collect(), |run: &&BenchRun| *run);
+        let left: Duration = left.iter().map(|r| r.duration).sum();
+        let minutes = |d: Duration| u32::try_from(d.as_secs() / 60).unwrap_or(u32::MAX);
+        Some(TrialMinutes {
+            planned: minutes(planned),
+            finished: minutes(planned.saturating_sub(left)),
+        })
     }
 
     /// Stores that `run` of the running `trial` was finished without an error.

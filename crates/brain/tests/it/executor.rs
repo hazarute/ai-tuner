@@ -284,6 +284,7 @@ impl Rig {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            trial_minutes: None,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));

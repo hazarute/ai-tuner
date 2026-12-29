@@ -8,9 +8,9 @@ use aituner_ai::{
     TrialRecord,
 };
 use aituner_brain::{BenchRun, Interrupt, PendingTrial};
-use aituner_schema::{Goal, PatternKind, TestMode};
+use aituner_schema::{Goal, PatternKind, Stage, TestMode, TrialMinutes};
 
-use crate::executor::START_MS;
+use crate::executor::{START_MS, until};
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::monitor::mce_at;
@@ -312,6 +312,37 @@ async fn the_added_runs_are_kept_over_the_returns_of_the_user() {
     assert!(scene.passed(&co(1), -5), "{:?}", scene.env.trials());
     let made: Vec<Load> = long.finished.at(1000).iter().map(load_of).collect();
     assert_eq!(made, [(ALL, None, None, 5)]);
+}
+
+/// The figures are those of the runs that are made, the added ones too, and
+/// what was finished before the user came back stays in them.
+#[tokio::test]
+async fn the_status_says_how_many_minutes_of_the_trial_are_finished() {
+    let scene = trial_of(&ALL_CORES, LIGHT_EACH).await;
+    scene.bench.on_fault(Box::new(|index, _, _| {
+        (index == 6).then_some(RunFault::Cut(Interrupt::UserReturned))
+    }));
+    let mut h = scene.spawn();
+    // It is known before the first test.
+    let minutes = |planned, finished| Some(TrialMinutes { planned, finished });
+    until(&mut h, |s| s.trial_minutes == minutes(69, 0)).await;
+    scene.away();
+    wait_for(|| scene.bench.runs().len() >= 7).await;
+    scene.back();
+    let finished: u64 = loads(&scene)[..6].iter().map(|l| l.3).sum();
+    let finished = u32::try_from(finished).unwrap();
+    until(&mut h, |s| s.trial_minutes == minutes(69, finished)).await;
+    assert!((1..69).contains(&finished), "{finished}");
+    scene.away();
+    // Each finished run is told of while the tests go on.
+    until(&mut h, |s| {
+        let more = |m: TrialMinutes| m.finished > finished && m.planned == 69;
+        s.stage == Stage::Testing && s.trial_minutes.is_some_and(more)
+    })
+    .await;
+    wait_for(|| scene.passed(&co(7), -5)).await;
+    until(&mut h, |s| s.trial_minutes.is_none()).await;
+    h.close().await;
 }
 
 /// The program was ended between two added runs: what was finished is not made

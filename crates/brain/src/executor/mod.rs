@@ -42,7 +42,7 @@ use aituner_schema::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::bench::TestBench;
+use crate::bench::{BenchRun, TestBench};
 use crate::clock::Clock;
 use crate::config::{BrainConfig, LangSelect};
 use crate::hwd_client::HwdClient;
@@ -224,6 +224,9 @@ pub struct Executor {
     /// The loads that the attempt under way puts each tuned core through, by
     /// the number of the core. All of them are finished once it is kept.
     core_loads: BTreeMap<u32, Vec<FinishedLoad>>,
+    /// The values last tested under the program's loads, or about to be, with
+    /// every run that takes.
+    trial_runs: (Vec<KnobChange>, Vec<BenchRun>),
     /// The user asked to test the trial that waits for use now: its loads
     /// run, whatever the use of the computer. Held while that trial is not
     /// over.
@@ -352,6 +355,7 @@ impl Executor {
             idle_rearm: false,
             idle_proven: Vec::new(),
             core_loads: BTreeMap::new(),
+            trial_runs: Default::default(),
             test_now: false,
             lock_given_up: false,
             cut_sweeps: 0,
@@ -848,6 +852,7 @@ impl Executor {
             model_explain: self.model_explain.clone(),
             kept_loads: self.kept_loads_note(),
             kept_gain: self.gain_note(),
+            trial_minutes: self.trial_minutes(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

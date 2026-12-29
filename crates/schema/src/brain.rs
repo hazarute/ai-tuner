@@ -193,6 +193,20 @@ pub struct BrainStatus {
     /// temperature, as the program measured it, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_gain: Option<String>,
+    /// How long the tests of the trial take that is under way, or that waits
+    /// for the user to be away, where its finished tests count over the
+    /// user's returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_minutes: Option<TrialMinutes>,
+}
+
+/// The loads that a trial is tested with, in minutes. What is measured of the
+/// speed for a limit trial comes on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialMinutes {
+    pub planned: u32,
+    /// Those of them that are finished, also in earlier absences.
+    pub finished: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +293,7 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            trial_minutes: None,
         }
     }
 

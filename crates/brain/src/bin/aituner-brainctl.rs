@@ -14,7 +14,8 @@ use aituner_brain::{
 use aituner_platform::SecretStore;
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
-    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, Language, TestMode, WaitReason,
+    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, Language, TestMode, TrialMinutes,
+    WaitReason,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -387,6 +388,16 @@ fn render_status(status: &BrainStatus) -> String {
     }
     if let Some(phase) = &status.phase_id {
         lines.push(format!("phase: {}", printable(phase)));
+    }
+    if let Some(TrialMinutes { planned, finished }) = status.trial_minutes {
+        lines.push(match status.language {
+            Language::Tr => {
+                format!("denemenin testleri: {planned} dakikanın {finished} dakikası bitti")
+            }
+            Language::En => {
+                format!("tests of the trial: {finished} of {planned} minutes finished")
+            }
+        });
     }
     lines.extend(status.kept_loads.as_deref().map(printable));
     lines.extend(status.kept_gain.as_deref().map(printable));
@@ -790,6 +801,7 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            trial_minutes: None,
         }
     }
 
@@ -842,6 +854,7 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            trial_minutes: None,
         });
         for line in [
             "stage: waiting",
@@ -878,6 +891,30 @@ mod tests {
         // Then it is the program that says why.
         let text = of(true);
         assert!(has(&text, "last explanation: all is tested"), "{text}");
+    }
+
+    #[test]
+    fn the_status_says_how_much_of_the_trial_is_done() {
+        for (language, line) in [
+            (
+                Language::En,
+                "tests of the trial: 24 of 69 minutes finished",
+            ),
+            (
+                Language::Tr,
+                "denemenin testleri: 69 dakikanın 24 dakikası bitti",
+            ),
+        ] {
+            let text = render_status(&BrainStatus {
+                trial_minutes: Some(TrialMinutes {
+                    planned: 69,
+                    finished: 24,
+                }),
+                language,
+                ..status()
+            });
+            assert!(text.lines().any(|l| l == line), "{text}");
+        }
     }
 
     /// Every sentence that the program itself says follows the language of the
