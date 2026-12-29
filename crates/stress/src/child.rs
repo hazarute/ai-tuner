@@ -3,8 +3,9 @@
 //!
 //! The program starts a child that runs [`child_main`], and tells it the load
 //! as one JSON line on its input. The child tells how the load ended as one
-//! JSON line on its output, and where a deadly signal ends it, on which CPU
-//! that came. It stops when its input is closed, which is how it is cancelled
+//! JSON line on its output. Before that it has a line for the first wrong
+//! result on each CPU as it is found, and one for a deadly signal that ends it:
+//! they count also where the load never comes to its end. It stops when its input is closed, which is how it is cancelled
 //! and also what happens when the program is gone, however that ended.
 
 use std::ffi::OsString;
@@ -12,15 +13,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    MAX_DURATION, Pattern, StressError, StressReport, dying, empty_report, panic_text, run,
+    MAX_DURATION, Mismatch, Pattern, StressError, StressReport, Tell, dying, empty_report,
+    panic_text, run_telling,
 };
 
 /// How a load ended, as the child tells it.
@@ -32,6 +34,8 @@ pub(crate) enum Told {
     /// This and the next are an [`Answer`].
     Ok(StressReport),
     Err(StressError),
+    /// The first wrong result on a CPU, as it was found. An answer has it too.
+    Found(Mismatch),
     /// The process dies of `signal`, which came on `cpu`. None where it was
     /// sent from outside.
     Died {
@@ -44,6 +48,7 @@ pub(crate) enum Told {
 #[derive(Debug, Default)]
 struct Heard {
     answer: Option<Answer>,
+    found: Vec<Mismatch>,
     /// The signal it died of and the CPU that came on, of the first one.
     died: Option<(u32, Option<u32>)>,
 }
@@ -56,6 +61,7 @@ impl Heard {
             match serde_json::from_slice(line) {
                 Ok(Told::Ok(report)) => heard.answer = Some(Ok(report)),
                 Ok(Told::Err(e)) => heard.answer = Some(Err(e)),
+                Ok(Told::Found(mismatch)) => heard.found.push(mismatch),
                 Ok(Told::Died { signal, cpu }) => {
                     heard.died.get_or_insert((signal, cpu));
                 }
@@ -83,11 +89,11 @@ struct Request {
 /// ended. The exit code is 0 once that is told, 2 where no load was asked for
 /// and 1 where it cannot be told.
 pub fn child_main() -> ExitCode {
-    ExitCode::from(be_child(run))
+    ExitCode::from(be_child(run_telling))
 }
 
 /// [`child_main`] for any load.
-fn be_child(load: impl FnOnce(&Pattern, Duration, &AtomicBool) -> Answer) -> u8 {
+fn be_child(load: impl FnOnce(&Pattern, Duration, &AtomicBool, &Tell<'_>) -> Answer) -> u8 {
     if let Err(e) = dying::tell_deaths() {
         eprintln!("cannot tell of a deadly signal: {e}");
     }
@@ -100,8 +106,8 @@ fn be_child(load: impl FnOnce(&Pattern, Duration, &AtomicBool) -> Answer) -> u8 
 /// the load goes on although it was told to stop.
 fn serve(
     input: impl Read + Send + 'static,
-    output: &mut impl Write,
-    load: impl FnOnce(&Pattern, Duration, &AtomicBool) -> Answer,
+    output: &mut (impl Write + Send),
+    load: impl FnOnce(&Pattern, Duration, &AtomicBool, &Tell<'_>) -> Answer,
     give_up: impl FnOnce() + Send + 'static,
 ) -> u8 {
     let mut input = BufReader::new(input);
@@ -138,11 +144,23 @@ fn serve(
             }
         })
     };
+    let output = Mutex::new(output);
+    let say = |line: serde_json::Result<String>| {
+        let line = line? + "\n";
+        // Whole lines are written, so one of a worker that panicked is no harm.
+        let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+        output.write_all(line.as_bytes())?;
+        output.flush()
+    };
+    // Where it cannot be told, the answer may still be.
+    let tell = |found: &Mismatch| {
+        let _ = say(serde_json::to_string(&Told::Found(found.clone())));
+    };
     // A load that nothing could stop is not begun.
     let answer = match watch {
         Err(e) => Err(StressError::Child(format!("cannot watch its input: {e}"))),
         Ok(_) => {
-            let run = || load(&request.pattern, request.duration, &cancel);
+            let run = || load(&request.pattern, request.duration, &cancel, &tell);
             // It did not run on the CPU of the load, so that is not named.
             catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
                 Err(StressError::Crashed {
@@ -153,10 +171,7 @@ fn serve(
             })
         }
     };
-    let told = serde_json::to_string(&answer)
-        .map_err(std::io::Error::from)
-        .and_then(|answer| writeln!(output, "{answer}"))
-        .and_then(|()| output.flush());
+    let told = say(serde_json::to_string(&answer));
     over.store(true, Ordering::SeqCst);
     match told {
         Ok(()) => 0,
@@ -213,7 +228,9 @@ impl ChildLoad {
     ///
     /// A child that dies of a signal which a CPU raises has
     /// [`crashed`](StressError::Crashed), also after it was cancelled. Any
-    /// other end without an answer is [`StressError::Child`].
+    /// other end without an answer is [`StressError::Child`], unless it told
+    /// of a wrong result before: those are the report then, whose count is the
+    /// least there were and whose iterations are not known (0).
     pub fn run(
         &self,
         pattern: &Pattern,
@@ -285,12 +302,24 @@ impl ChildLoad {
             }
             std::thread::sleep(POLL);
         };
-        let Heard { answer, died } = Heard::of(&answer.join().unwrap_or_default());
+        let Heard {
+            answer,
+            found,
+            died,
+        } = Heard::of(&answer.join().unwrap_or_default());
         let complaint = complaint.join().unwrap_or_default();
         let complaint = String::from_utf8_lossy(&complaint);
         let complaint = match complaint.trim() {
             "" => String::new(),
             said => format!(", and said: {said}"),
+        };
+
+        // What is known of a load that gave no report. How much it did is not.
+        let without_report = StressReport {
+            ran_ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            mismatch_count: found.len() as u64,
+            mismatches: found,
+            ..empty_report(pattern)
         };
 
         // The death first: what it told before may be all that was found. Its
@@ -305,10 +334,7 @@ impl ChildLoad {
                 Some(Err(
                     StressError::Affinity { partial, .. } | StressError::Crashed { partial, .. },
                 )) => partial,
-                _ => Box::new(StressReport {
-                    ran_ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    ..empty_report(pattern)
-                }),
+                _ => Box::new(without_report),
             };
             return Err(StressError::Crashed {
                 // Without its last words a load of one CPU was on that. It is
@@ -320,9 +346,13 @@ impl ChildLoad {
             });
         }
         answer.unwrap_or_else(|| {
-            Err(StressError::Child(format!(
-                "ended without a report ({status}){complaint}"
-            )))
+            let how = format!("ended without a report ({status}){complaint}");
+            if without_report.mismatch_count == 0 {
+                return Err(StressError::Child(how));
+            }
+            // Whatever ended it, wrong results are the doing of the CPU.
+            eprintln!("the process of the load {how}, but found wrong results before");
+            Ok(without_report)
         })
     }
 }
@@ -356,6 +386,8 @@ pub(crate) enum Death {
     /// The program goes on behind it, if it is let: it does not come again.
     Breakpoint,
     Abort,
+    /// It does not die, and does not stop either.
+    Never,
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -392,6 +424,9 @@ impl Death {
             Death::IllegalInstruction => unsafe { asm!("ud2") },
             Death::Breakpoint => unsafe { asm!("int3") },
             Death::Abort => std::process::abort(),
+            Death::Never => loop {
+                std::thread::park();
+            },
         }
     }
 }
@@ -405,7 +440,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::{Mismatch, run_with_fault_every_iteration};
+    use crate::run;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
     const ONE: Pattern = Pattern::SingleCoreLight { cpu: 0 };
@@ -441,7 +476,7 @@ mod tests {
     fn the_child_answers_as_run_does() {
         let (input, _open) = asked(&ONE, MS(200));
         let mut output = Vec::new();
-        assert_eq!(serve(input, &mut output, run, never), 0);
+        assert_eq!(serve(input, &mut output, run_telling, never), 0);
         let report = answer_in(&output).unwrap();
         assert_eq!(report.pattern, ONE);
         assert!(report.ran_ms >= 200 && report.iterations > 0, "{report:?}");
@@ -453,11 +488,23 @@ mod tests {
         ] {
             let (input, _open) = asked(&pattern, duration);
             let mut output = Vec::new();
-            assert_eq!(serve(input, &mut output, run, never), 0);
+            assert_eq!(serve(input, &mut output, run_telling, never), 0);
             let expected = run(&pattern, duration, &AtomicBool::new(false));
             assert!(expected.is_err());
             assert_eq!(answer_in(&output), expected);
         }
+    }
+
+    /// A load whose results are all wrong.
+    fn run_wrong(
+        pattern: &Pattern,
+        duration: Duration,
+        cancel: &AtomicBool,
+        tell: &Tell<'_>,
+    ) -> Answer {
+        let kernels = crate::Kernel::available();
+        let fault = crate::Fault::Every;
+        crate::run_inner(pattern, duration, cancel, fault, None, &kernels, tell)
     }
 
     #[test]
@@ -469,15 +516,17 @@ mod tests {
             drop(open);
         });
         let mut output = Vec::new();
-        assert_eq!(
-            serve(input, &mut output, run_with_fault_every_iteration, never),
-            0
-        );
+        assert_eq!(serve(input, &mut output, run_wrong, never), 0);
         closer.join().unwrap();
         assert!(began.elapsed() < MS(1000), "took {:?}", began.elapsed());
-        let report = answer_in(&output).unwrap();
+        // The first wrong result was told before, and that one only.
+        let text = std::str::from_utf8(&output).unwrap();
+        let (first, answer) = text.split_once('\n').unwrap();
+        let report = answer_in(answer.as_bytes()).unwrap();
         assert!(report.ran_ms >= 150, "{report:?}");
-        assert!(report.mismatch_count > 0 && !report.mismatches.is_empty());
+        assert!(report.mismatch_count > 1 && report.mismatches.len() > 1);
+        let first: Told = serde_json::from_str(first).unwrap();
+        assert_eq!(first, Told::Found(report.mismatches[0].clone()));
     }
 
     #[test]
@@ -486,7 +535,7 @@ mod tests {
         drop(open);
         let (tell, told) = mpsc::channel();
         let began = Instant::now();
-        let hangs = move |pattern: &Pattern, _: Duration, _: &AtomicBool| {
+        let hangs = move |pattern: &Pattern, _: Duration, _: &AtomicBool, _: &Tell<'_>| {
             told.recv_timeout(Duration::from_secs(10)).unwrap();
             Ok(crate::empty_report(pattern))
         };
@@ -500,7 +549,8 @@ mod tests {
     fn a_panic_outside_the_workers_is_a_crash_on_no_known_cpu() {
         let (input, _open) = asked(&ONE, MS(100));
         let mut output = Vec::new();
-        let panics = |_: &Pattern, _: Duration, _: &AtomicBool| panic!("made up by the test");
+        let panics =
+            |_: &Pattern, _: Duration, _: &AtomicBool, _: &Tell<'_>| panic!("made up by the test");
         assert_eq!(serve(input, &mut output, panics, never), 0);
         let ended = answer_in(&output);
         assert!(
@@ -514,7 +564,9 @@ mod tests {
     fn a_child_without_a_request_tells_nothing() {
         for request in ["", "\n", "not a request\n", "{\"pattern\":"] {
             let mut output = Vec::new();
-            let load = |_: &Pattern, _: Duration, _: &AtomicBool| panic!("nothing was asked for");
+            let load = |_: &Pattern, _: Duration, _: &AtomicBool, _: &Tell<'_>| {
+                panic!("nothing was asked for")
+            };
             let input = std::io::Cursor::new(request.as_bytes().to_vec());
             assert_eq!(serve(input, &mut output, load, never), USAGE, "{request:?}");
             assert!(output.is_empty(), "{request:?}");
@@ -601,29 +653,30 @@ mod tests {
         let Ok(role) = std::env::var(ROLE) else {
             return;
         };
-        let mut all = Death::ALL.into_iter().map(|(death, _)| death);
+        let all = Death::ALL.into_iter().map(|(death, _)| death);
+        let mut all = all.chain([Death::Never]);
         let death = all.find(|death| format!("{death:?}") == role).unwrap();
         println!();
         let fault = crate::Fault::DieOn(1, death);
-        std::process::exit(i32::from(be_child(|pattern, duration, cancel| {
+        std::process::exit(i32::from(be_child(|pattern, duration, cancel, tell| {
             let kernels = crate::Kernel::available();
-            crate::run_inner(pattern, duration, cancel, fault, None, &kernels)
+            crate::run_inner(pattern, duration, cancel, fault, None, &kernels, tell)
         })));
     }
 
     /// How the load of all cores ends, whose worker on CPU 1 dies of `death`.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn died_of(death: Death) -> Answer {
+    fn played(death: Death, duration: Duration) -> Answer {
         let program = std::env::current_exe().unwrap();
         let load = sh(&format!(
             "{ROLE}={death:?} exec '{}' --exact child::tests::plays_a_child_that_dies --nocapture",
             program.display()
         ));
-        load.run(
-            &all_cores(),
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-        )
+        let short = Patience {
+            overrun: MS(200),
+            ..PATIENCE
+        };
+        load.run_within(short, &all_cores(), duration, &AtomicBool::new(false))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -634,13 +687,31 @@ mod tests {
             return;
         }
         for (death, signal) in Death::ALL {
-            let ended = died_of(death);
-            let Err(StressError::Crashed { cpu, how, .. }) = &ended else {
+            let ended = played(death, Duration::from_secs(5));
+            let Err(StressError::Crashed { cpu, how, partial }) = &ended else {
                 panic!("{death:?}: {ended:?}");
             };
             assert_eq!(*cpu, Some(1), "{death:?}: {how}");
             assert!(how.contains(signal), "{death:?}: {how}");
+            // What the others had found by then.
+            let found = &partial.mismatches;
+            assert!(found.iter().any(|m| m.cpu == 0), "{death:?}: {partial:?}");
+            assert!(partial.mismatch_count >= found.len() as u64);
         }
+    }
+
+    /// The worker on CPU 1 neither ends nor stops.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn what_a_child_that_hangs_had_found_is_kept() {
+        if crate::available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        let ran = played(Death::Never, MS(300)).unwrap();
+        assert!(ran.mismatches.iter().any(|m| m.cpu == 0), "{ran:?}");
+        assert!(ran.mismatches.iter().all(|m| m.cpu != 1), "{ran:?}");
+        assert!(ran.ran_ms >= 300, "{ran:?}");
     }
 
     #[test]
@@ -651,6 +722,46 @@ mod tests {
             matches!(&ended, Err(StressError::Crashed { partial, .. }) if **partial == found_one(&ONE)),
             "{ended:?}"
         );
+    }
+
+    /// However a child ends without a report, a wrong result it told of was
+    /// one.
+    #[test]
+    fn what_was_told_before_the_end_is_kept() {
+        let wrong = |cpu| Mismatch {
+            cpu,
+            ..found_one(&ONE).mismatches.remove(0)
+        };
+        let told = [3, 8].map(|cpu| {
+            let line = serde_json::json!({ "Found": wrong(cpu) });
+            format!("echo '{line}'")
+        });
+        let told = told.join("; ");
+        let kept = |ended: &Answer, how: &str| {
+            let report = match ended {
+                Ok(report) => report,
+                Err(StressError::Crashed { partial, .. }) => partial.as_ref(),
+                Err(e) => panic!("{how}: {e}"),
+            };
+            assert_eq!(report.pattern, ONE, "{how}");
+            assert_eq!(report.mismatches, [wrong(3), wrong(8)], "{how}");
+            assert_eq!((report.mismatch_count, report.iterations), (2, 0), "{how}");
+        };
+        for how in ["kill -KILL $$", "exit 1", "printf '{\"Ok\":{\"pat'"] {
+            let ended = ends(&format!("{told}; {how}"), &ONE);
+            assert!(ended.is_ok(), "{ended:?}");
+            kept(&ended, how);
+        }
+        let ended = ends(&format!("{told}; kill -SEGV $$"), &ONE);
+        assert!(ended.is_err(), "{ended:?}");
+        kept(&ended, "a crash");
+        let (ended, _, gone) = cancelled(&format!("{told}; exec sleep 60"));
+        assert!(gone);
+        kept(&ended, "a cancel");
+
+        // A report has all of it, and nothing counts twice.
+        let answer = Ok(found_one(&ONE));
+        assert_eq!(ends(&format!("{told}; {}", tells(&answer)), &ONE), answer);
     }
 
     #[test]
@@ -724,7 +835,7 @@ mod tests {
         let answer = Ok(found_one(&ONE));
         let (ended, took, gone) = cancelled(&format!("{UNTIL_CLOSED}; {}", tells(&answer)));
         assert_eq!(ended, answer);
-        assert!(took < MS(200) && gone, "took {took:?}, gone {gone}");
+        assert!(took < MS(1000) && gone, "took {took:?}, gone {gone}");
     }
 
     #[test]

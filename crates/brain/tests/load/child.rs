@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use aituner_brain::{BenchError, BenchRun, CancelToken, LoadCrash, LocalBench, TestBench, claim};
+use aituner_brain::{
+    BenchError, BenchRun, CancelToken, Interrupt, LoadCrash, LocalBench, TestBench, claim,
+};
 use aituner_platform::NoKernelLog;
 use aituner_schema::PatternKind;
 use aituner_stress::{ChildLoad, Pattern, StressError, StressReport};
@@ -331,6 +333,28 @@ async fn a_child_that_dies_of_the_cpu_is_a_crash_of_the_load() {
             assert!(seen.window.load_crashed, "{signal}");
         }
     }
+}
+
+/// The user comes back, and the load does not stop: what it had told of by
+/// then counts.
+#[tokio::test]
+async fn a_wrong_result_told_before_the_child_was_killed_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let found = r#"{"Found":{"cpu":4,"workload":"light","detail":"x"}}"#;
+    let child = shell(&format!("echo '{found}'; exec sleep 60"));
+    let (_hwd, mut bench) = bench_of(dir.path(), child);
+    let token = CancelToken::new();
+    let returned = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        returned.cancel(Interrupt::UserReturned);
+    });
+    let run = a_run(PatternKind::CpuAllCoreHeavy, None);
+    let seen = bench.run(&run, token).await.unwrap();
+    assert_eq!((seen.mismatches, seen.window.mismatches), (1, 1));
+    assert_eq!(seen.mismatch_cpus, [4]);
+    assert_eq!(seen.load_crash, None);
+    assert_eq!(seen.interrupted, Some(Interrupt::UserReturned));
 }
 
 #[tokio::test]

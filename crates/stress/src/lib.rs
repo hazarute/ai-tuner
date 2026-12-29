@@ -82,6 +82,10 @@ impl Fault {
     }
 }
 
+/// Hears of the first wrong result on each CPU as soon as it is found, from
+/// the worker that found it: the end of the load may never come.
+type Tell<'a> = dyn Fn(&Mismatch) + Sync + 'a;
+
 /// What one worker found: the first few details and the true total.
 #[derive(Default)]
 struct Findings {
@@ -127,6 +131,7 @@ struct Ctx<'a> {
     /// Global iteration counter, shared by all workers.
     counter: &'a AtomicU64,
     fault: Fault,
+    tell: &'a Tell<'a>,
     /// Set where a worker could not be pinned or panicked; the others stop
     /// between iterations.
     halt: AtomicBool,
@@ -156,11 +161,15 @@ impl Ctx<'_> {
         if let Some(detail) = bad {
             out.count += 1;
             if out.kept.len() < MAX_DETAILS_PER_CPU {
-                out.kept.push(Mismatch {
+                let mismatch = Mismatch {
                     cpu,
                     workload: load.name().to_string(),
                     detail,
-                });
+                };
+                if out.kept.is_empty() {
+                    (self.tell)(&mismatch);
+                }
+                out.kept.push(mismatch);
             }
         }
     }
@@ -308,6 +317,7 @@ fn run_inner(
     fault: Fault,
     fail_pin_worker: Option<usize>,
     kernels: &[Kernel],
+    tell: &Tell<'_>,
 ) -> Result<StressReport, StressError> {
     if duration.is_zero() {
         return Err(StressError::ZeroDuration);
@@ -329,6 +339,7 @@ fn run_inner(
         deadline,
         counter: &counter,
         fault,
+        tell,
         halt: AtomicBool::new(false),
         fail_pin_worker,
     };
@@ -405,6 +416,16 @@ pub fn run(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
+    run_telling(pattern, duration, cancel, &|_| ())
+}
+
+/// Like [`run`], and tells `tell` of each CPU's first wrong result at once.
+fn run_telling(
+    pattern: &Pattern,
+    duration: Duration,
+    cancel: &AtomicBool,
+    tell: &Tell<'_>,
+) -> Result<StressReport, StressError> {
     run_inner(
         pattern,
         duration,
@@ -412,6 +433,7 @@ pub fn run(
         Fault::None,
         None,
         &Kernel::available(),
+        tell,
     )
 }
 
@@ -431,6 +453,7 @@ pub(crate) fn run_with_fault(
         Fault::At(fault_at_iteration),
         None,
         &Kernel::available(),
+        &|_| (),
     )
 }
 
@@ -452,7 +475,15 @@ pub(crate) fn run_with_kernels(
     cancel: &AtomicBool,
     kernels: &[Kernel],
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::Every, None, kernels)
+    run_inner(
+        pattern,
+        duration,
+        cancel,
+        Fault::Every,
+        None,
+        kernels,
+        &|_| (),
+    )
 }
 
 /// Like [`run_with_fault_every_iteration`], but pinning worker
@@ -471,6 +502,7 @@ pub(crate) fn run_with_pin_failure(
         Fault::Every,
         Some(fail_pin_worker),
         &Kernel::available(),
+        &|_| (),
     )
 }
 
@@ -608,7 +640,16 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let scalar = [Kernel::Scalar];
         let run = |pattern: Pattern| {
-            let clean = run_inner(&pattern, MS(200), &cancel, Fault::None, None, &scalar).unwrap();
+            let clean = run_inner(
+                &pattern,
+                MS(200),
+                &cancel,
+                Fault::None,
+                None,
+                &scalar,
+                &|_| (),
+            )
+            .unwrap();
             assert!(clean.mismatches.is_empty(), "{clean:?}");
             assert_eq!(clean.iterations > 0, pattern != Pattern::Idle);
             run_with_kernels(&pattern, MS(200), &cancel, &scalar).unwrap()
@@ -625,6 +666,31 @@ mod tests {
         let r = run(Pattern::SingleCoreLight { cpu: 0 });
         assert_takes_turns(&loads_on(&r, 0), &["light"]);
         run(Pattern::Idle);
+    }
+
+    /// One of each CPU, from the worker that found it, and before the end.
+    #[test]
+    fn the_first_wrong_result_of_each_cpu_is_told_at_once() {
+        if available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let told = std::sync::Mutex::new(Vec::new());
+        // Told of both, there is no reason to go on.
+        let tell = |found: &Mismatch| {
+            let mut told = told.lock().unwrap();
+            told.push(found.clone());
+            cancel.store(told.len() == 2, Ordering::SeqCst);
+        };
+        let pattern = Pattern::AllCoreHeavy { cpus: vec![0, 1] };
+        let (long, kernels) = (Duration::from_secs(20), Kernel::available());
+        let r = run_inner(&pattern, long, &cancel, Fault::Every, None, &kernels, &tell).unwrap();
+        assert!(r.ran_ms < 10_000, "{}", r.ran_ms);
+        let mut told = told.into_inner().unwrap();
+        told.sort_by_key(|m| m.cpu);
+        let first = |cpu| r.mismatches.iter().find(|m| m.cpu == cpu).unwrap().clone();
+        assert_eq!(told, [first(0), first(1)]);
     }
 
     #[test]
@@ -675,7 +741,15 @@ mod tests {
         let long = Duration::from_secs(10);
         let kernels = Kernel::available();
         let t = Instant::now();
-        let ended = run_inner(&pattern, long, &cancel, Fault::PanicOn(1), None, &kernels);
+        let ended = run_inner(
+            &pattern,
+            long,
+            &cancel,
+            Fault::PanicOn(1),
+            None,
+            &kernels,
+            &|_| (),
+        );
         assert!(t.elapsed() < MS(1000), "took {:?}", t.elapsed());
         let Err(StressError::Crashed { cpu, how, partial }) = ended else {
             panic!("expected Crashed, got {ended:?}");
