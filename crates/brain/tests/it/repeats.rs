@@ -238,6 +238,34 @@ async fn a_baseline_whose_load_crashes_is_not_saved() {
     }
 }
 
+/// Nor is that of a load that hung after a wrong result: its speed is not
+/// known. One that came to its end has a speed.
+#[tokio::test]
+async fn a_baseline_with_a_wrong_result_and_no_speed_is_not_saved() {
+    for ended in [false, true] {
+        let (scene, asked) = no_baseline().await;
+        scene.bench.on_fault(Box::new(|_, run, _| {
+            (run.phase_id == "baseline" && run.load).then(|| RunFault::Mismatch {
+                count: 1,
+                cpus: vec![0],
+            })
+        }));
+        scene.bench.on_window(Box::new(move |_, window| {
+            if !ended {
+                window.iterations_per_s = 0.0;
+            }
+        }));
+        scene.away();
+        hours(&scene, 48).await;
+        assert_eq!(baseline_loads(&scene), if ended { 3 } else { 6 });
+        let saved = scene.env.store().load_baseline().unwrap();
+        assert_eq!(saved.is_some(), ended);
+        let asked = asked.lock().unwrap();
+        let told = asked[0].contains("\"baseline_failed\":true");
+        assert_eq!(told, !ended, "{asked:?}");
+    }
+}
+
 /// So does the pause before the next try to measure the baseline.
 #[tokio::test]
 async fn a_request_to_test_now_ends_the_pause_of_the_baseline() {

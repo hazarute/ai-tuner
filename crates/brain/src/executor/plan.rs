@@ -13,6 +13,7 @@ use aituner_schema::{Goal, KnobState, PatternKind, Plan, Sampling, Stage, TestMo
 use super::deaths::LoadOf;
 use super::model::{Blocked, Hold};
 use super::slot::left_out_unfinished;
+use super::speed::shows_work;
 use super::{Executor, MachineCrashed, add_reason};
 use crate::bench::{BenchRun, Interrupt};
 use crate::idle_gate::IdleHold;
@@ -210,9 +211,21 @@ impl Executor {
                 return Ok(());
             }
             // The speed of a load that crashed is no baseline. Also where the
-            // user is back: another try would start with the same load.
-            if matches!(&result, Ok(seen) if seen.load_crash.is_some()) {
-                eprintln!("brain: baseline run failed: its load crashed");
+            // user is back: another try would start with the same load. Nor is
+            // that of one that hung, of which only wrong results are known.
+            let why = match &result {
+                Ok(seen) if seen.load_crash.is_some() => Some("crashed"),
+                Ok(seen)
+                    if interrupted.is_none()
+                        && seen.mismatches > 0
+                        && !shows_work(seen.window.iterations_per_s) =>
+                {
+                    Some("did not come to its end")
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                eprintln!("brain: baseline run failed: its load {why}");
                 drop(hold);
                 self.note_baseline_repeat();
                 self.hold_back(self.bench_blocked()).await;
