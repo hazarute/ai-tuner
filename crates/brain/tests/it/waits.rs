@@ -136,7 +136,7 @@ async fn an_error_is_seen_while_there_is_no_plan() {
 }
 
 /// A system that never answers the request to stay awake.
-struct SilentAwake;
+pub(crate) struct SilentAwake;
 
 impl AwakeLock for SilentAwake {
     fn acquire<'a>(&'a self, _why: &'a str) -> BoxFuture<'a, Result<Box<dyn Send>, PlatformError>> {

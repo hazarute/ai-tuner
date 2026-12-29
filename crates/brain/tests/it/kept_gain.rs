@@ -22,6 +22,7 @@ use crate::support::{
     ExecHarness, FAN, REAL_BOOST, REAL_PPT, RealCpuHandle, RealHwdOptions, RunFault,
     restart_real_hwd,
 };
+use crate::waits::SilentAwake;
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const ALL: PatternKind = PatternKind::CpuAllCoreHeavy;
@@ -633,6 +634,7 @@ async fn nothing_is_measured_with_a_slow_fan() {
     scene.away();
     let loads = note_loads(&scene);
     let h = scene.spawn();
+    passes_calmly(&scene, &h, "slow fan").await;
     pass_time(&h, DAY).await;
     let text = h.status.borrow().kept_gain.clone().unwrap();
     assert!(text.contains("while a fan is kept slower"), "{text}");
@@ -724,6 +726,8 @@ async fn the_brain_pauses_while_somebody_else_tries_a_value_out() {
 async fn the_brain_pauses_whatever_keeps_the_gain_from_being_measured() {
     let cases = [
         "no lock",
+        "silent lock",
+        "no answer",
         "no core",
         "no log",
         "cut",
@@ -735,6 +739,8 @@ async fn the_brain_pauses_whatever_keeps_the_gain_from_being_measured() {
         let mut scene = seen().await;
         match case {
             "no lock" => scene.lock = Some(Arc::new(BrokenAwake)),
+            "silent lock" => scene.lock = Some(Arc::new(SilentAwake)),
+            "no answer" => scene.client.set_failing("knobs", true),
             "no core" => scene.client.hide_knob(&co(1)),
             "no log" => scene.bench.on_log(Box::new(|_| true)),
             "cut" => fault_at(
@@ -840,12 +846,16 @@ async fn the_status_says_when_it_comes_that_it_runs_and_until_when_it_is_put_off
 async fn a_measurement_that_can_never_begin_is_given_up_with_the_reason() {
     for (case, word) in [
         ("no lock", "kept awake"),
+        ("silent lock", "kept awake"),
+        ("no answer", "did not answer"),
         ("no core", "not offered"),
         ("no log", "log"),
     ] {
         let mut scene = seen().await;
         match case {
             "no lock" => scene.lock = Some(Arc::new(BrokenAwake)),
+            "silent lock" => scene.lock = Some(Arc::new(SilentAwake)),
+            "no answer" => scene.client.set_failing("knobs", true),
             "no core" => scene.client.hide_knob(&co(1)),
             _ => scene.bench.on_log(Box::new(|_| true)),
         }
@@ -864,6 +874,7 @@ async fn a_measurement_that_can_never_begin_is_given_up_with_the_reason() {
         assert!(scene.env.consults().is_empty(), "{case}");
         // Other values are another matter.
         scene.client.show_hidden_knob();
+        scene.client.set_failing("knobs", false);
         scene.lock = None;
         scene.bench.on_log(Box::new(|_| false));
         keep_real_step(&scene.hwd, &[(&co(2), -10)]).await;
