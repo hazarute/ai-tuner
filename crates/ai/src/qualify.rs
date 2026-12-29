@@ -481,6 +481,9 @@ pub(crate) fn why(reason: &RejectReason) -> String {
             "limit trials stopped after repeated failures, after a failure at the CPU's factory voltage settings (the computer crashed, raised a machine check, overheated or computed wrongly), or because the speed could not be measured; until the user starts again no CPU limit is changed and boost is not raised, and a boost kept above factory goes back to factory"
                 .to_string()
         }
+        RejectReason::NeverJudged { at } => format!(
+            "the value {at}, one step further, was tried and never judged; try it again, or finish the knob here once more"
+        ),
         RejectReason::LoadEndsProgram => {
             "the program or its hardware service ended during the loads of exactly these values, three times; they are not tried again until the user has been away and back"
                 .to_string()

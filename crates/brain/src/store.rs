@@ -223,6 +223,11 @@ pub struct Session {
     /// daemon alone, while the computer went on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_deaths: Vec<LoadDeaths>,
+    /// The curve-optimizer knobs whose end at this kept value was refused
+    /// once, because a step below it was never judged. It is not again,
+    /// whatever came since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finish_asked: Vec<KnobChange>,
     /// The reports of the daemon that the model was asked over and that may
     /// come again at each of its starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -419,6 +424,7 @@ impl Session {
             retest_first: false,
             loading: None,
             load_deaths: Vec::new(),
+            finish_asked: Vec::new(),
             told_reports: Vec::new(),
             baseline_deaths: 0,
             baseline_repeats: Repeats::default(),
@@ -2491,6 +2497,10 @@ mod tests {
                 boot: Some("boot-1".into()),
                 over: false,
             }),
+            finish_asked: vec![KnobChange {
+                knob: "cpu.co.core3".parse().unwrap(),
+                value: -15,
+            }],
             told_reports: vec![EventKind::RevertFailed {
                 message: "again".into(),
             }],
@@ -4212,6 +4222,7 @@ mod tests {
             "retest_first",
             "loading",
             "load_deaths",
+            "finish_asked",
             "told_reports",
             "baseline_deaths",
             "baseline_repeats",

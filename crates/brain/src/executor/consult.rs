@@ -5,12 +5,15 @@ use std::sync::Arc;
 
 use aituner_ai::{
     AskFailure, BoostGate, ConsultContext, ConsultReason, DecisionReview, Gates, IdleTrialReturns,
-    Known, PlanIssue, Provider, Purpose, Rejected, TrialRecord, WaitingTrialReturns, WindowBrief,
-    WindowSummary, accepted_slowdown, ask, check_decision, check_plan_with_cores, consult_messages,
-    core_count, cores_of, measured_factory, parse_decision,
+    Known, PlanIssue, Provider, Purpose, RejectReason, Rejected, TrialOutcome, TrialRecord,
+    WaitingTrialReturns, WindowBrief, WindowSummary, accepted_slowdown, ask, check_decision,
+    check_plan_with_cores, consult_messages, core_count, cores_of, measured_factory,
+    parse_decision,
 };
+use aituner_platform::PhysicalCore;
+use aituner_schema::limits::{check_change, check_margin, moved_away};
 use aituner_schema::{
-    ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, WaitReason,
+    ConsultRule, Decision, KnobChange, KnobId, KnobState, Phase, Plan, Stage, TestMode, WaitReason,
 };
 
 use super::deaths::same_changes;
@@ -20,12 +23,12 @@ use super::recheck::PHASE_ID as RETEST_PHASE;
 use super::slot::{
     Proposal, judge_waiting, phase_waits_in_slot, plan_keeps_waiting, to_be_tried, trial_waits,
 };
-use super::trial::{trial_phase, untestable};
+use super::trial::{first_cpu, trial_phase, untestable};
 use super::{
     Executor, add_reason, brake_refusal, has_urgent_reason, is_brake_reason, is_limit_trial,
     missing_phase_knobs,
 };
-use crate::store::{PendingTrial, Returns, Session};
+use crate::store::{PendingTrial, Returns, Session, co_core_of};
 
 /// Most measurement windows sent with one consultation.
 const WINDOW_LIMIT: usize = 20;
@@ -435,8 +438,20 @@ impl Executor {
                     waiting: &[],
                     ..known
                 });
+                let unjudged = || {
+                    let failed = failures.get(&change.knob).map_or(&[][..], Vec::as_slice);
+                    never_judged(session, &change, context, failed, trials, &self.cores)
+                };
                 if waits {
                     told.push(trial_waits(change.knob, change.value, true));
+                } else if let Some(at) = unjudged() {
+                    // Stored with the refusal: the same answer is taken next.
+                    session.finish_asked.push(change.clone());
+                    rejected.push(Rejected::MarkDone {
+                        knob: change.knob,
+                        value: change.value,
+                        reason: RejectReason::NeverJudged { at },
+                    });
                 } else if let Some(reason) =
                     alone.and_then(|known| known.finish_refusal(&context.knobs, &change.knob))
                 {
@@ -705,6 +720,53 @@ impl Executor {
         }
         self.forget_quiet_tries();
     }
+}
+
+/// The step below the kept value of `end` that was tried and that nothing was
+/// learnt of, where the model finishes this curve-optimizer knob: the runs
+/// were cut each time, or the value was not used enough. `None` where it was
+/// told so already, or where such a step could not be tried again.
+fn never_judged(
+    session: &Session,
+    end: &KnobChange,
+    context: &ConsultContext,
+    failed_at: &[i32],
+    trials: &[TrialRecord],
+    cores: &[PhysicalCore],
+) -> Option<i32> {
+    let core = co_core_of(&end.knob)?;
+    // In ordinary use no core is moved away from stability on real hardware.
+    let tests = context.real_hardware && context.test_mode == TestMode::IdleOnly;
+    if !tests || first_cpu(cores, core).is_none() || session.finish_asked.contains(end) {
+        return None;
+    }
+    let state = context.knobs.iter().find(|k| k.spec.id == end.knob)?;
+    let spec = &state.spec;
+    let (factory, lkg) = (state.factory, state.lkg);
+    let held = |value: i32| {
+        let mut held = session.load_deaths.iter().filter(|d| d.held);
+        let is = |c: &KnobChange| c.knob == end.knob && c.value == value;
+        held.any(|d| d.changes.iter().any(is))
+    };
+    let allowed = |value: i32| {
+        moved_away(spec, lkg, value)
+            && check_change(spec, factory, lkg, lkg, Some(context.goal), value).is_ok()
+            && check_margin(spec, factory, value, failed_at).is_ok()
+            && !held(value)
+    };
+    let its = || trials.iter().filter(|t| t.knob == end.knob);
+    let unjudged = |value: i32| {
+        its().filter(|t| t.value == value).all(|t| {
+            matches!(
+                t.outcome,
+                TrialOutcome::Interrupted | TrialOutcome::Untested
+            )
+        })
+    };
+    let tried = its().map(|t| t.value);
+    tried
+        .filter(|&value| allowed(value) && unjudged(value))
+        .min_by_key(|value| value.abs_diff(lkg))
 }
 
 /// The values the decision asks to have tried, as far as its checks passed

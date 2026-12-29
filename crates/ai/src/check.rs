@@ -275,6 +275,12 @@ pub enum RejectReason {
         slowdown_pct: i32,
         accepted_pct: u32,
     },
+    /// On real hardware: a curve-optimizer knob is to be finished where it is
+    /// kept, and the deeper value `at`, a step away, was tried and never
+    /// judged. Said once for a knob and value.
+    NeverJudged {
+        at: i32,
+    },
     Limit {
         rejection: Rejection,
     },

@@ -38,6 +38,7 @@ mod scripted_bench;
 mod server;
 mod speed;
 mod stopped;
+mod stopping_early;
 mod support;
 mod testnow;
 mod trial;
