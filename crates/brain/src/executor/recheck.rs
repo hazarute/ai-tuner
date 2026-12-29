@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use aituner_ai::context::KernelErrorBrief;
-use aituner_ai::{ConsultReason, TrialOutcome};
+use aituner_ai::{ConsultReason, TrialOutcome, WindowSummary};
 use aituner_platform::KernelError;
 use aituner_schema::limits::moved_away;
 use aituner_schema::{ApiError, KnobChange, KnobId, KnobState, PatternKind, Sampling, Stage};
@@ -24,6 +24,7 @@ use super::plan::IdleWait;
 use super::progress::knob_values;
 use super::reconcile::Reconciled;
 use super::slot::{Start, phase_waits_in_slot};
+use super::speed::Part;
 use super::trial::first_cpu;
 use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
@@ -59,6 +60,16 @@ enum Sweep {
     Consulted,
     /// Over without a verdict: what was kept stays to be tested.
     Cut(Pause),
+}
+
+/// How the runs that measure the gain ended on the kept values.
+pub(super) enum KeptEnd {
+    /// By the user or a command.
+    Cut,
+    /// With nothing to say about the values.
+    Failed,
+    /// With an error, which has been taken up.
+    Error,
 }
 
 /// What the loop waits for after a sweep that was cut.
@@ -123,6 +134,10 @@ impl Executor {
     ) -> Result<(), MachineCrashed> {
         let blocked = self.model_still_blocked().is_some();
         if !self.recheck_wanted(candidate_active, blocked) {
+            let away = self.gate.as_ref().is_some_and(|gate| gate.is_idle());
+            if away && !candidate_active && self.gain_due() {
+                return self.measure_gain().await;
+            }
             self.monitor().await;
             return Ok(());
         }
@@ -443,6 +458,7 @@ impl Executor {
             boot: boot.clone(),
         }));
         session.co_seen = seen;
+        session.gain.follow(knobs);
         session.co_seen_boot = boot;
         self.seen_noted = true;
     }
@@ -575,8 +591,9 @@ impl Executor {
             if let Some(cut) = self.cut_before_run(token, before).await {
                 return Ok(Sweep::Cut(cut));
             }
-            let iterations_per_s = match self.run_step(token, before, &step, told).await? {
-                Ok(iterations_per_s) => iterations_per_s,
+            let of = LoadOf::Retest;
+            let iterations_per_s = match self.run_step(token, before, &step, told, of).await? {
+                Ok(window) => window.iterations_per_s,
                 Err(ended) => return Ok(ended),
             };
             // It counts for the values that are still kept after it.
@@ -592,12 +609,73 @@ impl Executor {
         if let Some(cut) = self.cut_by_change(before).await {
             return Ok(Sweep::Cut(cut));
         }
-        Ok(self.look_after_the_runs(before).await)
+        Ok(self.look_after_the_runs(before, None).await)
+    }
+
+    /// The `runs` that measure what the kept values gain, on what is kept:
+    /// `core` is the one of a single-core run. An error in them is taken up
+    /// like one of the re-test, and told like one found while nothing was
+    /// tested. Their windows are none of a test.
+    pub(super) async fn kept_runs(
+        &mut self,
+        token: &CancelToken,
+        before: &[KnobState],
+        core: u32,
+        runs: Vec<(Part, BenchRun)>,
+    ) -> Result<Result<Vec<(Part, WindowSummary)>, KeptEnd>, MachineCrashed> {
+        let mut windows = Vec::new();
+        let mut ended = None;
+        for (part, run) in runs {
+            if let Some(cut) = self.cut_before_run(token, before).await {
+                ended = Some(Sweep::Cut(cut));
+                break;
+            }
+            let core = run.cpu.map(|_| core);
+            let step = Step { core, run };
+            match self
+                .run_step(token, before, &step, &[], LoadOf::Gain)
+                .await?
+            {
+                Ok(window) => windows.push((part, window)),
+                Err(end) => {
+                    ended = Some(end);
+                    break;
+                }
+            }
+            if let Some(cut) = self.cut_by_change(before).await {
+                ended = Some(Sweep::Cut(cut));
+                break;
+            }
+            self.end_load();
+        }
+        let ended = match ended {
+            Some(ended) => ended,
+            None => {
+                let last = windows.last().map(|(_, window)| window.clone());
+                self.look_after_the_runs(before, last).await
+            }
+        };
+        let (end, reason) = match ended {
+            Sweep::Clean => return Ok(Ok(windows)),
+            Sweep::Cut(Pause::Nothing | Pause::UserReturned) => (KeptEnd::Cut, None),
+            Sweep::Cut(Pause::Blocked(_)) | Sweep::Consulted => (KeptEnd::Failed, None),
+            Sweep::SteppedBack => (KeptEnd::Error, Some(ConsultReason::Monitoring)),
+            Sweep::Unattributed(_) => (KeptEnd::Error, Some(ConsultReason::ErrorEvent)),
+        };
+        if let (Some(reason), Some(session)) = (reason, &mut self.session) {
+            add_reason(&mut session.pending_reasons, reason);
+        }
+        Ok(Err(end))
     }
 
     /// Reads the log once more over the whole sweep, so that errors between
-    /// the runs count too. Without a reading the sweep is not clean.
-    async fn look_after_the_runs(&mut self, before: &[KnobState]) -> Sweep {
+    /// the runs count too. Without a reading the sweep is not clean. `last` is
+    /// the last window where it is not on record.
+    async fn look_after_the_runs(
+        &mut self,
+        before: &[KnobState],
+        last: Option<WindowSummary>,
+    ) -> Sweep {
         let Some(since) = self.session.as_ref().map(|s| s.last_check_ms) else {
             return Sweep::Cut(Pause::Nothing);
         };
@@ -615,7 +693,11 @@ impl Executor {
             self.checked_log(began, &errors);
             return Sweep::Clean;
         }
-        if self.real_hardware
+        if let Some(mut window) = last {
+            window.phase_id = PHASE_ID.to_owned();
+            window.kernel_errors = briefs(&errors);
+            self.record_window(&window);
+        } else if self.real_hardware
             && let Err(e) = self.store.add_to_last_window(PHASE_ID, &briefs(&errors))
         {
             eprintln!("brain: cannot record the errors after a run: {e}");
@@ -647,15 +729,17 @@ impl Executor {
         self.inbox.is_pending().then_some(Pause::Nothing)
     }
 
-    /// One run of a sweep, and its speed. `Err` ends the sweep.
+    /// One run of a sweep, and what it showed. `Err` ends the sweep.
     async fn run_step(
         &mut self,
         token: &CancelToken,
         before: &[KnobState],
         step: &Step,
         told: &[ConsultReason],
-    ) -> Result<Result<f64, Sweep>, MachineCrashed> {
-        let Some(marked) = self.begin_load(&step.run, LoadOf::Retest) else {
+        of: LoadOf,
+    ) -> Result<Result<WindowSummary, Sweep>, MachineCrashed> {
+        let retest = of == LoadOf::Retest;
+        let Some(marked) = self.begin_load(&step.run, of) else {
             return Ok(Err(Sweep::Cut(Pause::Blocked(self.bench_blocked()))));
         };
         // The bench reads the log during the run, so after this.
@@ -680,6 +764,7 @@ impl Executor {
             Err(e) => {
                 eprintln!("brain: test run failed: {e}");
                 if self.real_hardware
+                    && retest
                     && let Some(session) = &mut self.session
                 {
                     session
@@ -696,6 +781,7 @@ impl Executor {
             // the errors of this run must not skip.
             let errors = self.logged_with(&seen.kernel_errors).await;
             let mut window = seen.window.clone();
+            window.phase_id = PHASE_ID.to_owned();
             if self.real_hardware {
                 window.kernel_errors = briefs(&errors);
             }
@@ -727,13 +813,15 @@ impl Executor {
         if self.inbox.is_pending() {
             return Ok(Err(Sweep::Cut(Pause::Nothing)));
         }
-        self.record_window(&seen.window);
+        if retest {
+            self.record_window(&seen.window);
+        }
         // A computer that overheats on every sweep must not go back and forth
         // between sweeps and consultations.
         Ok(
-            match self.consultation_demanded(told).await || self.voided() {
+            match self.consultation_demanded(told).await || retest && self.voided() {
                 true => Err(Sweep::Consulted),
-                false => Ok(seen.window.iterations_per_s),
+                false => Ok(seen.window),
             },
         )
     }

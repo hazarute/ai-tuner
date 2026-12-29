@@ -20,6 +20,7 @@ use aituner_schema::{EventKind, Goal, KnobChange, Rejection, Stage, TestMode, Wa
 use tokio::sync::watch;
 
 use crate::executor::{START_MS, cores, good_model, until};
+use crate::kept_gain::without_gain;
 use crate::limit_blame::*;
 use crate::support::{
     Cooling, CountingHwd, ExecHarness, FAN, FakeActivity, FakeAwake, REAL_BOOST, REAL_PPT,
@@ -1878,7 +1879,8 @@ fn without_core_0(hwd: &RealHwd) -> Arc<CountingHwd> {
 
 /// The logical CPUs the single-core runs of `bench` were on.
 fn tested_cpus(bench: &RealBench) -> Vec<u32> {
-    bench.runs().iter().filter_map(|run| run.cpu).collect()
+    let runs = without_gain(&bench.runs());
+    runs.iter().filter_map(|run| run.cpu).collect()
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ impl Executor {
     /// When the next scheduled consultation is. While monitoring only a time
     /// the model asked for counts. The wait is the asked one, made longer as
     /// the pace says for every consultation in a row that led to nothing.
-    fn consult_at(&self) -> Option<u64> {
+    pub(super) fn consult_at(&self) -> Option<u64> {
         let session = self.session.as_ref()?;
         // What the daemon logged is told after the asked interval, whatever
         // the wait had grown to. The brain's own apply of a candidate, and

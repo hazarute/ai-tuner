@@ -22,10 +22,11 @@ pub use check::{
     check_plan_with_cores, core_count, cores_of, is_boost_knob, raises_boost,
 };
 pub use context::{
-    ConsultContext, ConsultReason, CoreBusy, DeferredIdleTest, EventBrief, FinishedLoad,
-    IdleTrialReturns, KernelErrorBrief, Measured, MetricSummary, NotOnRecord, NotRunReason,
-    ObservationBrief, ObservationKind, PassedLoads, PlanContext, Stopped, TrialOutcome,
-    TrialRecord, WaitingTrialReturns, WindowBrief, WindowSummary,
+    ConsultContext, ConsultReason, CoreBusy, DeferredIdleTest, Difference, EventBrief,
+    FinishedLoad, IdleTrialReturns, KeptGain, KernelErrorBrief, LoadGain, Measured, MetricSummary,
+    NoDifference, NotOnRecord, NotRunReason, ObservationBrief, ObservationKind, PassedLoads,
+    PlanContext, Stopped, TrialOutcome, TrialRecord, WaitingTrialReturns, WindowBrief,
+    WindowSummary,
 };
 pub use extract::{MAX_ANSWER_BYTES, extract_json_object};
 pub use floor::{CO_ALL_CORE_MINUTES, CO_CORE_LOADS, CoreLoad};

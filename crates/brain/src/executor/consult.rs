@@ -239,6 +239,7 @@ impl Executor {
                 .map(|trial| trial.changes.clone())
                 .unwrap_or_default(),
             stopped: self.what_is_stopped(session),
+            kept_gain: self.gain_brief(),
             minutes_since_last_consult: u32::try_from(since).unwrap_or(u32::MAX),
             real_hardware: self.real_hardware,
             deferred_idle_test: self.deferred_prompt_idle_state(),

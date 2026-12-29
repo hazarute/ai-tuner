@@ -181,6 +181,44 @@ pub struct FinishedLoad {
     pub minutes: u32,
 }
 
+/// What the kept curve optimizer values changed against the same loads with
+/// these values at factory and everything else as it is kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptGain {
+    /// Under a heavy load on all cores.
+    pub all_core: LoadGain,
+    /// Under a light load on `core` alone.
+    pub single_core: LoadGain,
+    pub core: u32,
+}
+
+/// What it changed under one load: kept minus factory.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoadGain {
+    pub speed_pct: Difference,
+    /// Of the average power.
+    pub package_w: Difference,
+    /// Of the highest temperature.
+    pub max_temp_c: Difference,
+}
+
+/// A measured difference, or why there is no figure for it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Difference {
+    Of(f64),
+    Not(NoDifference),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoDifference {
+    /// It is too small to be told from chance.
+    BelowMeasurable,
+    /// The computer showed no such reading.
+    NotMeasured,
+}
+
 /// The performance measured for a trial, and what it was measured under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Measured {
@@ -526,6 +564,10 @@ pub struct ConsultContext {
     /// What is refused whatever its value. Not sent where nothing is.
     #[serde(flatten)]
     pub stopped: Stopped,
+    /// What the kept curve optimizer values changed. Not sent until it was
+    /// measured for the values that are kept now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_gain: Option<KeptGain>,
     pub minutes_since_last_consult: u32,
     /// Only selects the rules of the system prompt, so it is not sent.
     #[serde(skip)]

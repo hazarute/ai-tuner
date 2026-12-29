@@ -113,6 +113,7 @@ pub(crate) fn empty_status() -> BrainStatus {
         language: Default::default(),
         model_explain: None,
         kept_loads: None,
+        kept_gain: None,
     }
 }
 

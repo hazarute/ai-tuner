@@ -15,7 +15,7 @@ use aituner_schema::{
 };
 
 use super::consult::count_rejected;
-use super::deaths::Ended;
+use super::deaths::{Ended, LoadOf};
 use super::model::Blocked;
 use super::monitor::{desired_target, margin_edge_for};
 use super::progress::Needs;
@@ -30,8 +30,8 @@ use crate::store::{
 };
 
 /// What the measuring runs sample besides the speed.
-const PACKAGE_W: &str = "cpu.package_w";
-const TEMP_C: &str = "cpu.temp_c";
+pub(super) const PACKAGE_W: &str = "cpu.package_w";
+pub(super) const TEMP_C: &str = "cpu.temp_c";
 
 /// The failure at factory values that stops limit trials.
 const MAX_FACTORY_FAILURES: usize = 2;
@@ -46,7 +46,7 @@ const MAX_UNMEASURED_TRIALS: u32 = 2;
 const SAME_SPEED: f64 = 1e-9;
 
 /// What the counted runs did: with all cores, then with a single one.
-type Speeds = [f64; 2];
+pub(super) type Speeds = [f64; 2];
 
 /// What the readings under a trial say against the reference. One run can be
 /// too fast and the other too slow.
@@ -82,13 +82,13 @@ fn is_reading(speeds: Speeds) -> bool {
     speeds.into_iter().all(shows_work)
 }
 
-fn shows_work(speed: f64) -> bool {
+pub(super) fn shows_work(speed: f64) -> bool {
     speed.is_finite() && speed > 0.0
 }
 
 /// What a measuring run is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     /// Brings the CPU to the temperature it is measured at.
     WarmUp,
     AllCore,
@@ -122,7 +122,7 @@ fn slowdown_pct(reference: Speeds, trial: Speeds) -> i32 {
 }
 
 /// How a measurement of the reference ended, as far as its own runs tell.
-enum ReferenceEnd {
+pub(super) enum ReferenceEnd {
     Measured(Speeds),
     /// A command came; what the logs say may be more.
     Cut,
@@ -202,7 +202,7 @@ fn in_effect(on: Attempt<'_>) -> impl Iterator<Item = (&KnobState, i32)> {
     })
 }
 
-fn is_co(id: &KnobId) -> bool {
+pub(super) fn is_co(id: &KnobId) -> bool {
     id.as_str().starts_with("cpu.co.")
 }
 
@@ -259,8 +259,14 @@ impl Executor {
     /// The runs that measure the speed, in order: a warm-up that is not
     /// counted, all cores under the heavy load, and one core under the light
     /// load. A counted one that was `made` in an earlier pause is left out;
-    /// the warm-up goes before whatever is still to be counted.
-    fn measure_runs(&self, phase_id: &str, made: [bool; 2]) -> Vec<(Part, BenchRun)> {
+    /// the warm-up goes before whatever is still to be counted. The single one
+    /// is `core`.
+    pub(super) fn measure_runs(
+        &self,
+        phase_id: &str,
+        made: [bool; 2],
+        core: u32,
+    ) -> Vec<(Part, BenchRun)> {
         let metrics = [PACKAGE_W, TEMP_C].iter().filter_map(|m| m.parse().ok());
         let all_core = BenchRun {
             phase_id: phase_id.to_owned(),
@@ -274,7 +280,7 @@ impl Executor {
         };
         let single = BenchRun {
             kind: PatternKind::CpuSingleCoreLight,
-            cpu: Some(first_cpu(&self.cores, 0).unwrap_or(0)),
+            cpu: Some(first_cpu(&self.cores, core).unwrap_or(0)),
             ..all_core.clone()
         };
         let [all_core_made, single_made] = made;
@@ -326,7 +332,7 @@ impl Executor {
             .map(|phase| phase.id.clone())
             .unwrap_or_default();
         let made = [readings.all_core.is_some(), readings.single_core.is_some()];
-        for (part, run) in self.measure_runs(&phase_id, made) {
+        for (part, run) in self.measure_runs(&phase_id, made, 0) {
             let on = Attempt {
                 trial,
                 knobs,
@@ -601,7 +607,7 @@ impl Executor {
         // each barred one is moved out of it once.
         let mut moved: Vec<KnobId> = Vec::new();
         loop {
-            let error = match self.apply_reference(&changes, knobs).await? {
+            let error = match self.apply_reference(&changes, knobs, false).await? {
                 None => return Ok(()),
                 Some(error) => error,
             };
@@ -623,11 +629,7 @@ impl Executor {
                 moved.push(knob.clone());
                 continue;
             }
-            if matches!(error, HwdError::Api(ApiError::Stopped))
-                && let Some(session) = &mut self.session
-            {
-                session.user_stopped = true;
-                session.factory_reset_seen = true;
+            if self.takes_stop(&error) {
                 return Err(ReferenceEnd::Cut);
             }
             // Counts as with a trial: an answer that is lost each time would
@@ -642,11 +644,25 @@ impl Executor {
         }
     }
 
-    /// One try at applying `changes`. `Some` is the error of the daemon.
-    async fn apply_reference(
+    /// Whether `error` says that the daemon was put back to factory and
+    /// stopped, which stops tuning.
+    pub(super) fn takes_stop(&mut self, error: &HwdError) -> bool {
+        let stopped = matches!(error, HwdError::Api(ApiError::Stopped));
+        if stopped && let Some(session) = &mut self.session {
+            session.user_stopped = true;
+            session.factory_reset_seen = true;
+        }
+        stopped
+    }
+
+    /// One try at applying `changes`. `Some` is the error of the daemon. With
+    /// `gain` they are for the gain of the kept core values, and no limit
+    /// trial waits for them.
+    pub(super) async fn apply_reference(
         &mut self,
         changes: &[KnobChange],
         knobs: &[KnobState],
+        gain: bool,
     ) -> Result<Option<HwdError>, ReferenceEnd> {
         let blocked = |blocked| ReferenceEnd::NotApplied(NotApplied::Blocked(blocked));
         let id = match self.hwd.reserve_candidate().await {
@@ -659,6 +675,7 @@ impl Executor {
         };
         let run = ReferenceRun {
             candidate_id: id.clone(),
+            gain,
             applied_ms: self.clock.now_unix_ms(),
             applied_boot: self.bench.boot_id(),
             after_seq,
@@ -703,75 +720,92 @@ impl Executor {
         knobs: &[KnobState],
     ) -> Result<ReferenceEnd, MachineCrashed> {
         let mut single_core = None;
-        for (part, run) in self.measure_runs("", [self.half_read.is_some(), false]) {
-            if self.inbox.is_pending() {
-                return Ok(ReferenceEnd::Cut);
-            }
-            if token.reason() == Some(Interrupt::UserReturned) {
-                return Ok(ReferenceEnd::Returned);
-            }
-            let seen = match self.watched_run(&run, token, &[], false).await {
-                Ok(seen) => seen,
-                Err(e) => {
-                    eprintln!("brain: test run failed: {e}");
-                    return Ok(ReferenceEnd::Broken(NotRunReason::LoadFailed));
-                }
+        for (part, run) in self.measure_runs("", [self.half_read.is_some(), false], 0) {
+            let window = match self.reference_run(&run, token, knobs, false).await? {
+                Ok(window) => window,
+                Err(end) => return Ok(end),
             };
-            // The mark is in the session: the daemon's event of the crash is
-            // told by it at the next boot.
-            if seen.interrupted == Some(Interrupt::Crashed) {
-                return Err(MachineCrashed);
-            }
-            if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
-                let outcome = match seen.mismatches {
-                    0 => hardware_failure(&seen.kernel_errors),
-                    _ => TrialOutcome::ComputeMismatch,
-                };
-                let applied_ms = self.session.as_ref().and_then(|s| {
-                    let run = s.speed.reference_run.as_ref()?;
-                    Some(run.applied_ms)
-                });
-                let late = |e: &KernelError| {
-                    applied_ms.is_some_and(|applied| self.found_late(e, applied, knobs))
-                };
-                // Those are told of as the measurement is closed.
-                if seen.mismatches > 0 || !seen.kernel_errors.iter().all(late) {
-                    self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
-                }
-                return Ok(ReferenceEnd::Cut);
-            }
-            if self.inbox.stop_requested() {
-                return Ok(ReferenceEnd::Cut);
-            }
-            if seen.interrupted == Some(Interrupt::UserReturned) {
-                return Ok(ReferenceEnd::Returned);
-            }
-            // What the events say of it is seen as the measurement is closed.
-            let ours = match (self.hwd.status().await, &self.session) {
-                (Ok(status), Some(session)) => {
-                    let run = session.speed.reference_run.as_ref();
-                    status.candidate_active
-                        && status.candidate_id.as_ref() == run.map(|run| &run.candidate_id)
-                }
-                (Ok(_), None) => false,
-                (Err(e), _) => {
-                    let blocked = NotApplied::Blocked(self.hwd_blocked(&e));
-                    return Ok(ReferenceEnd::NotApplied(blocked));
-                }
-            };
-            if !ours || seen.interrupted.is_some() {
-                return Ok(ReferenceEnd::Broken(NotRunReason::TakenBack));
-            }
             match part {
                 Part::WarmUp => {}
-                Part::AllCore => self.half_read = Some(seen.window.iterations_per_s),
-                Part::SingleCore => single_core = Some(seen.window.iterations_per_s),
+                Part::AllCore => self.half_read = Some(window.iterations_per_s),
+                Part::SingleCore => single_core = Some(window.iterations_per_s),
             }
         }
         Ok(match (self.half_read, single_core) {
             (Some(all_core), Some(single)) => ReferenceEnd::Measured([all_core, single]),
             _ => ReferenceEnd::Broken(NotRunReason::LoadFailed),
         })
+    }
+
+    /// One of these runs, or why the measurement ends with it. With `gain` it
+    /// is not of a reference but of the gain of the kept core values.
+    pub(super) async fn reference_run(
+        &mut self,
+        run: &BenchRun,
+        token: &CancelToken,
+        knobs: &[KnobState],
+        gain: bool,
+    ) -> Result<Result<WindowSummary, ReferenceEnd>, MachineCrashed> {
+        let of = if gain { LoadOf::Gain } else { LoadOf::Trial };
+        if self.inbox.is_pending() {
+            return Ok(Err(ReferenceEnd::Cut));
+        }
+        if token.reason() == Some(Interrupt::UserReturned) {
+            return Ok(Err(ReferenceEnd::Returned));
+        }
+        let seen = match self.watched_run(run, of, token, &[], false).await {
+            Ok(seen) => seen,
+            Err(e) => {
+                eprintln!("brain: test run failed: {e}");
+                return Ok(Err(ReferenceEnd::Broken(NotRunReason::LoadFailed)));
+            }
+        };
+        // The mark is in the session: the daemon's event of the crash is
+        // told by it at the next boot.
+        if seen.interrupted == Some(Interrupt::Crashed) {
+            return Err(MachineCrashed);
+        }
+        if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
+            let outcome = match seen.mismatches {
+                0 => hardware_failure(&seen.kernel_errors),
+                _ => TrialOutcome::ComputeMismatch,
+            };
+            let applied_ms = self.session.as_ref().and_then(|s| {
+                let run = s.speed.reference_run.as_ref()?;
+                Some(run.applied_ms)
+            });
+            let late = |e: &KernelError| {
+                applied_ms.is_some_and(|applied| self.found_late(e, applied, knobs))
+            };
+            // Those are told of as the measurement is closed.
+            if seen.mismatches > 0 || !seen.kernel_errors.iter().all(late) {
+                self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
+            }
+            return Ok(Err(ReferenceEnd::Cut));
+        }
+        if self.inbox.stop_requested() {
+            return Ok(Err(ReferenceEnd::Cut));
+        }
+        if seen.interrupted == Some(Interrupt::UserReturned) {
+            return Ok(Err(ReferenceEnd::Returned));
+        }
+        // What the events say of it is seen as the measurement is closed.
+        let ours = match (self.hwd.status().await, &self.session) {
+            (Ok(status), Some(session)) => {
+                let run = session.speed.reference_run.as_ref();
+                status.candidate_active
+                    && status.candidate_id.as_ref() == run.map(|run| &run.candidate_id)
+            }
+            (Ok(_), None) => false,
+            (Err(e), _) => {
+                let blocked = NotApplied::Blocked(self.hwd_blocked(&e));
+                return Ok(Err(ReferenceEnd::NotApplied(blocked)));
+            }
+        };
+        if !ours || seen.interrupted.is_some() {
+            return Ok(Err(ReferenceEnd::Broken(NotRunReason::TakenBack)));
+        }
+        Ok(Ok(seen.window))
     }
 
     /// Whether `error`, which shows while the reference is on since
@@ -791,6 +825,22 @@ impl Executor {
                 .any(of_kept)
     }
 
+    /// Takes the open reference off the hardware and returns its mark, with
+    /// what the logs say of it. `Err` where the daemon cannot be asked.
+    pub(super) async fn shut_reference(&mut self) -> Result<Option<ReferenceRun>, Blocked> {
+        // A stop that is waiting must be stored before the daemon is asked.
+        let stopping = self.inbox.stop_queued();
+        if let Some(session) = &mut self.session {
+            session.user_stopped |= stopping;
+        }
+        if self.reference_is_open()
+            && let Reconciled::Blocked(blocked) = self.reconcile().await
+        {
+            return Err(blocked);
+        }
+        Ok(self.closed_reference.take())
+    }
+
     /// Takes the reference off the hardware and makes of the measurement what
     /// its runs and the logs say. Where the daemon cannot be asked the mark
     /// stays, and the next reconciliation closes it. Returns what is to be
@@ -800,17 +850,10 @@ impl Executor {
         end: ReferenceEnd,
         knobs: &[KnobState],
     ) -> Option<NotApplied> {
-        // A stop that is waiting must be stored before the daemon is asked.
-        let stopping = self.inbox.stop_queued();
-        if let Some(session) = &mut self.session {
-            session.user_stopped |= stopping;
-        }
-        if self.reference_is_open()
-            && let Reconciled::Blocked(blocked) = self.reconcile().await
-        {
-            return Some(NotApplied::Blocked(blocked));
-        }
-        let closed = self.closed_reference.take();
+        let closed = match self.shut_reference().await {
+            Ok(closed) => closed,
+            Err(blocked) => return Some(NotApplied::Blocked(blocked)),
+        };
         // Counted with the event already.
         let killed = closed.as_ref().is_some_and(|run| run.killed);
         let failed = closed.as_ref().is_some_and(|run| run.failed);
@@ -894,7 +937,10 @@ impl Executor {
         if let Some(run) = &mut run {
             run.killed |= died;
         }
-        if run.as_ref().is_some_and(|run| run.killed && !run.failed) {
+        if run
+            .as_ref()
+            .is_some_and(|run| run.killed && !run.failed && !run.gain)
+        {
             self.take_out_of_slot();
             let trial = self.session.as_ref().and_then(|s| s.trial.as_ref());
             if self.running_limit_trial()
@@ -992,7 +1038,7 @@ impl Executor {
     /// Takes up `event` of the daemon where it is about a reference that has
     /// yet to be closed. `true` where that is all there is to it: the
     /// candidate was no trial, and the model is not to take it for one.
-    pub(super) fn take_reference_event(&mut self, event: &Event) -> bool {
+    pub(super) fn take_reference_event(&mut self, event: &Event, knobs: &[KnobState]) -> bool {
         let same_boot = self.heard_in_this_boot();
         let no_crash = self.no_crash.contains(&event.seq);
         let Some(run) = self
@@ -1014,7 +1060,12 @@ impl Executor {
         match &event.kind {
             EventKind::CandidateCrashed { .. } => {
                 run.over = true;
+                let gain = run.gain;
                 self.note_factory_failure(TrialOutcome::Crashed, ConsultReason::Crash);
+                // A raised boost stayed on, and no core value did.
+                if gain {
+                    self.blame_kept_values(knobs, true);
+                }
                 true
             }
             EventKind::CandidateApplied { .. } => true,
@@ -1064,6 +1115,9 @@ impl Executor {
         match &mut speed.reference_run {
             Some(run) if !run.failed => run.failed = true,
             _ => return,
+        }
+        if speed.reference_run.as_ref().is_some_and(|run| run.gain) {
+            return self.note_gain_failure(reason);
         }
         speed.reference = None;
         speed.half_reference = None;
@@ -1141,6 +1195,7 @@ mod tests {
         };
         let run = ReferenceRun {
             candidate_id: "reference".into(),
+            gain: false,
             applied_ms: 100,
             applied_boot: None,
             after_seq: 5,

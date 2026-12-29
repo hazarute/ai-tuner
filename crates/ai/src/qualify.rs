@@ -592,6 +592,7 @@ fn consult_context(
         idle_trial_returns: None,
         trial_after_retest: Vec::new(),
         stopped: Default::default(),
+        kept_gain: None,
         minutes_since_last_consult: 30,
         real_hardware: false,
         deferred_idle_test: crate::context::DeferredIdleTest::default(),

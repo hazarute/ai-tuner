@@ -389,6 +389,7 @@ fn render_status(status: &BrainStatus) -> String {
         lines.push(format!("phase: {}", printable(phase)));
     }
     lines.extend(status.kept_loads.as_deref().map(printable));
+    lines.extend(status.kept_gain.as_deref().map(printable));
     let model_said = |explain: &String| {
         let explain = printable(explain);
         format!("the model said (its own words): {explain}")
@@ -788,6 +789,7 @@ mod tests {
             language: Default::default(),
             model_explain: None,
             kept_loads: None,
+            kept_gain: None,
         }
     }
 
@@ -839,6 +841,7 @@ mod tests {
             language: Default::default(),
             model_explain: None,
             kept_loads: None,
+            kept_gain: None,
         });
         for line in [
             "stage: waiting",
@@ -861,6 +864,7 @@ mod tests {
         let of = |limit_trials_stopped| {
             render_status(&BrainStatus {
                 kept_loads: Some("Kept values: core 1 at -5.".into()),
+                kept_gain: Some("What they gain: nothing.".into()),
                 last_explain: Some("all is tested".into()),
                 limit_trials_stopped,
                 ..status()
@@ -869,6 +873,7 @@ mod tests {
         let has = |text: &str, line: &str| text.lines().any(|l| l == line);
         let text = of(false);
         assert!(has(&text, "Kept values: core 1 at -5."), "{text}");
+        assert!(has(&text, "What they gain: nothing."), "{text}");
         assert!(has(&text, "the model said (its own words): all is tested"));
         // Then it is the program that says why.
         let text = of(true);

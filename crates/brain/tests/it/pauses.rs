@@ -15,6 +15,7 @@ use aituner_platform::{Activity, KernelError, KernelErrorKind};
 use aituner_schema::{Event, EventKind, Goal, PatternKind, RISK_TEXT_VERSION, TestMode};
 
 use crate::chains::monitoring;
+use crate::kept_gain::without_gain;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::support::{
@@ -720,6 +721,7 @@ const RETEST: Duration = Duration::from_secs(6 * 60);
 
 /// How long each core on its own, and at last all of them, were loaded.
 fn loaded(runs: &[BenchRun]) -> Vec<Duration> {
+    let runs = without_gain(runs);
     let cpus = (0..u32::from(REAL_CO_CORES)).map(Some).chain([None]);
     let of = |cpu| runs.iter().filter(move |r| r.cpu == cpu);
     cpus.map(|cpu| of(cpu).map(|r| r.duration).sum()).collect()

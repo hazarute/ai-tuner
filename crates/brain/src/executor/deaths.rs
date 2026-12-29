@@ -83,6 +83,8 @@ pub(super) enum LoadOf {
     Retest,
     /// The computer as it is, before there is a plan.
     Baseline,
+    /// What the kept values gain, which counts its tries itself.
+    Gain,
 }
 
 /// A run that may be made, once. Only [`Executor::begin_load`] gives one, so
@@ -130,6 +132,7 @@ impl Executor {
             session.loading = Some(LoadMark {
                 retest: of == LoadOf::Retest,
                 baseline: of == LoadOf::Baseline,
+                gain: of == LoadOf::Gain,
                 kind: run.kind,
                 cpu: run.cpu,
                 boot,

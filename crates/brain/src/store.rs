@@ -364,6 +364,9 @@ pub struct Session {
     /// What is known of the speed at factory values, and how measuring it went.
     #[serde(default)]
     pub speed: SpeedState,
+    /// What the kept curve-optimizer values gain, and how measuring it went.
+    #[serde(default)]
+    pub gain: GainState,
     pub invalid_answers: u32,
     pub rejected_only_consults: u32,
     /// Consultations in a row that led to nothing but another phase, reached
@@ -457,6 +460,7 @@ impl Session {
             limit_failures: 0,
             gpu_power_return_failures: 0,
             speed: SpeedState::default(),
+            gain: GainState::default(),
             invalid_answers: 0,
             rejected_only_consults: 0,
             revision_only_consults: 0,
@@ -703,6 +707,9 @@ pub struct LoadMark {
     /// Whether it measures the computer as it is, before there is a plan.
     #[serde(default)]
     pub baseline: bool,
+    /// Whether it measures what the kept values gain.
+    #[serde(default)]
+    pub gain: bool,
     pub kind: PatternKind,
     pub cpu: Option<u32>,
     /// The boot it began in, where it can be told.
@@ -716,7 +723,7 @@ pub struct LoadMark {
 impl LoadMark {
     /// Whether it is one of the pending trial.
     pub(crate) fn of_trial(&self) -> bool {
-        !self.retest && !self.baseline
+        !self.retest && !self.baseline && !self.gain
     }
 }
 
@@ -862,6 +869,51 @@ impl SpeedState {
     }
 }
 
+/// What the kept curve-optimizer values change against factory ones, and what
+/// came of measuring it. It is about the values in `of` alone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GainState {
+    /// The kept value of every curve-optimizer and CPU limit knob, as last seen.
+    pub of: BTreeMap<KnobId, i32>,
+    pub result: Option<Gain>,
+    /// Measurements that were begun and came to no result, with the one under
+    /// way: one that ends with the program is counted already.
+    pub tries: u32,
+    /// Those in a row that the user or a command cut. They are no `tries`.
+    pub cuts: u32,
+    /// None begins before this time.
+    pub not_before_ms: u64,
+    /// A fan is kept slower than factory, which may be too slow for the CPU
+    /// at factory: nothing is measured meanwhile.
+    pub slow_fan: bool,
+}
+
+/// The same runs with the curve optimizer at factory and as it is kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gain {
+    pub factory: GainReadings,
+    pub kept: GainReadings,
+    /// The core of the single-core run.
+    pub core: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GainReadings {
+    pub all_core: GainReading,
+    pub single_core: GainReading,
+}
+
+/// What a counted run showed, unrounded.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GainReading {
+    pub iterations_per_s: f64,
+    /// The average.
+    pub package_w: Option<f64>,
+    /// The highest.
+    pub max_temp_c: Option<f64>,
+}
+
 /// The speed at factory values. Raw readings: they hold for one boot, the
 /// factory values they were taken at and runs of one length only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -894,6 +946,10 @@ pub struct HalfReference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceRun {
     pub candidate_id: String,
+    /// It is not for a limit trial: only the core values are at factory, to
+    /// see what the kept ones gain.
+    #[serde(default)]
+    pub gain: bool,
     pub applied_ms: u64,
     pub applied_boot: Option<String>,
     /// The newest event of the daemon before it was applied: what is told of
@@ -2429,6 +2485,7 @@ mod tests {
             loading: Some(LoadMark {
                 retest: true,
                 baseline: false,
+                gain: false,
                 kind: PatternKind::CpuAllCoreHeavy,
                 cpu: None,
                 boot: Some("boot-1".into()),
@@ -2570,6 +2627,11 @@ mod tests {
             limit_trials_stopped: false,
             limit_failures: 0,
             gpu_power_return_failures: 0,
+            gain: GainState {
+                of: BTreeMap::from([(knob(0), -5)]),
+                tries: 1,
+                ..GainState::default()
+            },
             speed: SpeedState {
                 reference: Some(SpeedReference {
                     boot: Some("boot-1".into()),
@@ -2588,6 +2650,7 @@ mod tests {
                 }),
                 reference_run: Some(ReferenceRun {
                     candidate_id: "reference-1".into(),
+                    gain: false,
                     applied_ms: DEC_8,
                     applied_boot: Some("boot-1".into()),
                     after_seq: 7,

@@ -1591,8 +1591,12 @@ async fn safety_real_idle_co_away_remains_allowed() {
     away.calls.pretend_real_hardware();
     let mut h = away.spawn(ScriptedBench::new(Vec::new()));
     until_planned(&mut h).await;
-    assert_eq!(away.calls.count("apply_candidate"), 1);
-    assert_eq!(away.hwd.sim.value(&knob()), -5);
+    // What the kept value gains is measured next, with a candidate of its own
+    // that is not kept.
+    assert_eq!(away.calls.count("promote"), 1);
+    let knobs = away.hwd.hwd.lock().await.knobs();
+    let kept = knobs.iter().find(|k| k.spec.id == knob()).unwrap().lkg;
+    assert_eq!(kept, -5);
 }
 
 #[tokio::test]

@@ -347,7 +347,12 @@ async fn a_power_limit_goes_from_the_plan_to_the_kept_value_under_both_goals() {
         window.metrics = vec![shown("cpu.package_w", watts), shown("cpu.temp_c", degrees)];
     }));
     let asked = || calls.lock().unwrap().clone();
-    let loads = || runs.lock().unwrap().clone();
+    // What the kept undervolt gains is measured too, at the very end.
+    let loads = || {
+        let mut runs = runs.lock().unwrap().clone();
+        runs.retain(|run| run.phase != "co_gain");
+        runs
+    };
     let trial_applies = || scene.applies();
 
     let h = scene.spawn();

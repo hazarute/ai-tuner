@@ -1157,11 +1157,12 @@ impl Executor {
     pub(super) async fn watched_run(
         &mut self,
         run: &BenchRun,
+        of: LoadOf,
         token: &CancelToken,
         co_cores: &[u32],
         waiting_for_use: bool,
     ) -> Result<Observation, BenchError> {
-        let Some(marked) = self.begin_load(run, LoadOf::Trial) else {
+        let Some(marked) = self.begin_load(run, of) else {
             return Err(BenchError::Task("the session cannot be saved".into()));
         };
         let watched = {
@@ -1236,7 +1237,7 @@ impl Executor {
         let began = self.clock.now_unix_ms();
         let co_cores = co_cores_of(&on.trial.changes);
         let result = self
-            .watched_run(run, token, &co_cores, waiting_for_use)
+            .watched_run(run, LoadOf::Trial, token, &co_cores, waiting_for_use)
             .await;
 
         let interrupted = result.as_ref().ok().and_then(|seen| seen.interrupted);

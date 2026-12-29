@@ -7,6 +7,7 @@
 mod commands;
 mod consult;
 mod deaths;
+mod gain;
 mod inbox;
 mod model;
 mod monitor;
@@ -846,6 +847,7 @@ impl Executor {
             language: self.cfg.language(),
             model_explain: self.model_explain.clone(),
             kept_loads: self.kept_loads_note(),
+            kept_gain: self.gain_note(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;

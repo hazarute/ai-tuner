@@ -8,6 +8,7 @@ use aituner_ai::{AiError, ConsultReason, NotRunReason, TrialOutcome};
 use aituner_brain::{Clock, Command, ExecOutcome, Interrupt, OwedStepBack, PendingTrial, Session};
 use aituner_schema::{EventKind, Goal, KnobId, RevertReason, TestMode, WaitReason};
 
+use crate::kept_gain::without_gain;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::limit_slot_ends::{not_yet, refuse_applies, trip};
@@ -73,7 +74,8 @@ fn keep_limit(hwd: &RealHwd, watts: i32) {
 /// The logical CPUs of the single-core runs from run `from` on.
 fn tested(scene: &Scene, from: usize) -> Vec<u32> {
     let runs = scene.bench.runs();
-    runs[from..].iter().filter_map(|run| run.cpu).collect()
+    let runs = without_gain(&runs[from..]);
+    runs.iter().filter_map(|run| run.cpu).collect()
 }
 
 fn crashed(scene: &Scene) -> Vec<KnobId> {

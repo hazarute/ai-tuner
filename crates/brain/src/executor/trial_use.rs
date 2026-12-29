@@ -433,9 +433,13 @@ impl Executor {
     }
 
     /// The idle gate that may end a wait: for a limit trial that waits for
-    /// the computer to be idle, or for a deferred idle test.
+    /// the computer to be idle, for a deferred idle test or for the
+    /// measurement of what the kept values gain.
     pub(super) fn idle_wake_gate(&self) -> Option<Arc<IdleGate>> {
-        self.limit_wake_gate().or_else(|| self.deferred_wake_gate())
+        let gain = || self.gain_due().then(|| self.gate.clone()).flatten();
+        self.limit_wake_gate()
+            .or_else(|| self.deferred_wake_gate())
+            .or_else(gain)
     }
 
     pub(super) fn limit_wake_gate(&self) -> Option<Arc<IdleGate>> {

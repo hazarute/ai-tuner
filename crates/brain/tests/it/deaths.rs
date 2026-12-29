@@ -931,7 +931,9 @@ async fn every_load_is_noted_before_it_begins() {
                 let session = store.load_session().unwrap().unwrap();
                 let mark = session.loading.expect("a mark");
                 assert_eq!((mark.kind, mark.cpu), (run.kind, run.cpu));
-                assert_eq!(mark.retest, name == "a re-test");
+                // Once the re-test is done, what the values gain is measured.
+                assert_eq!(mark.gain, run.phase_id == "co_gain");
+                assert_eq!(mark.retest, name == "a re-test" && !mark.gain);
                 assert_eq!(mark.baseline, name == "a baseline");
                 assert!(!mark.over);
             }

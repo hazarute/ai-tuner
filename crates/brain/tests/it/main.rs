@@ -14,6 +14,7 @@ mod e2e;
 mod executor;
 mod hwd_client;
 mod idle_gate;
+mod kept_gain;
 mod killed;
 mod known_limits;
 mod late_errors;

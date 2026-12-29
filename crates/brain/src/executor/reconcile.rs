@@ -469,7 +469,7 @@ impl Executor {
         if is_crash(event) {
             self.pass_over_left_behind(event);
         }
-        if self.take_reference_event(event) {
+        if self.take_reference_event(event, knobs) {
             return;
         }
         let attempted = self.take_crashed_attempt(event, knobs);
@@ -727,7 +727,7 @@ impl Executor {
     /// that is owed a step already gets no second one, and a lowered limit
     /// makes the computer no less stable. A power cut looks the same and
     /// costs the same step.
-    fn blame_kept_values(&mut self, knobs: &[KnobState], test: bool) {
+    pub(super) fn blame_kept_values(&mut self, knobs: &[KnobState], test: bool) {
         let boost = |k: &&KnobState| is_boost_knob(&k.spec.id) && k.lkg > k.factory;
         let mut kept: Vec<KnobChange> = knobs
             .iter()
