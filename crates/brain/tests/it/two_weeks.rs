@@ -361,6 +361,16 @@ async fn beside_a_trial_that_never_fits(
     names: Note,
     edit: impl FnOnce(&mut aituner_brain::Session),
 ) -> (Weeks, String) {
+    beside_one_that_takes(5, names, edit).await
+}
+
+/// [`beside_a_trial_that_never_fits`] for a pattern of `minutes`, which are
+/// one more than the user is away.
+async fn beside_one_that_takes(
+    minutes: u64,
+    names: Note,
+    edit: impl FnOnce(&mut aituner_brain::Session),
+) -> (Weeks, String) {
     let env = RealEnv::new(EN, |req| match req.purpose {
         Purpose::Decision => Ok(decision_json(&[], &[], "wait").replace(
             r#""next_consult_minutes":5"#,
@@ -373,15 +383,15 @@ async fn beside_a_trial_that_never_fits(
         keep_real_step(&hwd, &[(&co(0), value)]).await;
     }
     let mut scene = Scene::unstarted(env, hwd, TestMode::IdleOnly);
-    let long = r#"{"kind":"cpu_all_core_heavy","minutes":5}"#;
-    let mut session = scene.session(&[REAL_TDC], long).await;
+    let long = format!(r#"{{"kind":"cpu_all_core_heavy","minutes":{minutes}}}"#);
+    let mut session = scene.session(&[REAL_TDC], &long).await;
     let mut trial = waiting_ppt_trial();
     trial.changes = vec![change(REAL_TDC, 900)];
     trial.base = [(id(REAL_TDC), 1000)].into();
     session.load_trial = Some(trial);
     edit(&mut session);
     scene.save(&session);
-    let (loads, note) = live(&mut scene, hourly(4), 6, Some(names)).await;
+    let (loads, note) = live(&mut scene, hourly(minutes - 1), 6, Some(names)).await;
     let asked = vec![scene.env.consults().len()];
     let weeks = Weeks {
         scene,
@@ -467,7 +477,7 @@ async fn a_limit_trial_that_never_fits_lets_the_due_retest_go_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
-    let (weeks, note) = beside_a_trial_that_never_fits(of_the_slot, |s| {
+    let (weeks, note) = beside_one_that_takes(7, of_the_slot, |s| {
         let short = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":3}"#;
         let mode = TestMode::IdleOnly;
         let mut first = plan_with(Goal::HighestPerformance, mode, &[&co(1)], short);
@@ -487,7 +497,7 @@ async fn a_limit_trial_that_never_fits_lets_a_core_trial_that_does_go_first() {
     let case = format!("{:?} {:?}", weeks.asked, weeks.loads);
     assert!(weeks.scene.passed(&co(1), -5), "{case}");
     assert!(weeks.scene.waiting().is_some(), "{case}");
-    assert!(names_the_minutes(&note), "{note}");
+    assert!(note.contains("at least 7 more minutes"), "{note}");
 }
 
 /// Where both could start, the one that fits goes first.
@@ -571,7 +581,8 @@ async fn a_core_trial_that_never_fits_lets_the_due_retest_go_first() {
         assert_eq!(weeks.loads["p1"].0, 1, "{case}");
         let (loads, _) = live(&mut weeks.scene, hourly(15), 1, None).await;
         assert!(weeks.scene.passed(&co(1), -5), "{phase}: {loads:?}");
-        assert_eq!(loads["p1"], (1, 0), "{phase}");
+        // The pattern of five minutes and what the program adds.
+        assert_eq!(loads["p1"], (3, 0), "{phase}");
     }
 }
 

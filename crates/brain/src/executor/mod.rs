@@ -12,6 +12,7 @@ mod model;
 mod monitor;
 mod plan;
 mod progress;
+mod proof;
 mod recheck;
 mod reconcile;
 mod schedule;

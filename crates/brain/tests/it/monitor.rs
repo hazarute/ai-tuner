@@ -32,7 +32,7 @@ fn id(name: &str) -> KnobId {
     name.parse().unwrap()
 }
 
-fn mce_at(cpu: u32, at_unix_ms: u64) -> KernelError {
+pub(crate) fn mce_at(cpu: u32, at_unix_ms: u64) -> KernelError {
     KernelError {
         kind: KernelErrorKind::Mce,
         at_unix_ms,

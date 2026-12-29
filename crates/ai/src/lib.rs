@@ -5,6 +5,7 @@ pub mod ask;
 pub mod check;
 pub mod context;
 pub mod extract;
+pub mod floor;
 pub mod known;
 pub mod openai_compat;
 pub mod parse;
@@ -27,6 +28,7 @@ pub use context::{
     WindowSummary,
 };
 pub use extract::{MAX_ANSWER_BYTES, extract_json_object};
+pub use floor::{CO_ALL_CORE_MINUTES, CO_CORE_LOADS, CoreLoad};
 pub use known::{Known, measured_factory};
 pub use parse::{AnswerError, parse_decision, parse_plan};
 pub use prompt::{Lang, consult_messages, plan_messages, system_prompt};

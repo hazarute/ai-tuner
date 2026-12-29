@@ -6,6 +6,7 @@ mod bench;
 mod boost;
 mod chains;
 mod consult;
+mod core_proof;
 mod core_use;
 mod crash_bound;
 mod deaths;

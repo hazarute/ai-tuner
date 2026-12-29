@@ -105,10 +105,10 @@ impl Clock for Hourly {
 
 /// Every run with a load that was not cut, and the power limit it was made at.
 #[derive(Clone, Default)]
-struct Finished(Arc<Mutex<Vec<(i32, BenchRun)>>>);
+pub(crate) struct Finished(Arc<Mutex<Vec<(i32, BenchRun)>>>);
 
 impl Finished {
-    fn at(&self, ppt: i32) -> Vec<BenchRun> {
+    pub(crate) fn at(&self, ppt: i32) -> Vec<BenchRun> {
         let runs = self.0.lock().unwrap();
         let at = runs.iter().filter(|(limit, _)| *limit == ppt);
         at.map(|(_, run)| run.clone()).collect()
@@ -170,6 +170,8 @@ fn hourly_with(
 
 /// Nine minutes away in the hour: the computer counts as idle after five.
 const NINE_MINUTES: (u64, u64) = (25, 29);
+/// Idle for as long as the longest run that the program asks for over a core.
+const FIVE_MINUTES: (u64, u64) = (25, 30);
 
 /// A trial of a power limit of 900 W waits, in a phase over `knobs` that runs
 /// `patterns`. No speed was measured yet.
@@ -1472,13 +1474,13 @@ async fn core_trial(patterns: &str, answers: Vec<String>) -> Scene {
 
 /// A user as in [`hourly`], with time that also goes on where the brain waits
 /// for nothing but them.
-struct Waited {
-    finished: Finished,
+pub(crate) struct Waited {
+    pub(crate) finished: Finished,
     time: Arc<Hourly>,
 }
 
 impl Waited {
-    fn new(scene: &mut Scene, idle: (u64, u64)) -> Self {
+    pub(crate) fn new(scene: &mut Scene, idle: (u64, u64)) -> Self {
         let time = Arc::new(Hourly {
             clock: scene.env.clock.clone(),
             user: scene.user.clone(),
@@ -1490,7 +1492,7 @@ impl Waited {
     }
 
     /// Plays until `done`, for `count` hours at most.
-    async fn hours_until(&self, scene: &Scene, count: u32, done: impl Fn() -> bool) {
+    pub(crate) async fn hours_until(&self, scene: &Scene, count: u32, done: impl Fn() -> bool) {
         let h = scene.spawn();
         let end = h.clock.now_unix_ms() + u64::from(count) * 60 * MINUTE;
         while h.clock.now_unix_ms() < end && !done() {
@@ -1507,7 +1509,7 @@ impl Waited {
         h.close().await;
     }
 
-    async fn hours(&self, scene: &Scene, count: u32) {
+    pub(crate) async fn hours(&self, scene: &Scene, count: u32) {
         self.hours_until(scene, count, || false).await;
     }
 }
@@ -1516,9 +1518,10 @@ impl Waited {
 async fn a_core_trial_keeps_its_finished_runs_over_short_absences() {
     for restart in [false, true] {
         let mut scene = core_trial(SIX, Vec::new()).await;
-        // Two of the six runs fit an absence.
-        let waited = Waited::new(&mut scene, (25, 27));
-        waited.hours(&scene, 2).await;
+        // Three of the six runs fit an absence, the first of them made longer
+        // for the core under test.
+        let waited = Waited::new(&mut scene, FIVE_MINUTES);
+        waited.hours(&scene, 1).await;
         let before = waited.finished.patterns(FACTORY);
         assert!(before.contains(&1) && before.contains(&0), "{before:?}");
         if restart {
@@ -1537,7 +1540,7 @@ async fn a_core_trial_keeps_its_finished_runs_over_short_absences() {
 #[tokio::test]
 async fn a_clean_restart_under_a_core_trial_does_not_end_it() {
     let mut scene = core_trial(SIX, Vec::new()).await;
-    let waited = Waited::new(&mut scene, (25, 27));
+    let waited = Waited::new(&mut scene, FIVE_MINUTES);
     waited.hours(&scene, 1).await;
     let before = waited.finished.patterns(FACTORY);
     let value = change(&co(1), -5);
@@ -1564,8 +1567,8 @@ async fn a_clean_restart_under_a_core_trial_does_not_end_it() {
 #[tokio::test]
 async fn an_unclean_restart_begins_a_core_trial_again() {
     let mut scene = core_trial(SIX, vec![propose(&[(&co(1), -5)])]).await;
-    let waited = Waited::new(&mut scene, (25, 27));
-    waited.hours(&scene, 2).await;
+    let waited = Waited::new(&mut scene, FIVE_MINUTES);
+    waited.hours(&scene, 1).await;
     let before = waited.finished.patterns(FACTORY);
     assert!(before.contains(&1) && before.contains(&0), "{before:?}");
     let scene = reboot(scene, false, "boot-1").await;
@@ -1632,13 +1635,14 @@ async fn a_core_trial_goes_on_with_what_it_has_shown_after_the_answer() {
     // It may name the values again or not.
     for answer in [revised(&[]), revised(&[(&core, -5)])] {
         let mut scene = core_trial(&[short, long].join(","), vec![answer.clone()]).await;
-        let waited = Waited::new(&mut scene, NINE_MINUTES);
+        // Long enough for every run that the program asks for.
+        let waited = Waited::new(&mut scene, (25, 31));
         let passed = || scene.passed(&core, -5);
         waited.hours_until(&scene, 12, passed).await;
         assert!(passed(), "{answer}");
         let runs = waited.finished.at(FACTORY);
         let minutes: Vec<u64> = runs.iter().map(|r| r.duration.as_secs() / 60).collect();
-        assert_eq!(minutes, [1, 3], "{answer}");
+        assert_eq!(minutes, [3, 3, 2, 5], "{answer}");
         // Between the answer and the verdict nothing was asked.
         let asked = scene.env.consults();
         let reasons: Vec<_> = asked.iter().take(2).map(|c| c.reasons.clone()).collect();

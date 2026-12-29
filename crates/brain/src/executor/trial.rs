@@ -424,8 +424,34 @@ impl Executor {
         runs
     }
 
-    /// The runs of the phase that `changes` belong to.
+    /// The runs that test `changes`: those of their phase, and what the
+    /// program adds to them.
     pub(super) fn phase_runs(&self, changes: &[KnobChange], knobs: &[KnobState]) -> Vec<BenchRun> {
+        self.all_runs(self.planned_runs(changes, knobs), changes)
+    }
+
+    /// The runs of the plan with what a trial of `changes` needs besides.
+    fn all_runs(&self, planned: Vec<BenchRun>, changes: &[KnobChange]) -> Vec<BenchRun> {
+        let mut runs = self.with_proof(planned, changes);
+        if !self.is_idle_test() && changes.iter().any(|c| is_boost_knob(&c.knob)) {
+            // A boost step is judged by the clock of the tested core, whatever
+            // metrics the plan names. An empty list samples all of them.
+            let light = runs
+                .iter_mut()
+                .filter(|r| r.kind == PatternKind::CpuSingleCoreLight && !r.metrics.is_empty());
+            for run in light {
+                if let Some(metric) = run.cpu.and_then(|cpu| clock_metric(cpu, &self.cores))
+                    && !run.metrics.contains(&metric)
+                {
+                    run.metrics.push(metric);
+                }
+            }
+        }
+        runs
+    }
+
+    /// The runs of the phase that `changes` belong to, as the plan has them.
+    fn planned_runs(&self, changes: &[KnobChange], knobs: &[KnobState]) -> Vec<BenchRun> {
         if self.is_idle_test() {
             return self.idle_test_runs(changes, knobs);
         }
@@ -487,20 +513,6 @@ impl Executor {
                         metrics: phase.sampling.metrics.clone(),
                         load: true,
                     });
-                }
-            }
-        }
-        if changes.iter().any(|c| is_boost_knob(&c.knob)) {
-            // A boost step is judged by the clock of the tested core, whatever
-            // metrics the plan names. An empty list samples all of them.
-            let light = runs
-                .iter_mut()
-                .filter(|r| r.kind == PatternKind::CpuSingleCoreLight && !r.metrics.is_empty());
-            for run in light {
-                if let Some(metric) = run.cpu.and_then(|cpu| clock_metric(cpu, &self.cores))
-                    && !run.metrics.contains(&metric)
-                {
-                    run.metrics.push(metric);
                 }
             }
         }
@@ -623,19 +635,20 @@ impl Executor {
             return Ok(());
         }
         let tested_changes = self.changes_to_test(&trial);
-        let mut runs = self.phase_runs(&tested_changes, &knobs);
+        // Whether the plan tests these changes at all is asked of its own runs.
+        let planned = self.planned_runs(&tested_changes, &knobs);
         let untested = self
             .phase_for(&trial.changes)
-            .is_none_or(|phase| misses_a_core(&phase.test, &runs, &self.cores, &tested_changes));
-        let unrun = runs.is_empty() && !(slot && self.phase_only_watches(&trial.changes));
+            .is_none_or(|phase| misses_a_core(&phase.test, &planned, &self.cores, &tested_changes));
+        let unrun = planned.is_empty() && !(slot && self.phase_only_watches(&trial.changes));
         if unrun || untested {
             // What would not be tested may not pass.
             eprintln!("brain: the plan has no test for these changes");
             self.break_trial(ConsultReason::ErrorEvent, NotRunReason::NoTest);
             return Ok(());
         }
-        if runs.iter().any(|run| run.load)
-            && !loads_every_tuned_core(&tested_changes, &runs, &self.cores)
+        if planned.iter().any(|run| run.load)
+            && !loads_every_tuned_core(&tested_changes, &planned, &self.cores)
         {
             // Tried with the load on another core, a value was not tried.
             eprintln!("brain: no load of the plan is on a core these changes tune");
@@ -652,7 +665,7 @@ impl Executor {
                     .iter()
                     .filter(|c| {
                         co_core_of(&c.knob)
-                            .is_some_and(|n| !runs.iter().any(|r| loads_core(r, n, &self.cores)))
+                            .is_some_and(|n| !planned.iter().any(|r| loads_core(r, n, &self.cores)))
                     })
                     .map(|c| refusal(c, RejectReason::NoLoadOnCore))
                     .collect();
@@ -660,6 +673,10 @@ impl Executor {
             }
             return Ok(());
         }
+        let single_light = planned
+            .iter()
+            .any(|r| r.kind == PatternKind::CpuSingleCoreLight && r.cpu.is_some());
+        let mut runs = self.all_runs(planned, &tested_changes);
         // Held until the candidate is kept or taken back.
         let hold = if gated {
             // In an idle test we never wait for the user to leave; in
@@ -804,9 +821,6 @@ impl Executor {
             }
             let mut refused = Vec::new();
             if status.real_hardware {
-                let single_light = runs
-                    .iter()
-                    .any(|r| r.kind == PatternKind::CpuSingleCoreLight && r.cpu.is_some());
                 refused.extend(trial.changes.iter().filter_map(|change| {
                     let boost = is_boost_knob(&change.knob);
                     let co = change.knob.as_str().starts_with("cpu.co.core");
@@ -993,7 +1007,7 @@ impl Executor {
                 applied_ms,
                 needs: Needs {
                     time: run.duration,
-                    own: run.phase_id == RETEST_PHASE,
+                    own: run.phase_id == RETEST_PHASE || self.is_proof(run, &tested_changes),
                 },
             };
             // The user may have come back between two runs.
