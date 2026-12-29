@@ -665,15 +665,49 @@ async fn a_load_that_crashes_in_it_fails_a_try_or_steps_its_core_back() {
         "{outcomes:?}"
     );
 
-    // Without a core: each of them, once.
-    let scene = done().await;
-    fault_at(&scene, -5, RunFault::LoadCrash(None, Vec::new()), 1);
-    let h = scene.spawn();
-    wait_for(|| co_on(&scene) == [-4, -4]).await;
-    pass_time(&h, DAY).await;
-    h.close().await;
-    assert_eq!(co_on(&scene), [-4, -4]);
-    assert!(scene.env.session().owed_step_backs.is_empty());
+    // Without a core, or on one that is not tuned: each of them, once.
+    for cpu in [None, Some(3)] {
+        let scene = done().await;
+        fault_at(&scene, -5, RunFault::LoadCrash(cpu, Vec::new()), 1);
+        let h = scene.spawn();
+        wait_for(|| co_on(&scene) == [-4, -4]).await;
+        pass_time(&h, DAY).await;
+        h.close().await;
+        assert_eq!(co_on(&scene), [-4, -4]);
+        assert!(scene.env.session().owed_step_backs.is_empty());
+    }
+}
+
+/// Where the load fails on such a core for as long as anything is kept, each
+/// question comes with a step back. That ends where the kept values are too
+/// near factory to be compared with it.
+#[tokio::test]
+async fn a_load_that_always_fails_on_a_core_at_factory_is_no_endless_question() {
+    for retest in [false, true] {
+        let scene = done_with(EN, |s| s.co_recheck = retest).await;
+        scene.bench.on_fault(Box::new(|_, run, cpu| {
+            let kept = [1, 2].iter().any(|&n| cpu.value_of(&co(n)) != 0);
+            (run.load && kept).then(|| RunFault::LoadCrash(Some(3), Vec::new()))
+        }));
+        let loads = note_loads(&scene);
+        let told = || {
+            let asked = asked_over(&scene);
+            let of_it = asked
+                .iter()
+                .filter(|r| r.contains(&ConsultReason::ErrorEvent));
+            of_it.count()
+        };
+        let h = scene.spawn();
+        pass_time(&h, 3 * DAY).await;
+        assert_eq!(co_on(&scene), [-1, -1], "{retest}");
+        let (asked, made) = (told(), loads.lock().unwrap().len());
+        assert!((1..=4).contains(&asked), "{retest}: {asked}");
+        pass_time(&h, 30 * DAY).await;
+        h.close().await;
+        assert_eq!((told(), loads.lock().unwrap().len()), (asked, made));
+        assert_eq!(co_on(&scene), [-1, -1], "{retest}");
+        assert!(!scene.env.session().co_recheck);
+    }
 }
 
 #[tokio::test]

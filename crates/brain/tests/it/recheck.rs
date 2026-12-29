@@ -583,17 +583,77 @@ async fn an_error_of_the_load_on_no_known_core_steps_each_kept_one_back_and_is_t
     }
 }
 
-/// The log says where it was: a core whose value is not off factory. The
-/// others are not to blame.
+/// It is named, but its core has no kept value to blame: the others were on
+/// too, and it is as if none were known.
 #[tokio::test]
-async fn a_crash_of_the_load_beside_a_logged_error_of_another_core_blames_none() {
-    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
-    let last = crashed_on(None, seen(HEAVY, None, vec![mce(5)], 0));
-    let mut h = k.spawn(at_last(last));
-    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+async fn an_error_of_the_load_on_a_core_at_factory_steps_each_kept_one_back() {
+    let all = |errors| seen(HEAVY, None, errors, 0);
+    let one = seen(LIGHT, Some(1), Vec::new(), 0);
+    let clean = |cpu| Ok(seen(LIGHT, Some(cpu), Vec::new(), 0));
+    let after_both = |last| vec![clean(1), clean(3), Ok(last)];
+    let (crashed, wrong) = (TrialOutcome::LoadCrashed, TrialOutcome::ComputeMismatch);
+    for (case, results, failed) in [
+        (
+            "the crash names it",
+            after_both(crashed_on(Some(5), all(Vec::new()))),
+            crashed,
+        ),
+        (
+            "the load of one core crashed on it",
+            vec![Ok(crashed_on(Some(5), one))],
+            crashed,
+        ),
+        ("its result was wrong", after_both(wrong_on(&[5])), wrong),
+        (
+            "the log names it beside a crash",
+            after_both(crashed_on(None, all(vec![mce(5)]))),
+            crashed,
+        ),
+    ] {
+        let made = results.len();
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        let bench = ScriptedBench::new(results);
+        let runs = bench.runs();
+        let mut h = k.spawn(bench);
+        until(&mut h, |_| !k.rig.consults().is_empty()).await;
+        k.until_hours_passed(&mut h).await;
 
-    assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-5, -10));
-    assert_eq!(outcomes(&k.rig), []);
+        assert_eq!(
+            trial_records(&k.rig),
+            [
+                (C1.into(), -5, failed),
+                (C3.into(), -10, failed),
+                (C1.into(), -4, TrialOutcome::SteppedBack),
+                (C3.into(), -9, TrialOutcome::SteppedBack),
+            ],
+            "{case}"
+        );
+        assert_eq!(runs.lock().unwrap().len(), made, "{case}");
+        assert!(!k.rig.session().co_recheck, "{case}");
+    }
+}
+
+/// Of several cores that are named, the kept ones are to blame.
+#[tokio::test]
+async fn an_error_on_a_kept_core_and_one_at_factory_steps_the_kept_one_back() {
+    let all = |errors| seen(HEAVY, None, errors, 0);
+    for last in [
+        wrong_on(&[3, 5]),
+        crashed_on(Some(5), wrong_on(&[3])),
+        crashed_on(Some(3), all(vec![mce(5)])),
+        crashed_on(Some(5), all(vec![mce(3)])),
+    ] {
+        let case = format!("{last:?}");
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        let mut h = k.spawn(at_last(last));
+        k.until_cleared(&mut h).await;
+        assert_eq!(
+            (lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await),
+            (-5, -9),
+            "{case}"
+        );
+        assert!(k.rig.consults().is_empty(), "{case}");
+    }
 }
 
 /// Exactly once, wherever the brain ends: before a step was taken, or after
@@ -1094,8 +1154,8 @@ async fn an_all_core_mismatch_on_several_cores_steps_each_back() {
     assert!(k.rig.consults().is_empty());
 }
 
-/// Core 0 is at factory: there is nothing to step back, and repeating would
-/// never end.
+/// Core 0 is at factory: the kept value of core 1 steps back instead, and
+/// repeating would never end.
 #[tokio::test]
 async fn an_all_core_mismatch_on_a_factory_core_ends_with_an_error_event() {
     let k = Kept::new(&[(C1, -5)]).await;
@@ -1108,8 +1168,14 @@ async fn an_all_core_mismatch_on_a_factory_core_ends_with_an_error_event() {
 
     assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
     assert!(!k.rig.session().co_recheck);
-    assert_eq!(lkg(&k.hwd, C1).await, -5);
-    assert!(outcomes(&k.rig).is_empty());
+    assert_eq!(lkg(&k.hwd, C1).await, -4);
+    assert_eq!(
+        outcomes(&k.rig),
+        [
+            (-5, TrialOutcome::ComputeMismatch),
+            (-4, TrialOutcome::SteppedBack)
+        ]
+    );
 }
 
 /// The computer cannot be kept awake: the wait for the user is a round of

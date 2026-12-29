@@ -704,13 +704,8 @@ async fn a_finished_run_begins_the_count_of_returns_anew() {
 /// Eight tuned cores are due for the re-test, each load for six minutes, which
 /// is longer than an absence leaves the computer idle.
 async fn due_retest() -> Scene {
-    due_retest_of(REAL_CO_CORES).await
-}
-
-/// A re-test of the first `cores` cores is due.
-async fn due_retest_of(cores: u8) -> Scene {
     let mut scene = Scene::new(TestMode::IdleOnly, &[REAL_TDC], Vec::new()).await;
-    let cores: Vec<String> = (0..cores).map(co).collect();
+    let cores: Vec<String> = (0..REAL_CO_CORES).map(co).collect();
     let kept: Vec<(&str, i32)> = cores.iter().map(|c| (c.as_str(), -5)).collect();
     keep_real_step(&scene.hwd, &kept).await;
     let mut session = scene.session(&[REAL_TDC], ALL_CORE).await;
@@ -1015,14 +1010,7 @@ enum Trouble {
     Gpu,
     Trip,
     TripAndMachineCheck,
-    /// A wrong result on [`UNTUNED`].
-    Mismatch,
-    /// The load crashes there.
-    LoadCrash,
 }
-
-/// A CPU whose core is at factory where fewer than all are tuned.
-const UNTUNED: u32 = 5;
 
 /// Makes `trouble` of the load with that number, and returns their count.
 fn troubled(
@@ -1039,10 +1027,6 @@ fn troubled(
         }
         let mut hits = hits.lock().unwrap();
         let trouble = trouble(*hits)?;
-        // Of a core on its own it is known whose result it was.
-        if matches!(trouble, Trouble::Mismatch | Trouble::LoadCrash) && run.cpu.is_some() {
-            return None;
-        }
         *hits += 1;
         let mut error = mce(clock.now_unix_ms());
         match trouble {
@@ -1051,11 +1035,6 @@ fn troubled(
                 return None;
             }
             Trouble::TripAndMachineCheck => client.inject_event(trip_event()),
-            Trouble::Mismatch => {
-                let cpus = vec![UNTUNED];
-                return Some(RunFault::Mismatch { count: 1, cpus });
-            }
-            Trouble::LoadCrash => return Some(RunFault::LoadCrash(Some(UNTUNED), Vec::new())),
             Trouble::Gpu => error.kind = KernelErrorKind::NvidiaXid { xid: Some(79) },
             Trouble::MachineCheck => {}
         }
@@ -1078,21 +1057,14 @@ async fn the_same_trouble_in_each_retest_is_told_once() {
         (Trouble::MachineCheck, ConsultReason::ErrorEvent),
         (Trouble::Trip, ConsultReason::Thermal),
         (Trouble::TripAndMachineCheck, ConsultReason::Thermal),
-        (Trouble::Mismatch, ConsultReason::ErrorEvent),
-        (Trouble::LoadCrash, ConsultReason::ErrorEvent),
     ] {
-        // What shows on the core of a kept value is no trouble that stays.
-        let cores = match trouble {
-            Trouble::Mismatch | Trouble::LoadCrash => 2,
-            _ => REAL_CO_CORES,
-        };
-        let mut once = due_retest_of(cores).await;
+        let mut once = due_retest().await;
         troubled(&mut once, move |hit| (hit == 0).then_some(trouble));
         hours(&once, 240).await;
         assert!(!once.env.session().co_recheck);
         assert_eq!(times_told(&once, reason), 1);
 
-        let mut each = due_retest_of(cores).await;
+        let mut each = due_retest().await;
         let hits = troubled(&mut each, move |_| Some(trouble));
         hours(&each, 240).await;
         assert!(each.env.session().co_recheck);
@@ -1166,55 +1138,40 @@ async fn faults_beside_the_tuned(
 /// next consultation too. The second logical CPU of a core is no other core.
 #[tokio::test]
 async fn the_same_trouble_on_another_core_is_news() {
-    let checked = |cpu, at| RunFault::Kernel(KernelError { cpu, ..mce(at) });
-    let wrong = |cpu: Option<u32>, _| RunFault::Mismatch {
-        count: 1,
-        cpus: cpu.into_iter().collect(),
-    };
-    type Fault = fn(Option<u32>, u64) -> RunFault;
-    let crash = |cpu: Option<u32>, _| RunFault::LoadCrash(cpu, Vec::new());
-    let faults: [(&str, Fault, bool); 3] = [
-        ("machine check", checked, true),
-        ("wrong result", wrong, false),
-        ("crashed load", crash, false),
-    ];
-    for (name, fault, held_on_none) in faults {
-        for (cpus, told) in [
-            ([Some(5); 6], 1),
-            ([Some(5), Some(13), Some(5), Some(13), Some(5), Some(5)], 1),
-            ([Some(5), Some(6), Some(5), Some(7), Some(6), Some(7)], 3),
-            ([None, Some(5), None, Some(5), None, Some(5)], 2),
-        ] {
-            // What the load shows on no known core steps the kept values back
-            // and ends the re-test.
-            if cpus.contains(&None) && !held_on_none {
-                continue;
-            }
-            let (scene, hits) =
-                faults_beside_the_tuned(move |hit, at| fault(cpus[hit % 6], at)).await;
-            hours(&scene, 14 * 24).await;
-            let case = format!("{name} on {cpus:?}");
-            assert_eq!(
-                times_told(&scene, ConsultReason::ErrorEvent),
-                told,
-                "{case}"
-            );
-            let hits = *hits.lock().unwrap();
-            assert!((4..=20).contains(&hits), "{case}: {hits}");
-        }
+    for (cpus, told) in [
+        ([Some(5); 6], 1),
+        ([Some(5), Some(13), Some(5), Some(13), Some(5), Some(5)], 1),
+        ([Some(5), Some(6), Some(5), Some(7), Some(6), Some(7)], 3),
+        ([None, Some(5), None, Some(5), None, Some(5)], 2),
+    ] {
+        let checked = move |hit, at| {
+            RunFault::Kernel(KernelError {
+                cpu: cpus[hit % 6],
+                ..mce(at)
+            })
+        };
+        let (scene, hits) = faults_beside_the_tuned(checked).await;
+        hours(&scene, 14 * 24).await;
+        assert_eq!(
+            times_told(&scene, ConsultReason::ErrorEvent),
+            told,
+            "{cpus:?}"
+        );
+        let hits = *hits.lock().unwrap();
+        assert!((4..=20).contains(&hits), "{cpus:?}: {hits}");
     }
 }
 
-/// The load fails and names no core: every kept value takes one step back, the
-/// re-test is over and the model hears of it once.
+/// The load fails and names no core, or one at factory: every kept value takes
+/// one step back, the re-test is over and the model hears of it once.
 #[tokio::test]
-async fn trouble_on_no_known_core_steps_each_kept_one_back_and_ends_the_retest() {
+async fn trouble_on_no_kept_core_steps_each_kept_one_back_and_ends_the_retest() {
+    let wrong = |cpus| RunFault::Mismatch { count: 1, cpus };
     for fault in [
         RunFault::LoadCrash(None, Vec::new()),
-        RunFault::Mismatch {
-            count: 1,
-            cpus: Vec::new(),
-        },
+        RunFault::LoadCrash(Some(5), Vec::new()),
+        wrong(Vec::new()),
+        wrong(vec![5]),
     ] {
         let case = format!("{fault:?}");
         let (scene, hits) = faults_beside_the_tuned(move |_, _| fault.clone()).await;
@@ -1225,6 +1182,24 @@ async fn trouble_on_no_known_core_steps_each_kept_one_back_and_ends_the_retest()
         assert!(!scene.env.session().co_recheck, "{case}");
         assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 1, "{case}");
     }
+}
+
+/// With nothing kept off factory there is nothing to load, to step back or to
+/// ask about, however often the time comes.
+#[tokio::test]
+async fn a_retest_of_nothing_makes_no_load_and_asks_nothing() {
+    let scene = monitoring(&[(0, -5)], |s| s.co_recheck = true).await;
+    keep_real_step(&scene.hwd, &[(co(0).as_str(), 0)]).await;
+    assert_eq!(scene.lkg(&co(0)).await, 0);
+    let crash = RunFault::LoadCrash(Some(5), Vec::new());
+    scene
+        .bench
+        .on_fault(Box::new(move |_, run, _| run.load.then(|| crash.clone())));
+    let made = scene.bench.runs().len();
+    hours(&scene, 14 * 24).await;
+    assert_eq!(scene.bench.runs().len(), made);
+    assert_eq!(times_told(&scene, ConsultReason::ErrorEvent), 0);
+    assert!(!scene.env.session().co_recheck);
 }
 
 /// An error that is logged between two loads, or after the last, is shown

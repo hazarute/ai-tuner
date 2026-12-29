@@ -52,9 +52,9 @@ enum Sweep {
     /// A kept value is owed a step back. The sweep begins again once it has
     /// been taken.
     SteppedBack,
-    /// The load failed and nothing tells on which core: every kept value is
-    /// owed a step back. As after a crash of the computer, that is the end of
-    /// the test.
+    /// The load failed, and no core with a kept value is named: every kept
+    /// value is owed a step back. As after a crash of the computer, that is
+    /// the end of the test.
     AllSteppedBack,
     /// Something went wrong that no kept value can be blamed for, or that
     /// keeps the test from being made. Another sweep would find the same.
@@ -892,9 +892,9 @@ impl Executor {
     /// many times it was seen. The values are those read before the runs,
     /// which the check before each run confirmed: a daemon that cannot be
     /// asked now loses nothing, and no error is blamed on a value stepped back
-    /// for it. Where neither names a core, any of the kept values that were on
-    /// may have made the load fail, and each is owed a step. What no kept value
-    /// can be blamed for ends the test.
+    /// for it. Where the load failed and neither names a core with a kept
+    /// value, any of those that were on may be why, and each is owed a step.
+    /// What no kept value can be blamed for ends the test.
     async fn take_up_run_errors(
         &mut self,
         errors: &[KernelError],
@@ -915,28 +915,28 @@ impl Executor {
         if self.owed_step_backs() > owed_before {
             return Sweep::SteppedBack;
         }
-        let logged = errors.iter().map(|e| {
-            let on = |cpu| self.cpus_to_cores(&[cpu]).first().copied();
-            (e.kind.clone(), e.cpu.and_then(on))
-        });
-        let logged: Vec<_> = logged.collect();
-        if let Some((outcome, cores)) = wrong
-            && cores.is_empty()
-            && logged.iter().all(|(_, core)| core.is_none())
-        {
-            for kept in tuned_changes(before) {
-                self.owe_step_back(&kept.knob, kept.value, *outcome);
-            }
-            if self.owed_step_backs() > owed_before {
-                return Sweep::AllSteppedBack;
+        if let Some((outcome, cores)) = wrong {
+            let logged = self.cores_named(errors);
+            let mut named = logged.iter().filter_map(|&core| u32::try_from(core).ok());
+            let tuned = tuned_cores(before);
+            if !named.any(|core| tuned.contains(&core))
+                && !cores.iter().any(|core| tuned.contains(core))
+            {
+                for kept in tuned_changes(before) {
+                    self.owe_step_back(&kept.knob, kept.value, *outcome);
+                }
+                if self.owed_step_backs() > owed_before {
+                    return Sweep::AllSteppedBack;
+                }
             }
         }
-        let logged = logged.into_iter();
-        Sweep::Unattributed(
-            logged
-                .map(|(kind, core)| RetestTrouble::Logged { kind, core })
-                .collect(),
-        )
+        let logged = errors.iter().map(|e| RetestTrouble::Logged {
+            kind: e.kind.clone(),
+            core: e
+                .cpu
+                .and_then(|cpu| self.cpus_to_cores(&[cpu]).first().copied()),
+        });
+        Sweep::Unattributed(logged.collect())
     }
 
     /// Records the kept value of `core` as one that failed with `outcome` and
