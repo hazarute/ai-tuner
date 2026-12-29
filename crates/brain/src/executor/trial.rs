@@ -1252,7 +1252,7 @@ impl Executor {
         }
         // An error seen during the run counts whatever cut the run short.
         if let Ok(seen) = &result
-            && (seen.mismatches > 0 || !seen.kernel_errors.is_empty())
+            && seen.shows_error()
         {
             self.condemn(on.trial, on.knobs, seen, began);
             return Ok(None);

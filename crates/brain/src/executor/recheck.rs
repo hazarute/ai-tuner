@@ -27,7 +27,7 @@ use super::slot::{Start, phase_waits_in_slot};
 use super::speed::Part;
 use super::trial::first_cpu;
 use super::{Executor, MachineCrashed, add_reason, is_ceiling};
-use crate::bench::{BenchRun, CancelToken, Interrupt, Observation};
+use crate::bench::{BenchRun, CancelToken, Interrupt, LoadFault};
 use crate::hwd_client::HwdError;
 use crate::idle_gate::IdleHold;
 use crate::store::{PendingTrial, RetestTrouble, SeenCo};
@@ -702,7 +702,7 @@ impl Executor {
         {
             eprintln!("brain: cannot record the errors after a run: {e}");
         }
-        self.take_up_run_errors(&errors, &[], before, began).await
+        self.take_up_run_errors(&errors, None, before, began).await
     }
 
     /// Why the sweep may not go on with the kept values, if it may not: a
@@ -775,8 +775,11 @@ impl Executor {
             }
         };
         // An error seen during the run counts whatever cut the run short.
-        if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
-            let wrong = self.mismatched_cores(step, &seen);
+        if seen.shows_error() {
+            let fault = seen.load_fault();
+            let wrong = fault
+                .as_ref()
+                .map(|fault| (fault.outcome, self.faulty_cores(step, fault)));
             // Lines logged since the sweep began, which the mark that follows
             // the errors of this run must not skip.
             let errors = self.logged_with(&seen.kernel_errors).await;
@@ -787,22 +790,25 @@ impl Executor {
             }
             self.record_window(&window);
             let ended = self
-                .take_up_run_errors(&errors, &wrong, before, began)
+                .take_up_run_errors(&errors, wrong.as_ref(), before, began)
                 .await;
-            return Ok(Err(match ended {
+            return Ok(Err(match (ended, wrong) {
                 // Also where it is not known which core made it.
-                Sweep::Unattributed(mut troubles) if seen.mismatches > 0 => {
-                    let on = |core| RetestTrouble::ComputeMismatch { core };
-                    match wrong.is_empty() {
+                (Sweep::Unattributed(mut troubles), Some((outcome, cores))) => {
+                    let on = |core| match outcome {
+                        TrialOutcome::LoadCrashed => RetestTrouble::LoadCrashed { core },
+                        _ => RetestTrouble::ComputeMismatch { core },
+                    };
+                    match cores.is_empty() {
                         true => troubles.push(on(None)),
                         false => {
-                            let cores = wrong.iter().map(|&core| usize::try_from(core).ok());
+                            let cores = cores.iter().map(|&core| usize::try_from(core).ok());
                             troubles.extend(cores.map(on));
                         }
                     }
                     Sweep::Unattributed(troubles)
                 }
-                ended => ended,
+                (ended, _) => ended,
             }));
         }
         match interrupted {
@@ -839,17 +845,15 @@ impl Executor {
                 .is_some_and(|s| s.co_recheck_runs.boot.is_none())
     }
 
-    /// The cores a run found to compute wrongly: the one it tested, or for
-    /// a run of all cores the ones its logical CPUs belong to.
-    fn mismatched_cores(&self, step: &Step, seen: &Observation) -> Vec<u32> {
-        if seen.mismatches == 0 {
-            return Vec::new();
-        }
+    /// The cores that computed wrongly in a run or crashed its load: the one
+    /// it tested, or for a run of all cores the ones its logical CPUs belong
+    /// to.
+    fn faulty_cores(&self, step: &Step, fault: &LoadFault) -> Vec<u32> {
         if let Some(core) = step.core {
             return vec![core];
         }
-        let cores: BTreeSet<u32> = seen
-            .mismatch_cpus
+        let cores: BTreeSet<u32> = fault
+            .cpus
             .iter()
             .filter_map(|cpu| self.cores.iter().position(|c| c.logical_cpus.contains(cpu)))
             .filter_map(|core| u32::try_from(core).ok())
@@ -875,8 +879,8 @@ impl Executor {
     }
 
     /// Takes up what a run, or the log after the runs, showed. A machine
-    /// check is blamed on the kept value of its core, a wrong computation on
-    /// the kept value of each core in `wrong`, and each is owed one step back
+    /// check is blamed on the kept value of its core, what the load
+    /// showed on the kept value of each core in `wrong`, and each is owed one step back
     /// however many times it was seen. The values are those read before the
     /// runs, which the check before each run confirmed: a daemon that cannot
     /// be asked now loses nothing, and no error is blamed on a value stepped
@@ -884,7 +888,7 @@ impl Executor {
     async fn take_up_run_errors(
         &mut self,
         errors: &[KernelError],
-        wrong: &[u32],
+        wrong: Option<&(TrialOutcome, Vec<u32>)>,
         before: &[KnobState],
         began_ms: u64,
     ) -> Sweep {
@@ -893,8 +897,10 @@ impl Executor {
         if !errors.is_empty() {
             self.take_up_errors(began_ms, errors, Some(before)).await;
         }
-        for &core in wrong {
-            self.owe_mismatch(core, before);
+        if let Some((outcome, cores)) = wrong {
+            for &core in cores {
+                self.owe_faulty(core, *outcome, before);
+            }
         }
         if self.owed_step_backs() > owed_before {
             return Sweep::SteppedBack;
@@ -908,12 +914,12 @@ impl Executor {
         Sweep::Unattributed(logged.collect())
     }
 
-    /// Records the kept value of `core` as one that computed wrongly and
+    /// Records the kept value of `core` as one that failed with `outcome` and
     /// owes its step back, unless it is owed already.
-    fn owe_mismatch(&mut self, core: u32, before: &[KnobState]) {
+    fn owe_faulty(&mut self, core: u32, outcome: TrialOutcome, before: &[KnobState]) {
         let name = format!("cpu.co.core{core}");
         if let Some(knob) = before.iter().find(|k| k.spec.id.as_str() == name) {
-            self.owe_kept_value(knob, TrialOutcome::ComputeMismatch);
+            self.owe_kept_value(knob, outcome);
         }
     }
 

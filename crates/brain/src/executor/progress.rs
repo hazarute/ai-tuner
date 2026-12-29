@@ -254,7 +254,7 @@ impl Executor {
         // The candidate that is still to be taken back is not that of the trial.
         let running = session.trial.replace(trial.clone());
         let cleanup = session.candidate_cleanup.take();
-        self.fail_trial(&trial, knobs, 0, &[], &its, began_ms);
+        self.fail_trial(&trial, knobs, None, &its, began_ms);
         if let Some(session) = &mut self.session {
             session.trial = running;
             session.candidate_cleanup = cleanup;

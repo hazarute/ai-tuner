@@ -1012,6 +1012,8 @@ enum Trouble {
     TripAndMachineCheck,
     /// A wrong result, and none of the CPUs is known to have made it.
     Mismatch,
+    /// The load crashes, and where is not known.
+    LoadCrash,
 }
 
 /// Makes `trouble` of the load with that number, and returns their count.
@@ -1030,7 +1032,7 @@ fn troubled(
         let mut hits = hits.lock().unwrap();
         let trouble = trouble(*hits)?;
         // Of a core on its own it is known whose result it was.
-        if matches!(trouble, Trouble::Mismatch) && run.cpu.is_some() {
+        if matches!(trouble, Trouble::Mismatch | Trouble::LoadCrash) && run.cpu.is_some() {
             return None;
         }
         *hits += 1;
@@ -1045,6 +1047,7 @@ fn troubled(
                 let cpus = Vec::new();
                 return Some(RunFault::Mismatch { count: 1, cpus });
             }
+            Trouble::LoadCrash => return Some(RunFault::LoadCrash(None, Vec::new())),
             Trouble::Gpu => error.kind = KernelErrorKind::NvidiaXid { xid: Some(79) },
             Trouble::MachineCheck => {}
         }
@@ -1068,6 +1071,7 @@ async fn the_same_trouble_in_each_retest_is_told_once() {
         (Trouble::Trip, ConsultReason::Thermal),
         (Trouble::TripAndMachineCheck, ConsultReason::Thermal),
         (Trouble::Mismatch, ConsultReason::ErrorEvent),
+        (Trouble::LoadCrash, ConsultReason::ErrorEvent),
     ] {
         let mut once = due_retest().await;
         troubled(&mut once, move |hit| (hit == 0).then_some(trouble));
@@ -1088,7 +1092,7 @@ async fn the_same_trouble_in_each_retest_is_told_once() {
             c.events.iter().any(trip)
                 || windows.any(|w| {
                     matches!(w, WindowBrief::Load(w)
-                        if w.mismatches > 0 || !w.kernel_errors.is_empty())
+                        if w.mismatches > 0 || w.load_crashed || !w.kernel_errors.is_empty())
                 })
         });
         assert!(shown.count() >= 2, "{trouble:?}");
@@ -1155,7 +1159,12 @@ async fn the_same_trouble_on_another_core_is_news() {
         cpus: cpu.into_iter().collect(),
     };
     type Fault = fn(Option<u32>, u64) -> RunFault;
-    let faults: [(&str, Fault); 2] = [("machine check", checked), ("wrong result", wrong)];
+    let crash = |cpu: Option<u32>, _| RunFault::LoadCrash(cpu, Vec::new());
+    let faults: [(&str, Fault); 3] = [
+        ("machine check", checked),
+        ("wrong result", wrong),
+        ("crashed load", crash),
+    ];
     for (name, fault) in faults {
         for (cpus, told) in [
             ([Some(5); 6], 1),

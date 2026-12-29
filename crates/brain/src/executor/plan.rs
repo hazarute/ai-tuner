@@ -209,6 +209,14 @@ impl Executor {
             if self.inbox.stop_requested() {
                 return Ok(());
             }
+            // The speed of a load that crashed is no baseline. Also where the
+            // user is back: another try would start with the same load.
+            if matches!(&result, Ok(seen) if seen.load_crash.is_some()) {
+                eprintln!("brain: baseline run failed: its load crashed");
+                self.note_baseline_repeat();
+                self.hold_back(self.bench_blocked()).await;
+                return Ok(());
+            }
             match (result, interrupted) {
                 (Ok(seen), None) => {
                     if self.real_hardware && load {

@@ -765,10 +765,15 @@ impl Executor {
         if seen.interrupted == Some(Interrupt::Crashed) {
             return Err(MachineCrashed);
         }
-        if seen.mismatches > 0 || !seen.kernel_errors.is_empty() {
-            let outcome = match seen.mismatches {
-                0 => hardware_failure(&seen.kernel_errors),
-                _ => TrialOutcome::ComputeMismatch,
+        if seen.shows_error() {
+            let fault = seen.load_fault();
+            // Nothing that is kept is on: only this try of the gain failed.
+            if gain && seen.mismatches == 0 && seen.kernel_errors.is_empty() {
+                return Ok(Err(ReferenceEnd::Broken(NotRunReason::LoadFailed)));
+            }
+            let outcome = match &fault {
+                None => hardware_failure(&seen.kernel_errors),
+                Some(fault) => fault.outcome,
             };
             let applied_ms = self.session.as_ref().and_then(|s| {
                 let run = s.speed.reference_run.as_ref()?;
@@ -778,7 +783,7 @@ impl Executor {
                 applied_ms.is_some_and(|applied| self.found_late(e, applied, knobs))
             };
             // Those are told of as the measurement is closed.
-            if seen.mismatches > 0 || !seen.kernel_errors.iter().all(late) {
+            if fault.is_some() || !seen.kernel_errors.iter().all(late) {
                 self.note_factory_failure(outcome, ConsultReason::ErrorEvent);
             }
             return Ok(Err(ReferenceEnd::Cut));

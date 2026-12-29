@@ -1,8 +1,9 @@
-//! All integration tests of the brain, in one binary so that they share the
-//! harness in `support`.
+//! The integration tests of the brain, in one binary so that they share the
+//! harness in `support`. Those that start a process are in `../load`: a new
+//! process holds every open socket and lock of this one for a moment, and the
+//! tests here open the same ones again at once.
 
 mod asked_again;
-mod bench;
 mod boost;
 mod chains;
 mod consult;
@@ -22,6 +23,7 @@ mod limit_blame;
 mod limit_not_run;
 mod limit_slot;
 mod limit_slot_ends;
+mod load_crash;
 mod missing_knobs;
 mod model_shut;
 mod monitor;

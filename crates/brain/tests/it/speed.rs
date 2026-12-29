@@ -592,6 +592,12 @@ async fn other_failures_at_factory_count_like_a_crash_and_blame_nothing() {
             ConsultReason::ErrorEvent,
         ),
         (
+            "crashed load",
+            RunFault::LoadCrash(Some(3), Vec::new()),
+            TrialOutcome::LoadCrashed,
+            ConsultReason::ErrorEvent,
+        ),
+        (
             "machine check",
             // One of a core kept off factory may be of the kept value still.
             RunFault::Kernel(mce(Some(2))),

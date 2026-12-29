@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use aituner_ai::{BoxFuture, ConsultReason, TrialOutcome};
 use aituner_brain::{
     AwakeLock, BenchError, BenchRun, BrainConfig, Clock, Command, ExecConfig, ExecOutcome,
-    HistoryStore, IdleGate, Interrupt, ManualClock, Observation, Session, SocketHwdClient,
+    HistoryStore, IdleGate, Interrupt, LoadCrash, ManualClock, Observation, Session,
+    SocketHwdClient,
 };
 use aituner_platform::{Activity, KernelError, KernelErrorKind, PlatformError};
 use aituner_schema::{
@@ -461,6 +462,75 @@ async fn recheck_mismatch_on_single_core_steps_that_core_back() {
         ]
     );
     assert!(k.rig.consults().is_empty());
+}
+
+/// A load that crashed in the re-test, on `cpu` if one is known.
+fn crashed_on(cpu: Option<u32>, of: Observation) -> Observation {
+    Observation {
+        load_crash: Some(LoadCrash { cpu }),
+        ..of
+    }
+}
+
+#[tokio::test]
+async fn a_crash_of_the_load_steps_back_the_core_it_was_on() {
+    // The load of one core, one of all cores that names a CPU, and one that
+    // crashed as the user came back.
+    let returned = Observation {
+        interrupted: Some(Interrupt::UserReturned),
+        ..seen(LIGHT, Some(3), Vec::new(), 0)
+    };
+    let clean = |cpu| Ok(seen(LIGHT, Some(cpu), Vec::new(), 0));
+    let all = seen(HEAVY, None, Vec::new(), 0);
+    for results in [
+        vec![
+            clean(1),
+            Ok(crashed_on(Some(3), seen(LIGHT, Some(3), Vec::new(), 0))),
+        ],
+        vec![clean(1), clean(3), Ok(crashed_on(Some(3), all.clone()))],
+        vec![clean(1), Ok(crashed_on(Some(3), returned))],
+        // The log names a core where the crash does not.
+        vec![
+            clean(1),
+            clean(3),
+            Ok(crashed_on(None, seen(HEAVY, None, vec![mce(3)], 0))),
+        ],
+    ] {
+        let by_the_log = matches!(results.last(), Some(Ok(o)) if !o.kernel_errors.is_empty());
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        let mut h = k.spawn(ScriptedBench::new(results));
+        k.until_cleared(&mut h).await;
+
+        assert_eq!(lkg(&k.hwd, C3).await, -9);
+        assert_eq!(lkg(&k.hwd, C1).await, -5);
+        let failed = match by_the_log {
+            true => TrialOutcome::Mce,
+            false => TrialOutcome::LoadCrashed,
+        };
+        assert_eq!(
+            outcomes(&k.rig),
+            [(-10, failed), (-9, TrialOutcome::SteppedBack)]
+        );
+        assert!(k.rig.consults().is_empty());
+    }
+}
+
+/// As a wrong result of all cores that names no CPU.
+#[tokio::test]
+async fn a_crash_of_the_load_on_no_known_core_blames_none_and_is_told() {
+    let all = seen(HEAVY, None, Vec::new(), 0);
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let mut h = k.spawn(ScriptedBench::new(vec![
+        Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
+        Ok(seen(LIGHT, Some(3), Vec::new(), 0)),
+        Ok(crashed_on(None, all)),
+    ]));
+    until(&mut h, |_| !k.rig.consults().is_empty()).await;
+
+    assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-5, -10));
+    assert_eq!(outcomes(&k.rig), []);
+    let told = &k.rig.consults()[0];
+    assert!(told.reasons.contains(&ConsultReason::ErrorEvent));
 }
 
 #[tokio::test]

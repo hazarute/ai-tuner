@@ -294,11 +294,13 @@ pub fn clean_observation(run: &BenchRun) -> Observation {
             metrics: Vec::new(),
             iterations_per_s: if run.load { 1.0 } else { 0.0 },
             mismatches: 0,
+            load_crashed: false,
             kernel_errors: Vec::new(),
         },
         kernel_errors: Vec::new(),
         mismatches: 0,
         mismatch_cpus: Vec::new(),
+        load_crash: None,
         interrupted: None,
     }
 }

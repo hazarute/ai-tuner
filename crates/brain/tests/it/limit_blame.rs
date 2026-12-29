@@ -1673,6 +1673,35 @@ async fn gpu_power_limit_brake_counts_crash_mce_and_xid_and_resets_on_pass() {
         store.trials().unwrap()
     );
 
+    // The same for a load that crashed.
+    let seq = hwd.hwd.lock().await.status().last_event_seq;
+    store
+        .save_session(&make_trial_session(
+            Goal::HighestPerformance,
+            TestMode::IdleOnly,
+            seq,
+            &[GPU_PWR],
+            &[(GPU_PWR, 285)],
+            &[(GPU_PWR, 180)],
+        ))
+        .unwrap();
+    run_one(
+        &hwd,
+        aituner_brain::Observation {
+            load_crash: Some(aituner_brain::LoadCrash { cpu: None }),
+            ..clean.clone()
+        },
+    )
+    .await;
+    assert_eq!(
+        store
+            .load_session()
+            .unwrap()
+            .unwrap()
+            .gpu_power_return_failures,
+        1
+    );
+
     // 4) Crash failure -> count = 2.
     let seq = hwd.hwd.lock().await.status().last_event_seq;
     let mut s = make_trial_session(

@@ -624,6 +624,48 @@ async fn an_error_in_it_is_handled_as_everywhere_else() {
     );
 }
 
+/// At factory nothing kept is to blame for it, and it is only a try that
+/// failed. At the kept values it is one of the re-test.
+#[tokio::test]
+async fn a_load_that_crashes_in_it_fails_a_try_or_steps_its_core_back() {
+    let crash = RunFault::LoadCrash(Some(1), Vec::new());
+    let scene = done().await;
+    fault_at(&scene, 0, crash.clone(), 1);
+    let loads = note_loads(&scene);
+    let h = scene.spawn();
+    wait_for(|| gain(&scene).why.is_some() && scene.applies() == 1).await;
+    wait_for(|| gain(&scene).not_before_ms > scene.env.clock.now_unix_ms()).await;
+    assert_eq!(gain(&scene).tries, 1);
+    wait_for(|| gain(&scene).result.is_some()).await;
+    h.close().await;
+    assert_eq!(shape(&loads).len(), 1 + whole().len());
+    assert_eq!(scene.env.trials(), []);
+    assert_eq!(co_on(&scene), [-5, -5]);
+    assert_eq!(asked_over(&scene), Vec::<Vec<ConsultReason>>::new());
+
+    // One that crashes each time is given up like any other failure.
+    let scene = done().await;
+    fault_at(&scene, 0, crash.clone(), usize::MAX);
+    let loads = note_loads(&scene);
+    let h = scene.spawn();
+    pass_time(&h, 3 * DAY).await;
+    h.close().await;
+    assert_eq!(shape(&loads).len(), 3);
+    assert_eq!(gain(&scene).result, None);
+    assert_eq!(co_on(&scene), [-5, -5]);
+
+    let scene = done().await;
+    fault_at(&scene, -5, crash, 1);
+    let h = scene.spawn();
+    wait_for(|| co_on(&scene) == [-4, -5]).await;
+    h.close().await;
+    let outcomes = scene.outcomes(&co(1), -5);
+    assert!(
+        outcomes.contains(&TrialOutcome::LoadCrashed),
+        "{outcomes:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_overheat_in_it_is_told_once_and_ends_it() {
     let scene = done().await;

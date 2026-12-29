@@ -1490,6 +1490,9 @@ pub enum RetestTrouble {
     ComputeMismatch {
         core: Option<usize>,
     },
+    LoadCrashed {
+        core: Option<usize>,
+    },
     Overheated,
 }
 
@@ -2364,6 +2367,7 @@ fn is_failure(outcome: TrialOutcome) -> bool {
         TrialOutcome::Mce
             | TrialOutcome::NvidiaXid
             | TrialOutcome::ComputeMismatch
+            | TrialOutcome::LoadCrashed
             | TrialOutcome::Crashed
             | TrialOutcome::Overheated
     )
@@ -3265,7 +3269,14 @@ mod tests {
                         "{knob:?} {first:?} {slowdown:?} then {later:?}"
                     );
                 }
-                for failure in [Mce, NvidiaXid, ComputeMismatch, Crashed, Overheated] {
+                for failure in [
+                    Mce,
+                    NvidiaXid,
+                    ComputeMismatch,
+                    LoadCrashed,
+                    Crashed,
+                    Overheated,
+                ] {
                     assert_eq!(shown(&knob, &[(failure, None), (later, None)]), 0);
                 }
                 // A pass nobody measured is no such result.
@@ -3352,7 +3363,7 @@ mod tests {
                 1
             );
             // Only a crash, and only a pass.
-            for failure in [Mce, NvidiaXid, ComputeMismatch, Overheated] {
+            for failure in [Mce, NvidiaXid, ComputeMismatch, LoadCrashed, Overheated] {
                 assert_eq!(shown(&limit, &[(failure, None), (Passed, None)]), 0);
             }
             assert_eq!(
@@ -3421,7 +3432,7 @@ mod tests {
             (vec![(Mce, None), pass, crash, pass], &[0], &[2]),
         ];
         // Only a crash is outlived: any other failure stays behind it.
-        for failure in [Mce, NvidiaXid, ComputeMismatch, Overheated] {
+        for failure in [Mce, NvidiaXid, ComputeMismatch, LoadCrashed, Overheated] {
             let failure = (failure, None);
             table.push((vec![failure, crash, pass], &[0], &[1]));
             table.push((vec![failure, crash, pass, untested], &[0], &[1]));

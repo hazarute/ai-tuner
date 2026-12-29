@@ -60,7 +60,7 @@ fn sorted(mut loads: Vec<Load>) -> Vec<Load> {
 }
 
 /// A saved trial of -5 on each of `cores`, in a phase that runs `patterns`.
-async fn trial_of(cores: &[u8], patterns: &str) -> Scene {
+pub(crate) async fn trial_of(cores: &[u8], patterns: &str) -> Scene {
     let names: Vec<String> = cores.iter().map(|&n| co(n)).collect();
     let knobs: Vec<&str> = names.iter().map(String::as_str).collect();
     let scene = Scene::new(TestMode::IdleOnly, &knobs, Vec::new()).await;
@@ -76,7 +76,7 @@ async fn trial_of(cores: &[u8], patterns: &str) -> Scene {
 }
 
 /// Plays the trial of `scene` until each of `cores` has an outcome.
-async fn judged(scene: &Scene, cores: &[u8]) {
+pub(crate) async fn judged(scene: &Scene, cores: &[u8]) {
     scene.away();
     let h = scene.spawn();
     wait_for(|| {

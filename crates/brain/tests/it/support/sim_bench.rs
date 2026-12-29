@@ -173,6 +173,7 @@ impl SimBench {
                 metrics: Vec::new(),
                 iterations_per_s: if run.load { 1.0 } else { 0.0 },
                 mismatches: 0,
+                load_crashed: false,
                 kernel_errors: kernel_errors
                     .iter()
                     .map(|e| KernelErrorBrief {
@@ -184,6 +185,7 @@ impl SimBench {
             kernel_errors,
             mismatches: 0,
             mismatch_cpus: Vec::new(),
+            load_crash: None,
             interrupted,
         };
         if self.crashes_now().await? {

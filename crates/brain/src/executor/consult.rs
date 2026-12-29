@@ -792,7 +792,11 @@ fn proposed_values(review: &DecisionReview, context: &ConsultContext) -> Vec<Kno
 /// belong to one test, and no more of them than the `whole` minutes it has.
 fn join_pieces(windows: Vec<WindowSummary>, whole: u32) -> Vec<WindowSummary> {
     let is_piece = |w: &WindowSummary| {
-        w.phase_id == RETEST_PHASE && w.load && w.mismatches == 0 && w.kernel_errors.is_empty()
+        w.phase_id == RETEST_PHASE
+            && w.load
+            && w.mismatches == 0
+            && !w.load_crashed
+            && w.kernel_errors.is_empty()
     };
     let mut joined: Vec<WindowSummary> = Vec::new();
     // From the newest one, so that the last test is the one told whole.
@@ -926,6 +930,7 @@ mod tests {
             }],
             iterations_per_s: 1.0,
             mismatches: 0,
+            load_crashed: false,
             kernel_errors: Vec::new(),
         }
     }
@@ -965,6 +970,16 @@ mod tests {
                 pieces(1, 1, 71.0),
             ]
         );
+    }
+
+    #[test]
+    fn a_piece_whose_load_crashed_is_told_on_its_own() {
+        let crashed = WindowSummary {
+            load_crashed: true,
+            ..piece(0, 80.0)
+        };
+        let joined = join_pieces(vec![piece(0, 70.0), crashed.clone(), piece(0, 75.0)], 3);
+        assert_eq!(joined, [piece(0, 70.0), crashed, piece(0, 75.0)]);
     }
 
     #[test]

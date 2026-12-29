@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use aituner_ai::{BoxFuture, KernelErrorBrief, MetricSummary, WindowSummary};
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Clock as _, Interrupt, ManualClock, Observation,
+    BenchError, BenchRun, CancelToken, Clock as _, Interrupt, LoadCrash, ManualClock, Observation,
     SpeedReference, TestBench,
 };
 use aituner_hw_api::{HwError, HwModule};
@@ -486,6 +486,9 @@ pub enum RunFault {
         count: u64,
         cpus: Vec<u32>,
     },
+    /// The load itself crashes, on that CPU if one is known, with these
+    /// errors in the log beside it.
+    LoadCrash(Option<u32>, Vec<KernelError>),
     Kernel(KernelError),
     Cut(Interrupt),
     /// The user comes back this long after the run began.
@@ -694,11 +697,13 @@ impl TestBench for RealBench {
                     metrics,
                     iterations_per_s: speed,
                     mismatches: 0,
+                    load_crashed: false,
                     kernel_errors: Vec::new(),
                 },
                 kernel_errors: Vec::new(),
                 mismatches: 0,
                 mismatch_cpus: Vec::new(),
+                load_crash: None,
                 interrupted: cancel.reason(),
             };
             {
@@ -718,6 +723,13 @@ impl TestBench for RealBench {
                     obs.mismatches = count;
                     obs.mismatch_cpus = cpus;
                     obs.window.mismatches = count;
+                    Ok(obs)
+                }
+                Some(RunFault::LoadCrash(cpu, errors)) => {
+                    lock_state(&self.0).log.extend(errors.clone());
+                    obs.kernel_errors = errors;
+                    obs.load_crash = Some(LoadCrash { cpu });
+                    obs.window.load_crashed = true;
                     Ok(obs)
                 }
                 Some(RunFault::Kernel(err)) => {

@@ -58,6 +58,9 @@ pub struct WindowSummary {
     pub metrics: Vec<MetricSummary>,
     pub iterations_per_s: f64,
     pub mismatches: u64,
+    /// The load itself crashed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub load_crashed: bool,
     pub kernel_errors: Vec<KernelErrorBrief>,
 }
 
@@ -121,6 +124,8 @@ pub enum TrialOutcome {
     Mce,
     NvidiaXid,
     ComputeMismatch,
+    /// The load crashed and the computer went on.
+    LoadCrashed,
     Crashed,
     Thermal,
     Rejected,
@@ -966,6 +971,21 @@ mod tests {
                 "kernel_errors": [{"kind": "mce", "cpu": 4}],
             })
         );
+    }
+
+    #[test]
+    fn a_window_says_that_its_load_crashed_and_only_then() {
+        let window = WindowSummary {
+            load_crashed: true,
+            ..stored(true)
+        };
+        let sent = serde_json::to_value(WindowBrief::from(&window)).unwrap();
+        assert_eq!(sent["load_crashed"], true);
+        assert_eq!(
+            serde_json::from_value::<WindowBrief>(sent).unwrap(),
+            WindowBrief::Load(window)
+        );
+        assert!(!stored(true).load_crashed);
     }
 
     #[test]

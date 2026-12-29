@@ -1083,7 +1083,7 @@ impl Executor {
     }
 
     /// Counts a failed raise of `gpu.power_limit_w` (crash, MCE, wrong
-    /// computation or GPU error) for the brake.
+    /// computation, crash of the load or GPU error) for the brake.
     pub(super) fn note_gpu_power_failure(
         &mut self,
         trial: &PendingTrial,
@@ -1095,6 +1095,7 @@ impl Executor {
             TrialOutcome::Crashed
                 | TrialOutcome::Mce
                 | TrialOutcome::ComputeMismatch
+                | TrialOutcome::LoadCrashed
                 | TrialOutcome::NvidiaXid
         ) {
             return;

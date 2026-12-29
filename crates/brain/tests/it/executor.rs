@@ -13,7 +13,7 @@ use aituner_ai::{
 };
 use aituner_brain::{
     BenchError, BenchRun, BrainConfig, CancelToken, Clock, Command, ExecConfig, ExecOutcome,
-    Executor, ExecutorParts, HistoryStore, HwdClient, IdleGate, Interrupt, ManualClock,
+    Executor, ExecutorParts, HistoryStore, HwdClient, IdleGate, Interrupt, LoadCrash, ManualClock,
     Observation, PaceSetting, PendingTrial, ProviderLookup, ProviderSource, Session,
     SocketHwdClient, TestBench,
 };
@@ -1583,6 +1583,40 @@ async fn bench_failure_waits_without_asking() {
 
     assert_eq!(runs.lock().unwrap().len(), 4);
     assert!(rig.clock.now_unix_ms() >= START_MS + 30_000);
+}
+
+/// A crash of the load that shows as the user is back is still one.
+#[tokio::test]
+async fn a_baseline_load_that_crashed_waits_also_when_the_user_is_back() {
+    for interrupted in [None, Some(Interrupt::UserReturned)] {
+        let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+        let run = BenchRun {
+            phase_id: "baseline".into(),
+            kind: PatternKind::CpuAllCoreHeavy,
+            cpu: None,
+            period_ms: None,
+            duration: Duration::from_secs(60),
+            sampling: Duration::from_secs(2),
+            metrics: Vec::new(),
+            load: true,
+        };
+        let bench = ScriptedBench::new(vec![Ok(Observation {
+            load_crash: Some(LoadCrash { cpu: None }),
+            interrupted,
+            ..clean_observation(&run)
+        })]);
+        let runs = bench.runs();
+        let mut h = rig.spawn(Parts {
+            bench: Box::new(bench),
+            ..rig.parts(&hwd)
+        });
+        h.send(START).await;
+        until_waiting(&mut h, WaitReason::BenchFailed).await;
+        assert_eq!(rig.requests(), 0, "{interrupted:?}");
+        until_planned(&mut h).await;
+        assert_eq!(runs.lock().unwrap().len(), 4, "{interrupted:?}");
+        assert_eq!(rig.context(0).baseline.len(), 3, "{interrupted:?}");
+    }
 }
 
 /// Runs an executor whose first test run takes the machine down.

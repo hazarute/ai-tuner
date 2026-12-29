@@ -213,6 +213,31 @@ async fn a_baseline_that_only_fails_is_left_out_of_the_plan() {
     assert!(scene.env.session().plan.is_some());
 }
 
+/// The speed of a load that crashed is no baseline, and the measurement counts
+/// as one that failed.
+#[tokio::test]
+async fn a_baseline_whose_load_crashes_is_not_saved() {
+    for (crashes, tries) in [(1, 1), (u32::MAX, 6)] {
+        let (scene, asked) = no_baseline().await;
+        let mut left = crashes;
+        scene.bench.on_fault(Box::new(move |_, run, _| {
+            let its = run.phase_id == "baseline" && left > 0;
+            left -= u32::from(its);
+            its.then(|| RunFault::LoadCrash(Some(0), Vec::new()))
+        }));
+        scene.away();
+        hours(&scene, 48).await;
+        let fails = tries == 6;
+        assert_eq!(baseline_loads(&scene), if fails { 6 } else { 1 + 3 });
+        let saved = scene.env.store().load_baseline().unwrap();
+        assert_eq!(saved.is_none(), fails);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        let told = asked[0].contains("\"baseline_failed\":true");
+        assert_eq!(told, fails, "{asked:?}");
+    }
+}
+
 /// So does the pause before the next try to measure the baseline.
 #[tokio::test]
 async fn a_request_to_test_now_ends_the_pause_of_the_baseline() {

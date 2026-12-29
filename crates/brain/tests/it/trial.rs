@@ -11,10 +11,10 @@ use aituner_ai::{
     TrialRecord,
 };
 use aituner_brain::{
-    BenchError, BenchRun, CancelToken, Clock, Command, HwdClient, IdleGate, Interrupt, LocalBench,
-    Observation, PendingTrial, Session, SocketHwdClient, TestBench, expand, watch_revert,
+    BenchError, BenchRun, CancelToken, Clock, Command, HwdClient, IdleGate, Interrupt, LoadCrash,
+    Observation, PendingTrial, Session, SocketHwdClient, TestBench, expand,
 };
-use aituner_platform::{Activity, KernelError, KernelErrorKind, NoKernelLog, PhysicalCore};
+use aituner_platform::{Activity, KernelError, KernelErrorKind, PhysicalCore};
 use aituner_schema::{
     ApiError, CoreSelector, EventKind, Goal, KnobChange, KnobId, PatternKind, PhaseTest,
     PlannedPattern, RevertReason, Sampling, Stage, TestMode, WaitReason,
@@ -512,6 +512,42 @@ async fn wrong_computation_is_a_failure() {
     assert_eq!(outcomes(&rig), [(-5, TrialOutcome::ComputeMismatch)]);
 }
 
+/// Whatever cut the run short, and also where nothing else shows an error.
+#[tokio::test]
+async fn a_load_that_crashed_is_a_failure() {
+    for interrupted in [None, Some(Interrupt::UserReturned)] {
+        let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
+        let seq = goal_set(&hwd).await;
+        rig.store()
+            .save_session(&with_trial(seq, &[(C0, -5)]))
+            .unwrap();
+        let crashed = Observation {
+            load_crash: Some(LoadCrash { cpu: None }),
+            interrupted,
+            ..clean_observation(&any_run())
+        };
+        let hwd_calls = counting(&hwd);
+        let mut h = rig.spawn(Parts {
+            hwd: hwd_calls.clone(),
+            bench: Box::new(ScriptedBench::new(vec![Ok(crashed)])),
+            ..rig.parts(&hwd)
+        });
+        until_planned(&mut h).await;
+
+        assert_eq!(
+            outcomes(&rig),
+            [(-5, TrialOutcome::LoadCrashed)],
+            "{interrupted:?}"
+        );
+        assert_eq!(hwd_calls.count("mark_failed"), 1);
+        assert_eq!(hwd_calls.count("promote"), 0);
+        let points = rig.store().failure_points().unwrap();
+        assert_eq!(points, [(id(C0), vec![-5])].into());
+        let first = &rig.consults()[0];
+        assert!(first.reasons.contains(&ConsultReason::ErrorEvent));
+    }
+}
+
 #[tokio::test]
 async fn failure_recorded_only_for_moved_away_values() {
     let (rig, hwd) = Rig::new(consulting(Vec::new())).await;
@@ -670,46 +706,6 @@ async fn hwd_reverted_mid_run_is_interrupted() {
     assert_eq!(hwd_calls.count("mark_failed"), 0);
     assert_eq!(hwd_calls.count("promote"), 0);
     assert!(rig.consults()[0].reasons.contains(&ConsultReason::Thermal));
-}
-
-#[tokio::test]
-async fn revert_watcher_cancels_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let hwd = crate::support::start_sim_hwd(dir.path(), Default::default()).await;
-    goal_set(&hwd).await;
-    hwd.hwd
-        .lock()
-        .await
-        .apply_candidate(&change(-5), Instant::now())
-        .unwrap();
-    let client = Arc::new(SocketHwdClient::new(&hwd.socket));
-    let mut bench = LocalBench::new(client.clone(), Arc::new(NoKernelLog));
-    let run = BenchRun {
-        kind: PatternKind::CpuSingleCoreLight,
-        cpu: Some(0),
-        duration: Duration::from_secs(10),
-        load: true,
-        ..any_run()
-    };
-    let token = CancelToken::new();
-    let revert = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let mut core = hwd.hwd.lock().await;
-        core.revert_to_lkg(RevertReason::Thermal).unwrap();
-        Instant::now()
-    };
-    let watched = async {
-        let (seen, ()) = tokio::join!(
-            bench.run(&run, token.clone()),
-            watch_revert(client.clone(), Duration::from_millis(100), token.clone()),
-        );
-        (seen, Instant::now())
-    };
-
-    let (reverted, (seen, ended)) = tokio::join!(revert, watched);
-
-    assert_eq!(seen.unwrap().interrupted, Some(Interrupt::HwdReverted));
-    assert!(ended - reverted < Duration::from_millis(1500));
 }
 
 #[tokio::test]

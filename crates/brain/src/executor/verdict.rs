@@ -16,7 +16,7 @@ use super::reconcile::is_crash;
 use super::slot_ends::ends_attempt;
 use super::trial::Attempt;
 use super::{Executor, GPU_POWER_LIMIT, add_reason, is_ceiling};
-use crate::bench::{Interrupt, Observation};
+use crate::bench::{Interrupt, LoadFault, Observation};
 use crate::hwd_client::HwdError;
 use crate::store::{PendingTrial, Session, StepBackTarget};
 
@@ -25,7 +25,8 @@ use crate::store::{PendingTrial, Session, StepBackTarget};
 const BOOST_GAIN_MIN_MHZ: i32 = 10;
 
 impl Executor {
-    /// Ends a trial whose run saw a wrong computation or a hardware error.
+    /// Ends a trial whose run saw a wrong computation, a crash of the load or
+    /// a hardware error.
     pub(super) fn condemn(
         &mut self,
         trial: &PendingTrial,
@@ -42,8 +43,7 @@ impl Executor {
         self.fail_trial(
             trial,
             knobs,
-            seen.mismatches,
-            &seen.mismatch_cpus,
+            seen.load_fault().as_ref(),
             &seen.kernel_errors,
             run_began_ms,
         );
@@ -66,7 +66,7 @@ impl Executor {
         }
         match read {
             Ok(errors) => {
-                self.fail_trial(on.trial, on.knobs, 0, &[], &errors, began);
+                self.fail_trial(on.trial, on.knobs, None, &errors, began);
             }
             // As little a verdict as a run that could not be made.
             Err(e) => {
@@ -199,8 +199,7 @@ impl Executor {
         // of the daemon that says nothing about its values.
         let foreign = demanding
             && self.running_limit_trial()
-            && seen.mismatches == 0
-            && seen.kernel_errors.is_empty()
+            && !seen.shows_error()
             && !events
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::ThermalTrip { .. }));
@@ -216,8 +215,7 @@ impl Executor {
                 self.fail_trial(
                     trial,
                     on.knobs,
-                    seen.mismatches,
-                    &seen.mismatch_cpus,
+                    seen.load_fault().as_ref(),
                     &seen.kernel_errors,
                     began,
                 );
@@ -309,15 +307,18 @@ impl Executor {
         &mut self,
         trial: &PendingTrial,
         knobs: &[KnobState],
-        mismatches: u64,
-        mismatch_cpus: &[u32],
+        fault: Option<&LoadFault>,
         errors: &[KernelError],
         look_began_ms: u64,
     ) {
         self.void_progress();
         let kind = |wanted: fn(&KernelErrorKind) -> bool| errors.iter().any(|e| wanted(&e.kind));
-        let (outcome, note) = if mismatches > 0 {
-            (TrialOutcome::ComputeMismatch, "wrong computation")
+        let (outcome, note) = if let Some(fault) = fault {
+            let note = match fault.outcome {
+                TrialOutcome::LoadCrashed => "load crashed",
+                _ => "wrong computation",
+            };
+            (fault.outcome, note)
         } else if kind(|k| matches!(k, KernelErrorKind::Mce)) {
             (TrialOutcome::Mce, "machine check")
         } else if kind(|k| matches!(k, KernelErrorKind::NvidiaXid { .. })) {
@@ -327,11 +328,11 @@ impl Executor {
         };
         if self.real_hardware
             && trial.limit_trial
-            && matches!(outcome, TrialOutcome::Mce | TrialOutcome::ComputeMismatch)
+            && (fault.is_some() || outcome == TrialOutcome::Mce)
         {
             let mut named = self.cores_named(errors);
-            if mismatches > 0 {
-                named.extend(self.cpus_to_cores(mismatch_cpus));
+            if let Some(fault) = fault {
+                named.extend(self.cpus_to_cores(&fault.cpus));
             }
             let under_test: Vec<KnobId> = trial.changes.iter().map(|c| c.knob.clone()).collect();
             let mut blameable_trial_named = false;
@@ -426,7 +427,7 @@ impl Executor {
                 }
                 for (knob, value) in blameable_kept_named {
                     if !under_test.contains(&knob)
-                        && !self.all_of_left_values(&knob, knobs, mismatches, errors)
+                        && !self.all_of_left_values(&knob, knobs, fault, errors)
                     {
                         self.owe_step_back(&knob, value, outcome);
                     }
@@ -487,12 +488,12 @@ impl Executor {
 
     /// Whether every one of `errors` that names the core of `id` is of a value
     /// that was on before the kept one, which is blamed for it. A wrong
-    /// computation shows at once.
+    /// computation shows at once, and so does a crash.
     fn all_of_left_values(
         &mut self,
         id: &KnobId,
         knobs: &[KnobState],
-        mismatches: u64,
+        fault: Option<&LoadFault>,
         errors: &[KernelError],
     ) -> bool {
         let Some(knob) = knobs.iter().find(|k| &k.spec.id == id) else {
@@ -511,7 +512,7 @@ impl Executor {
             .iter()
             .filter(|&&at| !self.blame_left_value(knob, at))
             .count();
-        mismatches == 0 && !its.is_empty() && of_kept == 0
+        fault.is_none() && !its.is_empty() && of_kept == 0
     }
 
     /// Makes the candidate that passed the last-known-good setting. `measured`

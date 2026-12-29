@@ -1173,7 +1173,8 @@ mod tests {
             Passed => Some(Mce),
             Mce => Some(NvidiaXid),
             NvidiaXid => Some(ComputeMismatch),
-            ComputeMismatch => Some(Crashed),
+            ComputeMismatch => Some(LoadCrashed),
+            LoadCrashed => Some(Crashed),
             Crashed => Some(Thermal),
             Thermal => Some(TrialOutcome::Rejected),
             TrialOutcome::Rejected => Some(Interrupted),
@@ -1232,6 +1233,7 @@ mod tests {
             metrics: Vec::new(),
             iterations_per_s: 0.0,
             mismatches: 0,
+            load_crashed: load,
             kernel_errors: Vec::new(),
         };
         plan_context.baseline = [window(true), window(false)]

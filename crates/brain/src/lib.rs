@@ -14,7 +14,9 @@ pub mod server;
 pub mod store;
 pub mod summary;
 
-pub use bench::{BenchError, BenchRun, CancelToken, Interrupt, LocalBench, Observation, TestBench};
+pub use bench::{
+    BenchError, BenchRun, CancelToken, Interrupt, LoadCrash, LocalBench, Observation, TestBench,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{BrainConfig, ConfigError, Env, LangSelect, PlatformSelect, ProviderSelect};
 pub use executor::{

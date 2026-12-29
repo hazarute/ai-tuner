@@ -5,6 +5,9 @@
 //! signal a running trial is judged and its candidate taken off before the
 //! process exits 0. A second signal, or the shutdown deadline, ends it without
 //! that; then, and when the service ends by itself, it exits 1.
+//!
+//! Its loads run in children of it, which are this program with a hidden
+//! argument.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use aituner_brain::{
     claim, platform_for, provider_source, run_service,
 };
 use aituner_schema::{BrainStatus, Stage};
+use aituner_stress::ChildLoad;
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -30,6 +34,43 @@ struct Args {
     /// defaults are used if that file does not exist.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Runs the one load that is asked for on the standard input, as a child
+    /// of the service.
+    #[arg(long, hide = true, conflicts_with = "config")]
+    run_load: bool,
+}
+
+/// This program as the child that runs a load. As a link it stays this
+/// version, also when another one is installed while the service runs.
+fn load_child() -> ChildLoad {
+    ChildLoad {
+        program: "/proc/self/exe".into(),
+        args: vec!["--run-load".into()],
+    }
+}
+
+/// Runs a load for the service, and opens nothing else.
+fn run_load() -> ExitCode {
+    // Who stops the service may tell every process of it at once. The service
+    // ends the load then, and has to hear what it found until that time: the
+    // child ends with its input, not with a signal. A handler stays for as
+    // long as the process lives, also without its runtime.
+    let handled = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .and_then(|runtime| {
+            let _in = runtime.enter();
+            let _ = signal(SignalKind::terminate())?;
+            let _ = signal(SignalKind::interrupt())?;
+            Ok(())
+        });
+    if let Err(e) = handled {
+        eprintln!("cannot leave signals to the service: {e}");
+    }
+    // Not the name of the service, for who looks for that one by its name.
+    let _ = std::fs::write("/proc/self/comm", "aituner-load");
+    aituner_stress::child_main()
 }
 
 fn refuse_root(uid: u32) -> Result<(), &'static str> {
@@ -51,6 +92,9 @@ fn run_to_end<T>(work: impl Future<Output = T>) -> std::io::Result<T> {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.run_load {
+        return run_load();
+    }
     match run_to_end(run(args)).unwrap_or_else(|e| Err(e.to_string())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -160,7 +204,11 @@ async fn run(args: Args) -> Result<(), String> {
     let executor = Executor::new(ExecutorParts {
         hwd: hwd.clone(),
         providers: provider_source(&cfg, platform.secrets),
-        bench: Box::new(LocalBench::new(hwd.clone(), platform.kernel_log)),
+        bench: Box::new(LocalBench::new(
+            hwd.clone(),
+            platform.kernel_log,
+            load_child(),
+        )),
         store,
         clock: Arc::new(SystemClock),
         gate,

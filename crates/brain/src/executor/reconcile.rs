@@ -366,7 +366,7 @@ impl Executor {
             Ok(errors) => {
                 let knobs = self.hwd.knobs().await;
                 let knobs = knobs.map_err(|e| self.hwd_blocked(&e))?;
-                self.fail_trial(&trial, &knobs, 0, &[], &errors, began);
+                self.fail_trial(&trial, &knobs, None, &errors, began);
             }
             Err(e) => {
                 eprintln!("brain: cannot look for hardware errors: {e}");

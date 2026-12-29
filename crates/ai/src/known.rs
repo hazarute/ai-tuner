@@ -79,6 +79,7 @@ fn teaches(outcome: TrialOutcome) -> bool {
             | TrialOutcome::Crashed
             | TrialOutcome::Mce
             | TrialOutcome::ComputeMismatch
+            | TrialOutcome::LoadCrashed
             | TrialOutcome::Thermal
     )
 }
@@ -623,6 +624,7 @@ mod tests {
             (Crashed, true),
             (Mce, true),
             (ComputeMismatch, true),
+            (LoadCrashed, true),
             (Thermal, true),
             (Interrupted, false),
             (Untested, false),

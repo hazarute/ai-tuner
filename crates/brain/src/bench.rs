@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use aituner_ai::{BoxFuture, KernelErrorBrief, WindowSummary};
+use aituner_ai::{BoxFuture, KernelErrorBrief, TrialOutcome, WindowSummary};
 use aituner_platform::{KernelError, KernelLog, PlatformError};
 use aituner_schema::{MetricId, PatternKind};
-use aituner_stress::{Pattern, StressError, StressReport};
+use aituner_stress::{ChildLoad, Pattern, StressError, StressReport};
 use tokio::time::MissedTickBehavior;
 
 use crate::clock::{Clock, SystemClock};
@@ -97,7 +97,53 @@ pub struct Observation {
     /// Only the first few findings of a CPU are kept by the load, so this
     /// names CPUs, not computations. Stays on the machine like the log lines.
     pub mismatch_cpus: Vec<u32>,
+    /// The load itself crashed, while the computer went on.
+    pub load_crash: Option<LoadCrash>,
     pub interrupted: Option<Interrupt>,
+}
+
+/// A load that crashed: it panicked, or its process died of a signal that an
+/// unstable CPU makes a program die of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadCrash {
+    /// The logical CPU it crashed on, where one is known.
+    pub cpu: Option<u32>,
+}
+
+/// How the load itself showed that something is wrong with the values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadFault {
+    pub(crate) outcome: TrialOutcome,
+    /// The logical CPUs it showed on, as far as they are known.
+    pub(crate) cpus: Vec<u32>,
+}
+
+impl Observation {
+    /// What the load itself showed, if anything. One that crashed says more
+    /// than the wrong results before it.
+    pub(crate) fn load_fault(&self) -> Option<LoadFault> {
+        let outcome = match (self.load_crash, self.mismatches) {
+            (Some(_), _) => TrialOutcome::LoadCrashed,
+            (None, 0) => return None,
+            (None, _) => TrialOutcome::ComputeMismatch,
+        };
+        let crashed_on = self.load_crash.and_then(|crash| crash.cpu);
+        let cpus: BTreeSet<u32> = self
+            .mismatch_cpus
+            .iter()
+            .copied()
+            .chain(crashed_on)
+            .collect();
+        Some(LoadFault {
+            outcome,
+            cpus: cpus.into_iter().collect(),
+        })
+    }
+
+    /// Whether the load or the log shows an error, whatever cut the run short.
+    pub(crate) fn shows_error(&self) -> bool {
+        self.load_fault().is_some() || !self.kernel_errors.is_empty()
+    }
 }
 
 /// Why a run could not be carried out or observed.
@@ -144,7 +190,7 @@ pub trait TestBench: Send {
     }
 }
 
-/// The signature of [`aituner_stress::run`].
+/// The signature of [`ChildLoad::run`] and of [`aituner_stress::run`].
 type LoadFn =
     dyn Fn(&Pattern, Duration, &AtomicBool) -> Result<StressReport, StressError> + Send + Sync;
 
@@ -158,11 +204,12 @@ pub struct LocalBench {
 }
 
 impl LocalBench {
-    pub fn new(hwd: Arc<dyn HwdClient>, kernel_log: Arc<dyn KernelLog>) -> Self {
+    /// A bench whose loads run in `child`.
+    pub fn new(hwd: Arc<dyn HwdClient>, kernel_log: Arc<dyn KernelLog>, child: ChildLoad) -> Self {
         Self {
             hwd,
             kernel_log,
-            load: Arc::new(aituner_stress::run),
+            load: Arc::new(move |pattern, duration, stop| child.run(pattern, duration, stop)),
             kernel_log_timeout: KERNEL_LOG_TIMEOUT,
         }
     }
@@ -189,10 +236,22 @@ impl TestBench for LocalBench {
     }
 }
 
-/// What the load did, and why it stopped early if pinning failed.
+/// What the load did, and why it stopped early if pinning failed or it
+/// crashed.
 struct LoadOutcome {
     report: StressReport,
     pin_failure: Option<String>,
+    crash: Option<LoadCrash>,
+}
+
+impl From<StressReport> for LoadOutcome {
+    fn from(report: StressReport) -> Self {
+        Self {
+            report,
+            pin_failure: None,
+            crash: None,
+        }
+    }
 }
 
 /// What the telemetry reader collected during one run.
@@ -235,22 +294,15 @@ impl LocalBench {
                 self.run_load(pattern, run.duration, &cancel).await
             } else {
                 let ran = wait(run.duration, &cancel).await;
-                Ok(LoadOutcome {
-                    report: StressReport {
-                        pattern,
-                        ran_ms: u64::try_from(ran.as_millis()).unwrap_or(u64::MAX),
-                        iterations: 0,
-                        mismatch_count: 0,
-                        mismatches: Vec::new(),
-                    },
-                    pin_failure: None,
-                })
+                let ran_ms = u64::try_from(ran.as_millis()).unwrap_or(u64::MAX);
+                Ok(nothing_done(pattern, ran_ms).into())
             }
         };
         // Dropping the reader also abandons a request that hangs.
         let LoadOutcome {
             report,
             pin_failure,
+            crash,
         } = tokio::select! {
             done = work => done?,
             never = self.read_telemetry(run, &mut telemetry) => match never {},
@@ -266,7 +318,7 @@ impl LocalBench {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let beyond_doubt = mismatches > 0 || interrupted.is_some();
+        let beyond_doubt = mismatches > 0 || crash.is_some() || interrupted.is_some();
 
         let kernel_errors = match self.read_kernel_log(started_unix_ms).await {
             Ok(errors) => errors,
@@ -312,6 +364,7 @@ impl LocalBench {
             metrics: summarize(&telemetry.samples),
             iterations_per_s,
             mismatches,
+            load_crashed: crash.is_some(),
             kernel_errors: kernel_errors
                 .iter()
                 .map(|e| KernelErrorBrief {
@@ -325,12 +378,13 @@ impl LocalBench {
             kernel_errors,
             mismatches,
             mismatch_cpus,
+            load_crash: crash,
             interrupted,
         })
     }
 
-    /// Runs the load generator on its own thread until it ends or `cancel`
-    /// is set.
+    /// Runs the load until it ends or `cancel` is set. The thread that waits
+    /// for it is one of its own.
     async fn run_load(
         &self,
         pattern: Pattern,
@@ -343,7 +397,8 @@ impl LocalBench {
         let stop = StopOnDrop(Arc::new(AtomicBool::new(cancelled.load(Ordering::SeqCst))));
         let load = self.load.clone();
         let flag = stop.0.clone();
-        let mut task = tokio::task::spawn_blocking(move || load(&pattern, duration, &flag));
+        let asked = pattern.clone();
+        let mut task = tokio::task::spawn_blocking(move || load(&asked, duration, &flag));
         let joined = loop {
             if cancelled.load(Ordering::SeqCst) {
                 stop.0.store(true, Ordering::SeqCst);
@@ -353,15 +408,25 @@ impl LocalBench {
             }
         };
         match joined.map_err(|e| BenchError::Task(e.to_string()))? {
-            Ok(report) => Ok(LoadOutcome {
-                report,
-                pin_failure: None,
-            }),
+            Ok(report) => Ok(report.into()),
             // What ran before the pinning failed still counts.
             Err(StressError::Affinity { message, partial }) => Ok(LoadOutcome {
-                report: *partial,
                 pin_failure: Some(message),
+                ..LoadOutcome::from(*partial)
             }),
+            // And what ran before a crash. How it crashed stays here.
+            Err(StressError::Crashed { cpu, how, partial }) => {
+                eprintln!("brain: the test load crashed: {how}");
+                Ok(LoadOutcome {
+                    crash: Some(LoadCrash { cpu }),
+                    ..LoadOutcome::from(*partial)
+                })
+            }
+            // Told to stop, it did not in time, and has no report to give.
+            Err(StressError::Child(why)) if cancel.reason().is_some() => {
+                eprintln!("brain: the cancelled test load: {why}");
+                Ok(nothing_done(pattern, 0).into())
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -417,6 +482,17 @@ fn pattern_of(run: &BenchRun) -> Result<Pattern, BenchError> {
         },
         PatternKind::Idle => Pattern::Idle,
     })
+}
+
+/// The report of a run that made no computation.
+fn nothing_done(pattern: Pattern, ran_ms: u64) -> StressReport {
+    StressReport {
+        pattern,
+        ran_ms,
+        iterations: 0,
+        mismatch_count: 0,
+        mismatches: Vec::new(),
+    }
 }
 
 /// Waits for `duration` or until `cancel` is set, and says how long it was.
@@ -563,9 +639,17 @@ mod tests {
         }
     }
 
+    /// For a bench that starts none.
+    fn no_child() -> ChildLoad {
+        ChildLoad {
+            program: "/nonexistent/aituner".into(),
+            args: Vec::new(),
+        }
+    }
+
     #[test]
     fn boot_is_the_one_of_the_kernel_log() {
-        let bench = LocalBench::new(hwd(), log(Ok(Vec::new())));
+        let bench = LocalBench::new(hwd(), log(Ok(Vec::new())), no_child());
         assert_eq!(bench.boot_id().as_deref(), Some("boot-of-the-log"));
     }
 
@@ -580,7 +664,7 @@ mod tests {
     ) -> LocalBench {
         LocalBench {
             load: Arc::new(load),
-            ..LocalBench::new(hwd, kernel_log)
+            ..LocalBench::new(hwd, kernel_log, no_child())
         }
     }
 
@@ -606,7 +690,7 @@ mod tests {
 
     #[tokio::test]
     async fn observation_without_load_can_be_cancelled() {
-        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog));
+        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog), no_child());
         let run = BenchRun {
             duration: Duration::from_secs(60),
             sampling: Duration::from_secs(60),
@@ -805,9 +889,105 @@ mod tests {
         );
     }
 
+    /// A load that crashed on `cpu`, with what was found until then.
+    fn crashed(p: &Pattern, cpu: Option<u32>, bad: u64) -> Result<StressReport, StressError> {
+        Err(StressError::Crashed {
+            cpu,
+            how: "SIGSEGV of secret-host".into(),
+            partial: Box::new(report(p, 2000, 10, bad)),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_the_load_is_what_the_run_showed() {
+        for (cpu, bad) in [(Some(3), 0), (None, 0), (Some(3), 2)] {
+            let mut b = bench(hwd(), Arc::new(NoKernelLog), move |p, _, _| {
+                std::thread::sleep(Duration::from_millis(100));
+                crashed(p, cpu, bad)
+            });
+            let seen = b.run(&a_run(true), CancelToken::new()).await.unwrap();
+            assert_eq!(seen.load_crash, Some(LoadCrash { cpu }));
+            // What ran before it is kept.
+            assert_eq!((seen.mismatches, seen.window.mismatches), (bad, bad));
+            assert_eq!(seen.window.iterations_per_s, 5.0);
+            assert_eq!(seen.interrupted, None);
+            assert!(seen.window.load_crashed);
+            let told = serde_json::to_string(&seen.window).unwrap();
+            assert!(!told.contains("secret-host"), "{told}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_the_load_is_never_thrown_away() {
+        let load = |p: &Pattern, _: Duration, _: &AtomicBool| crashed(p, None, 0);
+        let gone = Arc::new(StubHwd::Gone);
+        let unreadable = log(Err(PlatformError::Io("denied".into())));
+        let returned = CancelToken::new();
+        returned.cancel(Interrupt::UserReturned);
+        let cut = CancelToken::new();
+        cut.flag().store(true, Ordering::SeqCst);
+        for (hwd, kernel_log, token) in [
+            (gone, log(Ok(Vec::new())), CancelToken::new()),
+            (hwd(), unreadable, CancelToken::new()),
+            (hwd(), log(Ok(Vec::new())), returned),
+            (hwd(), log(Ok(Vec::new())), cut),
+        ] {
+            let why = token.reason();
+            let mut b = bench(hwd, kernel_log, load);
+            let seen = b.run(&a_run(true), token).await.unwrap();
+            assert_eq!(seen.load_crash, Some(LoadCrash { cpu: None }));
+            assert_eq!(seen.interrupted, why);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_check_beside_a_crash_keeps_its_core() {
+        let error = KernelError {
+            kind: KernelErrorKind::Mce,
+            at_unix_ms: 5,
+            line: "mce".into(),
+            cpu: Some(7),
+        };
+        let load = |p: &Pattern, _: Duration, _: &AtomicBool| crashed(p, None, 0);
+        let mut b = bench(hwd(), log(Ok(vec![error.clone()])), load);
+        let seen = b.run(&a_run(true), CancelToken::new()).await.unwrap();
+        assert_eq!(seen.load_crash, Some(LoadCrash { cpu: None }));
+        assert_eq!(seen.kernel_errors, [error]);
+    }
+
+    /// A child that had to be killed because it did not stop has nothing to
+    /// tell, but the run was cut short like any other. The log still counts.
+    #[tokio::test]
+    async fn a_child_without_a_report_says_nothing_of_a_cancelled_run() {
+        let gone =
+            |_: &Pattern, _: Duration, _: &AtomicBool| Err(StressError::Child("killed".into()));
+        let mce = KernelError {
+            kind: KernelErrorKind::Mce,
+            at_unix_ms: 5,
+            line: "mce".into(),
+            cpu: None,
+        };
+        for errors in [Vec::new(), vec![mce]] {
+            let token = CancelToken::new();
+            token.cancel(Interrupt::UserReturned);
+            let mut b = bench(hwd(), log(Ok(errors.clone())), gone);
+            let seen = b.run(&a_run(true), token).await.unwrap();
+            assert_eq!(seen.interrupted, Some(Interrupt::UserReturned));
+            assert_eq!(seen.load_crash, None);
+            assert_eq!(seen.kernel_errors, errors);
+        }
+
+        let mut b = bench(hwd(), Arc::new(NoKernelLog), gone);
+        let result = b.run(&a_run(true), CancelToken::new()).await;
+        assert!(
+            matches!(result, Err(BenchError::Stress(StressError::Child(_)))),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn unusable_runs_are_refused() {
-        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog));
+        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog), no_child());
         let run = BenchRun {
             kind: PatternKind::CpuTransitions,
             ..a_run(true)
@@ -877,7 +1057,7 @@ mod tests {
     async fn run_cancelled_without_a_reason_is_not_clean() {
         let token = CancelToken::new();
         token.flag().store(true, Ordering::SeqCst);
-        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog));
+        let mut b = LocalBench::new(hwd(), Arc::new(NoKernelLog), no_child());
         let result = b.run(&a_run(false), token.clone()).await;
         assert!(matches!(result, Err(BenchError::CutShort)), "{result:?}");
 
