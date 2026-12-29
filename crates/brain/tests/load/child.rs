@@ -269,12 +269,60 @@ fn shell(script: &str) -> ChildLoad {
     }
 }
 
+/// The threads of a process that is there.
+fn threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count)
+}
+
+/// The program as the child, which writes its process ID to `at` first.
+fn child_known_at(at: &Path) -> ChildLoad {
+    let script = r#"ulimit -c 0; echo $$ > "$1.new"; mv "$1.new" "$1"; exec "$0" --run-load"#;
+    ChildLoad {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into(), BRAIN.into(), at.into()],
+    }
+}
+
+/// One fault is enough, also one that would not come again: an unstable core
+/// may well compute rightly the next time.
+#[test]
+fn one_deadly_signal_ends_the_child_and_is_a_crash() {
+    for signal in ["SEGV", "BUS", "ILL", "FPE", "ABRT", "TRAP", "SYS"] {
+        // Sent from outside, it tells nothing about a CPU.
+        let two = Pattern::AllCoreHeavy { cpus: vec![0, 1] };
+        for (pattern, cpu) in [(two, None), (ONE, Some(0))] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().join("pid");
+            // The first one, the one that reads its input, and the workers.
+            let all = if cpu.is_some() { 3 } else { 4 };
+            let child = child_known_at(&at);
+            let load = pattern.clone();
+            let began = Instant::now();
+            let ran = std::thread::spawn(move || {
+                child.run(&load, Duration::from_secs(5), &AtomicBool::new(false))
+            });
+            let pid = until("the load runs", Duration::from_secs(10), || {
+                let pid = std::fs::read_to_string(&at).ok()?.trim().parse().ok()?;
+                (threads(pid) >= all).then_some(pid)
+            });
+            send(signal, pid);
+            let ended = ran.join().unwrap();
+            let Err(StressError::Crashed { cpu: on, how, .. }) = ended else {
+                panic!("{signal} to {pattern:?}: {ended:?}");
+            };
+            assert_eq!(on, cpu, "{signal}");
+            assert!(how.contains(&format!("SIG{signal}")), "{how}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{signal}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_child_that_dies_of_the_cpu_is_a_crash_of_the_load() {
     let single = a_run(PatternKind::CpuSingleCoreLight, Some(3));
     let all = a_run(PatternKind::CpuAllCoreHeavy, None);
     for (run, cpu) in [(single, Some(3)), (all, None)] {
-        for signal in ["ILL", "ABRT", "BUS", "FPE", "SEGV"] {
+        for signal in ["ILL", "ABRT", "BUS", "FPE", "SEGV", "TRAP", "SYS"] {
             let dir = tempfile::tempdir().unwrap();
             let child = shell(&format!("kill -{signal} $$"));
             let (_hwd, mut bench) = bench_of(dir.path(), child);

@@ -4,6 +4,8 @@
 //! once up front; a wrong result is recorded as a [`Mismatch`].
 
 mod child;
+#[cfg_attr(not(unix), path = "dying_elsewhere.rs")]
+mod dying;
 mod kernels;
 mod patterns;
 pub mod workloads;
@@ -45,6 +47,9 @@ enum Fault {
     /// wrong results.
     #[cfg(test)]
     PanicOn(u32),
+    /// As [`Fault::PanicOn`], but the whole process dies there.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    DieOn(u32, child::Death),
 }
 
 impl Fault {
@@ -65,6 +70,14 @@ impl Fault {
             }
             #[cfg(test)]
             Fault::PanicOn(_) => true,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            Fault::DieOn(bad, death) => {
+                if bad == cpu {
+                    std::thread::sleep(Duration::from_millis(50));
+                    death.die();
+                }
+                true
+            }
         }
     }
 }

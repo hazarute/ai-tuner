@@ -3,15 +3,15 @@
 //!
 //! The program starts a child that runs [`child_main`], and tells it the load
 //! as one JSON line on its input. The child tells how the load ended as one
-//! JSON line on its output. It stops when its input is closed, which is how it
-//! is cancelled and also what happens when the program is gone, however that
-//! ended.
+//! JSON line on its output, and where a deadly signal ends it, on which CPU
+//! that came. It stops when its input is closed, which is how it is cancelled
+//! and also what happens when the program is gone, however that ended.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -19,10 +19,52 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_DURATION, Pattern, StressError, StressReport, empty_report, panic_text, run};
+use crate::{
+    MAX_DURATION, Pattern, StressError, StressReport, dying, empty_report, panic_text, run,
+};
 
 /// How a load ended, as the child tells it.
 type Answer = Result<StressReport, StressError>;
+
+/// A line on the output of the child.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Told {
+    /// This and the next are an [`Answer`].
+    Ok(StressReport),
+    Err(StressError),
+    /// The process dies of `signal`, which came on `cpu`. None where it was
+    /// sent from outside.
+    Died {
+        signal: u32,
+        cpu: Option<u32>,
+    },
+}
+
+/// All that a child told.
+#[derive(Debug, Default)]
+struct Heard {
+    answer: Option<Answer>,
+    /// The signal it died of and the CPU that came on, of the first one.
+    died: Option<(u32, Option<u32>)>,
+}
+
+impl Heard {
+    /// Lines that are none of a child, or are cut off, tell nothing.
+    fn of(output: &[u8]) -> Self {
+        let mut heard = Self::default();
+        for line in output.split(|&byte| byte == b'\n') {
+            match serde_json::from_slice(line) {
+                Ok(Told::Ok(report)) => heard.answer = Some(Ok(report)),
+                Ok(Told::Err(e)) => heard.answer = Some(Err(e)),
+                Ok(Told::Died { signal, cpu }) => {
+                    heard.died.get_or_insert((signal, cpu));
+                }
+                Err(_) => {}
+            }
+        }
+        heard
+    }
+}
 
 /// Exit code of a child that was not told what to do.
 const USAGE: u8 = 2;
@@ -41,9 +83,17 @@ struct Request {
 /// ended. The exit code is 0 once that is told, 2 where no load was asked for
 /// and 1 where it cannot be told.
 pub fn child_main() -> ExitCode {
+    ExitCode::from(be_child(run))
+}
+
+/// [`child_main`] for any load.
+fn be_child(load: impl FnOnce(&Pattern, Duration, &AtomicBool) -> Answer) -> u8 {
+    if let Err(e) = dying::tell_deaths() {
+        eprintln!("cannot tell of a deadly signal: {e}");
+    }
     let input = std::io::stdin();
     let give_up = || std::process::exit(1);
-    ExitCode::from(serve(input, &mut std::io::stdout(), run, give_up))
+    serve(input, &mut std::io::stdout(), load, give_up)
 }
 
 /// [`child_main`] for any input, output and load. `give_up` is called where
@@ -235,7 +285,7 @@ impl ChildLoad {
             }
             std::thread::sleep(POLL);
         };
-        let answer = serde_json::from_slice(&answer.join().unwrap_or_default());
+        let Heard { answer, died } = Heard::of(&answer.join().unwrap_or_default());
         let complaint = complaint.join().unwrap_or_default();
         let complaint = String::from_utf8_lossy(&complaint);
         let complaint = match complaint.trim() {
@@ -243,11 +293,16 @@ impl ChildLoad {
             said => format!(", and said: {said}"),
         };
 
-        // The death first: what it told before may be all that was found.
-        if let Some(signal) = signal_of_a_crash(status) {
+        // The death first: what it told before may be all that was found. Its
+        // last words count also if something else ended it while it died.
+        let (said, on) = died.unzip();
+        if let Some(signal) = dying::signal_of(status)
+            .and_then(dying::name_of)
+            .or_else(|| said.and_then(dying::name_of))
+        {
             let partial = match answer {
-                Ok(Ok(report)) => Box::new(report),
-                Ok(Err(
+                Some(Ok(report)) => Box::new(report),
+                Some(Err(
                     StressError::Affinity { partial, .. } | StressError::Crashed { partial, .. },
                 )) => partial,
                 _ => Box::new(StressReport {
@@ -256,12 +311,15 @@ impl ChildLoad {
                 }),
             };
             return Err(StressError::Crashed {
-                cpu: pattern.single_cpu(),
+                // Without its last words a load of one CPU was on that. It is
+                // not where the program was loaded and the references were
+                // computed, which takes some milliseconds at the beginning.
+                cpu: on.flatten().or(pattern.single_cpu()),
                 how: format!("its process died of {signal}{complaint}"),
                 partial,
             });
         }
-        answer.unwrap_or_else(|_| {
+        answer.unwrap_or_else(|| {
             Err(StressError::Child(format!(
                 "ended without a report ({status}){complaint}"
             )))
@@ -286,25 +344,56 @@ fn keep_reading(
     })
 }
 
-/// The name of the signal `status` tells of, if it is one that an unstable CPU
-/// can make a program die of. SIGKILL, SIGTERM and the like come from outside.
-#[cfg(unix)]
-fn signal_of_a_crash(status: ExitStatus) -> Option<&'static str> {
-    use std::os::unix::process::ExitStatusExt;
-    const SIGBUS: i32 = if cfg!(target_os = "linux") { 7 } else { 10 };
-    match status.signal()? {
-        4 => Some("SIGILL"),
-        6 => Some("SIGABRT"),
-        SIGBUS => Some("SIGBUS"),
-        8 => Some("SIGFPE"),
-        11 => Some("SIGSEGV"),
-        _ => None,
-    }
+/// What a process can die of without a signal from outside.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Death {
+    BadAddress,
+    /// One that no memory can have, which the kernel tells of in another way.
+    ImpossibleAddress,
+    StackOverflow,
+    IllegalInstruction,
+    /// The program goes on behind it, if it is let: it does not come again.
+    Breakpoint,
+    Abort,
 }
 
-#[cfg(not(unix))]
-fn signal_of_a_crash(_status: ExitStatus) -> Option<&'static str> {
-    None
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Death {
+    const ALL: [(Death, &str); 6] = [
+        (Death::BadAddress, "SIGSEGV"),
+        (Death::ImpossibleAddress, "SIGSEGV"),
+        (Death::StackOverflow, "SIGSEGV"),
+        (Death::IllegalInstruction, "SIGILL"),
+        (Death::Breakpoint, "SIGTRAP"),
+        (Death::Abort, "SIGABRT"),
+    ];
+
+    pub(crate) fn die(self) {
+        use std::arch::asm;
+        use std::hint::black_box;
+
+        fn read(address: usize) {
+            // SAFETY: none. That it is no valid address is the point.
+            black_box(unsafe { std::ptr::read_volatile(address as *const u8) });
+        }
+        #[allow(unconditional_recursion)]
+        fn deeper(above: &[u8; 1024]) -> u8 {
+            let more = black_box([above[0]; 1024]);
+            deeper(&more).wrapping_add(more[7])
+        }
+        match self {
+            Death::BadAddress => read(black_box(8)),
+            Death::ImpossibleAddress => read(black_box(1 << 60)),
+            Death::StackOverflow => {
+                black_box(deeper(&[1; 1024]));
+            }
+            // SAFETY: both end the process, or do nothing.
+            Death::IllegalInstruction => unsafe { asm!("ud2") },
+            Death::Breakpoint => unsafe { asm!("int3") },
+            Death::Abort => std::process::abort(),
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -488,7 +577,7 @@ mod tests {
 
     #[test]
     fn a_death_by_a_signal_that_a_cpu_raises_is_a_crash() {
-        for signal in ["SEGV", "ILL", "FPE", "BUS", "ABRT"] {
+        for signal in ["SEGV", "ILL", "FPE", "BUS", "ABRT", "TRAP", "SYS"] {
             for (pattern, on) in [(ONE, Some(0)), (all_cores(), None)] {
                 let ended = ends(&format!("kill -{signal} $$"), &pattern);
                 let Err(StressError::Crashed { cpu, how, partial }) = ended else {
@@ -498,6 +587,59 @@ mod tests {
                 assert!(how.contains(&format!("SIG{signal}")), "{how}");
                 assert_eq!((partial.pattern, partial.mismatch_count), (pattern, 0));
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const ROLE: &str = "AITUNER_TEST_DIES_OF";
+
+    /// Not a test of its own: the child of the next one. The worker on CPU 1
+    /// dies, those on the others find wrong results until then.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn plays_a_child_that_dies() {
+        let Ok(role) = std::env::var(ROLE) else {
+            return;
+        };
+        let mut all = Death::ALL.into_iter().map(|(death, _)| death);
+        let death = all.find(|death| format!("{death:?}") == role).unwrap();
+        println!();
+        let fault = crate::Fault::DieOn(1, death);
+        std::process::exit(i32::from(be_child(|pattern, duration, cancel| {
+            let kernels = crate::Kernel::available();
+            crate::run_inner(pattern, duration, cancel, fault, None, &kernels)
+        })));
+    }
+
+    /// How the load of all cores ends, whose worker on CPU 1 dies of `death`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn died_of(death: Death) -> Answer {
+        let program = std::env::current_exe().unwrap();
+        let load = sh(&format!(
+            "{ROLE}={death:?} exec '{}' --exact child::tests::plays_a_child_that_dies --nocapture",
+            program.display()
+        ));
+        load.run(
+            &all_cores(),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_child_that_dies_names_the_cpu_it_died_on() {
+        if crate::available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        for (death, signal) in Death::ALL {
+            let ended = died_of(death);
+            let Err(StressError::Crashed { cpu, how, .. }) = &ended else {
+                panic!("{death:?}: {ended:?}");
+            };
+            assert_eq!(*cpu, Some(1), "{death:?}: {how}");
+            assert!(how.contains(signal), "{death:?}: {how}");
         }
     }
 
@@ -590,6 +732,19 @@ mod tests {
         let (ended, _, gone) = cancelled(&format!("{UNTIL_CLOSED}; kill -SEGV $$"));
         assert!(
             matches!(ended, Err(StressError::Crashed { cpu: Some(0), .. })),
+            "{ended:?}"
+        );
+        assert!(gone);
+    }
+
+    /// Dying may take its time, as where the system writes down the memory.
+    #[test]
+    fn a_child_that_is_killed_as_it_dies_did_crash() {
+        let dies = r#"echo '{"Died":{"signal":11,"cpu":5}}'; exec sleep 60"#;
+        let (ended, _, gone) = cancelled(dies);
+        assert!(
+            matches!(&ended, Err(StressError::Crashed { cpu: Some(5), how, .. })
+                if how.contains("SIGSEGV")),
             "{ended:?}"
         );
         assert!(gone);
