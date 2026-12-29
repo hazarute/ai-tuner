@@ -269,6 +269,28 @@ async fn small_and_missing_figures_are_no_gain() {
     assert!(text.contains("package power not measured"), "{text}");
 }
 
+/// Two figures that count as different do not read alike.
+#[tokio::test]
+async fn figures_that_differ_are_not_shown_as_the_same_number() {
+    for (lang, watts, words) in [
+        (Lang::En, (20.4, 19.6), "20.4 W at factory and 19.6 W now"),
+        (Lang::En, (2.04, 1.96), "2.04 W at factory and 1.96 W now"),
+        (Lang::En, (40.0, 36.0), "40 W at factory and 36 W now"),
+        (Lang::Tr, (20.4, 19.6), "fabrikada 20,4 W, şimdi 19,6 W"),
+    ] {
+        let scene = done_with(lang, |_| ()).await;
+        let mut computer = BETTER;
+        computer.factory[1].1 = watts.0;
+        computer.kept[1].1 = watts.1;
+        show(&scene, computer);
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().kept_gain.is_some()).await;
+        let text = h.status.borrow().kept_gain.clone().unwrap();
+        h.close().await;
+        assert!(text.contains(words), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn the_model_is_told_with_the_next_question_and_none_is_asked_for_it() {
     let scene = done_with(EN, |s| s.next_consult_minutes = Some(600)).await;
@@ -771,8 +793,10 @@ fn assert_stands(h: &ExecHarness, state: GainStage, word: &str, case: &str) {
 
 #[tokio::test]
 async fn the_status_says_when_it_comes_that_it_runs_and_until_when_it_is_put_off() {
-    let scene = seen().await;
+    let mut scene = seen().await;
     scene.back();
+    // No look falls on the end of the pause.
+    scene.looks = Some(Duration::from_secs(7 * 60));
     let h = scene.spawn();
     wait_for(|| h.status.borrow().gain_measurement.is_some()).await;
     assert_stands(&h, GainStage::Due, "", "the user is there");

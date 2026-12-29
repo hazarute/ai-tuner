@@ -286,6 +286,13 @@ impl Gain {
     }
 }
 
+/// Two figures that differ, with as few decimals as show that they do.
+fn apart(from: f64, to: f64) -> (String, String) {
+    let with = |decimals: usize| (format!("{from:.decimals$}"), format!("{to:.decimals$}"));
+    let shown = (0..3).map(with).find(|(from, to)| from != to);
+    shown.unwrap_or_else(|| with(3))
+}
+
 /// The figures of one load, in the words of the user.
 fn load_text(gain: &LoadGain, factory: &GainReading, kept: &GainReading, lang: Lang) -> String {
     use Difference::{Not, Of};
@@ -306,10 +313,13 @@ fn load_text(gain: &LoadGain, factory: &GainReading, kept: &GainReading, lang: L
         (Not(NotMeasured), Lang::En) => "speed not measured".into(),
     };
     let both = |from: Option<f64>, to: Option<f64>, unit: &str| {
-        let (from, to) = (from.unwrap_or_default(), to.unwrap_or_default());
+        let (from, to) = apart(from.unwrap_or_default(), to.unwrap_or_default());
         match lang {
-            Lang::Tr => format!("fabrikada {from:.0} {unit}, şimdi {to:.0} {unit}"),
-            Lang::En => format!("{from:.0} {unit} at factory and {to:.0} {unit} now"),
+            Lang::Tr => {
+                let (from, to) = (from.replace('.', ","), to.replace('.', ","));
+                format!("fabrikada {from} {unit}, şimdi {to} {unit}")
+            }
+            Lang::En => format!("{from} {unit} at factory and {to} {unit} now"),
         }
     };
     let power = both(factory.package_w, kept.package_w, "W");
