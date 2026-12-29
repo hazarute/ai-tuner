@@ -5,8 +5,10 @@
 //! as one JSON line on its input. The child tells how the load ended as one
 //! JSON line on its output. Before that it has a line for the first wrong
 //! result on each CPU as it is found, and one for a deadly signal that ends it:
-//! they count also where the load never comes to its end. It stops when its input is closed, which is how it is cancelled
-//! and also what happens when the program is gone, however that ended.
+//! they count also where the load never comes to its end.
+//!
+//! The child stops when its input is closed, which is how it is cancelled and
+//! also what happens when the program is gone, however that ended.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,7 +36,8 @@ pub(crate) enum Told {
     /// This and the next are an [`Answer`].
     Ok(StressReport),
     Err(StressError),
-    /// The first wrong result on a CPU, as it was found. An answer has it too.
+    /// The first wrong result on a CPU, as it was found. An answer has it too,
+    /// unless the worker of that CPU panicked, which the answer tells then.
     Found(Mismatch),
     /// The process dies of `signal`, which came on `cpu`. None where it was
     /// sent from outside.
