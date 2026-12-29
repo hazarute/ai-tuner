@@ -101,7 +101,7 @@ Desteklenen işlemcilerin, algılayıcı çiplerin, açık yazma yollarının, y
 
 Henüz paket ya da sürüm yok. Mevcut kodu kaynaktan derleyebilirsiniz.
 
-Gereksinim: Rust 1.88 ya da daha yenisi. Proje, Rust'ın 2024 dil sürümünü (edition 2024) kullanır.
+Gereksinim: Rust 1.89 ya da daha yenisi. Proje, Rust'ın 2024 dil sürümünü (edition 2024) kullanır.
 
 ```sh
 git clone https://github.com/hazarute/ai-tuner

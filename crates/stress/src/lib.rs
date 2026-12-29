@@ -3,14 +3,25 @@
 //! Every iteration's full result is compared against a reference computed
 //! once up front; a wrong result is recorded as a [`Mismatch`].
 
+mod kernels;
 mod patterns;
 pub mod workloads;
 
+pub use kernels::Kernel;
 pub use patterns::{Mismatch, Pattern, StressError, StressReport};
 
+use std::iter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use workloads::Workloads;
+
+/// Which work the iterations of the loads are. Iterations per second are
+/// comparable only within one version, so whatever is stored of them is stored
+/// with it, and what has none is of version 1. It goes up with every change of
+/// what an iteration computes, of the kernels or of their turns.
+///
+/// Version 1 had one heavy load, with scalar arithmetic only.
+pub const WORKLOAD_VERSION: u32 = 2;
 
 const SLEEP_SLICE: Duration = Duration::from_millis(50);
 /// Longest run a single call may take; longer requests are capped.
@@ -51,18 +62,34 @@ struct Findings {
     count: u64,
 }
 
+/// What one iteration computes.
 #[derive(Clone, Copy)]
 enum Load {
     Light,
-    Heavy,
+    Heavy(Kernel),
 }
 
 impl Load {
     fn name(self) -> &'static str {
         match self {
             Load::Light => "light",
-            Load::Heavy => "heavy",
+            Load::Heavy(kernel) => kernel.name(),
         }
+    }
+}
+
+/// The iterations a worker of `pattern` makes, one after the other and then
+/// from the beginning again.
+///
+/// It is a fixed round, and no matter of time or of what the other workers do:
+/// the speeds of two runs are compared, so both must have the same mix of work.
+fn round_of(pattern: &Pattern, kernels: &[Kernel]) -> Vec<Load> {
+    let heavy = kernels.iter().copied().map(Load::Heavy);
+    match pattern {
+        Pattern::SingleCoreLight { .. } => vec![Load::Light],
+        Pattern::SingleCoreHeavy { .. } | Pattern::AllCoreHeavy { .. } => heavy.collect(),
+        Pattern::Transitions { .. } => iter::once(Load::Light).chain(heavy).collect(),
+        Pattern::Idle => Vec::new(),
     }
 }
 
@@ -92,7 +119,7 @@ impl Ctx<'_> {
         let corrupt = self.fault.corrupts(index);
         let bad = match load {
             Load::Light => self.workloads.light_iteration(corrupt),
-            Load::Heavy => self.workloads.heavy_iteration(corrupt),
+            Load::Heavy(kernel) => self.workloads.heavy_iteration(kernel, corrupt),
         };
         if let Some(detail) = bad {
             out.count += 1;
@@ -177,6 +204,7 @@ fn worker(
     index: usize,
     core: core_affinity::CoreId,
     pattern: &Pattern,
+    round: &[Load],
 ) -> Result<Findings, String> {
     if !pin(ctx, index, core) {
         ctx.halt.store(true, Ordering::Relaxed);
@@ -184,15 +212,20 @@ fn worker(
     }
     let cpu = core.id as u32;
     let mut out = Findings::default();
-    match pattern {
-        Pattern::SingleCoreLight { .. } => {
-            while !ctx.stopped() {
-                ctx.iterate(cpu, Load::Light, &mut out);
-            }
+    // It goes on over the rests, or a short busy time would never get to the
+    // end of the round.
+    let mut turns = round.iter().copied().cycle();
+    let mut iterate = || {
+        if let Some(load) = turns.next() {
+            ctx.iterate(cpu, load, &mut out);
         }
-        Pattern::SingleCoreHeavy { .. } | Pattern::AllCoreHeavy { .. } => {
+    };
+    match pattern {
+        Pattern::SingleCoreLight { .. }
+        | Pattern::SingleCoreHeavy { .. }
+        | Pattern::AllCoreHeavy { .. } => {
             while !ctx.stopped() {
-                ctx.iterate(cpu, Load::Heavy, &mut out);
+                iterate();
             }
         }
         Pattern::Transitions { period_ms, .. } => {
@@ -202,7 +235,7 @@ fn worker(
                 let start = Instant::now();
                 let busy_end = start + half;
                 loop {
-                    ctx.iterate(cpu, Load::Light, &mut out);
+                    iterate();
                     if ctx.stopped() || Instant::now() >= busy_end {
                         break;
                     }
@@ -221,6 +254,7 @@ fn run_inner(
     cancel: &AtomicBool,
     fault: Fault,
     fail_pin_worker: Option<usize>,
+    kernels: &[Kernel],
 ) -> Result<StressReport, StressError> {
     if duration.is_zero() {
         return Err(StressError::ZeroDuration);
@@ -246,6 +280,7 @@ fn run_inner(
         fail_pin_worker,
     };
 
+    let round = round_of(pattern, kernels);
     let mut mismatches = Vec::new();
     let mut mismatch_count = 0u64;
     let mut pin_failure: Option<String> = None;
@@ -257,8 +292,8 @@ fn run_inner(
                 .iter()
                 .enumerate()
                 .map(|(index, &core)| {
-                    let ctx = &ctx;
-                    s.spawn(move || worker(ctx, index, core, pattern))
+                    let (ctx, round) = (&ctx, &round);
+                    s.spawn(move || worker(ctx, index, core, pattern, round))
                 })
                 .collect();
             handles
@@ -301,7 +336,14 @@ pub fn run(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::None, None)
+    run_inner(
+        pattern,
+        duration,
+        cancel,
+        Fault::None,
+        None,
+        &Kernel::available(),
+    )
 }
 
 /// Like [`run`], but corrupts the computed result of exactly iteration
@@ -319,6 +361,7 @@ pub(crate) fn run_with_fault(
         cancel,
         Fault::At(fault_at_iteration),
         None,
+        &Kernel::available(),
     )
 }
 
@@ -329,7 +372,18 @@ pub(crate) fn run_with_fault_every_iteration(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<StressReport, StressError> {
-    run_inner(pattern, duration, cancel, Fault::Every, None)
+    run_with_kernels(pattern, duration, cancel, &Kernel::available())
+}
+
+/// Like [`run_with_fault_every_iteration`], on a CPU that has just `kernels`.
+#[cfg(test)]
+pub(crate) fn run_with_kernels(
+    pattern: &Pattern,
+    duration: Duration,
+    cancel: &AtomicBool,
+    kernels: &[Kernel],
+) -> Result<StressReport, StressError> {
+    run_inner(pattern, duration, cancel, Fault::Every, None, kernels)
 }
 
 /// Like [`run_with_fault_every_iteration`], but pinning worker
@@ -347,6 +401,7 @@ pub(crate) fn run_with_pin_failure(
         cancel,
         Fault::Every,
         Some(fail_pin_worker),
+        &Kernel::available(),
     )
 }
 
@@ -372,9 +427,9 @@ mod tests {
     #[test]
     fn heavy_reference_matches_known_values() {
         let c = heavy_reference();
-        assert_eq!(c.iter().sum::<i64>(), 73);
-        assert_eq!(c[0], 112);
-        assert_eq!(c[127 * 128 + 127], 64);
+        assert_eq!(c.iter().sum::<i64>(), 22_829_735_439_354_732);
+        assert_eq!(c[0], 267_028_045_565_100);
+        assert_eq!(c[127 * 128 + 127], 53_051_807_658_438);
     }
 
     #[test]
@@ -405,7 +460,102 @@ mod tests {
         let r = run_with_fault(&Pattern::SingleCoreHeavy { cpu: 0 }, MS(200), &cancel, 2).unwrap();
         assert_eq!(r.mismatches.len(), 1);
         assert_eq!(r.mismatch_count, 1);
-        assert_eq!(r.mismatches[0].workload, "heavy");
+        let third = Kernel::available().into_iter().cycle().nth(2).unwrap();
+        assert_eq!(r.mismatches[0].workload, third.name());
+    }
+
+    /// The loads that the mismatches on `cpu` name, in order.
+    fn loads_on(report: &StressReport, cpu: u32) -> Vec<&str> {
+        let its = report.mismatches.iter().filter(|m| m.cpu == cpu);
+        its.map(|m| m.workload.as_str()).collect()
+    }
+
+    /// `seen` holds more than one round of `turns`, in order from the first.
+    fn assert_takes_turns(seen: &[&str], turns: &[&str]) {
+        assert!(seen.len() > turns.len(), "{seen:?}");
+        let expected: Vec<&str> = turns.iter().copied().cycle().take(seen.len()).collect();
+        assert_eq!(seen, expected);
+    }
+
+    fn names(kernels: &[Kernel]) -> Vec<&'static str> {
+        kernels.iter().map(|k| k.name()).collect()
+    }
+
+    #[test]
+    fn kernels_have_names_of_their_own() {
+        let all = [Kernel::Scalar, Kernel::Avx2Fma, Kernel::Avx512];
+        assert_eq!(names(&all), ["heavy-scalar", "heavy-avx2", "heavy-avx512"]);
+    }
+
+    #[test]
+    fn heavy_load_takes_turns_through_the_kernels() {
+        let cancel = AtomicBool::new(false);
+        let pattern = Pattern::SingleCoreHeavy { cpu: 0 };
+        let r = run_with_fault_every_iteration(&pattern, MS(300), &cancel).unwrap();
+        assert_takes_turns(&loads_on(&r, 0), &names(&Kernel::available()));
+    }
+
+    /// Every worker begins with the first kernel and goes on by its own count,
+    /// however the iterations of the others fall in between.
+    #[test]
+    fn each_worker_counts_its_own_turns() {
+        if available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let pattern = Pattern::AllCoreHeavy { cpus: vec![0, 1] };
+        let r = run_with_fault_every_iteration(&pattern, MS(300), &cancel).unwrap();
+        for cpu in [0, 1] {
+            assert_takes_turns(&loads_on(&r, cpu), &names(&Kernel::available()));
+        }
+    }
+
+    /// The rests do not start the round anew: with a busy half that has room
+    /// for one turn, the last kernel gets its turn as well.
+    #[test]
+    fn transitions_take_turns_over_the_rests() {
+        let cancel = AtomicBool::new(false);
+        let pattern = Pattern::Transitions {
+            cpu: 0,
+            period_ms: 1,
+        };
+        let r = run_with_fault_every_iteration(&pattern, MS(500), &cancel).unwrap();
+        let mut turns = vec!["light"];
+        turns.extend(names(&Kernel::available()));
+        assert_takes_turns(&loads_on(&r, 0), &turns);
+    }
+
+    #[test]
+    fn light_load_stays_light() {
+        let cancel = AtomicBool::new(false);
+        let pattern = Pattern::SingleCoreLight { cpu: 0 };
+        let r = run_with_fault_every_iteration(&pattern, MS(200), &cancel).unwrap();
+        assert_takes_turns(&loads_on(&r, 0), &["light"]);
+    }
+
+    #[test]
+    fn a_cpu_without_vector_units_runs_every_pattern() {
+        let cancel = AtomicBool::new(false);
+        let scalar = [Kernel::Scalar];
+        let run = |pattern: Pattern| {
+            let clean = run_inner(&pattern, MS(200), &cancel, Fault::None, None, &scalar).unwrap();
+            assert!(clean.mismatches.is_empty(), "{clean:?}");
+            assert_eq!(clean.iterations > 0, pattern != Pattern::Idle);
+            run_with_kernels(&pattern, MS(200), &cancel, &scalar).unwrap()
+        };
+        let r = run(Pattern::SingleCoreHeavy { cpu: 0 });
+        assert_takes_turns(&loads_on(&r, 0), &["heavy-scalar"]);
+        let r = run(Pattern::AllCoreHeavy { cpus: vec![0] });
+        assert_takes_turns(&loads_on(&r, 0), &["heavy-scalar"]);
+        let r = run(Pattern::Transitions {
+            cpu: 0,
+            period_ms: 20,
+        });
+        assert_takes_turns(&loads_on(&r, 0), &["light", "heavy-scalar"]);
+        let r = run(Pattern::SingleCoreLight { cpu: 0 });
+        assert_takes_turns(&loads_on(&r, 0), &["light"]);
+        run(Pattern::Idle);
     }
 
     #[test]

@@ -101,7 +101,7 @@ See [SUPPORTED_HARDWARE.md](SUPPORTED_HARDWARE.md) for the exact list of support
 
 There are no packages or releases yet. You can build the current code from source.
 
-Requirements: Rust 1.88 or newer. The project uses the 2024 edition of the language.
+Requirements: Rust 1.89 or newer. The project uses the 2024 edition of the language.
 
 ```sh
 git clone https://github.com/hazarute/ai-tuner

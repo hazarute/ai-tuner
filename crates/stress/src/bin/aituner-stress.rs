@@ -45,7 +45,8 @@ enum Load {
         #[arg(long)]
         cpu: u32,
     },
-    /// A long, heavy computation on one CPU.
+    /// A long, heavy computation on one CPU, by turns with its scalar and its
+    /// vector units (AVX2, AVX-512) as far as it has them.
     SingleCoreHeavy {
         #[command(flatten)]
         common: Common,
@@ -53,7 +54,7 @@ enum Load {
         #[arg(long)]
         cpu: u32,
     },
-    /// A heavy computation on one CPU, or on every CPU when `--cpu` is left out.
+    /// The heavy computation on one CPU, or on every CPU when `--cpu` is left out.
     AllCoreHeavy {
         #[command(flatten)]
         common: Common,
@@ -61,7 +62,7 @@ enum Load {
         #[arg(long)]
         cpu: Option<u32>,
     },
-    /// Alternates between light load and rest on one CPU.
+    /// Alternates between load, light and heavy by turns, and rest on one CPU.
     Transitions {
         #[command(flatten)]
         common: Common,

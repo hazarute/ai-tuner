@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
@@ -14,3 +14,10 @@ thiserror = "2"
 tempfile = "3"
 toml = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+
+# The loads are to work the CPU as hard in a development build as in a release
+# build. Without optimization the vector instructions are function calls.
+[profile.dev.package.aituner-stress]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
