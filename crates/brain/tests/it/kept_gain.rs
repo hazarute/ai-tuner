@@ -950,3 +950,16 @@ async fn the_status_says_nothing_of_it_where_no_core_value_is_kept() {
     assert_eq!(h.status.borrow().gain_measurement, None);
     h.close().await;
 }
+
+#[tokio::test]
+async fn the_status_says_that_it_is_not_measured_where_nobody_is_seen_to_leave() {
+    let mut scene = seen().await;
+    scene.gate = false;
+    let loads = note_loads(&scene);
+    let h = scene.spawn();
+    passes_calmly(&scene, &h, "no gate").await;
+    assert_stands(&h, GainStage::NotMeasured, "when you are away", "no gate");
+    assert_eq!(h.status.borrow().kept_gain, None);
+    h.close().await;
+    assert!(shape(&loads).is_empty());
+}

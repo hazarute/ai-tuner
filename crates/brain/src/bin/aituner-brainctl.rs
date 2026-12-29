@@ -449,6 +449,10 @@ fn gain_line(status: &BrainStatus, now_ms: u64) -> Option<String> {
             format!("the measurement of the gain of the kept values is put off; the next try is in {left} minutes at the earliest"),
             format!("korunan değerlerin kazancını ölçmek ertelendi, en erken {left} dakika sonra yeniden denenecek"),
         ),
+        GainStage::NotMeasured if status.kept_gain.is_none() => (
+            "the gain of the kept values is not measured".into(),
+            "korunan değerlerin kazancı ölçülmüyor".into(),
+        ),
         GainStage::NotMeasured | GainStage::Measured => return None,
     };
     let line: String = match status.language {
@@ -1005,10 +1009,26 @@ mod tests {
             assert_eq!(say(state, at, reason, Language::En).as_deref(), Some(en));
             assert_eq!(say(state, at, reason, Language::Tr).as_deref(), Some(tr));
         }
+        let never = |kept_gain: Option<&str>, language| {
+            let status = BrainStatus {
+                gain_measurement: Some(GainMeasurement {
+                    state: GainStage::NotMeasured,
+                    not_before_ms: None,
+                    reason: Some("W.".into()),
+                }),
+                kept_gain: kept_gain.map(str::to_owned),
+                language,
+                ..status()
+            };
+            gain_line(&status, 0)
+        };
+        let en = "the gain of the kept values is not measured: W.";
+        let tr = "korunan değerlerin kazancı ölçülmüyor: W.";
+        assert_eq!(never(None, Language::En).as_deref(), Some(en));
+        assert_eq!(never(None, Language::Tr).as_deref(), Some(tr));
         // `kept_gain` says these.
-        for state in [GainStage::Measured, GainStage::NotMeasured] {
-            assert_eq!(say(state, None, Some("W."), Language::En), None);
-        }
+        assert_eq!(never(Some("G."), Language::En), None);
+        assert_eq!(say(GainStage::Measured, None, None, Language::En), None);
         assert_eq!(gain_line(&status(), 0), None);
     }
 
