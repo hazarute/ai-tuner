@@ -52,6 +52,10 @@ enum Sweep {
     /// A kept value is owed a step back. The sweep begins again once it has
     /// been taken.
     SteppedBack,
+    /// The load failed and nothing tells on which core: every kept value is
+    /// owed a step back. As after a crash of the computer, that is the end of
+    /// the test.
+    AllSteppedBack,
     /// Something went wrong that no kept value can be blamed for, or that
     /// keeps the test from being made. Another sweep would find the same.
     Unattributed(Vec<RetestTrouble>),
@@ -301,7 +305,9 @@ impl Executor {
         let (mut clear, mut reason) = match &ended {
             Sweep::Clean if untestable => (true, Some(ConsultReason::ErrorEvent)),
             Sweep::Clean | Sweep::Consulted => (true, None),
-            Sweep::Unattributed(_) => (true, Some(ConsultReason::ErrorEvent)),
+            Sweep::AllSteppedBack | Sweep::Unattributed(_) => {
+                (true, Some(ConsultReason::ErrorEvent))
+            }
             Sweep::SteppedBack | Sweep::Cut(_) => (false, None),
         };
         // With runs left, or one that cannot be made, it is not done. It is
@@ -660,7 +666,9 @@ impl Executor {
             Sweep::Cut(Pause::Nothing | Pause::UserReturned) => (KeptEnd::Cut, None),
             Sweep::Cut(Pause::Blocked(_)) | Sweep::Consulted => (KeptEnd::Failed, None),
             Sweep::SteppedBack => (KeptEnd::Error, Some(ConsultReason::Monitoring)),
-            Sweep::Unattributed(_) => (KeptEnd::Error, Some(ConsultReason::ErrorEvent)),
+            Sweep::AllSteppedBack | Sweep::Unattributed(_) => {
+                (KeptEnd::Error, Some(ConsultReason::ErrorEvent))
+            }
         };
         if let (Some(reason), Some(session)) = (reason, &mut self.session) {
             add_reason(&mut session.pending_reasons, reason);
@@ -845,20 +853,20 @@ impl Executor {
                 .is_some_and(|s| s.co_recheck_runs.boot.is_none())
     }
 
-    /// The cores that computed wrongly in a run or crashed its load: the one
-    /// it tested, or for a run of all cores the ones its logical CPUs belong
-    /// to.
+    /// The cores that computed wrongly in a run or crashed its load: those the
+    /// logical CPUs it names belong to. Without any it is the one core that
+    /// was tested, if it was one.
     fn faulty_cores(&self, step: &Step, fault: &LoadFault) -> Vec<u32> {
-        if let Some(core) = step.core {
-            return vec![core];
-        }
         let cores: BTreeSet<u32> = fault
             .cpus
             .iter()
             .filter_map(|cpu| self.cores.iter().position(|c| c.logical_cpus.contains(cpu)))
             .filter_map(|core| u32::try_from(core).ok())
             .collect();
-        cores.into_iter().collect()
+        match step.core {
+            Some(core) if cores.is_empty() => vec![core],
+            _ => cores.into_iter().collect(),
+        }
     }
 
     /// `seen` together with what the log holds since the last look.
@@ -884,7 +892,9 @@ impl Executor {
     /// many times it was seen. The values are those read before the runs,
     /// which the check before each run confirmed: a daemon that cannot be
     /// asked now loses nothing, and no error is blamed on a value stepped back
-    /// for it. What no kept value can be blamed for ends the test.
+    /// for it. Where neither names a core, any of the kept values that were on
+    /// may have made the load fail, and each is owed a step. What no kept value
+    /// can be blamed for ends the test.
     async fn take_up_run_errors(
         &mut self,
         errors: &[KernelError],
@@ -905,13 +915,28 @@ impl Executor {
         if self.owed_step_backs() > owed_before {
             return Sweep::SteppedBack;
         }
-        let logged = errors.iter().map(|e| RetestTrouble::Logged {
-            kind: e.kind.clone(),
-            core: e
-                .cpu
-                .and_then(|cpu| self.cpus_to_cores(&[cpu]).first().copied()),
+        let logged = errors.iter().map(|e| {
+            let on = |cpu| self.cpus_to_cores(&[cpu]).first().copied();
+            (e.kind.clone(), e.cpu.and_then(on))
         });
-        Sweep::Unattributed(logged.collect())
+        let logged: Vec<_> = logged.collect();
+        if let Some((outcome, cores)) = wrong
+            && cores.is_empty()
+            && logged.iter().all(|(_, core)| core.is_none())
+        {
+            for kept in tuned_changes(before) {
+                self.owe_step_back(&kept.knob, kept.value, *outcome);
+            }
+            if self.owed_step_backs() > owed_before {
+                return Sweep::AllSteppedBack;
+            }
+        }
+        let logged = logged.into_iter();
+        Sweep::Unattributed(
+            logged
+                .map(|(kind, core)| RetestTrouble::Logged { kind, core })
+                .collect(),
+        )
     }
 
     /// Records the kept value of `core` as one that failed with `outcome` and

@@ -489,6 +489,8 @@ async fn a_crash_of_the_load_steps_back_the_core_it_was_on() {
         ],
         vec![clean(1), clean(3), Ok(crashed_on(Some(3), all.clone()))],
         vec![clean(1), Ok(crashed_on(Some(3), returned))],
+        // The load of core 1 was not there yet, and crashed on core 3.
+        vec![Ok(crashed_on(Some(3), seen(LIGHT, Some(1), Vec::new(), 0)))],
         // The log names a core where the crash does not.
         vec![
             clean(1),
@@ -515,22 +517,128 @@ async fn a_crash_of_the_load_steps_back_the_core_it_was_on() {
     }
 }
 
-/// As a wrong result of all cores that names no CPU.
-#[tokio::test]
-async fn a_crash_of_the_load_on_no_known_core_blames_none_and_is_told() {
-    let all = seen(HEAVY, None, Vec::new(), 0);
-    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
-    let mut h = k.spawn(ScriptedBench::new(vec![
+/// The runs of a re-test of cores 1 and 3 whose last one, of all cores, shows
+/// something.
+fn at_last(last: Observation) -> ScriptedBench {
+    ScriptedBench::new(vec![
         Ok(seen(LIGHT, Some(1), Vec::new(), 0)),
         Ok(seen(LIGHT, Some(3), Vec::new(), 0)),
-        Ok(crashed_on(None, all)),
-    ]));
+        Ok(last),
+    ])
+}
+
+/// Nothing but the kept values is on test, so each of them may be the cause:
+/// as after a crash of the computer in the re-test, all are stepped back once
+/// and it is not repeated.
+#[tokio::test]
+async fn an_error_of_the_load_on_no_known_core_steps_each_kept_one_back_and_is_told() {
+    let all = seen(HEAVY, None, Vec::new(), 0);
+    let wrong = |cpus: Vec<u32>| Observation {
+        mismatches: 2,
+        mismatch_cpus: cpus,
+        ..all.clone()
+    };
+    let returned = Observation {
+        interrupted: Some(Interrupt::UserReturned),
+        ..all.clone()
+    };
+    let nameless = KernelError {
+        cpu: None,
+        ..mce(1)
+    };
+    for (last, failed) in [
+        (crashed_on(None, all.clone()), TrialOutcome::LoadCrashed),
+        (crashed_on(None, returned), TrialOutcome::LoadCrashed),
+        (wrong(Vec::new()), TrialOutcome::ComputeMismatch),
+        // A CPU that belongs to no core.
+        (wrong(vec![4000]), TrialOutcome::ComputeMismatch),
+        // A log that names none either.
+        (
+            crashed_on(None, seen(HEAVY, None, vec![nameless], 0)),
+            TrialOutcome::LoadCrashed,
+        ),
+    ] {
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        let bench = at_last(last);
+        let runs = bench.runs();
+        let mut h = k.spawn(bench);
+        until(&mut h, |_| !k.rig.consults().is_empty()).await;
+        until(&mut h, |s| s.stage == Stage::Monitoring).await;
+
+        assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-4, -9));
+        assert_eq!(
+            trial_records(&k.rig),
+            [
+                (C1.into(), -5, failed),
+                (C3.into(), -10, failed),
+                (C1.into(), -4, TrialOutcome::SteppedBack),
+                (C3.into(), -9, TrialOutcome::SteppedBack),
+            ]
+        );
+        let told = &k.rig.consults()[0];
+        assert!(told.reasons.contains(&ConsultReason::ErrorEvent));
+        k.until_hours_passed(&mut h).await;
+        assert_eq!(runs.lock().unwrap().len(), 3);
+        assert!(!k.rig.session().co_recheck);
+    }
+}
+
+/// The log says where it was: a core whose value is not off factory. The
+/// others are not to blame.
+#[tokio::test]
+async fn a_crash_of_the_load_beside_a_logged_error_of_another_core_blames_none() {
+    let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+    let last = crashed_on(None, seen(HEAVY, None, vec![mce(5)], 0));
+    let mut h = k.spawn(at_last(last));
     until(&mut h, |_| !k.rig.consults().is_empty()).await;
 
     assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-5, -10));
     assert_eq!(outcomes(&k.rig), []);
-    let told = &k.rig.consults()[0];
-    assert!(told.reasons.contains(&ConsultReason::ErrorEvent));
+}
+
+/// Exactly once, wherever the brain ends: before a step was taken, or after
+/// the daemon took one that the brain did not hear of.
+#[tokio::test]
+async fn the_steps_back_of_every_core_survive_a_restart_of_the_brain() {
+    for one_taken in [false, true] {
+        let k = Kept::new(&[(C1, -5), (C3, -10)]).await;
+        k.calls.set_failing("reserve_candidate", true);
+        k.rig.store().save_session(&k.session).unwrap();
+        keep_saved_sessions(&k.rig);
+        let bench = at_last(crashed_on(None, seen(HEAVY, None, Vec::new(), 0)));
+        let mut h = k.rig.spawn(k.parts(bench));
+        until(&mut h, |_| {
+            k.rig.session().owed_step_backs.len() == 2 && !k.rig.session().co_recheck_running
+        })
+        .await;
+        h.close().await;
+        assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-5, -10));
+        // There is no moment at which only one half is stored.
+        for (saved, records) in saved_sessions(&k.rig) {
+            let owed = saved.owed_step_backs.len();
+            assert_eq!(saved.co_recheck, owed == 0, "{saved:?}");
+            assert_eq!(records, owed as i64);
+        }
+
+        if one_taken {
+            let mut core = k.hwd.hwd.lock().await;
+            let change = KnobChange {
+                knob: id(C3),
+                value: -9,
+            };
+            core.apply_candidate(&[change], Instant::now()).unwrap();
+            core.promote_candidate(Instant::now()).unwrap();
+        }
+        k.calls.set_failing("reserve_candidate", false);
+        let mut h = k.rig.spawn(k.parts(ScriptedBench::new(Vec::new())));
+        until(&mut h, |_| k.rig.session().owed_step_backs.is_empty()).await;
+        k.until_hours_passed(&mut h).await;
+
+        assert_eq!((lkg(&k.hwd, C1).await, lkg(&k.hwd, C3).await), (-4, -9));
+        let failed = trial_records(&k.rig);
+        let failed = failed.iter().filter(|r| r.2 == TrialOutcome::LoadCrashed);
+        assert_eq!(failed.count(), 2);
+    }
 }
 
 #[tokio::test]
@@ -1160,8 +1268,15 @@ async fn a_mismatch_in_the_all_core_run_clears_the_flag_with_an_error_event() {
     assert_eq!(runs.lock().unwrap().len(), 2);
     assert_eq!(k.rig.consults()[0].reasons, [ConsultReason::ErrorEvent]);
     assert!(!k.rig.session().co_recheck);
-    assert_eq!(lkg(&k.hwd, C1).await, -5);
-    assert!(outcomes(&k.rig).is_empty());
+    // Of no known core: what was kept takes a step back.
+    assert_eq!(lkg(&k.hwd, C1).await, -4);
+    assert_eq!(
+        outcomes(&k.rig),
+        [
+            (-5, TrialOutcome::ComputeMismatch),
+            (-4, TrialOutcome::SteppedBack)
+        ]
+    );
 }
 
 /// An error that no kept value can be blamed for ends the matter: repeating

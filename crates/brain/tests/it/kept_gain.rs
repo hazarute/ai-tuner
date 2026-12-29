@@ -664,6 +664,16 @@ async fn a_load_that_crashes_in_it_fails_a_try_or_steps_its_core_back() {
         outcomes.contains(&TrialOutcome::LoadCrashed),
         "{outcomes:?}"
     );
+
+    // Without a core: each of them, once.
+    let scene = done().await;
+    fault_at(&scene, -5, RunFault::LoadCrash(None, Vec::new()), 1);
+    let h = scene.spawn();
+    wait_for(|| co_on(&scene) == [-4, -4]).await;
+    pass_time(&h, DAY).await;
+    h.close().await;
+    assert_eq!(co_on(&scene), [-4, -4]);
+    assert!(scene.env.session().owed_step_backs.is_empty());
 }
 
 #[tokio::test]
