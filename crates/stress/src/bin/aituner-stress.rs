@@ -138,15 +138,17 @@ fn main() -> ExitCode {
 fn error_exit_code(error: &StressError) -> u8 {
     match error {
         StressError::InvalidCpu(_) | StressError::ZeroDuration | StressError::ZeroPeriod => 2,
-        StressError::Affinity { .. } => 1,
+        StressError::Affinity { .. } | StressError::Crashed { .. } | StressError::Child(_) => 1,
     }
 }
 
-/// The report found before a pinning failure, as one JSON line. Other
-/// errors carry none.
+/// The report found before a pinning failure or a crash, as one JSON line.
+/// Other errors carry none.
 fn partial_report_line(error: &StressError) -> Option<String> {
     match error {
-        StressError::Affinity { partial, .. } => serde_json::to_string(partial).ok(),
+        StressError::Affinity { partial, .. } | StressError::Crashed { partial, .. } => {
+            serde_json::to_string(partial).ok()
+        }
         _ => None,
     }
 }

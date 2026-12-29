@@ -3,10 +3,12 @@
 //! Every iteration's full result is compared against a reference computed
 //! once up front; a wrong result is recorded as a [`Mismatch`].
 
+mod child;
 mod kernels;
 mod patterns;
 pub mod workloads;
 
+pub use child::{ChildLoad, child_main};
 pub use kernels::Kernel;
 pub use patterns::{Mismatch, Pattern, StressError, StressReport};
 
@@ -39,19 +41,30 @@ enum Fault {
     At(u64),
     #[cfg(test)]
     Every,
+    /// The worker on this CPU panics, a moment after the others began to find
+    /// wrong results.
+    #[cfg(test)]
+    PanicOn(u32),
 }
 
 impl Fault {
-    fn corrupts(self, index: u64) -> bool {
+    fn corrupts(self, cpu: u32, index: u64) -> bool {
         match self {
             Fault::None => {
-                let _ = index;
+                let _ = (cpu, index);
                 false
             }
             #[cfg(test)]
             Fault::At(at) => at == index,
             #[cfg(test)]
             Fault::Every => true,
+            #[cfg(test)]
+            Fault::PanicOn(bad) if bad == cpu => {
+                std::thread::sleep(Duration::from_millis(50));
+                panic!("index out of bounds, as made up by the test");
+            }
+            #[cfg(test)]
+            Fault::PanicOn(_) => true,
         }
     }
 }
@@ -101,8 +114,8 @@ struct Ctx<'a> {
     /// Global iteration counter, shared by all workers.
     counter: &'a AtomicU64,
     fault: Fault,
-    /// Set by a worker that could not be pinned; the others stop between
-    /// iterations.
+    /// Set where a worker could not be pinned or panicked; the others stop
+    /// between iterations.
     halt: AtomicBool,
     /// Tests only: the worker (by position) whose pinning is made to fail.
     fail_pin_worker: Option<usize>,
@@ -119,7 +132,7 @@ impl Ctx<'_> {
     /// in: a new one each time would cost time that is not spent on the load.
     fn iterate(&self, cpu: u32, load: Load, buffer: &mut Matrix, out: &mut Findings) {
         let index = self.counter.fetch_add(1, Ordering::Relaxed);
-        let corrupt = self.fault.corrupts(index);
+        let corrupt = self.fault.corrupts(cpu, index);
         let bad = match load {
             Load::Light => self.workloads.light_iteration(corrupt),
             Load::Heavy(kernel) => {
@@ -204,6 +217,25 @@ fn pin(ctx: &Ctx<'_>, index: usize, core: core_affinity::CoreId) -> bool {
     core_affinity::set_for_current(core)
 }
 
+/// Stops the other workers if this one panics: their findings are to be told
+/// now, and not at the end of a run that has failed already.
+struct HaltOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a panic said.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
+}
+
 /// `Err` carries only the message of a pinning failure.
 fn worker(
     ctx: &Ctx<'_>,
@@ -212,6 +244,7 @@ fn worker(
     pattern: &Pattern,
     round: &[Load],
 ) -> Result<Findings, String> {
+    let _halt = HaltOnPanic(&ctx.halt);
     if !pin(ctx, index, core) {
         ctx.halt.store(true, Ordering::Relaxed);
         return Err(format!("could not pin thread to cpu {}", core.id));
@@ -291,34 +324,47 @@ fn run_inner(
     let mut mismatches = Vec::new();
     let mut mismatch_count = 0u64;
     let mut pin_failure: Option<String> = None;
+    let mut crash: Option<(u32, String)> = None;
     if matches!(pattern, Pattern::Idle) {
         ctx.sleep_until(ctx.deadline);
     } else {
-        let results: Vec<Result<Findings, String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = cores
+        std::thread::scope(|s| {
+            let started: Vec<_> = cores
                 .iter()
                 .enumerate()
                 .map(|(index, &core)| {
                     let (ctx, round) = (&ctx, &round);
-                    s.spawn(move || worker(ctx, index, core, pattern, round))
+                    let work = move || worker(ctx, index, core, pattern, round);
+                    let thread = std::thread::Builder::new().spawn_scoped(s, work);
+                    if thread.is_err() {
+                        ctx.halt.store(true, Ordering::Relaxed);
+                    }
+                    (core.id as u32, thread)
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("stress worker panicked"))
-                .collect()
-        });
-        for r in results {
-            match r {
-                Ok(found) => {
-                    mismatch_count += found.count;
-                    mismatches.extend(found.kept);
-                }
-                Err(message) => {
-                    pin_failure.get_or_insert(message);
+            for (cpu, thread) in started {
+                match thread.map(|thread| thread.join()) {
+                    Ok(Ok(Ok(found))) => {
+                        mismatch_count += found.count;
+                        mismatches.extend(found.kept);
+                    }
+                    Ok(Ok(Err(message))) => {
+                        pin_failure.get_or_insert(message);
+                    }
+                    Ok(Err(panic)) => {
+                        crash.get_or_insert_with(|| {
+                            let said = panic_text(panic.as_ref());
+                            (cpu, format!("the worker on cpu {cpu} panicked: {said}"))
+                        });
+                    }
+                    // The system is short of something: no fault of the CPU.
+                    Err(e) => {
+                        pin_failure
+                            .get_or_insert(format!("could not start a thread for cpu {cpu}: {e}"));
+                    }
                 }
             }
-        }
+        });
     }
 
     let report = StressReport {
@@ -328,12 +374,15 @@ fn run_inner(
         mismatch_count,
         mismatches,
     };
-    match pin_failure {
-        Some(message) => Err(StressError::Affinity {
-            message,
-            partial: Box::new(report),
+    let partial = Box::new(report);
+    match (crash, pin_failure) {
+        (Some((cpu, how)), _) => Err(StressError::Crashed {
+            cpu: Some(cpu),
+            how,
+            partial,
         }),
-        None => Ok(report),
+        (None, Some(message)) => Err(StressError::Affinity { message, partial }),
+        (None, None) => Ok(*partial),
     }
 }
 
@@ -599,6 +648,29 @@ mod tests {
         assert!(partial.mismatch_count > 0, "{partial:?}");
         assert!(!partial.mismatches.is_empty());
         assert!(partial.iterations > 0);
+        assert!(!cancel.load(Ordering::Relaxed), "caller's flag untouched");
+    }
+
+    #[test]
+    fn a_worker_that_panics_is_a_crash_on_its_cpu_and_the_others_findings_stay() {
+        if available_cpus().len() < 2 {
+            eprintln!("skipped: needs at least 2 cpus");
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let pattern = Pattern::AllCoreHeavy { cpus: vec![0, 1] };
+        let long = Duration::from_secs(10);
+        let kernels = Kernel::available();
+        let t = Instant::now();
+        let ended = run_inner(&pattern, long, &cancel, Fault::PanicOn(1), None, &kernels);
+        assert!(t.elapsed() < MS(1000), "took {:?}", t.elapsed());
+        let Err(StressError::Crashed { cpu, how, partial }) = ended else {
+            panic!("expected Crashed, got {ended:?}");
+        };
+        assert_eq!(cpu, Some(1));
+        assert!(how.contains("index out of bounds"), "{how}");
+        assert!(partial.mismatch_count > 0, "{partial:?}");
+        assert!(partial.mismatches.iter().all(|m| m.cpu == 0));
         assert!(!cancel.load(Ordering::Relaxed), "caller's flag untouched");
     }
 

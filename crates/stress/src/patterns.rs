@@ -22,6 +22,22 @@ pub enum Pattern {
     Idle,
 }
 
+impl Pattern {
+    /// The CPU of a pattern that loads just one.
+    pub(crate) fn single_cpu(&self) -> Option<u32> {
+        match self {
+            Pattern::SingleCoreLight { cpu }
+            | Pattern::SingleCoreHeavy { cpu }
+            | Pattern::Transitions { cpu, .. } => Some(*cpu),
+            Pattern::AllCoreHeavy { cpus } => match cpus[..] {
+                [cpu] => Some(cpu),
+                _ => None,
+            },
+            Pattern::Idle => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mismatch {
     pub cpu: u32,
@@ -39,7 +55,7 @@ pub struct StressReport {
     pub mismatches: Vec<Mismatch>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum StressError {
     #[error("invalid cpu: {0}")]
     InvalidCpu(u32),
@@ -47,11 +63,25 @@ pub enum StressError {
     ZeroDuration,
     #[error("transition period must not be zero")]
     ZeroPeriod,
-    /// A worker could not be pinned to its CPU. The other workers were
-    /// stopped; `partial` holds everything found up to that point.
+    /// A worker could not be started or pinned to its CPU. The other workers
+    /// were stopped; `partial` holds everything found up to that point.
     #[error("cpu affinity: {message}")]
     Affinity {
         message: String,
         partial: Box<StressReport>,
     },
+    /// The load crashed, which an unstable CPU makes it do: a worker panicked,
+    /// or its process died of a signal that a CPU raises. `cpu` is the logical
+    /// CPU it ran on, where one is known; `partial` holds everything found up
+    /// to that point.
+    #[error("the load crashed: {how}")]
+    Crashed {
+        cpu: Option<u32>,
+        how: String,
+        partial: Box<StressReport>,
+    },
+    /// The process of the load could not be run, was ended from outside or
+    /// told nothing. That says nothing about the CPU.
+    #[error("the process of the load: {0}")]
+    Child(String),
 }
