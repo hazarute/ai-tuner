@@ -964,6 +964,7 @@ impl Executor {
         } else {
             (Vec::new(), false)
         };
+        self.note_core_loads(&runs, &tested_changes);
         runs.extend(retest);
         let runs = trial.progress.done.left_of(runs, |run| run);
         let mut trial = PendingTrial {

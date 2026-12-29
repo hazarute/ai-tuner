@@ -185,6 +185,10 @@ pub struct BrainStatus {
     /// why limit trials are stopped instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_explain: Option<String>,
+    /// Which loads the kept curve-optimizer values passed, from the program's
+    /// own record and not from what the model says, in the user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_loads: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +273,7 @@ mod tests {
             stopped_crash: None,
             language: Default::default(),
             model_explain: None,
+            kept_loads: None,
         }
     }
 

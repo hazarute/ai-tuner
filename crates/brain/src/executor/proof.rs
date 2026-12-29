@@ -1,16 +1,21 @@
 //! What a curve-optimizer value has to pass on real hardware before it is
-//! kept, whatever loads the plan names ([`CO_CORE_LOADS`]).
+//! kept, whatever loads the plan names ([`CO_CORE_LOADS`]), and what is on
+//! record of the loads that a kept value passed.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use aituner_ai::{CO_ALL_CORE_MINUTES, CO_CORE_LOADS, CoreLoad};
+use aituner_ai::{
+    CO_ALL_CORE_MINUTES, CO_CORE_LOADS, CoreLoad, FinishedLoad, Lang, NotOnRecord, PassedLoads,
+    TrialOutcome, TrialRecord,
+};
 use aituner_platform::PhysicalCore;
-use aituner_schema::{KnobChange, PatternKind, Phase, TestMode};
+use aituner_schema::{KnobChange, KnobId, PatternKind, Phase, TestMode};
 
 use super::Executor;
 use super::trial::first_cpu;
 use crate::bench::BenchRun;
-use crate::store::co_cores_of;
+use crate::store::{co_core_of, co_cores_of};
 
 /// The floor for all cores, as a load like the others.
 const ALL_CORES: CoreLoad = CoreLoad {
@@ -77,7 +82,172 @@ fn completed(
     runs
 }
 
+/// The loads among `runs` that work on the core of `cpu`, those of a kind in
+/// one figure.
+fn loads_of(runs: &[BenchRun], cpu: u32) -> Vec<FinishedLoad> {
+    let kinds = [
+        PatternKind::CpuSingleCoreLight,
+        PatternKind::CpuSingleCoreHeavy,
+        PatternKind::CpuTransitions,
+        PatternKind::CpuAllCoreHeavy,
+    ];
+    let mut minutes: BTreeMap<(usize, Option<u64>), u64> = BTreeMap::new();
+    for run in runs.iter().filter(|run| run.load) {
+        let its = match run.kind {
+            PatternKind::CpuAllCoreHeavy => run.cpu.is_none(),
+            _ => run.cpu == Some(cpu),
+        };
+        if its && let Some(at) = kinds.iter().position(|kind| *kind == run.kind) {
+            *minutes.entry((at, run.period_ms)).or_default() += run.duration.as_secs() / 60;
+        }
+    }
+    let loads = minutes
+        .into_iter()
+        .map(|((at, period_ms), minutes)| FinishedLoad {
+            kind: kinds[at],
+            period_ms,
+            minutes: u32::try_from(minutes).unwrap_or(u32::MAX),
+        });
+    loads.collect()
+}
+
+/// Cores that keep the same value with the same loads on record.
+struct Alike<'a> {
+    value: i32,
+    loads: Option<&'a [FinishedLoad]>,
+    cores: Vec<u32>,
+}
+
+/// `load` in the words of the user.
+fn load_text(load: &FinishedLoad, lang: Lang) -> String {
+    let (name, unit) = match (lang, load.kind) {
+        (Lang::Tr, PatternKind::CpuSingleCoreLight) => ("hafif yük", "dk"),
+        (Lang::Tr, PatternKind::CpuSingleCoreHeavy) => ("ağır yük", "dk"),
+        (Lang::Tr, PatternKind::CpuTransitions) => ("dönüşümlü yük ve dinlenme", "dk"),
+        (Lang::Tr, PatternKind::CpuAllCoreHeavy) => ("bütün çekirdeklerde birlikte ağır yük", "dk"),
+        (Lang::Tr, PatternKind::Idle) => ("boşta", "dk"),
+        (Lang::En, PatternKind::CpuSingleCoreLight) => ("light load", "min"),
+        (Lang::En, PatternKind::CpuSingleCoreHeavy) => ("heavy load", "min"),
+        (Lang::En, PatternKind::CpuTransitions) => ("load and rest by turns", "min"),
+        (Lang::En, PatternKind::CpuAllCoreHeavy) => ("heavy load on all cores together", "min"),
+        (Lang::En, PatternKind::Idle) => ("idle", "min"),
+    };
+    format!("{name} {} {unit}", load.minutes)
+}
+
+/// What a kept value passed, in the words of the user.
+fn loads_text(loads: Option<&[FinishedLoad]>, lang: Lang) -> String {
+    match (loads, lang) {
+        (None, Lang::Tr) => "bu değerin hangi yükleri geçtiği kayıtlı değil".into(),
+        (None, Lang::En) => "it is not on record which loads this value passed".into(),
+        (Some([]), Lang::Tr) => {
+            "programın yüküyle sınanmadı; bilgisayar kullanılırken izlenerek geçti".into()
+        }
+        (Some([]), Lang::En) => {
+            "not tested with a load of the program; it passed while the computer was in use".into()
+        }
+        (Some(loads), lang) => {
+            let loads: Vec<String> = loads.iter().map(|load| load_text(load, lang)).collect();
+            loads.join(", ")
+        }
+    }
+}
+
 impl Executor {
+    /// Notes which loads the attempt under way puts the cores of `changes`
+    /// through: `runs` are all of its runs, those finished in earlier absences
+    /// among them.
+    pub(super) fn note_core_loads(&mut self, runs: &[BenchRun], changes: &[KnobChange]) {
+        let cores = co_cores_of(changes).into_iter();
+        let cores = cores.filter_map(|n| Some((n, first_cpu(&self.cores, n)?)));
+        self.core_loads = cores.map(|(n, cpu)| (n, loads_of(runs, cpu))).collect();
+    }
+
+    /// The loads that `change`, which has just passed, finished. `None` for
+    /// another knob, and for a core that an earlier attempt tested.
+    pub(super) fn loads_passed(&self, change: &KnobChange) -> Option<PassedLoads> {
+        let core = co_core_of(&change.knob).filter(|_| self.real_hardware)?;
+        let loads = self.core_loads.get(&core)?;
+        Some(PassedLoads::Finished(loads.clone()))
+    }
+
+    /// `history` for the model: that a value passed says nothing of its loads
+    /// where they are not on record, and that is said.
+    pub(super) fn name_unknown_loads(&self, mut history: Vec<TrialRecord>) -> Vec<TrialRecord> {
+        let passed = history
+            .iter_mut()
+            .filter(|t| t.outcome == TrialOutcome::Passed && co_core_of(&t.knob).is_some());
+        for row in passed.filter(|_| self.real_hardware) {
+            row.loads
+                .get_or_insert(PassedLoads::NotOnRecord(NotOnRecord::Unknown));
+        }
+        history
+    }
+
+    /// Which loads the kept curve-optimizer values passed, for the status:
+    /// from the record of the very value that is kept, whatever the model says
+    /// of it.
+    pub(super) fn kept_loads_note(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        if session.co_seen.is_empty() {
+            return None;
+        }
+        let trials = self.store.trials().unwrap_or_else(|e| {
+            eprintln!("brain: {e}");
+            Vec::new()
+        });
+        let of = |knob: &KnobId, value: i32| {
+            let same = |t: &&TrialRecord| t.knob == *knob && t.value == value;
+            let mut rows = trials.iter().rev().filter(same);
+            rows.find_map(|t| match &t.loads {
+                Some(PassedLoads::Finished(loads)) => Some(loads.as_slice()),
+                _ => None,
+            })
+        };
+        // Cores with the same value and the same record are named together.
+        let mut groups: Vec<Alike> = Vec::new();
+        let mut seen: Vec<_> = session
+            .co_seen
+            .iter()
+            .filter_map(|s| Some((co_core_of(&s.knob)?, s)))
+            .collect();
+        seen.sort_by_key(|(core, _)| *core);
+        for (core, seen) in seen {
+            let loads = of(&seen.knob, seen.value);
+            match groups
+                .iter_mut()
+                .find(|g| g.value == seen.value && g.loads == loads)
+            {
+                Some(group) => group.cores.push(core),
+                None => groups.push(Alike {
+                    value: seen.value,
+                    loads,
+                    cores: vec![core],
+                }),
+            }
+        }
+        let lang = self.cfg.lang;
+        let mut text = match lang {
+            Lang::Tr => "Korunan Curve Optimizer değerleri ve geçtikleri yükler, programın kendi kaydından.",
+            Lang::En => "Kept Curve Optimizer values and the loads they passed, from the program's own record.",
+        }
+        .to_owned();
+        for Alike {
+            value,
+            loads,
+            cores,
+        } in groups
+        {
+            let cores: Vec<String> = cores.iter().map(u32::to_string).collect();
+            let (cores, loads) = (cores.join(", "), loads_text(loads, lang));
+            text += &match lang {
+                Lang::Tr => format!(" Çekirdek {cores} için {value}: {loads}."),
+                Lang::En => format!(" Core {cores} at {value}: {loads}."),
+            };
+        }
+        Some(text)
+    }
+
     /// The cores of `changes` whose value the program itself sees tested. In
     /// normal use a value may only move toward factory on real hardware, and
     /// is judged by the use of the computer.

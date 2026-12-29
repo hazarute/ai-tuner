@@ -55,6 +55,7 @@ fn empty_status() -> BrainStatus {
         stopped_crash: None,
         language: Default::default(),
         model_explain: None,
+        kept_loads: None,
     }
 }
 

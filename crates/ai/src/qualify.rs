@@ -606,6 +606,7 @@ fn trial(goal: Goal, knob: &KnobId, value: i32, outcome: TrialOutcome) -> TrialR
         outcome,
         at_unix_ms: 0,
         measured: None,
+        loads: None,
     }
 }
 

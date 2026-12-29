@@ -1431,6 +1431,7 @@ async fn a_fan_value_that_failed_near_factory_does_not_keep_a_slow_fan_from_it()
         outcome: TrialOutcome::Overheated,
         at_unix_ms: START_MS,
         measured: None,
+        loads: None,
     };
     scene.env.store().record_trial(&failed).unwrap();
     let seen = note_fan(&scene, false);
@@ -2098,6 +2099,7 @@ async fn the_model_is_told_what_a_limit_cost_only_under_the_present_factory_valu
             package_w: None,
             max_temp_c: None,
         }),
+        loads: None,
     };
     scene.env.store().record_trial(&old).unwrap();
     let h = scene.spawn();

@@ -147,6 +147,38 @@ pub struct TrialRecord {
     /// What the value cost, where that was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured: Option<Measured>,
+    /// The loads that a curve optimizer value finished before it passed. A row
+    /// of an earlier version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<PassedLoads>,
+}
+
+/// What is on record of the loads that a passed value finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PassedLoads {
+    /// Every load the program ran on that core; none where the value was only
+    /// watched while the computer was used.
+    Finished(Vec<FinishedLoad>),
+    /// The value passed, and which loads it finished is not on record. This is
+    /// said to the model; the history has nothing for it.
+    NotOnRecord(NotOnRecord),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotOnRecord {
+    Unknown,
+}
+
+/// A load that ran to its end without an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedLoad {
+    pub kind: PatternKind,
+    /// Of load and rest by turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_ms: Option<u64>,
+    pub minutes: u32,
 }
 
 /// The performance measured for a trial, and what it was measured under.

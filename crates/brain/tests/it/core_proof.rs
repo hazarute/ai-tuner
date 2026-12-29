@@ -3,15 +3,19 @@
 
 use std::collections::BTreeMap;
 
-use aituner_ai::{ConsultReason, RejectReason, TrialOutcome};
+use aituner_ai::{
+    ConsultReason, FinishedLoad, Lang, NotOnRecord, PassedLoads, RejectReason, TrialOutcome,
+    TrialRecord,
+};
 use aituner_brain::{BenchRun, Interrupt, PendingTrial};
-use aituner_schema::{PatternKind, TestMode};
+use aituner_schema::{Goal, PatternKind, TestMode};
 
+use crate::executor::START_MS;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::monitor::mce_at;
 use crate::pauses::Waited;
-use crate::support::{REAL_BOOST, REAL_CO_CORES, RunFault};
+use crate::support::{REAL_BOOST, REAL_CO_CORES, REAL_PPT, RunFault};
 
 const LIGHT: PatternKind = PatternKind::CpuSingleCoreLight;
 const HEAVY: PatternKind = PatternKind::CpuSingleCoreHeavy;
@@ -329,4 +333,184 @@ async fn the_added_runs_are_kept_over_a_restart_of_the_program() {
     // The one that was cut.
     expected.push((CHANGES, Some(1), Some(2000), 2));
     assert_eq!(sorted(loads(&scene)), sorted(expected));
+}
+
+// What is on record of the loads.
+
+fn finished(loads: &[(PatternKind, Option<u64>, u32)]) -> Option<PassedLoads> {
+    let loads = loads
+        .iter()
+        .map(|&(kind, period_ms, minutes)| FinishedLoad {
+            kind,
+            period_ms,
+            minutes,
+        });
+    Some(PassedLoads::Finished(loads.collect()))
+}
+
+/// The loads on record for the pass of `value` on core `n`.
+fn on_record(scene: &Scene, n: u8, value: i32) -> Option<PassedLoads> {
+    let trials = scene.env.trials();
+    let mut passed = trials
+        .iter()
+        .filter(|t| t.knob == id(&co(n)) && t.value == value && t.outcome == TrialOutcome::Passed);
+    let row = passed.next().expect("it passed");
+    assert!(passed.next().is_none(), "{trials:?}");
+    row.loads.clone()
+}
+
+/// Several patterns of a kind add up, those of another core do not count, and
+/// neither does a run that the user cut.
+#[tokio::test]
+async fn a_passed_core_value_keeps_the_loads_it_finished() {
+    let patterns = r#"{"kind":"cpu_single_core_heavy","core":1,"minutes":2},
+        {"kind":"cpu_single_core_heavy","core":1,"minutes":2},
+        {"kind":"cpu_transitions","core":2,"period_ms":500,"minutes":4},
+        {"kind":"cpu_single_core_light","core":6,"minutes":9},
+        {"kind":"idle","minutes":3}"#;
+    let mut scene = trial_of(&[1, 2], patterns).await;
+    let waited = Waited::new(&mut scene, (20, 30));
+    let passed = || scene.passed(&co(2), -5);
+    waited.hours_until(&scene, 12, passed).await;
+    assert!(passed(), "{:?}", scene.env.trials());
+    assert!(!scene.outcomes(&co(1), -5).is_empty());
+    let cut = scene.outcomes(&co(1), -5);
+    assert!(cut.contains(&TrialOutcome::Interrupted), "{cut:?}");
+    let expected = [
+        finished(&[
+            (LIGHT, None, 3),
+            (HEAVY, None, 4),
+            (CHANGES, Some(2000), 2),
+            (ALL, None, 5),
+        ]),
+        finished(&[
+            (LIGHT, None, 3),
+            (HEAVY, None, 3),
+            (CHANGES, Some(500), 4),
+            (CHANGES, Some(2000), 2),
+            (ALL, None, 5),
+        ]),
+    ];
+    assert_eq!(on_record(&scene, 1, -5), expected[0]);
+    assert_eq!(on_record(&scene, 2, -5), expected[1]);
+    // Only a pass says so.
+    let trials = scene.env.trials();
+    let others = trials.iter().filter(|t| t.outcome != TrialOutcome::Passed);
+    assert!(others.map(|t| &t.loads).all(Option::is_none), "{trials:?}");
+}
+
+fn passed_row(knob: &str, value: i32, loads: Option<PassedLoads>) -> TrialRecord {
+    TrialRecord {
+        goal: Goal::HighestPerformance,
+        knob: id(knob),
+        value,
+        outcome: TrialOutcome::Passed,
+        at_unix_ms: START_MS - 10,
+        measured: None,
+        loads,
+    }
+}
+
+/// Values of -5 on cores 1 and 2 with their loads, of -5 on core 3 that
+/// passed before loads were kept, and of -4 on core 4, where only another
+/// value has a record.
+async fn four_kept(lang: Lang) -> Scene {
+    let env = RealEnv::new(lang, scripted(Vec::new()));
+    let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
+    let cores = [co(1), co(2), co(3), co(4)];
+    let knobs: Vec<&str> = cores.iter().map(String::as_str).collect();
+    let kept = [
+        (knobs[0], -5),
+        (knobs[1], -5),
+        (knobs[2], -5),
+        (knobs[3], -4),
+    ];
+    keep_real_step(&hwd, &kept).await;
+    let loads = finished(&[(LIGHT, None, 3), (CHANGES, Some(2000), 2), (ALL, None, 5)]);
+    for (knob, value, loads) in [
+        (knobs[0], -5, loads.clone()),
+        (knobs[1], -5, loads.clone()),
+        (knobs[2], -5, None),
+        (knobs[3], -5, loads),
+    ] {
+        let row = passed_row(knob, value, loads);
+        env.store().record_trial(&row).unwrap();
+    }
+    Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await
+}
+
+/// The status and the first question of a brain that starts on `scene`.
+async fn told(scene: &Scene) -> (Option<String>, aituner_ai::ConsultContext) {
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    let status = h.status.borrow().kept_loads.clone();
+    h.close().await;
+    (status, scene.env.consults()[0].clone())
+}
+
+#[tokio::test]
+async fn the_status_says_which_loads_the_kept_values_passed() {
+    let expected = [
+        (
+            Lang::En,
+            "Kept Curve Optimizer values and the loads they passed, from the program's own record. \
+             Core 1, 2 at -5: light load 3 min, load and rest by turns 2 min, \
+             heavy load on all cores together 5 min. \
+             Core 3 at -5: it is not on record which loads this value passed. \
+             Core 4 at -4: it is not on record which loads this value passed.",
+        ),
+        (
+            Lang::Tr,
+            "Korunan Curve Optimizer değerleri ve geçtikleri yükler, programın kendi kaydından. \
+             Çekirdek 1, 2 için -5: hafif yük 3 dk, dönüşümlü yük ve dinlenme 2 dk, \
+             bütün çekirdeklerde birlikte ağır yük 5 dk. \
+             Çekirdek 3 için -5: bu değerin hangi yükleri geçtiği kayıtlı değil. \
+             Çekirdek 4 için -4: bu değerin hangi yükleri geçtiği kayıtlı değil.",
+        ),
+    ];
+    for (lang, text) in expected {
+        let scene = four_kept(lang).await;
+        let (status, _) = told(&scene).await;
+        assert_eq!(status.as_deref(), Some(text));
+        // Also where the brain starts with tuning stopped.
+        let mut session = scene.env.session();
+        session.user_stopped = true;
+        scene.save(&session);
+        let h = scene.spawn();
+        let status = h.status.borrow().kept_loads.clone();
+        h.close().await;
+        assert_eq!(status.as_deref(), Some(text));
+    }
+    // At factory there is nothing to say.
+    let scene = Scene::new(TestMode::IdleOnly, &[&co(1)], Vec::new()).await;
+    assert_eq!(told(&scene).await.0, None);
+}
+
+#[tokio::test]
+async fn the_model_is_told_which_loads_a_value_passed_and_where_that_is_unknown() {
+    let scene = four_kept(EN).await;
+    let limit = passed_row(REAL_PPT, 900, None);
+    scene.env.store().record_trial(&limit).unwrap();
+    let mut failed = passed_row(&co(5), -10, None);
+    failed.outcome = TrialOutcome::Mce;
+    scene.env.store().record_trial(&failed).unwrap();
+    let (_, context) = told(&scene).await;
+    let loads_of = |knob: &str| {
+        let mut rows = context.history.iter();
+        let row = rows
+            .find(|t| t.knob == id(knob))
+            .expect("it is in the history");
+        row.loads.clone()
+    };
+    let known = finished(&[(LIGHT, None, 3), (CHANGES, Some(2000), 2), (ALL, None, 5)]);
+    assert_eq!(loads_of(&co(1)), known);
+    let unknown = Some(PassedLoads::NotOnRecord(NotOnRecord::Unknown));
+    assert_eq!(loads_of(&co(3)), unknown);
+    // A limit is told by what it cost, and a failure by its outcome.
+    assert_eq!(loads_of(REAL_PPT), None);
+    assert_eq!(loads_of(&co(5)), None);
+    let sent = serde_json::to_value(&context.history).unwrap().to_string();
+    assert!(sent.contains(r#""loads":"unknown""#), "{sent}");
+    let light = r#"{"kind":"cpu_single_core_light","minutes":3}"#;
+    assert!(sent.contains(light), "{sent}");
 }

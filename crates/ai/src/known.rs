@@ -432,6 +432,7 @@ mod tests {
                 package_w: None,
                 max_temp_c: None,
             }),
+            loads: None,
         }
     }
 
@@ -638,6 +639,7 @@ mod tests {
                     outcome,
                     at_unix_ms: 1,
                     measured: None,
+                    loads: None,
                 }];
                 let case = format!("{outcome:?} of {of} under {goal:?}");
                 let expected = if learnt && goal == Performance && of == PPT {

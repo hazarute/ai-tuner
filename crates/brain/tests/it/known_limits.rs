@@ -455,6 +455,7 @@ async fn a_limit_at_factory_is_finished_while_another_costs_the_speed() {
             outcome: TrialOutcome::Crashed,
             at_unix_ms: crate::executor::START_MS,
             measured: None,
+            loads: None,
         })
         .unwrap();
     let h = scene.spawn();
@@ -1285,6 +1286,7 @@ async fn a_revision_leaves_out_a_limit_that_may_be_finished_or_cannot_be_tried()
                         outcome: TrialOutcome::Rejected,
                         at_unix_ms: crate::executor::START_MS + n as u64,
                         measured: None,
+                        loads: None,
                     };
                     scene.env.store().record_trial(&trial).unwrap();
                 }

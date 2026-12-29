@@ -388,12 +388,20 @@ fn render_status(status: &BrainStatus) -> String {
     if let Some(phase) = &status.phase_id {
         lines.push(format!("phase: {}", printable(phase)));
     }
-    if let Some(explain) = &status.last_explain {
-        lines.push(format!("last explanation: {}", printable(explain)));
-    }
-    if let Some(explain) = &status.model_explain {
-        lines.push(format!("the model said: {}", printable(explain)));
-    }
+    lines.extend(status.kept_loads.as_deref().map(printable));
+    let model_said = |explain: &String| {
+        let explain = printable(explain);
+        format!("the model said (its own words): {explain}")
+    };
+    // While limit trials are stopped it is the program that says why.
+    lines.extend(status.last_explain.as_ref().map(|explain| {
+        if status.limit_trials_stopped {
+            format!("last explanation: {}", printable(explain))
+        } else {
+            model_said(explain)
+        }
+    }));
+    lines.extend(status.model_explain.as_ref().map(model_said));
     lines.push(format!(
         "cost this month: ${:.4} ({} calls of unknown price)",
         status.month_cost_usd, status.cost_unknown_calls
@@ -779,6 +787,7 @@ mod tests {
             stopped_crash: None,
             language: Default::default(),
             model_explain: None,
+            kept_loads: None,
         }
     }
 
@@ -829,6 +838,7 @@ mod tests {
             stopped_crash: None,
             language: Default::default(),
             model_explain: None,
+            kept_loads: None,
         });
         for line in [
             "stage: waiting",
@@ -836,13 +846,33 @@ mod tests {
             "goal: cool-quiet",
             "mode: idle-only",
             "phase: p1",
-            "last explanation: lower [2J core",
+            "the model said (its own words): lower [2J core",
             "cost this month: $1.5000 (2 calls of unknown price)",
             "calls today: 3",
             "consult pace: rare",
         ] {
             assert!(full.lines().any(|l| l == line), "{line}: {full}");
         }
+    }
+
+    /// What the program has on record stands apart from what the model says.
+    #[test]
+    fn the_record_of_the_program_and_the_words_of_the_model_are_told_apart() {
+        let of = |limit_trials_stopped| {
+            render_status(&BrainStatus {
+                kept_loads: Some("Kept values: core 1 at -5.".into()),
+                last_explain: Some("all is tested".into()),
+                limit_trials_stopped,
+                ..status()
+            })
+        };
+        let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+        let text = of(false);
+        assert!(has(&text, "Kept values: core 1 at -5."), "{text}");
+        assert!(has(&text, "the model said (its own words): all is tested"));
+        // Then it is the program that says why.
+        let text = of(true);
+        assert!(has(&text, "last explanation: all is tested"), "{text}");
     }
 
     /// Every sentence that the program itself says follows the language of the

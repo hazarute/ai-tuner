@@ -187,7 +187,7 @@ fn proof_rule() -> String {
     let period_ms = period_ms.unwrap_or_default();
     let eight_cores = 8 * (light + heavy + turns) + CO_ALL_CORE_MINUTES;
     format!(
-        "\n- In `idle_only` mode the program itself completes the tests of each trial that changes a `cpu.co.coreN` knob, whatever the plan asks for: for each changed core at least {light} minutes of `cpu_single_core_light`, {heavy} minutes of `cpu_single_core_heavy` and {turns} minutes of `cpu_transitions` with `period_ms` {period_ms}, and after them once at least {CO_ALL_CORE_MINUTES} minutes of `cpu_all_core_heavy`. With 8 changed cores that is {eight_cores} minutes. A pattern of the phase that is shorter is made that long, a longer one stays, and what the phase does not have is added, so you need not ask for them. No plan makes these runs shorter, and what is added does not count toward the test time of the phase. The phase must still put a load of its own on each core it tunes."
+        "\n- In `idle_only` mode the program itself completes the tests of each trial that changes a `cpu.co.coreN` knob, whatever the plan asks for: for each changed core at least {light} minutes of `cpu_single_core_light`, {heavy} minutes of `cpu_single_core_heavy` and {turns} minutes of `cpu_transitions` with `period_ms` {period_ms}, and after them once at least {CO_ALL_CORE_MINUTES} minutes of `cpu_all_core_heavy`. With 8 changed cores that is {eight_cores} minutes. A pattern of the phase that is shorter is made that long, a longer one stays, and what the phase does not have is added, so you need not ask for them. No plan makes these runs shorter, and what is added does not count toward the test time of the phase. The phase must still put a load of its own on each core it tunes.\n- In `history`, `loads` lists what a `passed` curve optimizer value finished on its core before it was kept: each `kind` with its `minutes`, and for `cpu_transitions` its `period_ms`. An empty list means that no load of the program ran and the value was watched while the computer was used. Where it is `unknown`: it passed, and the program has no record of which loads it was tested with. That is no full proof; do not call it tested with all loads. The user reads the same record from the program. Do not write in `explain` that a value was tested with a load that is not listed there."
     )
 }
 
@@ -244,8 +244,8 @@ mod tests {
     use super::*;
     use crate::check::{RejectReason, Rejected};
     use crate::context::{
-        ConsultReason, EventBrief, IdleTrialReturns, NotRunReason, TrialOutcome, TrialRecord,
-        WaitingTrialReturns,
+        ConsultReason, EventBrief, FinishedLoad, IdleTrialReturns, NotOnRecord, NotRunReason,
+        PassedLoads, TrialOutcome, TrialRecord, WaitingTrialReturns,
     };
     use crate::extract::extract_json_object;
     use crate::provider::Role;
@@ -602,6 +602,7 @@ mod tests {
             outcome: TrialOutcome::Untested,
             at_unix_ms: 1,
             measured: None,
+            loads: None,
         }];
         let value = serde_json::to_value(&context).unwrap();
         assert_eq!(value["deferred_trial"][0]["value"], -5);
@@ -635,6 +636,7 @@ mod tests {
             outcome: TrialOutcome::TooSlow,
             at_unix_ms: 1,
             measured: Some(measurement()),
+            loads: None,
         }];
         let value = embedded(&consult_messages(Lang::En, &context));
         assert_eq!(value["reasons"][0], "trial_too_slow");
@@ -703,6 +705,22 @@ mod tests {
             "With 8 changed cores that is 69 minutes.",
             "you need not ask for them",
             "The phase must still put a load of its own on each core it tunes.",
+        ];
+        for lang in [Lang::En, Lang::Tr] {
+            let real = instructions(lang, true, None);
+            for sentence in sentences {
+                assert!(real.contains(sentence), "missing: {sentence}");
+                assert!(!system_prompt(lang).contains(sentence));
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_says_what_the_loads_of_a_passed_value_mean() {
+        let sentences = [
+            "`loads` lists what a `passed` curve optimizer value finished on its core before it was kept",
+            "`unknown`: it passed, and the program has no record of which loads it was tested with. That is no full proof",
+            "Do not write in `explain` that a value was tested with a load that is not listed there.",
         ];
         for lang in [Lang::En, Lang::Tr] {
             let real = instructions(lang, true, None);
@@ -1240,6 +1258,7 @@ mod tests {
         keys(&serde_json::to_value(&consult_context).unwrap(), &mut known);
         keys(&serde_json::to_value(full_decision()).unwrap(), &mut known);
         known.extend(enum_names());
+        known.extend(wire(&[NotOnRecord::Unknown]));
         known.extend(wire(&outcomes()));
         known.extend(wire(&not_run_reasons()));
         known.extend(wire(&[ConsultReason::TrialTooSlow]));
@@ -1250,6 +1269,11 @@ mod tests {
             outcome: TrialOutcome::TooSlow,
             at_unix_ms: 1,
             measured: Some(measurement()),
+            loads: Some(PassedLoads::Finished(vec![FinishedLoad {
+                kind: PatternKind::CpuTransitions,
+                period_ms: Some(2000),
+                minutes: 2,
+            }])),
         };
         keys(&serde_json::to_value(row).unwrap(), &mut known);
         // The reasons a value is rejected for, as they are told.

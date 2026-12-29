@@ -160,6 +160,7 @@ fn record(
             package_w: Some(package_w),
             max_temp_c: Some(max_temp_c),
         }),
+        loads: None,
     }
 }
 

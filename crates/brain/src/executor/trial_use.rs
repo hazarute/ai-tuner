@@ -291,6 +291,7 @@ impl Executor {
             self.leave_untried();
             return Ok(false);
         }
+        self.note_core_loads(&loads, &on.trial.changes);
         for run in &loads {
             if self.inbox.is_pending() {
                 self.give_way(on).await;

@@ -282,6 +282,7 @@ impl Rig {
             stopped_crash: None,
             language: Default::default(),
             model_explain: None,
+            kept_loads: None,
         });
         // Kept in the directory of the rig: the next executor finds it.
         let pace = Arc::new(PaceSetting::open(self.dir.path()));

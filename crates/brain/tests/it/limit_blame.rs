@@ -112,6 +112,7 @@ pub(crate) fn empty_status() -> BrainStatus {
         stopped_crash: None,
         language: Default::default(),
         model_explain: None,
+        kept_loads: None,
     }
 }
 
@@ -193,6 +194,7 @@ pub(crate) async fn known_fast(env: &RealEnv, hwd: &RealHwd, watts: &[i32]) {
                         package_w: None,
                         max_temp_c: None,
                     }),
+                    loads: None,
                 })
                 .unwrap();
         }
@@ -1154,6 +1156,7 @@ async fn to_factory_respects_barred_factory_and_keeps_safer_co() {
             outcome: TrialOutcome::Mce,
             at_unix_ms: START_MS,
             measured: None,
+            loads: None,
         })
         .unwrap();
     let seq = hwd.hwd.lock().await.status().last_event_seq;

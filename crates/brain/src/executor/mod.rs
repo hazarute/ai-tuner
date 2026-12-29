@@ -26,12 +26,13 @@ mod untried;
 mod usage;
 mod verdict;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aituner_ai::{
-    BoxFuture, ConsultReason, Lang, Measured, Provider, RejectReason, TrialOutcome, TrialRecord,
-    WindowSummary, is_boost_knob, raises_boost,
+    BoxFuture, ConsultReason, FinishedLoad, Lang, Measured, Provider, RejectReason, TrialOutcome,
+    TrialRecord, WindowSummary, is_boost_knob, raises_boost,
 };
 use aituner_platform::{CpuUsage, KernelError, PhysicalCore};
 use aituner_schema::limits::moved_away;
@@ -219,6 +220,9 @@ pub struct Executor {
     /// Curve Optimizer cores whose idle-test loads all finished without error
     /// in the current attempt.
     idle_proven: Vec<u32>,
+    /// The loads that the attempt under way puts each tuned core through, by
+    /// the number of the core. All of them are finished once it is kept.
+    core_loads: BTreeMap<u32, Vec<FinishedLoad>>,
     /// The user asked to test the trial that waits for use now: its loads
     /// run, whatever the use of the computer. Held while that trial is not
     /// over.
@@ -346,6 +350,7 @@ impl Executor {
             extending: false,
             idle_rearm: false,
             idle_proven: Vec::new(),
+            core_loads: BTreeMap::new(),
             test_now: false,
             lock_given_up: false,
             cut_sweeps: 0,
@@ -840,6 +845,7 @@ impl Executor {
             stopped_crash: self.stopped_crash_note(),
             language: self.cfg.language(),
             model_explain: self.model_explain.clone(),
+            kept_loads: self.kept_loads_note(),
         };
         self.status.send_if_modified(|current| {
             let changed = *current != status;
@@ -912,6 +918,10 @@ impl Executor {
                 outcome,
                 at_unix_ms,
                 measured: measured.filter(|_| is_ceiling(&change.knob)).cloned(),
+                loads: match outcome {
+                    TrialOutcome::Passed => self.loads_passed(change),
+                    _ => None,
+                },
             });
         }
     }

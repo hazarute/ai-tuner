@@ -26,9 +26,11 @@ use serde::{Deserialize, Serialize};
 use crate::bench::BenchRun;
 use crate::executor::is_ceiling;
 
-/// Version 3 keeps what a trial measured. Version 2 added the verdicts of the
-/// model exam to version 1.
-const SCHEMA_VERSION: i64 = 3;
+/// Version 4 keeps which loads a value passed, and version 3 what a trial
+/// measured. Version 2 added the verdicts of the model exam to version 1.
+const SCHEMA_VERSION: i64 = 4;
+/// The last version without the loads.
+const LOADLESS_VERSION: i64 = 3;
 /// The last version without measurements.
 const UNMEASURED_VERSION: i64 = 2;
 /// The oldest version that is carried over to the current one.
@@ -74,7 +76,8 @@ CREATE TABLE trials (
     knob TEXT NOT NULL,
     value INTEGER NOT NULL,
     outcome TEXT NOT NULL,
-    measured TEXT
+    measured TEXT,
+    loads TEXT
 );
 CREATE TABLE windows (
     id INTEGER PRIMARY KEY,
@@ -1684,10 +1687,16 @@ impl HistoryStore {
             FIRST_VERSION => {
                 carry_over_from_first(&tx)?;
                 add_measurements(&tx)?;
+                add_loads(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             UNMEASURED_VERSION => {
                 add_measurements(&tx)?;
+                add_loads(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            LOADLESS_VERSION => {
+                add_loads(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -1911,8 +1920,8 @@ impl HistoryStore {
 
     pub fn record_trial(&self, trial: &TrialRecord) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured, loads)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 db_ms(trial.at_unix_ms),
                 wire_name(&trial.goal)?,
@@ -1924,6 +1933,11 @@ impl HistoryStore {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
+                trial
+                    .loads
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         Ok(())
@@ -1932,7 +1946,7 @@ impl HistoryStore {
     /// All trials, oldest first.
     pub fn trials(&self) -> Result<Vec<TrialRecord>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT at_ms, goal, knob, value, outcome, measured FROM trials
+            "SELECT at_ms, goal, knob, value, outcome, measured, loads FROM trials
              ORDER BY at_ms, id",
         )?;
         let mut rows = statement.query([])?;
@@ -1947,6 +1961,10 @@ impl HistoryStore {
                 measured: row
                     .get::<_, Option<String>>(5)?
                     .map(|json| serde_json::from_str::<Measured>(&json))
+                    .transpose()?,
+                loads: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|json| serde_json::from_str(&json))
                     .transpose()?,
             };
             // An earlier version did not round the loss up.
@@ -2250,6 +2268,12 @@ fn add_measurements(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// What version 4 added to the tables of version 3.
+fn add_loads(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("ALTER TABLE trials ADD COLUMN loads TEXT")?;
+    Ok(())
+}
+
 /// Exam verdicts were kept before the exam showed the rules of real hardware.
 fn note_exam_rules(conn: &Connection) -> Result<(), StoreError> {
     let missing: bool = conn.query_row(
@@ -2289,7 +2313,7 @@ fn from_wire_name<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
 #[cfg(test)]
 mod tests {
     use aituner_ai::check::RejectReason;
-    use aituner_ai::{ChatMessage, Purpose, Role, Usage};
+    use aituner_ai::{ChatMessage, FinishedLoad, PassedLoads, Purpose, Role, Usage};
     use aituner_schema::{DECISION_SCHEMA, MarkDone};
 
     use super::*;
@@ -2336,6 +2360,7 @@ mod tests {
             outcome,
             at_unix_ms: at,
             measured: None,
+            loads: None,
         }
     }
 
@@ -2914,6 +2939,7 @@ mod tests {
                     outcome,
                     at_unix_ms: at as u64,
                     measured: Some(measured),
+                    loads: None,
                 })
                 .unwrap();
         }
@@ -3411,8 +3437,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_3() {
-        assert_eq!(version(&store().conn), 3);
+    fn schema_version_is_4() {
+        assert_eq!(version(&store().conn), 4);
     }
 
     fn version(conn: &Connection) -> i64 {
@@ -3426,13 +3452,13 @@ mod tests {
         let path = dir.path().join("history.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 4")
+            .execute_batch("PRAGMA user_version = 5")
             .unwrap();
         assert!(matches!(
             HistoryStore::open(&path),
-            Err(StoreError::Version(4))
+            Err(StoreError::Version(5))
         ));
-        assert_eq!(version(&Connection::open(&path).unwrap()), 4);
+        assert_eq!(version(&Connection::open(&path).unwrap()), 5);
     }
 
     /// The tables of a database made before the exam verdicts were kept and
@@ -3487,7 +3513,7 @@ mod tests {
 
         let store = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&store.conn), 3);
+        assert_eq!(version(&store.conn), 4);
         // What was there is still there.
         assert_eq!(store.trials().unwrap().len(), 1);
         assert_eq!(store.trials().unwrap()[0].measured, None);
@@ -3529,7 +3555,7 @@ mod tests {
 
         // Opened again, it is a current database and is left as it is.
         let again = HistoryStore::open(&path).unwrap();
-        assert_eq!(version(&again.conn), 3);
+        assert_eq!(version(&again.conn), 4);
         assert!(again.is_qualified("openrouter", "m").unwrap());
         assert_eq!(again.trials().unwrap().len(), 2);
     }
@@ -3547,7 +3573,7 @@ mod tests {
 
         let store = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&store.conn), 3);
+        assert_eq!(version(&store.conn), 4);
         store
             .record_call("openrouter", &failed_call(CallFailure::Timeout), NOW)
             .unwrap();
@@ -3577,7 +3603,7 @@ mod tests {
                     let both = [threads.spawn(open), threads.spawn(open)];
                     for opened in both {
                         let opened = opened.join().unwrap();
-                        assert_eq!(opened.expect("opens"), 3, "round {round}");
+                        assert_eq!(opened.expect("opens"), 4, "round {round}");
                     }
                 });
             }
@@ -3611,7 +3637,7 @@ mod tests {
 
         let second = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&second.conn), 3);
+        assert_eq!(version(&second.conn), 4);
         assert!(second.is_qualified("groq", "m").unwrap());
     }
 
@@ -3640,7 +3666,7 @@ mod tests {
 
         let store = HistoryStore::open(&path).unwrap();
 
-        assert_eq!(version(&store.conn), 3);
+        assert_eq!(version(&store.conn), 4);
         assert!(store.is_qualified("groq", "m").unwrap());
         // That exam did not show the rules of real hardware.
         let on_real = |store: &HistoryStore| store.latest_verdict("groq", "m", true).unwrap();
@@ -3663,6 +3689,66 @@ mod tests {
             .record_qualification("groq", "m", false, false, "failed", NOW)
             .unwrap();
         assert_eq!(on_real(&store), (Some(3), Verdict::Failed));
+    }
+
+    /// The tables of a version 3 database: a passed core value and a limit
+    /// with its measurement.
+    fn old_v3() -> String {
+        let measured = serde_json::to_string(&measurement(2)).unwrap();
+        old_v2()
+            .replace("outcome TEXT NOT NULL", "outcome TEXT NOT NULL, measured TEXT")
+            .replace(
+                "PRAGMA user_version = 2;",
+                &format!(
+                    "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured)
+                         VALUES (1796688600001, 'cool_quiet', 'cpu.ppt_w', 80, 'passed', '{measured}');
+                     PRAGMA user_version = 3;"
+                ),
+            )
+    }
+
+    fn passed_loads() -> PassedLoads {
+        PassedLoads::Finished(vec![
+            FinishedLoad {
+                kind: PatternKind::CpuTransitions,
+                period_ms: Some(2000),
+                minutes: 2,
+            },
+            FinishedLoad {
+                kind: PatternKind::CpuAllCoreHeavy,
+                period_ms: None,
+                minutes: 5,
+            },
+        ])
+    }
+
+    /// Of every older version: its rows say nothing of loads and still load,
+    /// and a new one keeps them.
+    #[test]
+    fn rows_from_before_the_loads_were_kept_still_load() {
+        for old in [OLD_V1.to_owned(), old_v2(), old_v3()] {
+            let (_dir, path) = old_database(&old);
+            let store = HistoryStore::open(&path).unwrap();
+            assert_eq!(version(&store.conn), 4);
+            let before = store.trials().unwrap();
+            assert_eq!((before[0].value, before[0].loads.clone()), (-5, None));
+            assert!(before.iter().all(|t| t.loads.is_none()));
+            let record = TrialRecord {
+                loads: Some(passed_loads()),
+                ..trial(0, -6, TrialOutcome::Passed, NOW + 10)
+            };
+            store.record_trial(&record).unwrap();
+            drop(store);
+            let store = HistoryStore::open(&path).unwrap();
+            assert_eq!(store.trials().unwrap().last(), Some(&record));
+            // They go to the model with the row.
+            let shown = store.history_for_prompt(10, &BTreeMap::new()).unwrap();
+            assert_eq!(shown[0].loads, Some(passed_loads()));
+        }
+        let (_dir, path) = old_database(&old_v3());
+        let store = HistoryStore::open(&path).unwrap();
+        let measured = &store.trials().unwrap()[1].measured;
+        assert_eq!(*measured, Some(measurement(2)));
     }
 
     #[test]

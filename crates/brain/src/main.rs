@@ -151,6 +151,7 @@ async fn run(args: Args) -> Result<(), String> {
         stopped_crash: None,
         language: ExecConfig::from(&cfg).language(),
         model_explain: None,
+        kept_loads: None,
     });
     // Carries on with the saved session, unless the user had stopped.
     let executor = Executor::new(ExecutorParts {

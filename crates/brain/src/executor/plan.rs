@@ -268,7 +268,8 @@ impl Executor {
         };
         let history = self
             .store
-            .history_for_prompt(HISTORY_LIMIT, &measured_factory(&knobs));
+            .history_for_prompt(HISTORY_LIMIT, &measured_factory(&knobs))
+            .map(|history| self.name_unknown_loads(history));
         let history = history.unwrap_or_else(|e| {
             eprintln!("brain: {e}");
             Vec::new()
