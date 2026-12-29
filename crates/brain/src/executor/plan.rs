@@ -213,6 +213,7 @@ impl Executor {
             // user is back: another try would start with the same load.
             if matches!(&result, Ok(seen) if seen.load_crash.is_some()) {
                 eprintln!("brain: baseline run failed: its load crashed");
+                drop(hold);
                 self.note_baseline_repeat();
                 self.hold_back(self.bench_blocked()).await;
                 return Ok(());

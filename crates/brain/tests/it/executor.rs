@@ -1606,12 +1606,16 @@ async fn a_baseline_load_that_crashed_waits_also_when_the_user_is_back() {
             ..clean_observation(&run)
         })]);
         let runs = bench.runs();
+        let awake = Arc::new(FakeAwake::default());
+        let user = Arc::new(FakeActivity::new(Activity::Idle { since_unix_ms: 1 }));
         let mut h = rig.spawn(Parts {
+            gate: Some(IdleGate::new(user, awake.clone())),
             bench: Box::new(bench),
             ..rig.parts(&hwd)
         });
-        h.send(START).await;
+        h.send(START_IDLE).await;
         until_waiting(&mut h, WaitReason::BenchFailed).await;
+        assert_eq!((awake.taken(), awake.held()), (1, 0), "{interrupted:?}");
         assert_eq!(rig.requests(), 0, "{interrupted:?}");
         until_planned(&mut h).await;
         assert_eq!(runs.lock().unwrap().len(), 4, "{interrupted:?}");
