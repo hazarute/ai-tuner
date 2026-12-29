@@ -285,7 +285,7 @@ async fn one_reference_serves_the_trials_of_a_boot() {
 #[tokio::test]
 async fn a_reference_holds_for_its_boot_its_factory_values_and_its_run_length() {
     type Edit = fn(&Scene, &mut Session);
-    let cases: [(&str, Edit, usize); 5] = [
+    let cases: [(&str, Edit, usize); 6] = [
         ("still valid", |_, _| (), 0),
         ("another boot", |scene, _| scene.bench.set_boot("boot-1"), 3),
         (
@@ -307,6 +307,11 @@ async fn a_reference_holds_for_its_boot_its_factory_values_and_its_run_length() 
         (
             "runs of another length",
             |_, s| s.speed.reference.as_mut().unwrap().duration_s = 300,
+            3,
+        ),
+        (
+            "loads of an earlier version",
+            |_, s| s.workload_version = 1,
             3,
         ),
     ];

@@ -12,6 +12,7 @@ use aituner_schema::{
     EventKind, GainMeasurement, GainStage, Goal, KnobChange, PatternKind, RevertReason, Stage,
     TestMode,
 };
+use aituner_stress::WORKLOAD_VERSION;
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -222,6 +223,30 @@ async fn it_is_measured_again_when_a_kept_value_or_a_limit_changed_and_only_then
         let measured = made.iter().filter(|(at, ..)| *at == 0).count();
         assert_eq!(measured, 3, "{knob}: {made:?}");
         assert_eq!(gain(&scene).of[&id(&knob)], value);
+    }
+}
+
+/// The two halves are compared with each other, but what is shown is what the
+/// loads of an earlier version found.
+#[tokio::test]
+async fn it_is_measured_again_once_the_loads_are_others() {
+    let scene = done().await;
+    let loads = note_loads(&scene);
+    let h = scene.spawn();
+    wait_for(|| gain(&scene).result.is_some()).await;
+    h.close().await;
+    for (version, measured) in [(1, 3), (WORKLOAD_VERSION, 0)] {
+        loads.lock().unwrap().clear();
+        let mut session = scene.env.session();
+        session.workload_version = version;
+        scene.save(&session);
+        let h = scene.spawn();
+        wait_for(|| gain(&scene).result.is_some()).await;
+        pass_time(&h, DAY).await;
+        h.close().await;
+        let made = shape(&loads);
+        let at_factory = made.iter().filter(|(at, ..)| *at == 0).count();
+        assert_eq!(at_factory, measured, "{version}: {made:?}");
     }
 }
 

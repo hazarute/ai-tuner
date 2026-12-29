@@ -14,11 +14,12 @@ use aituner_ai::check::{DecisionReview, Rejected};
 use aituner_ai::context::{
     ConsultReason, EventBrief, KernelErrorBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
 };
-use aituner_ai::{CallFailure, CallRecord, NotRunReason};
+use aituner_ai::{CallFailure, CallRecord, NotRunReason, PassedLoads};
 use aituner_schema::{
     Decision, Event, EventKind, Goal, KernelErrorKind, KnobChange, KnobId, PatternKind, Plan,
     Stage, TestMode, WaitReason,
 };
+use aituner_stress::WORKLOAD_VERSION;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -77,19 +78,22 @@ CREATE TABLE trials (
     value INTEGER NOT NULL,
     outcome TEXT NOT NULL,
     measured TEXT,
-    loads TEXT
+    loads TEXT,
+    workload_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE windows (
     id INTEGER PRIMARY KEY,
     at_ms INTEGER NOT NULL,
     phase_id TEXT NOT NULL,
-    json TEXT NOT NULL
+    json TEXT NOT NULL,
+    workload_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE baseline (
     id INTEGER PRIMARY KEY,
     at_ms INTEGER NOT NULL,
     at_factory INTEGER NOT NULL,
-    json TEXT NOT NULL
+    json TEXT NOT NULL,
+    workload_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE session (
     key TEXT PRIMARY KEY,
@@ -161,6 +165,11 @@ pub struct Qualification {
 /// Everything the brain needs to carry on after a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
+    /// The version of the loads that every speed and every finished run in
+    /// here was made with. The session is always stored whole, and those of
+    /// another version are left behind as it is read.
+    #[serde(default = "first_workload")]
+    pub workload_version: u32,
     pub goal: Goal,
     pub test_mode: TestMode,
     pub user_stopped: bool,
@@ -400,10 +409,16 @@ pub struct Session {
     pub waiting: Option<WaitReason>,
 }
 
+/// What was stored before the loads had a version.
+fn first_workload() -> u32 {
+    1
+}
+
 impl Session {
     /// The session of a first start: no plan, nothing seen yet.
     pub fn new(goal: Goal, test_mode: TestMode) -> Self {
         Self {
+            workload_version: WORKLOAD_VERSION,
             goal,
             test_mode,
             user_stopped: false,
@@ -520,6 +535,24 @@ impl Session {
             }
         }
         self.clear_recheck_mark();
+    }
+
+    /// Leaves behind what was measured or finished with loads of another
+    /// version: it is made again. What a crash or an error is blamed on stays.
+    fn hold_to_workload(&mut self) {
+        if std::mem::replace(&mut self.workload_version, WORKLOAD_VERSION) == WORKLOAD_VERSION {
+            return;
+        }
+        self.speed.reference = None;
+        self.speed.half_reference = None;
+        self.gain.result = None;
+        let waiting = [&mut self.load_trial, &mut self.deferred_trial];
+        let trials = self.trial.iter_mut().chain(waiting.into_iter().flatten());
+        for trial in trials.chain(&mut self.held_trials) {
+            trial.progress.void();
+        }
+        self.co_recheck_runs = FinishedRuns::default();
+        self.co_recheck_done.clear();
     }
 
     /// Clears the mark of the test, with what belongs to it.
@@ -1788,6 +1821,7 @@ impl HistoryStore {
             other => return Err(StoreError::Version(other)),
         }
         note_exam_rules(&tx)?;
+        note_workload_version(&tx)?;
         tx.commit()?;
         Ok(Self { conn })
     }
@@ -2005,8 +2039,9 @@ impl HistoryStore {
 
     pub fn record_trial(&self, trial: &TrialRecord) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured, loads)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO trials (at_ms, goal, knob, value, outcome, measured, loads,
+                 workload_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 db_ms(trial.at_unix_ms),
                 wire_name(&trial.goal)?,
@@ -2023,15 +2058,19 @@ impl HistoryStore {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
+                WORKLOAD_VERSION,
             ],
         )?;
         Ok(())
     }
 
-    /// All trials, oldest first.
+    /// All trials, oldest first. The loads that a value passed in another
+    /// version of them are not on record: they are no proof of what the loads
+    /// of now would find. A pass without any load of the program stays one.
     pub fn trials(&self) -> Result<Vec<TrialRecord>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT at_ms, goal, knob, value, outcome, measured, loads FROM trials
+            "SELECT at_ms, goal, knob, value, outcome, measured, loads,
+                 workload_version FROM trials
              ORDER BY at_ms, id",
         )?;
         let mut rows = statement.query([])?;
@@ -2052,6 +2091,10 @@ impl HistoryStore {
                     .map(|json| serde_json::from_str(&json))
                     .transpose()?,
             };
+            let of_now = row.get::<_, u32>(7)? == WORKLOAD_VERSION;
+            trial.loads.take_if(|loads| {
+                !of_now && !matches!(loads, PassedLoads::Finished(all) if all.is_empty())
+            });
             // An earlier version did not round the loss up.
             if trial.outcome == TrialOutcome::TooSlow
                 && let Some(measured) = &mut trial.measured
@@ -2136,11 +2179,13 @@ impl HistoryStore {
 
     pub fn record_window(&self, window: &WindowSummary, at_ms: u64) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO windows (at_ms, phase_id, json) VALUES (?1, ?2, ?3)",
+            "INSERT INTO windows (at_ms, phase_id, json, workload_version)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 db_ms(at_ms),
                 window.phase_id,
-                serde_json::to_string(window)?
+                serde_json::to_string(window)?,
+                WORKLOAD_VERSION
             ],
         )?;
         Ok(())
@@ -2173,6 +2218,8 @@ impl HistoryStore {
     }
 
     /// The newest `limit` windows recorded at or after `at_ms`, oldest first.
+    /// The runs of loads of another version are none of them: their speeds
+    /// would be compared with those of now.
     pub fn windows_since(
         &self,
         at_ms: u64,
@@ -2183,10 +2230,11 @@ impl HistoryStore {
         let mut statement = self.conn.prepare(
             "SELECT json FROM
                  (SELECT id, at_ms, json FROM windows WHERE at_ms >= ?1
+                      AND (workload_version = ?3 OR NOT json_extract(json, '$.load'))
                   ORDER BY at_ms DESC, id DESC LIMIT ?2)
              ORDER BY at_ms, id",
         )?;
-        let mut rows = statement.query([db_ms(at_ms), limit])?;
+        let mut rows = statement.query(params![db_ms(at_ms), limit, WORKLOAD_VERSION])?;
         let mut windows = Vec::new();
         while let Some(row) = rows.next()? {
             windows.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
@@ -2201,20 +2249,27 @@ impl HistoryStore {
         at_ms: u64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO baseline (at_ms, at_factory, json) VALUES (?1, ?2, ?3)",
-            params![db_ms(at_ms), at_factory, serde_json::to_string(windows)?],
+            "INSERT INTO baseline (at_ms, at_factory, json, workload_version)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                db_ms(at_ms),
+                at_factory,
+                serde_json::to_string(windows)?,
+                WORKLOAD_VERSION
+            ],
         )?;
         Ok(())
     }
 
     /// The newest baseline: whether it was taken at factory settings, and its
-    /// windows.
+    /// windows. One made with loads of another version is none.
     pub fn load_baseline(&self) -> Result<Option<(bool, Vec<WindowSummary>)>, StoreError> {
         let row: Option<(bool, String)> = self
             .conn
             .query_row(
-                "SELECT at_factory, json FROM baseline ORDER BY id DESC LIMIT 1",
-                [],
+                "SELECT at_factory, json FROM baseline WHERE workload_version = ?1
+                 ORDER BY id DESC LIMIT 1",
+                [WORKLOAD_VERSION],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -2260,6 +2315,7 @@ impl HistoryStore {
         let session: Option<Session> = json.map(|json| serde_json::from_str(&json)).transpose()?;
         Ok(session.map(|mut session| {
             session.adopt_attempt();
+            session.hold_to_workload();
             session
         }))
     }
@@ -2375,6 +2431,24 @@ fn note_exam_rules(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// What was measured and finished was kept before the loads had a version: it
+/// is of the first one. A program from before that writes no version either.
+fn note_workload_version(conn: &Connection) -> Result<(), StoreError> {
+    for table in ["trials", "windows", "baseline"] {
+        let known: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = 'workload_version'",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !known {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN workload_version INTEGER NOT NULL DEFAULT 1"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// SQLite integers are signed.
 fn db_ms(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
@@ -2398,7 +2472,7 @@ fn from_wire_name<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
 #[cfg(test)]
 mod tests {
     use aituner_ai::check::RejectReason;
-    use aituner_ai::{ChatMessage, FinishedLoad, PassedLoads, Purpose, Role, Usage};
+    use aituner_ai::{ChatMessage, FinishedLoad, Purpose, Role, Usage};
     use aituner_schema::{DECISION_SCHEMA, MarkDone};
 
     use super::*;
@@ -2482,6 +2556,7 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            workload_version: WORKLOAD_VERSION,
             goal: Goal::CoolQuiet,
             test_mode: TestMode::IdleOnly,
             user_stopped: false,
@@ -3845,6 +3920,249 @@ mod tests {
         let store = HistoryStore::open(&path).unwrap();
         let measured = &store.trials().unwrap()[1].measured;
         assert_eq!(*measured, Some(measurement(2)));
+    }
+
+    /// The tables of a version 4 database from before the loads had a version,
+    /// with a baseline, windows and passed values.
+    fn before_the_workload_version() -> String {
+        let loads = serde_json::to_string(&passed_loads()).unwrap();
+        let run = serde_json::to_string(&window("run")).unwrap();
+        let watched = serde_json::to_string(&watched()).unwrap();
+        old_v3()
+            .replace("measured TEXT", "measured TEXT, loads TEXT")
+            .replace(
+                "PRAGMA user_version = 3;",
+                &format!(
+                    "INSERT INTO trials (at_ms, goal, knob, value, outcome, loads) VALUES
+                         (1796688600002, 'cool_quiet', 'cpu.co.core1', -5, 'passed', '{loads}'),
+                         (1796688600003, 'cool_quiet', 'cpu.co.core2', -5, 'passed', '[]'),
+                         (1796688600004, 'cool_quiet', 'cpu.co.core3', -5, 'mce', NULL);
+                     INSERT INTO windows (at_ms, phase_id, json) VALUES
+                         (1, 'run', '{run}'), (2, 'watched', '{watched}');
+                     INSERT INTO baseline (at_ms, at_factory, json) VALUES (1, 1, '[{run}]');
+                     PRAGMA user_version = 4;"
+                ),
+            )
+    }
+
+    /// The computer watched as the user used it.
+    fn watched() -> WindowSummary {
+        WindowSummary {
+            load: false,
+            iterations_per_s: 0.0,
+            ..window("watched")
+        }
+    }
+
+    #[test]
+    fn a_baseline_of_other_loads_is_none() {
+        let (_dir, path) = old_database(&before_the_workload_version());
+        let store = HistoryStore::open(&path).unwrap();
+        assert_eq!(store.load_baseline().unwrap(), None);
+        // The one that is measured instead is there, also when it is reopened.
+        store.save_baseline(true, &[window("new")], NOW).unwrap();
+        drop(store);
+        let store = HistoryStore::open(&path).unwrap();
+        let known = store.load_baseline().unwrap();
+        assert_eq!(known, Some((true, vec![window("new")])));
+        // Nor is one of any other version.
+        store
+            .conn
+            .execute("UPDATE baseline SET workload_version = 3", [])
+            .unwrap();
+        assert_eq!(store.load_baseline().unwrap(), None);
+    }
+
+    /// Their speeds would stand beside those of the loads of now.
+    #[test]
+    fn runs_of_other_loads_are_no_windows_and_what_was_watched_is() {
+        let (_dir, path) = old_database(&before_the_workload_version());
+        let store = HistoryStore::open(&path).unwrap();
+        assert_eq!(store.windows_since(0, 20).unwrap(), [watched()]);
+        store.record_window(&window("new"), 3).unwrap();
+        let seen = store.windows_since(0, 20).unwrap();
+        assert_eq!(seen, [watched(), window("new")]);
+        // One that is left out takes no place.
+        assert_eq!(store.windows_since(0, 2).unwrap(), seen);
+    }
+
+    /// The pass itself stays, and so does what the value failed at.
+    #[test]
+    fn loads_of_another_version_are_not_on_record_for_a_pass() {
+        let (_dir, path) = old_database(&before_the_workload_version());
+        let store = HistoryStore::open(&path).unwrap();
+        let of = |core| {
+            let trials = store.trials().unwrap();
+            let row = trials.into_iter().rfind(|t| t.knob == knob(core)).unwrap();
+            (row.outcome, row.loads)
+        };
+        assert_eq!(of(1), (TrialOutcome::Passed, None));
+        // Watched in use, with no load of the program.
+        let none = PassedLoads::Finished(Vec::new());
+        assert_eq!(of(2), (TrialOutcome::Passed, Some(none)));
+        assert_eq!(of(3), (TrialOutcome::Mce, None));
+        assert_eq!(store.failure_points().unwrap()[&knob(3)], [-5]);
+        let again = TrialRecord {
+            loads: Some(passed_loads()),
+            ..trial(1, -5, TrialOutcome::Passed, NOW + 10)
+        };
+        store.record_trial(&again).unwrap();
+        assert_eq!(of(1), (TrialOutcome::Passed, Some(passed_loads())));
+    }
+
+    #[test]
+    fn a_database_gets_the_workload_version_once() {
+        for old in [None, Some(before_the_workload_version()), Some(old_v2())] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.db");
+            if let Some(old) = &old {
+                let made = Connection::open(&path).unwrap();
+                made.execute_batch(old).unwrap();
+            }
+            for _ in 0..2 {
+                let store = HistoryStore::open(&path).unwrap();
+                assert_eq!(version(&store.conn), 4);
+                for table in ["trials", "windows", "baseline"] {
+                    let columns: i64 = store
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM pragma_table_info(?1)
+                             WHERE name = 'workload_version'",
+                            [table],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(columns, 1, "{table}");
+                }
+            }
+        }
+    }
+
+    /// A session with every speed and finished run it can hold.
+    fn session_with_speeds() -> Session {
+        let reference = session().speed.reference.unwrap();
+        let runs = FinishedRuns {
+            boot: Some("boot-1".into()),
+            state: BTreeMap::from([(knob(0), (0, -5))]),
+            runs: vec![FinishedRun {
+                kind: PatternKind::CpuAllCoreHeavy,
+                cpu: None,
+                period_ms: None,
+                duration_ms: 60_000,
+                iterations_per_s: 475.8,
+            }],
+        };
+        let trial = |core| PendingTrial {
+            changes: vec![KnobChange {
+                knob: knob(core),
+                value: -10,
+            }],
+            applied_ms: Some(5),
+            applied_boot: Some("boot-1".into()),
+            progress: Progress {
+                done: runs.clone(),
+                readings: Some(TrialReadings {
+                    reference: reference.clone(),
+                    all_core: None,
+                    single_core: Some(7.5),
+                }),
+                measured: Some(measurement(2)),
+                reached_mhz: Some(5_500),
+                on_hardware: vec![TimeOn {
+                    boot: Some("boot-1".into()),
+                    from_ms: 1,
+                    to_ms: Some(2),
+                }],
+            },
+            ..session().trial.unwrap()
+        };
+        let reading = GainReading {
+            iterations_per_s: 475.8,
+            package_w: None,
+            max_temp_c: None,
+        };
+        let half = GainReadings {
+            all_core: reading,
+            single_core: reading,
+        };
+        Session {
+            trial: Some(trial(0)),
+            load_trial: Some(trial(1)),
+            held_trials: vec![trial(2)],
+            deferred_trial: Some(trial(3)),
+            co_recheck_runs: runs.clone(),
+            gain: GainState {
+                of: BTreeMap::from([(knob(0), -5)]),
+                result: Some(Gain {
+                    factory: half,
+                    kept: half,
+                    core: 0,
+                }),
+                ..GainState::default()
+            },
+            ..session()
+        }
+    }
+
+    #[test]
+    fn a_session_of_the_loads_of_now_keeps_its_speeds() {
+        let store = store();
+        let full = session_with_speeds();
+        store.save_session(&full).unwrap();
+        assert_eq!(store.load_session().unwrap(), Some(full));
+    }
+
+    /// Only what says how fast something was, or that a run is done, is gone.
+    /// What a crash or a late error is blamed on stays as it was stored.
+    #[test]
+    fn a_session_of_other_loads_keeps_no_speed_and_no_finished_run() {
+        let store = store();
+        let full = session_with_speeds();
+        let mut json = serde_json::to_value(&full).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        assert!(fields.remove("workload_version").is_some());
+        let first = json.to_string();
+        json["workload_version"] = (WORKLOAD_VERSION + 1).into();
+        for stored in [first, json.to_string()] {
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO session (key, json) VALUES (?1, ?2)",
+                    [SESSION_KEY, &stored],
+                )
+                .unwrap();
+            let loaded = store.load_session().unwrap().unwrap();
+            let without = |trial: &PendingTrial| PendingTrial {
+                progress: Progress {
+                    on_hardware: trial.progress.on_hardware.clone(),
+                    ..Progress::default()
+                },
+                ..trial.clone()
+            };
+            let expected = Session {
+                trial: full.trial.as_ref().map(without),
+                load_trial: full.load_trial.as_ref().map(without),
+                held_trials: full.held_trials.iter().map(without).collect(),
+                deferred_trial: full.deferred_trial.as_ref().map(without),
+                co_recheck_runs: FinishedRuns::default(),
+                // They were through with a test that is still due.
+                co_recheck_done: Vec::new(),
+                speed: SpeedState {
+                    reference: None,
+                    half_reference: None,
+                    ..full.speed.clone()
+                },
+                gain: GainState {
+                    result: None,
+                    ..full.gain.clone()
+                },
+                ..full.clone()
+            };
+            assert_eq!(loaded, expected);
+            // It is one of the loads of now from here on.
+            store.save_session(&loaded).unwrap();
+            assert_eq!(store.load_session().unwrap(), Some(loaded));
+        }
     }
 
     #[test]

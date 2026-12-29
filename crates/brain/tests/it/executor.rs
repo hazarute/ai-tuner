@@ -561,6 +561,36 @@ async fn baseline_reused_next_session() {
     assert_eq!(context.reasons, [ConsultReason::GoalChanged]);
 }
 
+/// Its speeds are of other work than what is run now.
+#[tokio::test]
+async fn a_baseline_of_an_earlier_version_of_the_loads_is_measured_again() {
+    let (rig, hwd) = Rig::new(FakeProvider::responder(good_model)).await;
+    let bench = ScriptedBench::new(Vec::new());
+    let runs = bench.runs();
+    let mut h = rig.spawn(Parts {
+        bench: Box::new(bench),
+        ..rig.parts(&hwd)
+    });
+    h.send(START).await;
+    until_planned(&mut h).await;
+    rusqlite::Connection::open(rig.db())
+        .unwrap()
+        .execute_batch("UPDATE baseline SET workload_version = 1;")
+        .unwrap();
+
+    h.send(Command::Start {
+        goal: Goal::CoolPerformance,
+        test_mode: TestMode::NormalUse,
+    })
+    .await;
+    until(&mut h, |_| rig.plans() == 2).await;
+
+    let runs = runs.lock().unwrap().clone();
+    let baselines = runs.iter().filter(|r| r.phase_id == "baseline").count();
+    assert_eq!(baselines, 6);
+    assert_eq!(rig.context(1).baseline.len(), 3);
+}
+
 #[tokio::test]
 async fn invalid_plan_twice_waits_on_lkg() {
     let (rig, hwd) = Rig::new(FakeProvider::scripted(vec![nonsense(), nonsense()])).await;

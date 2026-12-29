@@ -762,6 +762,25 @@ async fn an_error_between_two_pauses_begins_the_retest_again() {
     assert_eq!(after, again);
 }
 
+/// A new version of the program came with other loads: what the test finished
+/// with those before says nothing of these.
+#[tokio::test]
+async fn other_loads_begin_the_retest_again() {
+    let mut scene = due_retest().await;
+    let finished = hourly(&mut scene, NINE_MINUTES);
+    hours(&scene, 5).await;
+    let before = loaded(&finished.at(FACTORY));
+    assert_eq!(before[0], RETEST);
+    let mut session = scene.env.session();
+    session.workload_version = 1;
+    scene.save(&session);
+    hours(&scene, 20).await;
+    assert!(!scene.env.session().co_recheck);
+    let after = loaded(&finished.at(FACTORY));
+    let again: Vec<Duration> = before.iter().map(|ran| *ran + RETEST).collect();
+    assert_eq!(after, again);
+}
+
 #[tokio::test]
 async fn a_limit_trial_that_fails_begins_the_retest_again() {
     let mut scene = due_retest().await;
