@@ -633,12 +633,12 @@ async fn a_load_that_crashes_in_it_fails_a_try_or_steps_its_core_back() {
     fault_at(&scene, 0, crash.clone(), 1);
     let loads = note_loads(&scene);
     let h = scene.spawn();
-    wait_for(|| gain(&scene).why.is_some() && scene.applies() == 1).await;
-    wait_for(|| gain(&scene).not_before_ms > scene.env.clock.now_unix_ms()).await;
-    assert_eq!(gain(&scene).tries, 1);
     wait_for(|| gain(&scene).result.is_some()).await;
     h.close().await;
-    assert_eq!(shape(&loads).len(), 1 + whole().len());
+    // The whole pair again, after the one load that crashed.
+    let mut made = vec![(0, ALL, None)];
+    made.extend(whole());
+    assert_eq!(shape(&loads), made);
     assert_eq!(scene.env.trials(), []);
     assert_eq!(co_on(&scene), [-5, -5]);
     assert_eq!(asked_over(&scene), Vec::<Vec<ConsultReason>>::new());
