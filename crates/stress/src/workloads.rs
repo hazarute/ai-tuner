@@ -13,6 +13,17 @@ const LIGHT_INPUT_LEN: usize = 1 << 20;
 /// vector or a pass over the result.
 const CORRUPTED: usize = 77 * MATRIX_N + 13;
 
+/// What goes wrong with one element of the product number `pass` of a heavy
+/// iteration, to see that it is found.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Slip {
+    /// It is off by one.
+    Wrong { pass: u32 },
+    /// It is not written: what was there before stays.
+    #[cfg(test)]
+    Unwritten { pass: u32 },
+}
+
 /// FNV-1a 64-bit hash.
 pub fn fnv1a64(data: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET;
@@ -108,14 +119,33 @@ impl Workloads {
     ///
     /// Panics if this CPU cannot run `kernel`.
     pub fn heavy_iteration(&self, kernel: Kernel, corrupt: bool) -> Option<String> {
-        let mut c = Matrix::filled(0.0);
+        let slip = corrupt.then_some(Slip::Wrong { pass: 0 });
+        self.heavy_turn(kernel, &mut Matrix::zeroed(), slip)
+    }
+
+    /// The iteration of [`Workloads::heavy_iteration`], with its products made
+    /// in `c`, whatever that holds, and with `slip` in one of them.
+    pub(crate) fn heavy_turn(
+        &self,
+        kernel: Kernel,
+        c: &mut Matrix,
+        slip: Option<Slip>,
+    ) -> Option<String> {
         let mut found = None;
         for pass in 0..kernel.passes() {
-            kernel.multiply(black_box(&self.factors), &mut c);
-            if corrupt && pass == 0 {
-                c.0[CORRUPTED] += 1.0;
+            // The product before left the right numbers here, and one that is
+            // not written this time must not pass for right.
+            c.blank();
+            #[cfg(test)]
+            let before = c.0[CORRUPTED];
+            kernel.multiply(black_box(&self.factors), c);
+            match slip {
+                Some(Slip::Wrong { pass: at }) if at == pass => c.0[CORRUPTED] += 1.0,
+                #[cfg(test)]
+                Some(Slip::Unwritten { pass: at }) if at == pass => c.0[CORRUPTED] = before,
+                _ => {}
             }
-            found = found.or(self.check(black_box(&c)));
+            found = found.or(self.check(black_box(c)));
         }
         found
     }
@@ -180,7 +210,8 @@ mod tests {
         let workloads = Workloads::new();
         let expected: Vec<f64> = heavy_reference().iter().map(|&v| v as f64).collect();
         for kernel in Kernel::available() {
-            let mut c = Matrix::filled(f64::NAN);
+            let mut c = Matrix::zeroed();
+            c.blank();
             kernel.multiply(&workloads.factors, &mut c);
             assert!(c.0[..] == expected[..], "{kernel:?}");
             assert_eq!(workloads.heavy_iteration(kernel, false), None, "{kernel:?}");
@@ -196,11 +227,47 @@ mod tests {
         }
     }
 
+    /// Whichever product of a turn it is in.
+    #[test]
+    fn a_wrong_or_unwritten_element_is_found_in_every_product_of_a_turn() {
+        let workloads = Workloads::new();
+        let mut c = Matrix::zeroed();
+        for kernel in Kernel::available() {
+            for pass in 0..kernel.passes() {
+                for slip in [Slip::Wrong { pass }, Slip::Unwritten { pass }] {
+                    // The turn before left the right numbers in it.
+                    assert_eq!(workloads.heavy_turn(kernel, &mut c, None), None);
+                    let found = workloads.heavy_turn(kernel, &mut c, Some(slip));
+                    let found = found.unwrap_or_else(|| panic!("{kernel:?}: {slip:?}"));
+                    assert!(found.starts_with("1 of 16384 elements differ"), "{found}");
+                }
+            }
+        }
+    }
+
+    /// Who runs a load need not have much of a stack: one that runs over ends
+    /// the whole program, and that counts against the values under test.
+    #[test]
+    fn a_load_needs_little_stack() {
+        let small = std::thread::Builder::new().stack_size(96 * 1024);
+        let ran = small.spawn(|| {
+            let workloads = Workloads::new();
+            let turns = Kernel::available().into_iter();
+            let mut found = turns.filter_map(|kernel| workloads.heavy_iteration(kernel, false));
+            assert_eq!(found.next(), None);
+            let pattern = crate::Pattern::SingleCoreHeavy { cpu: 0 };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let run = crate::run(&pattern, std::time::Duration::from_millis(50), &cancel);
+            assert_eq!(run.unwrap().mismatch_count, 0);
+        });
+        ran.unwrap().join().unwrap();
+    }
+
     /// The smallest error there can be, wherever it is.
     #[test]
     fn the_comparison_finds_one_wrong_bit_in_any_element() {
         let workloads = Workloads::new();
-        let mut c = Matrix::filled(0.0);
+        let mut c = Matrix::zeroed();
         Kernel::Scalar.multiply(&workloads.factors, &mut c);
         assert_eq!(workloads.check(&c), None);
         for at in 0..c.0.len() {
@@ -243,7 +310,7 @@ mod tests {
     #[ignore = "prints figures of this computer"]
     fn turn_times() {
         let workloads = Workloads::new();
-        let median = |turn: &dyn Fn() -> Option<String>| {
+        let median = |turn: &mut dyn FnMut() -> Option<String>| {
             let mut took: Vec<_> = (0..201)
                 .map(|_| {
                     let start = std::time::Instant::now();
@@ -254,9 +321,13 @@ mod tests {
             took.sort();
             took[took.len() / 2]
         };
-        println!("light: {:?}", median(&|| workloads.light_iteration(false)));
+        println!(
+            "light: {:?}",
+            median(&mut || workloads.light_iteration(false))
+        );
+        let mut c = Matrix::zeroed();
         for kernel in Kernel::available() {
-            let turn = median(&|| workloads.heavy_iteration(kernel, false));
+            let turn = median(&mut || workloads.heavy_turn(kernel, &mut c, None));
             println!("{}: {turn:?}, {} passes", kernel.name(), kernel.passes());
         }
     }

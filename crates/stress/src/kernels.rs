@@ -1,6 +1,8 @@
 //! The kernels of the heavy load: the same matrix product, made with
 //! different arithmetic units of the CPU.
 
+use std::hint::black_box;
+
 /// The matrices are square, with so many rows.
 pub const MATRIX_N: usize = 128;
 /// Elements of a matrix.
@@ -11,26 +13,44 @@ pub(crate) const ELEMENTS: usize = MATRIX_N * MATRIX_N;
 pub(crate) struct Matrix(pub(crate) [f64; ELEMENTS]);
 
 impl Matrix {
-    pub(crate) fn filled(value: f64) -> Self {
-        Self([value; ELEMENTS])
+    /// It is made where it stays, on the heap: at 128 KiB, a few of them on the
+    /// stack would be most of what a thread has.
+    pub(crate) fn zeroed() -> Box<Self> {
+        let mut matrix = Box::<Self>::new_uninit();
+        // SAFETY: the pointer is to the memory of one matrix, which may be
+        // written. All of it is, with zero bytes, and those are the float 0.0
+        // in every element, so the matrix is initialized.
+        unsafe {
+            matrix.as_mut_ptr().write_bytes(0, 1);
+            matrix.assume_init()
+        }
+    }
+
+    /// Takes away what it holds: no element equals anything until it is
+    /// written again. The compiler must not leave this out, as it could where
+    /// every element is written next.
+    pub(crate) fn blank(&mut self) {
+        self.0.fill(f64::NAN);
+        black_box(self);
     }
 }
 
 /// What the kernels multiply.
 pub(crate) struct Factors {
-    a: Matrix,
-    /// The other factor in strips of eight columns, and of sixteen. A kernel
-    /// works on one strip after the other, so what it reads next is always next
-    /// in memory and stays in the nearest cache.
-    b_by_8: Matrix,
-    b_by_16: Matrix,
+    a: Box<Matrix>,
+    /// The other factor in strips of eight columns, and of sixteen for AVX-512.
+    /// A kernel works on one strip after the other, so what it reads next is
+    /// always next in memory and stays in the nearest cache.
+    b_by_8: Box<Matrix>,
+    #[cfg(target_arch = "x86_64")]
+    b_by_16: Box<Matrix>,
 }
 
 impl Factors {
     /// The factors with the elements `a` and `b` have at a row and a column.
     pub(crate) fn new(a: fn(usize, usize) -> i64, b: fn(usize, usize) -> i64) -> Self {
         let filled = |element: fn(usize, usize) -> i64| {
-            let mut matrix = Matrix::filled(0.0);
+            let mut matrix = Matrix::zeroed();
             for (at, value) in matrix.0.iter_mut().enumerate() {
                 *value = element(at / MATRIX_N, at % MATRIX_N) as f64;
             }
@@ -40,14 +60,15 @@ impl Factors {
         Self {
             a: filled(a),
             b_by_8: in_strips::<8>(&b),
+            #[cfg(target_arch = "x86_64")]
             b_by_16: in_strips::<16>(&b),
         }
     }
 }
 
 /// `matrix` in strips of `WIDTH` columns, each by rows.
-fn in_strips<const WIDTH: usize>(matrix: &Matrix) -> Matrix {
-    let mut strips = Matrix::filled(0.0);
+fn in_strips<const WIDTH: usize>(matrix: &Matrix) -> Box<Matrix> {
+    let mut strips = Matrix::zeroed();
     for (at, value) in strips.0.iter_mut().enumerate() {
         let (strip, within) = (at / (WIDTH * MATRIX_N), at % (WIDTH * MATRIX_N));
         let (row, column) = (within / WIDTH, within % WIDTH);

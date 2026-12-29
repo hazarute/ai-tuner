@@ -10,10 +10,11 @@ pub mod workloads;
 pub use kernels::Kernel;
 pub use patterns::{Mismatch, Pattern, StressError, StressReport};
 
+use kernels::Matrix;
 use std::iter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use workloads::Workloads;
+use workloads::{Slip, Workloads};
 
 /// Which work the iterations of the loads are. Iterations per second are
 /// comparable only within one version, so whatever is stored of them is stored
@@ -114,12 +115,17 @@ impl Ctx<'_> {
             || Instant::now() >= self.deadline
     }
 
-    fn iterate(&self, cpu: u32, load: Load, out: &mut Findings) {
+    /// One iteration of `load`. `buffer` is what the worker makes its products
+    /// in: a new one each time would cost time that is not spent on the load.
+    fn iterate(&self, cpu: u32, load: Load, buffer: &mut Matrix, out: &mut Findings) {
         let index = self.counter.fetch_add(1, Ordering::Relaxed);
         let corrupt = self.fault.corrupts(index);
         let bad = match load {
             Load::Light => self.workloads.light_iteration(corrupt),
-            Load::Heavy(kernel) => self.workloads.heavy_iteration(kernel, corrupt),
+            Load::Heavy(kernel) => {
+                let slip = corrupt.then_some(Slip::Wrong { pass: 0 });
+                self.workloads.heavy_turn(kernel, buffer, slip)
+            }
         };
         if let Some(detail) = bad {
             out.count += 1;
@@ -212,12 +218,13 @@ fn worker(
     }
     let cpu = core.id as u32;
     let mut out = Findings::default();
+    let mut buffer = Matrix::zeroed();
     // It goes on over the rests, or a short busy time would never get to the
     // end of the round.
     let mut turns = round.iter().copied().cycle();
     let mut iterate = || {
         if let Some(load) = turns.next() {
-            ctx.iterate(cpu, load, &mut out);
+            ctx.iterate(cpu, load, &mut buffer, &mut out);
         }
     };
     match pattern {
