@@ -538,7 +538,10 @@ impl Session {
     }
 
     /// Leaves behind what was measured or finished with loads of another
-    /// version: it is made again. What a crash or an error is blamed on stays.
+    /// version: it is made again. What was on the hardware stays noted, so a
+    /// crash or an error of before is blamed as it was, but for one thing: the
+    /// cores that a due re-test was through with are due again, and a crash
+    /// before that test is blamed on what is due.
     fn hold_to_workload(&mut self) {
         if std::mem::replace(&mut self.workload_version, WORKLOAD_VERSION) == WORKLOAD_VERSION {
             return;
