@@ -15,7 +15,7 @@ use aituner_schema::{KnobChange, KnobId, PatternKind, Phase, TestMode};
 use super::Executor;
 use super::trial::first_cpu;
 use crate::bench::BenchRun;
-use crate::store::{co_core_of, co_cores_of};
+use crate::store::{StoredTrial, co_core_of, co_cores_of};
 
 /// The floor for all cores, as a load like the others.
 const ALL_CORES: CoreLoad = CoreLoad {
@@ -111,10 +111,20 @@ fn loads_of(runs: &[BenchRun], cpu: u32) -> Vec<FinishedLoad> {
     loads.collect()
 }
 
+/// What is on record of the loads that a kept value passed.
+#[derive(Clone, Copy, PartialEq)]
+enum OnRecord<'a> {
+    /// The loads of now; none where it was only watched in use.
+    Loads(&'a [FinishedLoad]),
+    /// Loads of the program, but of an earlier version of them.
+    EarlierLoads,
+    Nothing,
+}
+
 /// Cores that keep the same value with the same loads on record.
 struct Alike<'a> {
     value: i32,
-    loads: Option<&'a [FinishedLoad]>,
+    loads: OnRecord<'a>,
     cores: Vec<u32>,
 }
 
@@ -136,17 +146,24 @@ fn load_text(load: &FinishedLoad, lang: Lang) -> String {
 }
 
 /// What a kept value passed, in the words of the user.
-fn loads_text(loads: Option<&[FinishedLoad]>, lang: Lang) -> String {
+fn loads_text(loads: OnRecord<'_>, lang: Lang) -> String {
     match (loads, lang) {
-        (None, Lang::Tr) => "bu değerin hangi yükleri geçtiği kayıtlı değil".into(),
-        (None, Lang::En) => "it is not on record which loads this value passed".into(),
-        (Some([]), Lang::Tr) => {
+        (OnRecord::Nothing, Lang::Tr) => "bu değerin hangi yükleri geçtiği kayıtlı değil".into(),
+        (OnRecord::Nothing, Lang::En) => "it is not on record which loads this value passed".into(),
+        (OnRecord::EarlierLoads, Lang::Tr) => {
+            "programın önceki bir sürümünün yükleriyle sınandı, şimdiki yüklerle sınanmadı".into()
+        }
+        (OnRecord::EarlierLoads, Lang::En) => {
+            "tested with the loads of an earlier version of the program, not with those of now"
+                .into()
+        }
+        (OnRecord::Loads([]), Lang::Tr) => {
             "programın yüküyle sınanmadı; bilgisayar kullanılırken izlenerek geçti".into()
         }
-        (Some([]), Lang::En) => {
+        (OnRecord::Loads([]), Lang::En) => {
             "not tested with a load of the program; it passed while the computer was in use".into()
         }
-        (Some(loads), lang) => {
+        (OnRecord::Loads(loads), lang) => {
             let loads: Vec<String> = loads.iter().map(|load| load_text(load, lang)).collect();
             loads.join(", ")
         }
@@ -192,17 +209,26 @@ impl Executor {
         if session.co_seen.is_empty() {
             return None;
         }
-        let trials = self.store.trials().unwrap_or_else(|e| {
+        let trials = self.store.stored_trials().unwrap_or_else(|e| {
             eprintln!("brain: {e}");
             Vec::new()
         });
         let of = |knob: &KnobId, value: i32| {
-            let same = |t: &&TrialRecord| t.knob == *knob && t.value == value;
-            let mut rows = trials.iter().rev().filter(same);
-            rows.find_map(|t| match &t.loads {
-                Some(PassedLoads::Finished(loads)) => Some(loads.as_slice()),
+            let same = |t: &&StoredTrial| t.trial.knob == *knob && t.trial.value == value;
+            let rows = || trials.iter().rev().filter(same);
+            let newest = rows().find_map(|t| match &t.trial.loads {
+                Some(PassedLoads::Finished(loads)) => Some((t, loads.as_slice())),
                 _ => None,
-            })
+            });
+            match newest {
+                None => OnRecord::Nothing,
+                Some((t, _)) if t.passed_other_loads() => OnRecord::EarlierLoads,
+                // Watched in use last, which takes back no test before it.
+                Some((_, [])) if rows().any(StoredTrial::passed_other_loads) => {
+                    OnRecord::EarlierLoads
+                }
+                Some((_, loads)) => OnRecord::Loads(loads),
+            }
         };
         // Cores with the same value and the same record are named together.
         let mut groups: Vec<Alike> = Vec::new();

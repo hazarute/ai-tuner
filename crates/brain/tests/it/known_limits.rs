@@ -10,6 +10,7 @@ use aituner_ai::{
 };
 use aituner_brain::{Clock, Command, LoadDeaths};
 use aituner_schema::{Goal, KnobId, TestMode};
+use aituner_stress::WORKLOAD_VERSION;
 
 use crate::chains::overheat;
 use crate::executor::{good_model, until};
@@ -1212,6 +1213,97 @@ async fn known_loss(scene: &Scene, goal: Goal, watts: i32, loss: i32) {
         )
         .unwrap();
     assert!(changed > 0);
+}
+
+/// Makes everything on record one of the loads of `version`.
+fn made_with(scene: &Scene, version: u32) {
+    let db = rusqlite::Connection::open(&scene.env.db).unwrap();
+    let changed = db
+        .execute("UPDATE trials SET workload_version = ?1", [version])
+        .unwrap();
+    assert!(changed > 0);
+    let mut session = scene.env.session();
+    session.workload_version = version;
+    scene.save(&session);
+}
+
+/// What a limit costs depends on the load. What the loads of an earlier version
+/// of the program lost neither bars a value nor goes to the model.
+#[tokio::test]
+async fn a_loss_under_other_loads_refuses_no_value() {
+    let goal = Goal::CoolPerformance;
+    for (version, refused) in [(1, false), (WORKLOAD_VERSION, true)] {
+        let model = scripted(vec![propose(&[(REAL_PPT, 60)])]);
+        let scene = scene_of(goal, TestMode::IdleOnly, &[], &[REAL_PPT], model).await;
+        known_loss(&scene, goal, 65, 36).await;
+        made_with(&scene, version);
+        let h = scene.spawn();
+        wait_for(|| {
+            !refusals(&scene, REAL_PPT).is_empty() || !scene.outcomes(REAL_PPT, 60).is_empty()
+        })
+        .await;
+        h.close().await;
+        let expected = match refused {
+            true => vec![(60, known_slow(65, 36, 3))],
+            false => Vec::new(),
+        };
+        assert_eq!(refusals(&scene, REAL_PPT), expected, "{version}");
+        let history = &scene.env.consults()[0].history;
+        let told = history.iter().any(|t| t.measured.is_some());
+        assert_eq!(told, refused, "{version}: {history:?}");
+    }
+}
+
+/// Nor is a limit good enough because it was with those: it is tried itself.
+#[tokio::test]
+async fn a_limit_is_not_finished_over_a_loss_under_other_loads() {
+    let goal = Goal::CoolPerformance;
+    for (version, first) in [
+        (1, vec![(900, RejectReason::NeverTried)]),
+        (WORKLOAD_VERSION, Vec::new()),
+    ] {
+        let answers = vec![
+            finish(REAL_PPT, 900),
+            propose(&[(REAL_PPT, 900)]),
+            finish(REAL_PPT, 900),
+        ];
+        let kept = [(REAL_PPT, 900)];
+        let model = scripted(answers);
+        let scene = scene_of(goal, TestMode::IdleOnly, &kept, &[REAL_PPT], model).await;
+        known_loss(&scene, goal, 900, 2).await;
+        made_with(&scene, version);
+        let before = scene.outcomes(REAL_PPT, 900).len();
+        let h = scene.spawn();
+        wait_for(|| is_done(&scene, REAL_PPT)).await;
+        h.close().await;
+        assert_eq!(refusals(&scene, REAL_PPT), first, "{version}");
+        let passed = scene.outcomes(REAL_PPT, 900);
+        assert_eq!(passed.len(), before + first.len(), "{version}: {passed:?}");
+    }
+}
+
+/// Nor is one finished at factory because a lower value was too slow with those.
+#[tokio::test]
+async fn a_limit_is_not_finished_at_factory_over_a_loss_under_other_loads() {
+    let goal = Goal::CoolPerformance;
+    for (version, first) in [
+        (1, vec![(1000, RejectReason::NeverTried)]),
+        (WORKLOAD_VERSION, Vec::new()),
+    ] {
+        let answers = vec![
+            finish(REAL_PPT, 1000),
+            propose(&[(REAL_PPT, 65)]),
+            finish(REAL_PPT, 1000),
+        ];
+        let model = scripted(answers);
+        let scene = scene_of(goal, TestMode::IdleOnly, &[], &[REAL_PPT], model).await;
+        known_loss(&scene, goal, 65, 36).await;
+        made_with(&scene, version);
+        let h = scene.spawn();
+        wait_for(|| is_done(&scene, REAL_PPT)).await;
+        h.close().await;
+        assert_eq!(refusals(&scene, REAL_PPT), first, "{version}");
+    }
 }
 
 /// The ways out: what may be finished, what is not offered, what cannot be

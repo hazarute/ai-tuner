@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use aituner_ai::check::{DecisionReview, Rejected};
+use aituner_ai::check::{DecisionReview, RejectReason, Rejected};
 use aituner_ai::context::{
     ConsultReason, EventBrief, KernelErrorBrief, Measured, TrialOutcome, TrialRecord, WindowSummary,
 };
@@ -538,10 +538,9 @@ impl Session {
     }
 
     /// Leaves behind what was measured or finished with loads of another
-    /// version: it is made again. What was on the hardware stays noted, so a
-    /// crash or an error of before is blamed as it was, but for one thing: the
-    /// cores that a due re-test was through with are due again, and a crash
-    /// before that test is blamed on what is due.
+    /// version: it is made again. A refusal that waits to be told and names
+    /// what a value cost goes too; that of a plan may do so in its text. What a
+    /// crash or an error is blamed on stays.
     fn hold_to_workload(&mut self) {
         if std::mem::replace(&mut self.workload_version, WORKLOAD_VERSION) == WORKLOAD_VERSION {
             return;
@@ -556,6 +555,14 @@ impl Session {
         }
         self.co_recheck_runs = FinishedRuns::default();
         self.co_recheck_done.clear();
+        self.pending_rejections.retain(|refused| match refused {
+            Rejected::Action { reason, .. } | Rejected::MarkDone { reason, .. } => !matches!(
+                reason,
+                RejectReason::KnownTooSlow { .. } | RejectReason::TooSlowForGoal { .. }
+            ),
+            Rejected::PlanRevision { .. } => false,
+            _ => true,
+        });
     }
 
     /// Clears the mark of the test, with what belongs to it.
@@ -2067,10 +2074,18 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// All trials, oldest first. The loads that a value passed in another
-    /// version of them are not on record: they are no proof of what the loads
-    /// of now would find. A pass without any load of the program stays one.
+    /// All trials that count beside the loads of now, oldest first. What a value
+    /// lost under loads of another version says nothing of these: one that was
+    /// too slow is as if it had not been tried, and a pass is without figures.
+    /// Having passed those loads is not on record either, being no proof of
+    /// what these would find. A pass without any load of the program stays one.
     pub fn trials(&self) -> Result<Vec<TrialRecord>, StoreError> {
+        let stored = self.stored_trials()?.into_iter();
+        Ok(stored.filter_map(StoredTrial::of_now).collect())
+    }
+
+    /// All trials as they were stored, oldest first.
+    pub(crate) fn stored_trials(&self) -> Result<Vec<StoredTrial>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT at_ms, goal, knob, value, outcome, measured, loads,
                  workload_version FROM trials
@@ -2094,10 +2109,6 @@ impl HistoryStore {
                     .map(|json| serde_json::from_str(&json))
                     .transpose()?,
             };
-            let of_now = row.get::<_, u32>(7)? == WORKLOAD_VERSION;
-            trial.loads.take_if(|loads| {
-                !of_now && !matches!(loads, PassedLoads::Finished(all) if all.is_empty())
-            });
             // An earlier version did not round the loss up.
             if trial.outcome == TrialOutcome::TooSlow
                 && let Some(measured) = &mut trial.measured
@@ -2105,7 +2116,10 @@ impl HistoryStore {
                 let over = i32::try_from(measured.accepted_pct).map_or(i32::MAX, |pct| pct + 1);
                 measured.slowdown_pct = measured.slowdown_pct.max(over);
             }
-            trials.push(trial);
+            trials.push(StoredTrial {
+                trial,
+                other_loads: row.get::<_, u32>(7)? != WORKLOAD_VERSION,
+            });
         }
         Ok(trials)
     }
@@ -2435,7 +2449,10 @@ fn note_exam_rules(conn: &Connection) -> Result<(), StoreError> {
 }
 
 /// What was measured and finished was kept before the loads had a version: it
-/// is of the first one. A program from before that writes no version either.
+/// is of the first one. The version of the database stays, or a program from
+/// before that could not open it any more. Such a one does not know the column:
+/// what it writes counts as of the first version, but it reads a baseline of
+/// now as one of its own, and in the same boot the speed at factory too.
 fn note_workload_version(conn: &Connection) -> Result<(), StoreError> {
     for table in ["trials", "windows", "baseline"] {
         let known: bool = conn.query_row(
@@ -2450,6 +2467,35 @@ fn note_workload_version(conn: &Connection) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// A trial as it was stored.
+pub(crate) struct StoredTrial {
+    pub(crate) trial: TrialRecord,
+    /// It was made with loads of another version than those of now.
+    other_loads: bool,
+}
+
+impl StoredTrial {
+    /// Whether the value passed loads of the program, but none that are those
+    /// of now.
+    pub(crate) fn passed_other_loads(&self) -> bool {
+        let loads = self.trial.loads.as_ref();
+        self.other_loads
+            && loads.is_some_and(|l| !matches!(l, PassedLoads::Finished(all) if all.is_empty()))
+    }
+
+    /// What of it counts beside the loads of now.
+    fn of_now(mut self) -> Option<TrialRecord> {
+        if self.passed_other_loads() {
+            self.trial.loads = None;
+        }
+        if self.other_loads {
+            self.trial.measured = None;
+        }
+        let lost_speed_then = self.other_loads && self.trial.outcome == TrialOutcome::TooSlow;
+        (!lost_speed_then).then_some(self.trial)
+    }
 }
 
 /// SQLite integers are signed.
@@ -2474,7 +2520,6 @@ fn from_wire_name<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use aituner_ai::check::RejectReason;
     use aituner_ai::{ChatMessage, FinishedLoad, Purpose, Role, Usage};
     use aituner_schema::{DECISION_SCHEMA, MarkDone};
 
@@ -3921,8 +3966,10 @@ mod tests {
         }
         let (_dir, path) = old_database(&old_v3());
         let store = HistoryStore::open(&path).unwrap();
-        let measured = &store.trials().unwrap()[1].measured;
-        assert_eq!(*measured, Some(measurement(2)));
+        // The measurement is one of earlier loads: it is kept, but not used.
+        let stored = store.stored_trials().unwrap();
+        assert_eq!(stored[1].trial.measured, Some(measurement(2)));
+        assert_eq!(store.trials().unwrap()[1].measured, None);
     }
 
     /// The tables of a version 4 database from before the loads had a version,
@@ -4013,6 +4060,69 @@ mod tests {
         assert_eq!(of(1), (TrialOutcome::Passed, Some(passed_loads())));
     }
 
+    /// What a value costs depends on the load: a loss of then neither stands
+    /// for one of now nor bars the value. The row itself stays.
+    #[test]
+    fn a_loss_under_other_loads_is_no_figure_of_now() {
+        use TrialOutcome::*;
+        let store = store();
+        for (at, (value, outcome, slowdown)) in [
+            (90, Passed, Some(2)),
+            (80, TooSlow, Some(12)),
+            (70, TooSlow, Some(30)),
+            (70, Mce, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = TrialRecord {
+                knob: ppt(),
+                measured: slowdown.map(measurement),
+                ..trial(0, value, outcome, at as u64)
+            };
+            store.record_trial(&row).unwrap();
+        }
+        let shown = || -> Vec<_> {
+            let rows = store.history_for_prompt(10, &present_factory()).unwrap();
+            let rows = rows.into_iter();
+            rows.map(|row| (row.value, row.outcome, row.measured.map(|m| m.slowdown_pct)))
+                .collect()
+        };
+        let of_now = [
+            (70, Mce, None),
+            (70, TooSlow, Some(30)),
+            (80, TooSlow, Some(12)),
+            (90, Passed, Some(2)),
+        ];
+        assert_eq!(shown(), of_now);
+        store
+            .conn
+            .execute("UPDATE trials SET workload_version = 1", [])
+            .unwrap();
+        // As if it had not been tried, but for the pass and the error.
+        assert_eq!(shown(), [(70, Mce, None), (90, Passed, None)]);
+        let trials = store.trials().unwrap();
+        let outcomes: Vec<_> = trials.iter().map(|t| (t.value, t.outcome)).collect();
+        assert_eq!(outcomes, [(90, Passed), (70, Mce)]);
+        assert!(trials.iter().all(|t| t.measured.is_none()), "{trials:?}");
+        // Nothing is gone from the database.
+        let stored = store.stored_trials().unwrap().into_iter();
+        let stored: Vec<_> = stored
+            .map(|t| {
+                let pct = t.trial.measured.map(|m| m.slowdown_pct);
+                (t.trial.value, t.trial.outcome, pct)
+            })
+            .collect();
+        let all = [
+            (90, Passed, Some(2)),
+            (80, TooSlow, Some(12)),
+            (70, TooSlow, Some(30)),
+            (70, Mce, None),
+        ];
+        assert_eq!(stored, all);
+        assert_eq!(store.failure_points().unwrap()[&ppt()], [70]);
+    }
+
     #[test]
     fn a_database_gets_the_workload_version_once() {
         for old in [None, Some(before_the_workload_version()), Some(old_v2())] {
@@ -4039,6 +4149,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Refusals that wait to be told; where `measured`, those among them that
+    /// name what a value cost.
+    fn refusals(measured: bool) -> Vec<Rejected> {
+        let action = |reason| Rejected::Action {
+            knob: ppt(),
+            value: 65,
+            reason,
+        };
+        let mut all = vec![action(RejectReason::AlreadyKept)];
+        if measured {
+            all.push(action(RejectReason::KnownTooSlow {
+                at: 70,
+                slowdown_pct: 12,
+                accepted_pct: 3,
+            }));
+            all.push(Rejected::MarkDone {
+                knob: ppt(),
+                value: 80,
+                reason: RejectReason::TooSlowForGoal {
+                    slowdown_pct: 12,
+                    accepted_pct: 3,
+                },
+            });
+            all.push(Rejected::PlanRevision {
+                issues: vec!["it costs 12 percent".into()],
+            });
+        }
+        all.push(Rejected::MarkDone {
+            knob: ppt(),
+            value: 80,
+            reason: RejectReason::NeverTried,
+        });
+        all
     }
 
     /// A session with every speed and finished run it can hold.
@@ -4094,6 +4239,7 @@ mod tests {
             held_trials: vec![trial(2)],
             deferred_trial: Some(trial(3)),
             co_recheck_runs: runs.clone(),
+            pending_rejections: refusals(true),
             gain: GainState {
                 of: BTreeMap::from([(knob(0), -5)]),
                 result: Some(Gain {
@@ -4150,6 +4296,7 @@ mod tests {
                 co_recheck_runs: FinishedRuns::default(),
                 // They were through with a test that is still due.
                 co_recheck_done: Vec::new(),
+                pending_rejections: refusals(false),
                 speed: SpeedState {
                     reference: None,
                     half_reference: None,

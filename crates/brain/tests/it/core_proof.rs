@@ -517,6 +517,67 @@ async fn the_status_says_which_loads_the_kept_values_passed() {
     assert_eq!(told(&scene).await.0, None);
 }
 
+/// The loads of an earlier version of the program are no proof for those of
+/// now, but the value was tested with loads of the program: also where it was
+/// watched in use before or after that.
+#[tokio::test]
+async fn the_status_says_that_a_value_was_tested_with_earlier_loads() {
+    let loads = || finished(&[(LIGHT, None, 3), (ALL, None, 5)]);
+    let watched = || finished(&[]);
+    // The records of each core, oldest first, and whether they are of now.
+    let rows = [
+        (1, vec![(loads(), false)]),
+        (2, vec![(watched(), false), (loads(), false)]),
+        (3, vec![(loads(), false), (watched(), true)]),
+        (4, vec![(loads(), false), (loads(), true)]),
+        (5, vec![(watched(), false)]),
+    ];
+    let expected = [
+        (
+            Lang::En,
+            "Kept Curve Optimizer values and the loads they passed, from the program's own record. \
+             Core 1, 2, 3 at -5: tested with the loads of an earlier version of the program, \
+             not with those of now. \
+             Core 4 at -5: light load 3 min, heavy load on all cores together 5 min. \
+             Core 5 at -5: not tested with a load of the program; \
+             it passed while the computer was in use.",
+        ),
+        (
+            Lang::Tr,
+            "Korunan Curve Optimizer değerleri ve geçtikleri yükler, programın kendi kaydından. \
+             Çekirdek 1, 2, 3 için -5: programın önceki bir sürümünün yükleriyle sınandı, \
+             şimdiki yüklerle sınanmadı. \
+             Çekirdek 4 için -5: hafif yük 3 dk, bütün çekirdeklerde birlikte ağır yük 5 dk. \
+             Çekirdek 5 için -5: programın yüküyle sınanmadı; \
+             bilgisayar kullanılırken izlenerek geçti.",
+        ),
+    ];
+    for (lang, text) in expected {
+        let env = RealEnv::new(lang, scripted(Vec::new()));
+        let hwd = setup_real_hwd(env.dir.path(), Goal::HighestPerformance).await;
+        let cores: Vec<String> = rows.iter().map(|(core, _)| co(*core)).collect();
+        let knobs: Vec<&str> = cores.iter().map(String::as_str).collect();
+        let kept: Vec<(&str, i32)> = knobs.iter().map(|knob| (*knob, -5)).collect();
+        keep_real_step(&hwd, &kept).await;
+        for of_now in [false, true] {
+            for (core, rows) in &rows {
+                for (loads, _) in rows.iter().filter(|(_, now)| *now == of_now) {
+                    let row = passed_row(&co(*core), -5, loads.clone());
+                    env.store().record_trial(&row).unwrap();
+                }
+            }
+            if !of_now {
+                rusqlite::Connection::open(&env.db)
+                    .unwrap()
+                    .execute_batch("UPDATE trials SET workload_version = 1;")
+                    .unwrap();
+            }
+        }
+        let scene = Scene::on(env, hwd, TestMode::IdleOnly, &knobs).await;
+        assert_eq!(told(&scene).await.0.as_deref(), Some(text));
+    }
+}
+
 #[tokio::test]
 async fn the_model_is_told_which_loads_a_value_passed_and_where_that_is_unknown() {
     let scene = four_kept(EN).await;
