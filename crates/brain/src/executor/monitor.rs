@@ -66,6 +66,9 @@ impl Executor {
         {
             wait = wait.min(delay);
         }
+        if let Some(left) = self.until_gain() {
+            wait = wait.min(left);
+        }
         // A value still to be stepped back is not left on the hardware until
         // the next look.
         if self.absent_step_backs.is_none() && self.owed_step_backs() > 0 {

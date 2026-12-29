@@ -8,7 +8,10 @@ use aituner_ai::{
     ConsultReason, Difference, KeptGain, Lang, LoadGain, MetricSummary, NoDifference, TrialOutcome,
 };
 use aituner_brain::{BenchRun, Clock, Command, ExecOutcome, GainState, Interrupt, Session};
-use aituner_schema::{EventKind, Goal, KnobChange, PatternKind, RevertReason, Stage, TestMode};
+use aituner_schema::{
+    EventKind, GainMeasurement, GainStage, Goal, KnobChange, PatternKind, RevertReason, Stage,
+    TestMode,
+};
 
 use crate::limit_blame::*;
 use crate::limit_slot::*;
@@ -611,6 +614,7 @@ async fn nothing_is_measured_with_a_slow_fan() {
     pass_time(&h, DAY).await;
     let text = h.status.borrow().kept_gain.clone().unwrap();
     assert!(text.contains("while a fan is kept slower"), "{text}");
+    assert_stands(&h, GainStage::NotMeasured, "fan", "slow fan");
     assert!(shape(&loads).is_empty());
     // It is measured once the fan is not slower any more.
     let back = [KnobChange {
@@ -741,4 +745,173 @@ async fn the_brain_pauses_whatever_keeps_the_gain_from_being_measured() {
         assert_eq!(gain(&scene).result, None, "{case}");
         assert_eq!(co_on(&scene), [-5, -5], "{case}");
     }
+}
+
+// What the status says of it.
+
+fn stands(h: &ExecHarness) -> GainMeasurement {
+    let told = h.status.borrow().gain_measurement.clone();
+    told.expect("core values are kept")
+}
+
+/// How it stands, with a word of the reason.
+#[track_caller]
+fn assert_stands(h: &ExecHarness, state: GainStage, word: &str, case: &str) {
+    let told = stands(h);
+    assert_eq!(told.state, state, "{case}: {told:?}");
+    let reason = told.reason.unwrap_or_default();
+    assert!(reason.contains(word), "{case}: {reason}");
+    assert_eq!(reason.is_empty(), word.is_empty(), "{case}: {reason}");
+    assert_eq!(
+        told.not_before_ms.is_some(),
+        state == GainStage::PutOff,
+        "{case}"
+    );
+}
+
+#[tokio::test]
+async fn the_status_says_when_it_comes_that_it_runs_and_until_when_it_is_put_off() {
+    let scene = seen().await;
+    scene.back();
+    let h = scene.spawn();
+    wait_for(|| h.status.borrow().gain_measurement.is_some()).await;
+    assert_stands(&h, GainStage::Due, "", "the user is there");
+    let begun = Arc::new(Mutex::new(Vec::new()));
+    let (log, status, clock) = (begun.clone(), h.status.clone(), h.clock.clone());
+    scene.bench.on_run(Box::new(move |_, run| {
+        if run.load {
+            let told = status.borrow().gain_measurement.clone().unwrap();
+            log.lock().unwrap().push((told, clock.now_unix_ms()));
+        }
+    }));
+    // The first run is cut by the user, who leaves again at once.
+    fault_at(&scene, 0, RunFault::Cut(Interrupt::UserReturned), 1);
+    scene.away();
+    wait_for(|| stands(&h).state == GainStage::PutOff).await;
+    assert_stands(&h, GainStage::PutOff, "was used", "cut");
+    let again = stands(&h).not_before_ms.unwrap();
+    assert_eq!(again, gain(&scene).not_before_ms);
+    wait_for(|| stands(&h).state == GainStage::Measured).await;
+    assert_stands(&h, GainStage::Measured, "", "measured");
+    h.close().await;
+    let begun = begun.lock().unwrap().clone();
+    assert!(
+        begun
+            .iter()
+            .all(|(told, _)| told.state == GainStage::Running)
+    );
+    // It keeps the time that it named.
+    let (first, second) = (begun[0].1, begun[1].1);
+    let pause = again - first;
+    assert!((30 * 60_000..=31 * 60_000).contains(&pause), "{pause}");
+    assert!(
+        (again..again + 60_000).contains(&second),
+        "{again} {second}"
+    );
+}
+
+/// What keeps it from being begun is tried a few times, and then it is said to
+/// be the end of it.
+#[tokio::test]
+async fn a_measurement_that_can_never_begin_is_given_up_with_the_reason() {
+    for (case, word) in [
+        ("no lock", "kept awake"),
+        ("no core", "not offered"),
+        ("no log", "log"),
+    ] {
+        let mut scene = seen().await;
+        match case {
+            "no lock" => scene.lock = Some(Arc::new(BrokenAwake)),
+            "no core" => scene.client.hide_knob(&co(1)),
+            _ => scene.bench.on_log(Box::new(|_| true)),
+        }
+        let loads = note_loads(&scene);
+        let h = scene.spawn();
+        wait_for(|| stands(&h).state == GainStage::PutOff).await;
+        assert_stands(&h, GainStage::PutOff, word, case);
+        assert_eq!(h.status.borrow().kept_gain, None, "{case}");
+        pass_time(&h, 12 * HOUR).await;
+        assert_stands(&h, GainStage::NotMeasured, word, case);
+        let text = h.status.borrow().kept_gain.clone().unwrap();
+        assert!(text.contains("could not be measured. "), "{case}: {text}");
+        assert!(text.contains(word), "{case}: {text}");
+        h.close().await;
+        assert!(shape(&loads).is_empty(), "{case}");
+        assert!(scene.env.consults().is_empty(), "{case}");
+        // Other values are another matter.
+        scene.client.show_hidden_knob();
+        scene.lock = None;
+        scene.bench.on_log(Box::new(|_| false));
+        keep_real_step(&scene.hwd, &[(&co(2), -10)]).await;
+        let h = scene.spawn();
+        wait_for(|| gain(&scene).result.is_some()).await;
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_status_says_why_it_ended_without_a_result() {
+    for (fault, word) in [
+        (RunFault::Error("no bench".into()), "without a result"),
+        (
+            RunFault::Mismatch {
+                count: 1,
+                cpus: vec![1],
+            },
+            "error",
+        ),
+    ] {
+        let scene = seen().await;
+        fault_at(&scene, 0, fault, usize::MAX);
+        let h = scene.spawn();
+        wait_for(|| stands(&h).state == GainStage::NotMeasured).await;
+        assert_stands(&h, GainStage::NotMeasured, word, word);
+        let text = h.status.borrow().kept_gain.clone().unwrap();
+        assert!(text.contains(word), "{text}");
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_status_says_what_goes_before_it() {
+    for (case, word) in [
+        ("by hand", "somebody else"),
+        ("question", "asked first"),
+        ("retest", "tested again first"),
+        ("open phase", "plan"),
+        ("stopped", "stopped"),
+    ] {
+        let scene = seen().await;
+        scene.back();
+        let mut session = scene.env.session();
+        match case {
+            "by hand" => try_by_hand(&scene),
+            "question" => {
+                session.next_consult_minutes = Some(5);
+                session.last_consult_ms = scene.env.clock.now_unix_ms();
+            }
+            "retest" => session.co_recheck = true,
+            "open phase" => {
+                session.phase_index = 0;
+                session.next_consult_minutes = Some(1000);
+            }
+            _ => session.user_stopped = true,
+        }
+        scene.save(&session);
+        let h = scene.spawn();
+        wait_for(|| h.status.borrow().gain_measurement.is_some()).await;
+        wait_for(|| stands(&h).state != GainStage::Due).await;
+        assert_stands(&h, GainStage::Waits, word, case);
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_status_says_nothing_of_it_where_no_core_value_is_kept() {
+    let scene = Scene::new(TestMode::IdleOnly, &[&co(1), &co(2)], Vec::new()).await;
+    monitoring(&scene, |_| ()).await;
+    let h = scene.spawn();
+    pass_time(&h, HOUR).await;
+    assert_eq!(h.status.borrow().gain_measurement, None);
+    h.close().await;
 }

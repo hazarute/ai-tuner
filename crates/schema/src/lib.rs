@@ -14,8 +14,8 @@ pub mod telemetry;
 
 pub use brain::{
     BRAIN_IPC_VERSION, BrainError, BrainRequest, BrainRequestEnvelope, BrainResponse,
-    BrainResponseBody, BrainResponseEnvelope, BrainStatus, ConsultPace, Language, Stage,
-    TrialMinutes, WaitReason,
+    BrainResponseBody, BrainResponseEnvelope, BrainStatus, ConsultPace, GainMeasurement, GainStage,
+    Language, Stage, TrialMinutes, WaitReason,
 };
 pub use decision::{DECISION_SCHEMA, Decision, MarkDone};
 pub use error::{ApiError, Rejection};

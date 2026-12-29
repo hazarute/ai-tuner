@@ -888,11 +888,34 @@ pub struct GainState {
     pub tries: u32,
     /// Those in a row that the user or a command cut. They are no `tries`.
     pub cuts: u32,
+    /// Times that one could not even be begun, for a reason that may last.
+    pub hindered: u32,
     /// None begins before this time.
     pub not_before_ms: u64,
+    /// Why the last one came to no result.
+    pub why: Option<GainTrouble>,
     /// A fan is kept slower than factory, which may be too slow for the CPU
     /// at factory: nothing is measured meanwhile.
     pub slow_fan: bool,
+}
+
+/// Why the gain was not measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GainTrouble {
+    /// The user came back, a command came or the computer slept.
+    Cut,
+    NoResult,
+    /// An error, a crash or an overheat.
+    Hardware,
+    /// The factory values cannot be put on.
+    NoFactory,
+    /// The computer cannot be kept awake.
+    NotAwake,
+    /// A tuned core is not offered or not known.
+    NoCore,
+    NoAnswer,
+    LogUnread,
 }
 
 /// The same runs with the curve optimizer at factory and as it is kept.

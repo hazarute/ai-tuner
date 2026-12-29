@@ -254,6 +254,8 @@ pub struct Executor {
     seen_noted: bool,
     /// A candidate was on the hardware when this step began.
     candidate_seen: bool,
+    /// The gain of the kept core values is being measured.
+    gain_running: bool,
     /// No core that is offered is left for the re-test of the kept values, as
     /// the list was last read for a trial that waits.
     nothing_to_retest: bool,
@@ -368,6 +370,7 @@ impl Executor {
             deferred_missing: Vec::new(),
             seen_noted: false,
             candidate_seen: false,
+            gain_running: false,
             log_heard: false,
             nothing_to_retest: false,
             absent_step_backs: None,
@@ -856,6 +859,7 @@ impl Executor {
             model_explain: self.model_explain.clone(),
             kept_loads: self.kept_loads_note(),
             kept_gain: self.gain_note(),
+            gain_measurement: self.gain_measurement(),
             trial_minutes: self.trial_minutes(),
         };
         self.status.send_if_modified(|current| {

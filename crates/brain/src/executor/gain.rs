@@ -3,16 +3,21 @@
 //! factory and as they are kept, while the user is away. The half at factory
 //! is a candidate of the program's own, with the mark and the crash handling
 //! of the reference that limit trials are compared with; the other half loads
-//! what is kept, as the re-test does. A failure of the measurement is no
-//! reason to ask the model, and after a few it is given up.
+//! what is kept, as the re-test does. A measurement that is cut, fails or
+//! cannot begin is no reason to ask the model, and after a few without a
+//! result it is given up. A hardware error, a crash or an overheat in it is
+//! told to the model once, as anywhere else.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use aituner_ai::{
     ConsultReason, Difference, KeptGain, Lang, LoadGain, NoDifference, WindowSummary,
 };
 use aituner_schema::limits::moved_away;
-use aituner_schema::{ApiError, KnobChange, KnobId, KnobState, Rejection, Stage};
+use aituner_schema::{
+    ApiError, GainMeasurement, GainStage, KnobChange, KnobId, KnobState, Rejection, Stage,
+};
 
 use super::monitor::{Look, desired_target};
 use super::plan::IdleWait;
@@ -22,12 +27,15 @@ use super::trial::{NotApplied, first_cpu};
 use super::{Executor, MachineCrashed, add_reason, is_ceiling};
 use crate::bench::CancelToken;
 use crate::hwd_client::HwdError;
-use crate::store::{Gain, GainReading, GainReadings, GainState, StepBackTarget, co_core_of};
+use crate::store::{
+    Gain, GainReading, GainReadings, GainState, GainTrouble, StepBackTarget, co_core_of,
+};
 
 /// The phase its runs are made under. No window of it is stored.
 const PHASE_ID: &str = "co_gain";
 
-/// Measurements without a result after which none is begun for the same values.
+/// Measurements without a result, or tries at beginning one, after which none
+/// is made for the same values.
 const MAX_TRIES: u32 = 3;
 
 /// Stands for the tries once an error has ended it for good.
@@ -53,7 +61,112 @@ pub(super) enum GainEnd {
     /// The next one may do better.
     Failed,
     /// So would every other one with these values.
-    Hopeless,
+    Hopeless(GainTrouble),
+}
+
+/// What comes before the measurement.
+#[derive(Clone, Copy)]
+enum Before {
+    /// Tuning is stopped.
+    Start,
+    Plan,
+    /// Somebody else's candidate.
+    Candidate,
+    /// A kept value is stepped back, or a measurement before is closed.
+    Settling,
+    Question,
+    Retest,
+    Trial,
+}
+
+impl Before {
+    fn text(self, lang: Lang) -> &'static str {
+        let (en, tr) = match self {
+            Self::Start => ("Tuning is stopped.", "Ayarlama durdurulmuş."),
+            Self::Plan => (
+                "The trials of the plan are not over.",
+                "Plandaki denemeler bitmedi.",
+            ),
+            Self::Candidate => (
+                "A setting that somebody else is trying out is on the hardware.",
+                "Donanımda başkasının denediği bir ayar var.",
+            ),
+            Self::Settling => (
+                "The kept values are being brought in order first.",
+                "Önce korunan değerler düzene sokuluyor.",
+            ),
+            Self::Question => ("The model is asked first.", "Önce modele danışılacak."),
+            Self::Retest => (
+                "The kept values are tested again first, while you are away.",
+                "Önce korunan değerler, siz uzaktayken yeniden sınanacak.",
+            ),
+            Self::Trial => (
+                "A trial that waits goes first.",
+                "Bekleyen bir deneme önce yapılacak.",
+            ),
+        };
+        said(en, tr, lang)
+    }
+}
+
+impl GainTrouble {
+    fn text(self, lang: Lang) -> &'static str {
+        let (en, tr) = match self {
+            Self::Cut => (
+                "The computer was used, slept or got a command during it.",
+                "Ölçüm sırasında bilgisayar kullanıldı, uyudu ya da programa bir komut verildi.",
+            ),
+            Self::NoResult => ("It ended without a result.", "Ölçüm sonuç vermeden bitti."),
+            Self::Hardware => (
+                "An error, a crash or an overheat came during it.",
+                "Ölçüm sırasında bir hata, çökme ya da aşırı ısınma oldu.",
+            ),
+            Self::NoFactory => (
+                "The factory values cannot be put on for it.",
+                "Fabrika değerleri bu ölçüm için uygulanamıyor.",
+            ),
+            Self::NotAwake => (
+                "The computer could not be kept awake for it.",
+                "Bilgisayarın ölçüm boyunca uyanık kalması sağlanamadı.",
+            ),
+            Self::NoCore => (
+                "A tuned core is not offered at the moment.",
+                "Ayarlanan bir çekirdek şu anda sunulmuyor.",
+            ),
+            Self::NoAnswer => (
+                "The hardware service did not answer.",
+                "Donanım servisi yanıt vermedi.",
+            ),
+            Self::LogUnread => (
+                "The log of hardware errors could not be read.",
+                "Donanım hatalarının kaydı okunamadı.",
+            ),
+        };
+        said(en, tr, lang)
+    }
+}
+
+fn said(en: &'static str, tr: &'static str, lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => en,
+        Lang::Tr => tr,
+    }
+}
+
+fn slow_fan_text(lang: Lang) -> &'static str {
+    said(
+        "A fan is kept slower than factory and may not cool the CPU enough at factory values.",
+        "Bir fan fabrika değerinden yavaş tutuluyor ve fabrika değerlerindeki işlemciye yetmeyebilir.",
+        lang,
+    )
+}
+
+fn no_gate_text(lang: Lang) -> &'static str {
+    said(
+        "It cannot be told when you are away.",
+        "Bilgisayarın başında olup olmadığınız anlaşılamıyor.",
+        lang,
+    )
 }
 
 impl GainState {
@@ -75,12 +188,18 @@ impl GainState {
     }
 
     fn is_wanted(&self, now: u64) -> bool {
-        self.result.is_none() && self.tries < MAX_TRIES && self.not_before_ms <= now
+        self.result.is_none() && !self.is_over() && self.not_before_ms <= now
+    }
+
+    /// Whether none is made any more for these values.
+    fn is_over(&self) -> bool {
+        self.tries >= MAX_TRIES || self.hindered >= MAX_TRIES
     }
 
     /// Nothing more is measured for these values, however this one ends.
-    pub(super) fn give_up(&mut self) {
+    fn give_up(&mut self, why: GainTrouble) {
         self.tries = GIVEN_UP;
+        self.why = Some(why);
     }
 }
 
@@ -221,30 +340,58 @@ impl Executor {
     /// gate ends a wait over this, so it holds only where the next step begins
     /// the measurement.
     pub(super) fn gain_due(&self) -> bool {
-        let Some(session) = &self.session else {
-            return false;
-        };
         let now = self.clock.now_unix_ms();
-        let free = session.is_monitoring()
-            && !session.user_stopped
-            && !session.co_recheck
-            && session.trial.is_none()
-            && session.load_trial.is_none()
-            && session.deferred_trial.is_none()
-            && session.held_trials.is_empty()
-            && session.owed_step_backs.is_empty()
-            && session.pending_reasons.is_empty()
-            && !self.reference_is_open()
-            && !self.candidate_seen;
-        // Six runs, and something for what is between them.
-        let length = u64::try_from(self.cfg.baseline.as_millis()).unwrap_or(u64::MAX);
-        let over = now.saturating_add(length.saturating_mul(7));
+        self.gain_may_begin() && self.session.as_ref().is_some_and(|s| s.gain.is_wanted(now))
+    }
+
+    /// The same, whatever the state of the measurement itself says.
+    fn gain_may_begin(&self) -> bool {
         self.real_hardware
             && self.gate.is_some()
-            && free
-            && !session.co_seen.is_empty()
-            && session.gain.is_wanted(now)
-            && self.consult_at().is_none_or(|at| at > over)
+            && self.session.as_ref().is_some_and(|s| !s.co_seen.is_empty())
+            && self.before_gain().is_none()
+    }
+
+    /// The time left until one that was put off may begin.
+    pub(super) fn until_gain(&self) -> Option<Duration> {
+        let gain = &self.session.as_ref()?.gain;
+        let left = gain
+            .not_before_ms
+            .checked_sub(self.clock.now_unix_ms())
+            .filter(|left| *left > 0)?;
+        (gain.result.is_none() && !gain.is_over() && self.gain_may_begin())
+            .then(|| Duration::from_millis(left))
+    }
+
+    /// What comes before the measurement now.
+    fn before_gain(&self) -> Option<Before> {
+        let session = self.session.as_ref()?;
+        // Six runs, and something for what is between them.
+        let length = u64::try_from(self.cfg.baseline.as_millis()).unwrap_or(u64::MAX);
+        let over = self
+            .clock
+            .now_unix_ms()
+            .saturating_add(length.saturating_mul(7));
+        let trials = [&session.trial, &session.load_trial, &session.deferred_trial];
+        if session.user_stopped {
+            Some(Before::Start)
+        } else if !session.is_monitoring() {
+            Some(Before::Plan)
+        } else if self.candidate_seen {
+            Some(Before::Candidate)
+        } else if !session.owed_step_backs.is_empty() || self.reference_is_open() {
+            Some(Before::Settling)
+        } else if !session.pending_reasons.is_empty()
+            || self.consult_at().is_some_and(|at| at <= over)
+        {
+            Some(Before::Question)
+        } else if session.co_recheck {
+            Some(Before::Retest)
+        } else if trials.iter().any(|t| t.is_some()) || !session.held_trials.is_empty() {
+            Some(Before::Trial)
+        } else {
+            None
+        }
     }
 
     /// Measures the gain. The user is away. However it ends, the next one is
@@ -258,7 +405,7 @@ impl Executor {
             IdleWait::Held(hold) => hold,
             IdleWait::Nothing => return Ok(()),
             IdleWait::Failed | IdleWait::TooLong => {
-                self.put_gain_off(PAUSE_MS);
+                self.hinder_gain(GainTrouble::NotAwake);
                 return Ok(());
             }
         };
@@ -267,7 +414,7 @@ impl Executor {
             Ok(knobs) => knobs,
             Err(e) => {
                 eprintln!("brain: cannot measure the gain: {e}");
-                self.put_gain_off(PAUSE_MS);
+                self.hinder_gain(GainTrouble::NoAnswer);
                 return Ok(());
             }
         };
@@ -278,17 +425,25 @@ impl Executor {
         if let Some(session) = &mut self.session {
             session.gain.slow_fan = slow_fan;
         }
-        let core = self.gain_core(&knobs).filter(|_| !slow_fan);
-        // What is logged already is not the doing of these loads.
-        let (Some(core), true) = (core, self.gain_due()) else {
+        // What is kept may be something else than before the wait.
+        if !self.gain_due() {
+            return Ok(());
+        }
+        if slow_fan {
             self.put_gain_off(PAUSE_MS);
             return Ok(());
+        }
+        let Some(core) = self.gain_core(&knobs) else {
+            self.hinder_gain(GainTrouble::NoCore);
+            return Ok(());
         };
+        // What is logged already is not the doing of these loads.
         match self.look_at_log().await {
             Look::Clean => {}
             Look::Errors => return Ok(()),
+            Look::Unread if self.inbox.is_pending() => return Ok(()),
             Look::Unread => {
-                self.put_gain_off(PAUSE_MS);
+                self.hinder_gain(GainTrouble::LogUnread);
                 return Ok(());
             }
         }
@@ -297,9 +452,13 @@ impl Executor {
         };
         // Stored before the first load: one that ends the program counts.
         session.gain.tries += 1;
+        session.gain.why = Some(GainTrouble::NoResult);
         let of = session.gain.of.clone();
+        self.gain_running = true;
         self.publish(Stage::Testing, None);
-        let measured = self.gain_halves(&token, &knobs, core).await?;
+        let measured = self.gain_halves(&token, &knobs, core).await;
+        self.gain_running = false;
+        let measured = measured?;
         drop(hold);
         self.end_gain(&of, measured);
         Ok(())
@@ -328,6 +487,15 @@ impl Executor {
         }
     }
 
+    /// One could not even be begun, because of `why`.
+    fn hinder_gain(&mut self, why: GainTrouble) {
+        if let Some(session) = &mut self.session {
+            session.gain.hindered += 1;
+            session.gain.why = Some(why);
+        }
+        self.put_gain_off(PAUSE_MS);
+    }
+
     /// Takes up how the measurement for the values in `of` ended.
     fn end_gain(&mut self, of: &BTreeMap<KnobId, i32>, measured: Result<Gain, GainEnd>) {
         let Some(session) = &mut self.session else {
@@ -343,17 +511,19 @@ impl Executor {
                 gain.result = Some(result);
                 gain.tries = 0;
                 gain.cuts = 0;
+                gain.why = None;
                 return;
             }
             Err(GainEnd::Cut) => {
                 gain.tries = gain.tries.saturating_sub(1);
+                gain.why = Some(GainTrouble::Cut);
                 let doubled = CUT_PAUSE_MS << gain.cuts.min(6);
                 gain.cuts = gain.cuts.saturating_add(1);
                 doubled.min(MAX_CUT_PAUSE_MS)
             }
             Err(GainEnd::Failed) => PAUSE_MS,
-            Err(GainEnd::Hopeless) => {
-                gain.give_up();
+            Err(GainEnd::Hopeless(why)) => {
+                gain.give_up(why);
                 return;
             }
         };
@@ -375,7 +545,7 @@ impl Executor {
             Ok(windows) => windows,
             Err(KeptEnd::Cut) => return Ok(Err(GainEnd::Cut)),
             Err(KeptEnd::Failed) => return Ok(Err(GainEnd::Failed)),
-            Err(KeptEnd::Error) => return Ok(Err(GainEnd::Hopeless)),
+            Err(KeptEnd::Error) => return Ok(Err(GainEnd::Hopeless(GainTrouble::Hardware))),
         };
         let gain = readings(&windows).map(|kept| Gain {
             factory,
@@ -423,7 +593,9 @@ impl Executor {
             .as_ref()
             .is_none_or(|s| s.user_stopped || !s.pending_reasons.is_empty());
         Ok(match end {
-            _ if closed.as_ref().is_some_and(|run| run.failed) => Err(GainEnd::Hopeless),
+            _ if closed.as_ref().is_some_and(|run| run.failed) => {
+                Err(GainEnd::Hopeless(GainTrouble::Hardware))
+            }
             // The computer slept: that is no fault of the measurement.
             _ if slept => Err(GainEnd::Cut),
             Some(end) => Err(end),
@@ -451,7 +623,7 @@ impl Executor {
             let value = desired_target(state, state.lkg, StepBackTarget::Factory, failed);
             // It would not be measured against factory.
             if value != state.factory {
-                return Err(GainEnd::Hopeless);
+                return Err(GainEnd::Hopeless(GainTrouble::NoFactory));
             }
             changes.push(KnobChange { knob, value });
         }
@@ -471,7 +643,7 @@ impl Executor {
             HwdError::Api(ApiError::KnobRejected {
                 rejection: Rejection::MarginTooSmall { .. },
                 ..
-            }) => GainEnd::Hopeless,
+            }) => GainEnd::Hopeless(GainTrouble::NoFactory),
             _ => GainEnd::Failed,
         })
     }
@@ -497,8 +669,8 @@ impl Executor {
             return Some(result.text(lang));
         }
         // One that is under way has its try counted already.
-        let measuring = self.session.as_ref()?.stage == Stage::Testing;
-        let text = match (gain.slow_fan, gain.tries >= MAX_TRIES && !measuring, lang) {
+        let over = gain.is_over() && !self.gain_running;
+        let text = match (gain.slow_fan, over, lang) {
             (true, _, Lang::Tr) => {
                 "Korunan Curve Optimizer değerlerinin kazancı, bir fan fabrika değerinden yavaş tutulurken ölçülmüyor: bu fan fabrika değerlerindeki işlemciye yetmeyebilir."
             }
@@ -511,7 +683,45 @@ impl Executor {
             }
             _ => return None,
         };
-        Some(text.to_owned())
+        let why = gain.why.filter(|_| !gain.slow_fan);
+        let why = why.map(|why| format!(" {}", why.text(lang)));
+        Some(format!("{text}{}", why.unwrap_or_default()))
+    }
+
+    /// How the measurement stands, for the status.
+    pub(super) fn gain_measurement(&self) -> Option<GainMeasurement> {
+        let session = self.session.as_ref()?;
+        if !self.real_hardware || session.co_seen.is_empty() {
+            return None;
+        }
+        let lang = self.cfg.lang;
+        let known = self.gain_known();
+        let why = known.and_then(|gain| gain.why).map(|why| why.text(lang));
+        let now = self.clock.now_unix_ms();
+        let mut not_before_ms = None;
+        let (state, reason) = if self.gain_running {
+            (GainStage::Running, None)
+        } else if known.is_some_and(|gain| gain.result.is_some()) {
+            (GainStage::Measured, None)
+        } else if known.is_some_and(|gain| gain.slow_fan) {
+            (GainStage::NotMeasured, Some(slow_fan_text(lang)))
+        } else if known.is_some_and(GainState::is_over) {
+            (GainStage::NotMeasured, why)
+        } else if self.gate.is_none() {
+            (GainStage::NotMeasured, Some(no_gate_text(lang)))
+        } else if let Some(before) = self.before_gain() {
+            (GainStage::Waits, Some(before.text(lang)))
+        } else if let Some(gain) = known.filter(|gain| gain.not_before_ms > now) {
+            not_before_ms = Some(gain.not_before_ms);
+            (GainStage::PutOff, why)
+        } else {
+            (GainStage::Due, None)
+        };
+        Some(GainMeasurement {
+            state,
+            not_before_ms,
+            reason: reason.map(str::to_owned),
+        })
     }
 
     /// A hardware error, or a crash, came while the core values were at
@@ -519,7 +729,7 @@ impl Executor {
     /// limit or of a kept value; the measurement is not made again.
     pub(super) fn note_gain_failure(&mut self, reason: ConsultReason) {
         if let Some(session) = &mut self.session {
-            session.gain.give_up();
+            session.gain.give_up(GainTrouble::Hardware);
             add_reason(&mut session.pending_reasons, reason);
         }
         self.void_progress();

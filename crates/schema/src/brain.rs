@@ -193,6 +193,9 @@ pub struct BrainStatus {
     /// temperature, as the program measured it, in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_gain: Option<String>,
+    /// Where that measurement stands. Absent while no such value is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_measurement: Option<GainMeasurement>,
     /// How long the tests of the trial take that is under way, or that waits
     /// for the user to be away, where its finished tests count over the
     /// user's returns.
@@ -207,6 +210,34 @@ pub struct TrialMinutes {
     pub planned: u32,
     /// Those of them that are finished, also in earlier absences.
     pub finished: u32,
+}
+
+/// Where the measurement of what the kept curve-optimizer values gain stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GainMeasurement {
+    pub state: GainStage,
+    /// While it is put off: the Unix time in milliseconds before which it does
+    /// not begin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
+    /// What it waits for, or why it is put off or not made: a sentence in the
+    /// user's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GainStage {
+    /// It begins as soon as the user is away.
+    Due,
+    /// Something else comes first. When it begins cannot be told.
+    Waits,
+    Running,
+    PutOff,
+    /// It is not made for these values.
+    NotMeasured,
+    Measured,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,8 +324,24 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            gain_measurement: None,
             trial_minutes: None,
         }
+    }
+
+    #[test]
+    fn the_gain_measurement_is_absent_where_nothing_is_said_of_it() {
+        let mut value = serde_json::to_value(status()).unwrap();
+        assert!(value.get("gain_measurement").is_none());
+        value["gain_measurement"] =
+            serde_json::json!({"state": "put_off", "not_before_ms": 5, "reason": "r"});
+        let read: BrainStatus = serde_json::from_value(value).unwrap();
+        let told = GainMeasurement {
+            state: GainStage::PutOff,
+            not_before_ms: Some(5),
+            reason: Some("r".into()),
+        };
+        assert_eq!(read.gain_measurement, Some(told));
     }
 
     #[test]

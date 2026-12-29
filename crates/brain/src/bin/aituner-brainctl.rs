@@ -14,8 +14,8 @@ use aituner_brain::{
 use aituner_platform::SecretStore;
 use aituner_schema::{
     BRAIN_IPC_VERSION, BrainRequest, BrainRequestEnvelope, BrainResponse, BrainResponseBody,
-    BrainResponseEnvelope, BrainStatus, ConsultPace, Goal, Language, TestMode, TrialMinutes,
-    WaitReason,
+    BrainResponseEnvelope, BrainStatus, ConsultPace, GainStage, Goal, Language, TestMode,
+    TrialMinutes, WaitReason,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -401,6 +401,7 @@ fn render_status(status: &BrainStatus) -> String {
     }
     lines.extend(status.kept_loads.as_deref().map(printable));
     lines.extend(status.kept_gain.as_deref().map(printable));
+    lines.extend(gain_line(status, SystemClock.now_unix_ms()));
     let model_said = |explain: &String| {
         let explain = printable(explain);
         format!("the model said (its own words): {explain}")
@@ -421,6 +422,43 @@ fn render_status(status: &BrainStatus) -> String {
     lines.push(format!("calls today: {}", status.calls_today));
     lines.push(format!("consult pace: {}", wire_name(&status.consult_pace)));
     lines.join("\n") + "\n"
+}
+
+/// How the measurement of the gain stands, where `kept_gain` does not say it.
+fn gain_line(status: &BrainStatus, now_ms: u64) -> Option<String> {
+    let told = status.gain_measurement.as_ref()?;
+    let left = told
+        .not_before_ms
+        .unwrap_or_default()
+        .saturating_sub(now_ms);
+    let left = left.div_ceil(60_000);
+    let (en, tr) = match told.state {
+        GainStage::Due => (
+            "the gain of the kept values is measured as soon as you are away".into(),
+            "korunan değerlerin kazancı, siz bilgisayarın başından ayrılınca ölçülecek".into(),
+        ),
+        GainStage::Running => (
+            "the gain of the kept values is being measured; using the computer discards this measurement".into(),
+            "korunan değerlerin kazancı ölçülüyor; bilgisayarı kullanmak bu ölçümü boşa çıkarır".into(),
+        ),
+        GainStage::Waits => (
+            "the gain of the kept values is not measured yet".into(),
+            "korunan değerlerin kazancı henüz ölçülmedi".into(),
+        ),
+        GainStage::PutOff => (
+            format!("the measurement of the gain of the kept values is put off; the next try is in {left} minutes at the earliest"),
+            format!("korunan değerlerin kazancını ölçmek ertelendi, en erken {left} dakika sonra yeniden denenecek"),
+        ),
+        GainStage::NotMeasured | GainStage::Measured => return None,
+    };
+    let line: String = match status.language {
+        Language::En => en,
+        Language::Tr => tr,
+    };
+    Some(match &told.reason {
+        Some(reason) => format!("{line}: {}", printable(reason)),
+        None => line,
+    })
 }
 
 /// Asks for the key of `provider` with `read_key` and stores it.
@@ -603,7 +641,7 @@ mod tests {
         serve,
     };
     use aituner_platform::MemorySecretStore;
-    use aituner_schema::Stage;
+    use aituner_schema::{GainMeasurement, Stage};
     use tokio::sync::{mpsc, watch};
 
     use super::*;
@@ -801,6 +839,7 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            gain_measurement: None,
             trial_minutes: None,
         }
     }
@@ -854,6 +893,7 @@ mod tests {
             model_explain: None,
             kept_loads: None,
             kept_gain: None,
+            gain_measurement: None,
             trial_minutes: None,
         });
         for line in [
@@ -915,6 +955,61 @@ mod tests {
             });
             assert!(text.lines().any(|l| l == line), "{text}");
         }
+    }
+
+    #[test]
+    fn the_status_says_how_the_measurement_of_the_gain_stands() {
+        let say = |state, not_before_ms, reason: Option<&str>, language| {
+            let status = BrainStatus {
+                gain_measurement: Some(GainMeasurement {
+                    state,
+                    not_before_ms,
+                    reason: reason.map(str::to_owned),
+                }),
+                language,
+                ..status()
+            };
+            gain_line(&status, 60_000_000)
+        };
+        let soon = Some(60_000_000 + 25 * 60_000 + 1);
+        for (state, at, reason, en, tr) in [
+            (
+                GainStage::Due,
+                None,
+                None,
+                "the gain of the kept values is measured as soon as you are away",
+                "korunan değerlerin kazancı, siz bilgisayarın başından ayrılınca ölçülecek",
+            ),
+            (
+                GainStage::Running,
+                None,
+                None,
+                "the gain of the kept values is being measured; using the computer discards this measurement",
+                "korunan değerlerin kazancı ölçülüyor; bilgisayarı kullanmak bu ölçümü boşa çıkarır",
+            ),
+            (
+                GainStage::Waits,
+                None,
+                Some("W."),
+                "the gain of the kept values is not measured yet: W.",
+                "korunan değerlerin kazancı henüz ölçülmedi: W.",
+            ),
+            (
+                GainStage::PutOff,
+                soon,
+                Some("W."),
+                "the measurement of the gain of the kept values is put off; the next try is in 26 minutes at the earliest: W.",
+                "korunan değerlerin kazancını ölçmek ertelendi, en erken 26 dakika sonra yeniden denenecek: W.",
+            ),
+        ] {
+            assert_eq!(say(state, at, reason, Language::En).as_deref(), Some(en));
+            assert_eq!(say(state, at, reason, Language::Tr).as_deref(), Some(tr));
+        }
+        // `kept_gain` says these.
+        for state in [GainStage::Measured, GainStage::NotMeasured] {
+            assert_eq!(say(state, None, Some("W."), Language::En), None);
+        }
+        assert_eq!(gain_line(&status(), 0), None);
     }
 
     /// Every sentence that the program itself says follows the language of the
