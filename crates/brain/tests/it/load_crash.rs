@@ -4,28 +4,29 @@
 use aituner_ai::{ConsultReason, Lang, TrialOutcome};
 use aituner_schema::{Goal, TestMode};
 
-use crate::core_proof::{judged, trial_of};
+use crate::core_proof::trial_of;
 use crate::limit_blame::*;
 use crate::limit_slot::*;
 use crate::monitor::mce_at;
 use crate::support::{REAL_BOOST, REAL_PPT, RealBench, RunFault};
 
 /// What became of the trial of cores 2 and 3 whose first load has `fault`:
-/// the outcomes, what is kept, and the reasons the model was asked for.
-async fn trial_with(
-    fault: RunFault,
-) -> (Vec<Vec<TrialOutcome>>, Vec<i32>, Vec<Vec<ConsultReason>>) {
+/// the outcomes, what is kept, and why the model is asked next.
+async fn trial_with(fault: RunFault) -> (Vec<Vec<TrialOutcome>>, Vec<i32>, Vec<ConsultReason>) {
     let scene = trial_of(&[2, 3], ALL_CORE).await;
     scene.bench.fault_at(0, fault);
-    judged(&scene, &[2, 3]).await;
+    scene.away();
+    let h = scene.spawn();
+    wait_for(|| !scene.env.consults().is_empty()).await;
+    h.close().await;
     let outcomes = [2, 3].map(|n| scene.outcomes(&co(n), -5));
     let kept = [scene.lkg(&co(2)).await, scene.lkg(&co(3)).await];
-    let asked = scene.env.consults().into_iter().map(|c| c.reasons);
+    let asked = scene.env.consults().swap_remove(0).reasons;
     let points = scene.env.store().failure_points().unwrap();
     for n in [2, 3] {
         assert_eq!(points[&id(&co(n))], [-5], "core {n}");
     }
-    (outcomes.into(), kept.into(), asked.collect())
+    (outcomes.into(), kept.into(), asked)
 }
 
 #[tokio::test]
@@ -37,6 +38,7 @@ async fn a_core_trial_fails_with_its_load_as_with_a_wrong_result() {
         };
         let (outcomes, kept, asked) = trial_with(wrong).await;
         assert_eq!(outcomes, [[TrialOutcome::ComputeMismatch]; 2]);
+        assert!(asked.contains(&ConsultReason::ErrorEvent), "{asked:?}");
         let crash = trial_with(RunFault::LoadCrash(cpu, Vec::new())).await;
         assert_eq!(crash.0, [[TrialOutcome::LoadCrashed]; 2], "{cpu:?}");
         assert_eq!((crash.1, crash.2), (kept, asked), "{cpu:?}");

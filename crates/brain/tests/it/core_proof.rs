@@ -76,7 +76,7 @@ pub(crate) async fn trial_of(cores: &[u8], patterns: &str) -> Scene {
 }
 
 /// Plays the trial of `scene` until each of `cores` has an outcome.
-pub(crate) async fn judged(scene: &Scene, cores: &[u8]) {
+async fn judged(scene: &Scene, cores: &[u8]) {
     scene.away();
     let h = scene.spawn();
     wait_for(|| {

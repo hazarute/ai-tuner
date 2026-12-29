@@ -254,6 +254,20 @@ mod tests {
     }
 
     #[test]
+    fn a_load_is_run_by_this_program_with_an_argument_it_knows() {
+        let child = load_child();
+        let given = std::iter::once("aituner-brain".into()).chain(child.args);
+        assert!(Args::try_parse_from(given).unwrap().run_load);
+        // Here that is the program of these tests.
+        let itself = std::process::Command::new(child.program)
+            .arg("--list")
+            .output()
+            .unwrap();
+        let listed = String::from_utf8(itself.stdout).unwrap();
+        assert!(listed.contains("refuse_root_pure"), "{listed}");
+    }
+
+    #[test]
     fn refuse_root_pure() {
         assert_eq!(refuse_root(0), Err("aituner-brain must not run as root"));
         assert_eq!(refuse_root(1000), Ok(()));

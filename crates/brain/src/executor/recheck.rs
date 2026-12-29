@@ -879,12 +879,12 @@ impl Executor {
     }
 
     /// Takes up what a run, or the log after the runs, showed. A machine
-    /// check is blamed on the kept value of its core, what the load
-    /// showed on the kept value of each core in `wrong`, and each is owed one step back
-    /// however many times it was seen. The values are those read before the
-    /// runs, which the check before each run confirmed: a daemon that cannot
-    /// be asked now loses nothing, and no error is blamed on a value stepped
-    /// back for it. What no kept value can be blamed for ends the test.
+    /// check is blamed on the kept value of its core, what the load showed on
+    /// that of each core in `wrong`, and each is owed one step back however
+    /// many times it was seen. The values are those read before the runs,
+    /// which the check before each run confirmed: a daemon that cannot be
+    /// asked now loses nothing, and no error is blamed on a value stepped back
+    /// for it. What no kept value can be blamed for ends the test.
     async fn take_up_run_errors(
         &mut self,
         errors: &[KernelError],
